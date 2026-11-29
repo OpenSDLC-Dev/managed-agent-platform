@@ -8,4 +8,6 @@ Agents workspace overview for the native Console. See the [private report contra
 
 ## Tasks
 
+The [session currency upgrade](./docs/plan/79_session-cost-budget.md#upgrade-from-usd) defines CNY settlement and preservation of historical amounts.
+
 The [PostgreSQL contract](./internal/api/agentsoverview_test.go) covers authorization, window boundaries, error recovery, active clocks and chart ranks. Consumer acceptance runs in managed-agent-console.

@@ -246,7 +246,7 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 		cap         *string
 	)
 	err := tx.QueryRow(ctx,
-		`SELECT archived_at, resolved_agent->>'name', usage, active_seconds, running_since, workspace_id,budget_usd_cents
+		`SELECT archived_at, resolved_agent->>'name', usage, active_seconds, running_since, workspace_id,budget_minor
 		   FROM sessions WHERE id = $1 FOR UPDATE`,
 		sessionID.String()).Scan(&archivedAt, &agentName, &storedUsage, &stored.active, &stored.since, &workspaceID, &cap)
 	if errors.Is(err, pgx.ErrNoRows) {

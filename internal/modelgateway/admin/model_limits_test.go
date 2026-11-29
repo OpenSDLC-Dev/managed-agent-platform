@@ -237,16 +237,23 @@ func TestSessionTariffsAreExplicitAndRequireCurrentAdmin(t *testing.T) {
 			t.Fatalf("PUT = %d, want %d: %s", rr.Code, want, rr.Body.String())
 		}
 	}
-	for _, bad := range []string{`{}`, `{"runtime_usd_per_hour":"0","search_usd_per_request":"-1"}`, `{"runtime_usd_per_hour":"1","runtime_usd_per_hour":"0","search_usd_per_request":null}`} {
+	if _, err := f.e.pool.Exec(ctx, `INSERT INTO modelgateway.session_tariffs(currency,runtime_per_hour,search_per_request) VALUES ('USD',1,2)`); err != nil {
+		t.Fatal(err)
+	}
+	initial := grantCall(ctx, f.handler, "GET", path, nil, cookieAdminHeaders(f.issued))
+	if initial.Code != 200 || !strings.Contains(initial.Body.String(), `"runtime_cny_per_hour":null`) || !strings.Contains(initial.Body.String(), `"search_cny_per_request":null`) {
+		t.Fatalf("unconfigured CNY tariff = %d %s", initial.Code, initial.Body.String())
+	}
+	for _, bad := range []string{`{}`, `{"runtime_usd_per_hour":"1","search_usd_per_request":"2"}`, `{"runtime_cny_per_hour":"0","search_cny_per_request":"-1"}`, `{"runtime_cny_per_hour":"1","runtime_cny_per_hour":"0","search_cny_per_request":null}`} {
 		write(bad, 400)
 	}
-	write(`{"runtime_usd_per_hour":"0","search_usd_per_request":null}`, 200)
+	write(`{"runtime_cny_per_hour":"0","search_cny_per_request":null}`, 200)
 	rr := grantCall(ctx, f.handler, "GET", path, nil, cookieAdminHeaders(f.issued))
-	if rr.Code != 200 || !strings.Contains(rr.Body.String(), `"runtime_usd_per_hour":"0"`) || !strings.Contains(rr.Body.String(), `"search_usd_per_request":null`) {
+	if rr.Code != 200 || !strings.Contains(rr.Body.String(), `"runtime_cny_per_hour":"0"`) || !strings.Contains(rr.Body.String(), `"search_cny_per_request":null`) {
 		t.Fatalf("GET = %d %s", rr.Code, rr.Body.String())
 	}
 	body := newGrantBody(ctx)
-	body.prefix = strings.NewReader(`{"runtime_usd_per_hour":"1","search_usd_per_request":"0.01"`)
+	body.prefix = strings.NewReader(`{"runtime_cny_per_hour":"1","search_cny_per_request":"0.01"`)
 	late := startGrantRequest(t, ctx, f.handler, "PUT", path, body, cookieAdminHeaders(f.issued))
 	late.await(t, body.entered, "tariff body after admission")
 	if _, err := f.e.pool.Exec(ctx, `UPDATE principals SET role='developer' WHERE id=$1`, f.caller); err != nil {

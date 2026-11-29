@@ -81,7 +81,8 @@ type sessionRow struct {
 	outcomesJSON         []byte
 	vaultIDs             []string
 	deploymentID         *string
-	budgetCents          *string
+	budgetMinor          *string
+	billingCurrency      string
 	createdAt, updatedAt time.Time
 	archivedAt           *time.Time
 }
@@ -105,12 +106,12 @@ const sessionStatusExpr = `CASE WHEN archived_at IS NOT NULL THEN 'terminated' E
 
 const sessionColumns = `id, resolved_agent, environment_id, status, title,
 	metadata, CASE WHEN running_since IS NOT NULL OR session_cost_has_orphan(id,'') THEN session_cost_usage(usage,id,'',running_since) ELSE usage END,
-	active_seconds, running_since, statement_timestamp(), resources, outcome_evaluations, vault_ids, deployment_id, created_at, updated_at, archived_at, budget_usd_cents`
+	active_seconds, running_since, statement_timestamp(), resources, outcome_evaluations, vault_ids, deployment_id, created_at, updated_at, archived_at, budget_minor, billing_currency`
 
 func (r *sessionRow) scanFields() []any {
 	return []any{&r.id, &r.agentJSON, &r.environmentID, &r.status, &r.title,
 		&r.metaJSON, &r.usageJSON, &r.activeSeconds, &r.runningSince, &r.readAt, &r.resourcesJSON, &r.outcomesJSON, &r.vaultIDs,
-		&r.deploymentID, &r.createdAt, &r.updatedAt, &r.archivedAt, &r.budgetCents}
+		&r.deploymentID, &r.createdAt, &r.updatedAt, &r.archivedAt, &r.budgetMinor, &r.billingCurrency}
 }
 
 func scanSession(row pgx.Row) (sessionRow, error) {
@@ -242,10 +243,7 @@ func renderSession(r sessionRow) (sessionJSON, error) {
 	if r.status == string(domain.SessionRunning) {
 		active = events.ActiveSecondsAt(r.activeSeconds, r.runningSince, r.readAt)
 	}
-	var budget *sessionBudget
-	if r.budgetCents != nil {
-		budget = &sessionBudget{Type: "limit", MaxListCost: monetaryAmount{Amount: *r.budgetCents, Currency: "USD"}}
-	}
+	budget := domain.BudgetLimit(r.budgetMinor, r.billingCurrency)
 	return sessionJSON{
 		ID: r.id, Type: "session", Agent: agent, EnvironmentID: r.environmentID,
 		Status: status, Title: r.title, Metadata: metadata, Budget: budget,
@@ -715,7 +713,7 @@ func (s *server) createSession(r *http.Request) (any, error) {
 	created, err := s.createSessionInTx(ctx, tx, createSessionIn{
 		envID: envID, agentRaw: agentRaw, title: title, metadata: metadata,
 		resourceInputs: resourceInputs, sealedTokens: sealedTokens,
-		vaultIDs: vaultIDs, rawInitial: rawInitial, budgetCents: cap,
+		vaultIDs: vaultIDs, rawInitial: rawInitial, budgetMinor: cap, budgetCurrency: domain.SessionCurrency,
 	})
 	if err != nil {
 		return nil, requestWording(err)
@@ -821,7 +819,8 @@ type createSessionIn struct {
 	vaultIDs       []string
 	rawInitial     []json.RawMessage
 	deploymentID   *string
-	budgetCents    *string
+	budgetMinor    *string
+	budgetCurrency string
 	// The dream runner supplies these before it links dreams.session_id.
 	// Public creates resolve their audit creator in the insert trigger.
 	initiatorPrincipalID *string
@@ -904,7 +903,10 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 	if err != nil {
 		return createdSession{}, err
 	}
-	if in.budgetCents != nil {
+	if in.budgetMinor != nil {
+		if in.budgetCurrency != domain.SessionCurrency {
+			return createdSession{}, classified("unknown_error", errInvalid("Set or clear the deployment budget in CNY before starting a new session"))
+		}
 		if err := checkBudgetPrices(ctx, tx, agent); err != nil {
 			return createdSession{}, err
 		}
@@ -970,15 +972,15 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 		metaJSON: mustJSON(in.metadata), usageJSON: []byte(`{}`), resourcesJSON: resourcesJSON,
 		outcomesJSON: []byte(`[]`),
 		vaultIDs:     in.vaultIDs,
-		deploymentID: in.deploymentID, budgetCents: in.budgetCents,
+		deploymentID: in.deploymentID, budgetMinor: in.budgetMinor, billingCurrency: domain.SessionCurrency,
 	}
 	err = tx.QueryRow(ctx,
 		`INSERT INTO sessions (workspace_id, id, agent_id, agent_version, resolved_agent, environment_id,
 		   status, title, metadata, resources, vault_ids, created_by, deployment_id,
-		   initiator_principal_id, initiator_api_key_id,budget_usd_cents)
+		   initiator_principal_id, initiator_api_key_id,budget_minor)
 		 VALUES ($15, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,$16)
 		 RETURNING created_at, updated_at`,
-		id, agent.ID, agent.Version, agentJSON, in.envID, row.status, in.title, in.metadata, resourcesJSON, in.vaultIDs, createdBy, in.deploymentID, in.initiatorPrincipalID, in.initiatorAPIKeyID, workspace.ID(ctx), in.budgetCents).
+		id, agent.ID, agent.Version, agentJSON, in.envID, row.status, in.title, in.metadata, resourcesJSON, in.vaultIDs, createdBy, in.deploymentID, in.initiatorPrincipalID, in.initiatorAPIKeyID, workspace.ID(ctx), in.budgetMinor).
 		Scan(&row.createdAt, &row.updatedAt)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23503" { // foreign_key_violation backstop
@@ -1405,7 +1407,7 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 		payload["agent"] = materializedAgentSnapshot(row.agentJSON)
 	}
 	if budgetChanged {
-		payload["budget"] = domain.BudgetLimit(row.budgetCents)
+		payload["budget"] = domain.BudgetLimit(row.budgetMinor, row.billingCurrency)
 	}
 	changed := row.title != prevTitle || metaChanged || agentChanged || budgetChanged
 	if changed {

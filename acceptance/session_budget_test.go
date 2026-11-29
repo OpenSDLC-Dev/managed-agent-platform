@@ -83,8 +83,8 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `INSERT INTO session_billing_routes(routes) VALUES ('{"*":""}'); UPDATE modelgateway.deployments SET price_currency='USD',price_input=1000,price_output=0,price_cache_read=0,price_cache_write=0;
-	  INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour) VALUES(0)`); err != nil {
+	if _, err = pool.Exec(ctx, `INSERT INTO session_billing_routes(routes) VALUES ('{"*":""}'); UPDATE modelgateway.deployments SET price_currency='CNY',price_input=1000,price_output=0,price_cache_read=0,price_cache_write=0;
+	  INSERT INTO modelgateway.session_tariffs(runtime_per_hour) VALUES(0)`); err != nil {
 		t.Fatal(err)
 	}
 	call := func(method, path string, body any, want int) map[string]any {
@@ -118,7 +118,7 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	env := call("POST", "/v1/environments", map[string]any{"name": "budget-env", "config": map[string]any{"type": "self_hosted"}}, 200)
 	agent := call("POST", "/v1/agents", map[string]any{"name": "budget-agent", "model": topologyModelAlias, "tools": []any{map[string]any{"type": "custom", "name": "receipt", "description": "Read a receipt", "input_schema": map[string]any{"type": "object"}}}}, 200)
 	limit := func(s string) any {
-		return map[string]any{"type": "limit", "max_list_cost": map[string]any{"amount": s, "currency": "USD"}}
+		return map[string]any{"type": "limit", "max_list_cost": map[string]any{"amount": s, "currency": "CNY"}}
 	}
 	text := func(s string) any {
 		return map[string]any{"type": "user.message", "content": []any{map[string]any{"type": "text", "text": s}}}
@@ -240,7 +240,9 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reason != "budget_reached" || len(up.recordedCalls()) != 1 || paused.Usage.ListCost.Amount != "2" || paused.Budget.MaxListCost.Amount != "1" {
+	if reason != "budget_reached" || len(up.recordedCalls()) != 1 ||
+		paused.Usage.ListCost.Amount != "2" || paused.Usage.ListCost.Currency != "CNY" ||
+		paused.Budget.MaxListCost.Amount != "1" || paused.Budget.MaxListCost.Currency != "CNY" {
 		t.Fatalf("paused %s, calls %d, usage %+v, budget %+v", reason, len(up.recordedCalls()), paused.Usage, paused.Budget)
 	}
 	post(map[string]any{"type": "user.interrupt"}, 200)

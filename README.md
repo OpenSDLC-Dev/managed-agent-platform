@@ -14,7 +14,7 @@ Organization budgets share each public model alias across keys and protocols.
 Organization administrators manage workspaces in Console Settings. Workspace administrators assign members and service accounts in their workspace.
 Existing installations need a short maintenance window for the [Default workspace upgrade](./docs/ARCHITECTURE.md#default-workspace-upgrade).
 
-The [workspace Sessions directory](./docs/DIVERGENCES.md#private-sessions-directory) supports filtering by creator. A session budget limits new model calls across all threads. Sessions report the total list cost and threads report their own costs. [Self-hosted pricing contract](./docs/plan/79_session-cost-budget.md)
+The [workspace Sessions directory](./docs/DIVERGENCES.md#private-sessions-directory) supports filtering by creator. New session budgets are set in whole Chinese fen and limit model calls across all threads. Sessions report the total list cost and threads report their own costs. [Self-hosted pricing contract](./docs/plan/79_session-cost-budget.md)
 
 What runs today, end to end:
 

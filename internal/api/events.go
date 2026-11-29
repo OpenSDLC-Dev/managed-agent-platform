@@ -113,7 +113,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	var sessionArchivedAt *time.Time
 	var cap *string
 	err = tx.QueryRow(ctx,
-		`SELECT e.kind, s.status, s.environment_id, s.archived_at,s.budget_usd_cents
+		`SELECT e.kind, s.status, s.environment_id, s.archived_at,s.budget_minor
 		 FROM sessions s JOIN environments e ON e.id = s.environment_id
 		 WHERE s.id = $1 AND s.workspace_id = $2 FOR UPDATE OF s`,
 		id, workspace.ID(ctx)).Scan(&envKind, &status, &envID, &sessionArchivedAt, &cap)

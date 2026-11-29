@@ -16,11 +16,12 @@ type ServerToolUse struct {
 	WebFetchRequests  int64 `json:"web_fetch_requests"`
 }
 
-func USDCents(amount string) MonetaryAmount { return MonetaryAmount{Amount: amount, Currency: "USD"} }
+// SessionCurrency is the denomination for new self-hosted sessions and budgets.
+const SessionCurrency = "CNY"
 
-func BudgetLimit(cents *string) *SessionBudget {
-	if cents == nil {
+func BudgetLimit(amount *string, currency string) *SessionBudget {
+	if amount == nil {
 		return nil
 	}
-	return &SessionBudget{Type: "limit", MaxListCost: USDCents(*cents)}
+	return &SessionBudget{Type: "limit", MaxListCost: MonetaryAmount{Amount: *amount, Currency: currency}}
 }
