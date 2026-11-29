@@ -83,12 +83,28 @@ func TestSessionCurrencyUpgradeKeepsDollarHistory(t *testing.T) {
 		    VALUES ('depl_1','legacy','agent_1',1,'env_1','3');
 		INSERT INTO sessions(id,agent_id,agent_version,resolved_agent,environment_id)
 		    VALUES ('sesn_unused','agent_1',1,'{}','env_1');
+		INSERT INTO sessions(id,agent_id,agent_version,resolved_agent,environment_id)
+		    SELECT id,'agent_1',1,'{}','env_1' FROM unnest(ARRAY['hist_cap','hist_open','hist_projection','hist_receipt','hist_thread']) AS id;
+		UPDATE sessions SET budget_usd_cents='1' WHERE id='hist_cap';
+		UPDATE sessions SET status='running',running_since=clock_timestamp() WHERE id='hist_open';
+		UPDATE sessions SET usage='{"list_cost":{"currency":"USD","amount":"0"}}' WHERE id='hist_projection';
+		INSERT INTO session_cost_entries(workspace_id,session_id,kind,source_id,rates,units,settled)
+		    VALUES ('default','hist_receipt','web_search','search','{"usd_per_request":0.01}',36000000,true);
+		INSERT INTO session_threads(id,session_id,agent_name,status,usage)
+		    VALUES ('thread_history','hist_thread','archived agent','idle','{"list_cost":{"currency":"USD","amount":"3"}}');
 		INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request)
 		    VALUES (1.8,0.01)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
+	}
+	var historic []string
+	if err := pool.QueryRow(ctx, `SELECT array_agg(id ORDER BY id) FROM sessions WHERE left(id,5)='hist_' AND billing_currency='USD'`).Scan(&historic); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(historic, []string{"hist_cap", "hist_open", "hist_projection", "hist_receipt", "hist_thread"}) {
+		t.Fatalf("sessions retaining USD from a single historical observation: %v", historic)
 	}
 	var oldCurrency, cap, costCurrency, amount, templateCurrency, templateCap, unusedCurrency string
 	var newTariffs, oldTariffs int

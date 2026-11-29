@@ -9,7 +9,7 @@ internal/api/deploymentruns.go.runDeployment	9e799ed15bdef035 bad381678af9f64b f
 internal/api/deployments.go.fillScheduleTimestamps	8c00533d6a8e6da9	Scoped deployment or agent resolution supplies the parent for this version, run or scheduling update.
 internal/api/deployments.go.setDeploymentPause	a5036f0c888a6673 cb0a0def1fcf6152	Scoped deployment or agent resolution supplies the parent for this version, run or scheduling update.
 internal/api/deploymentscheduler.go.deploymentTick	1f60a5e86e47c44e	Scheduler discovers candidates globally, re-locks the deployment, then runs under its stored workspace.
-internal/api/deploymentscheduler.go.fireScheduledTx	3d2f22ec0ef9b055 8a7f6df133fe1380 bad381678af9f64b d051515ccfdb327c f406acd17c62a052 f6c4d84084165a4d	Scheduler discovers candidates globally, re-locks the deployment, then runs under its stored workspace.
+internal/api/deploymentscheduler.go.fireScheduledTx	3d2f22ec0ef9b055 8a7f6df133fe1380 bad381678af9f64b d051515ccfdb327c f406acd17c62a052 495fe81026ed4f89	Scheduler discovers candidates globally, re-locks the deployment, then runs under its stored workspace.
 internal/api/dreamrunner.go.dreamAdvanceArm	d2611568bf16ffea	The runner operates on its locked dream, its scoped inputs, or the pipeline session created for it.
 internal/api/dreamrunner.go.dreamClaim	f74cbc9007e38661	The runner operates on its locked dream, its scoped inputs, or the pipeline session created for it.
 internal/api/dreamrunner.go.dreamClosingArm	99afd0ee48b34261 fd9b233f8ea4ee73	The runner operates on its locked dream, its scoped inputs, or the pipeline session created for it.
@@ -44,7 +44,7 @@ internal/api/memoryretention.go.pruneMemoryVersions	6acf9481ec5d005e	Installatio
 internal/api/memoryversions.go.redactMemoryVersion	0d83a47cf10aa30c 17678708fa0ab721 74a2030d1acc9330	The memory store is scoped before child reads, redaction or mutation in the same request.
 internal/api/ownedkeyauth.go.authenticateManagementKey	3b03b62bfbb4d45e	Secret digest resolves the live credential, its principal and its workspace.
 internal/api/serviceaccounts.go	565f41987cb514de	Organization membership administration acts on an explicitly named grant.
-internal/api/session_budget.go.changeBudget	32fad013c66193ae	The update holds the session row selected by ID and the authenticated workspace.
+internal/api/session_budget.go.changeBudget	eb16388d5adf2125	The update holds the session row selected by ID and the authenticated workspace.
 internal/api/session_budget.go.resumeBudget	4dcce39e747143e2	Only live child threads of the locked, workspace-authorized session may resume.
 internal/api/sessionresources.go.insertSessionResourceCredentials	225dc7669c0d492d	The checked session supplies the repository token or catalog parent.
 internal/api/sessionresources.go.rotateResourceTokenTx	0108839e81113eba	The checked session supplies the repository token or catalog parent.
@@ -67,13 +67,13 @@ internal/api/vaultvalidate.go.validateVaultCredential	0f55443396a02d16	Child acc
 internal/api/workapi.go.claimWork	50b8859f30a381bf	The worker credential or lease supplies the environment and session used for settlement.
 internal/api/workapi.go.finalizeAbandoned	1e1cd20d5ae48c51	The worker credential or lease supplies the environment and session used for settlement.
 internal/api/workapi.go.stopWork	38ec8c99af7127e4	The worker credential or lease supplies the environment and session used for settlement.
-internal/brain/brain.go.claimLiveSession	6b32115dd2f04e65	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
+internal/brain/brain.go.claimLiveSession	cea8ab14d5c19775	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/brain.go.commitUnderLock	38ec8c99af7127e4	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/brain.go.pendingInput	fedb60f36a80f530	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/brain.go.settle	38ec8c99af7127e4	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/brain.go.threadHead	801c8420241814a9	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/budget.go.budgetBlocks	bda5b5aec403fcf3	The active work item supplies the session, whose row the claiming brain locked.
-internal/brain/budget.go.pauseAfterRefusal	6f714636d561b637	The verified model claim supplies the session and is fenced again before committing its pause.
+internal/brain/budget.go.pauseAfterRefusal	7603e0d48918869f	The verified model claim supplies the session and is fenced again before committing its pause.
 internal/brain/delegate.go.chainInput	739db936e5d88680	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.commitDelegatedTurn	6287f6393e3b908e	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.createAgent	1b8946e3b286dd4f	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
@@ -100,7 +100,7 @@ internal/clioauth/oauth.go.lockGrant	6d82223d481a2bbb	Lock the grant identified 
 internal/clioauth/oauth.go.mintTokens	1d15c2f8587679d6 77d07df20912f0ea f9a0a0a185780c8c	Lock the workspace named by the grant before checking current consent and issuing credentials.
 internal/events/approvalmetric.go.ClearedApprovalWait	60706cf89ac4f74a	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/approvalmetric.go.PendingApprovalThreads	71b0e9865867eac2	Internal event-log operation for the authorized session or its locked worker claim.
-internal/events/log.go.AppendInTx	02299fa309774871 0fa56dd1038d987a 21617878e7381faf 431476b3b009dc61 86a6bf4313f3cf8f 91d08512747fc436 9f24709b7900c5db a1ffeb0caf579942 d9a0eeea25f86373 f1bf134ce097e4dc f68b73080c91e31f	Internal event-log operation for the authorized session or its locked worker claim.
+internal/events/log.go.AppendInTx	02299fa309774871 0fa56dd1038d987a 21617878e7381faf 431476b3b009dc61 86a6bf4313f3cf8f dc45cd587bd0901a 9f24709b7900c5db a1ffeb0caf579942 d9a0eeea25f86373 f1bf134ce097e4dc f68b73080c91e31f	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/log.go.List	7cb2f5317c3c4244 a91ccf37b6c677ed	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/orderedtools.go.AdvanceThreadTools	1e5a24d4f53d51df	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/orderedtools.go.SettleTransition	51755d2b39369b26 9f82e6b0b59726eb	Internal event-log operation for the authorized session or its locked worker claim.
@@ -197,7 +197,7 @@ internal/modelgateway/store/providers.go.DeleteProvider	310c872d6e04de14 b93ea53
 internal/modelgateway/store/providers.go.GetProvider	1690395fe2e15a4c	Organization-operated model catalog and provider configuration.
 internal/modelgateway/store/providers.go.UpdateProvider	274f100c9665da1b e1dfbb3152b0c97f	Organization-operated model catalog and provider configuration.
 internal/modelgateway/store/providers.go.listProviders	9d75028d9c15130d	Organization-operated model catalog and provider configuration.
-internal/modelgateway/store/session_cost.go.AdmitSessionAttempt	6c30801131f80a15 92544111973fdcb0	The delegated claim has already locked its workspace-bound session and verified the live inference generation. The serving deployment belongs to the operator catalog.
+internal/modelgateway/store/session_cost.go.AdmitSessionAttempt	318354b146cf0686 92544111973fdcb0	The delegated claim has already locked its workspace-bound session and verified the live inference generation. The serving deployment belongs to the operator catalog.
 internal/modelgateway/store/session_cost.go.recordBudgetRefusal	1a03da13285772a5	The workspace-bound session and active inference generation were verified and locked before the gateway records its refusal.
 internal/modelgateway/store/usage.go.ListDailyUsage	4512bf18712de4ab 4b5333eafe8de90c	Both rollup sources apply the selected workspace before ordering or limiting. An organization summary requires organization Billing or Admin.
 internal/modelgateway/store/usage.go.ListUsage	8203fe1c862fa513	The common ledger predicate checks the selected workspace for both the page and its cursor.
@@ -226,8 +226,8 @@ internal/queue/stats.go.RecordPoll	b53f1043be3660da	The authenticated worker fix
 internal/queue/stats.go.Stats	19586d6345822788	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/sessioncost/account.go.Current	9c69973abef8e047	All callers supply a session authorized by a scoped session lookup, event append or live workspace-bound inference claim.
 internal/sessioncost/account.go.Refresh	0abe5ffd8b7c36a3 1eb624965efa3975 95d8bbd2e40388e4 cdbf99680854221d	The settlement locks its authorized session and updates only its own threads and observations.
-internal/sessioncost/admission.go.Priceable	8458a33aee783ceb	Operator-wide model catalog and tariffs determine price eligibility for the already resolved workspace agent roster.
-internal/sessioncost/search.go.SettleWebTool	5443258a756f922a	The trusted executor result belongs to the event log’s locked session and its recorded tool-use ID.
+internal/sessioncost/admission.go.Priceable	381478bca589e51b	Operator-wide model catalog and tariffs determine price eligibility for the already resolved workspace agent roster.
+internal/sessioncost/search.go.SettleWebTool	c763036c7cea919c	The trusted executor result belongs to the event log’s locked session and its recorded tool-use ID.
 internal/store/store.go	4b095bd79385aca0	Tombstone records the session being deleted inside its checked transaction.
 internal/vaultresolve/mcprefresh.go.persistRotation	0f55443396a02d16	OAuth rotation follows a credential selected from an attached vault in the claim workspace; the update compares the prior ciphertext.
 internal/vaultresolve/mcprefresh.go.rotatedElsewhere	a28902d5308ea146	OAuth rotation follows a credential selected from an attached vault in the claim workspace; the update compares the prior ciphertext.
