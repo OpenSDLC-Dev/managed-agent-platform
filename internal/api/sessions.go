@@ -111,11 +111,15 @@ const sessionStatusExpr = `CASE WHEN archived_at IS NOT NULL THEN 'terminated' E
 const sessionColumns = `id, resolved_agent, environment_id, status, title,
 	metadata, usage, active_seconds, running_since, clock_timestamp(), resources, outcome_evaluations, vault_ids, deployment_id, created_at, updated_at, archived_at`
 
+func (r *sessionRow) scanFields() []any {
+	return []any{&r.id, &r.agentJSON, &r.environmentID, &r.status, &r.title,
+		&r.metaJSON, &r.usageJSON, &r.activeSeconds, &r.runningSince, &r.readAt, &r.resourcesJSON, &r.outcomesJSON, &r.vaultIDs,
+		&r.deploymentID, &r.createdAt, &r.updatedAt, &r.archivedAt}
+}
+
 func scanSession(row pgx.Row) (sessionRow, error) {
 	var r sessionRow
-	err := row.Scan(&r.id, &r.agentJSON, &r.environmentID, &r.status, &r.title,
-		&r.metaJSON, &r.usageJSON, &r.activeSeconds, &r.runningSince, &r.readAt, &r.resourcesJSON, &r.outcomesJSON, &r.vaultIDs,
-		&r.deploymentID, &r.createdAt, &r.updatedAt, &r.archivedAt)
+	err := row.Scan(r.scanFields()...)
 	return r, err
 }
 
@@ -1403,6 +1407,10 @@ var validSessionStatuses = map[string]bool{
 }
 
 func (s *server) listSessions(r *http.Request) (any, error) {
+	return s.readSessions(r, false)
+}
+
+func (s *server) readSessions(r *http.Request, directory bool) (any, error) {
 	ctx := r.Context()
 	q, err := queryValues(r)
 	if err != nil {
@@ -1433,6 +1441,23 @@ func (s *server) listSessions(r *http.Request) (any, error) {
 
 	query := `SELECT ` + sessionColumns + ` FROM sessions WHERE workspace_id = $1`
 	args := []any{workspace.ID(ctx)}
+	if directory {
+		query = `SELECT ` + sessionColumns + `, creator_key,creator_kind,creator_name,usage->'list_cost' FROM (` + sessionCreatorSQL + `) dir WHERE workspace_id=$1`
+		for _, key := range []string{"creator", "id"} {
+			if ids, ok := q[key]; ok && (len(ids) != 1 || ids[0] == "" || len(ids[0]) > 256 || !utf8.ValidString(ids[0]) || strings.ContainsRune(ids[0], 0)) {
+				return nil, errInvalid("%s must be a single ID", key)
+			}
+		}
+		if ids, ok := q["creator"]; ok {
+			key, kind := sessionCreatorKey(ids[0])
+			args = append(args, key, kind)
+			query += ` AND creator_key=$2 AND creator_kind=$3`
+		}
+		if ids, ok := q["id"]; ok {
+			args = append(args, normalizeSessionID(ids[0]))
+			query += fmt.Sprintf(` AND id=$%d`, len(args))
+		}
+	}
 	if !includeArchived {
 		query += ` AND archived_at IS NULL`
 		if len(statuses) == 0 {
@@ -1568,15 +1593,25 @@ func (s *server) listSessions(r *http.Request) (any, error) {
 		if fetched > page.limit {
 			break
 		}
-		row, err := scanSession(rows)
-		if err != nil {
+		var row sessionRow
+		var creator sessionCreator
+		var cost json.RawMessage
+		fields := row.scanFields()
+		if directory {
+			fields = append(fields, &creator.ID, &creator.Type, &creator.Name, &cost)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return nil, err
 		}
 		rendered, err := renderSession(row)
 		if err != nil {
 			return nil, err
 		}
-		data = append(data, rendered)
+		if directory {
+			data = append(data, directoryEntry(rendered, cost, creator))
+		} else {
+			data = append(data, rendered)
+		}
 		keys = append(keys, rowKey{row.createdAt, row.id})
 	}
 	if err := rows.Err(); err != nil {

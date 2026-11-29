@@ -48,6 +48,10 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 78 — Sessions directory (#1103)
+
+The [directory contract test](../internal/api/consolesessions_test.go) covers creator selection before keyset pagination, attribution, stored costs and workspace boundaries. The owner kept the pricing model and budget enforcement in the separate [definition task](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/1102).
+
 ## Plan 77 — Sandbox call silence bound (#395)
 
 [Plan 77](./plan/77_sandbox-call-stall-bound.md) delivered the per-call transport silence bound deferred from plan 33 (D5a), adding `sandbox.StallGuard`, `sandbox.ErrStalled`, `SANDBOX_STALL_TIMEOUT` (default `5m`), bidirectional progress tracking in `internal/sandbox/docker`, raw `net.Conn` HTTP 101 handshake deadlines plus SPDY stream-level progress tracking in `internal/sandbox/k8s`, and shared live and wedged-transport contract suites in `internal/sandbox/sandboxtest`.

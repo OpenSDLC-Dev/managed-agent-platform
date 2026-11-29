@@ -301,9 +301,11 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("POST "+consoleServiceAccountPath, noStore(s.handle(identity.RoleAdmin, s.updateServiceAccount)))
 	mux.HandleFunc("POST "+consoleServiceAccountArchivePath, noStore(s.handle(identity.RoleAdmin, s.archiveServiceAccount)))
 	mux.HandleFunc("GET "+consoleAgentsOverviewPath, noStore(s.handle(identity.RoleDeveloper, s.agentsOverview)))
+	mux.HandleFunc("GET "+consoleSessionsPath, noStore(s.handle(identity.RoleDeveloper, s.consoleSessions)))
+	mux.HandleFunc("GET "+consoleSessionCreatorsPath, noStore(s.handle(identity.RoleDeveloper, s.sessionCreators)))
 	mux.HandleFunc("GET "+consoleDeploymentInitiatorPath, noStore(s.handle(identity.RoleAdmin, s.getDeploymentInitiator)))
 	mux.HandleFunc("POST "+consoleDeploymentInitiatorPath, noStore(s.handle(identity.RoleAdmin, s.setDeploymentInitiator)))
-	for _, pattern := range []string{consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath} {
+	for _, pattern := range []string{consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath} {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, errMethodNotAllowed)
 		})

@@ -14,6 +14,8 @@ Organization budgets share each public model alias across keys and protocols.
 Organization administrators manage workspaces in Console Settings. Workspace administrators assign members and service accounts in their workspace.
 Existing installations need a short maintenance window for the [Default workspace upgrade](./docs/ARCHITECTURE.md#default-workspace-upgrade).
 
+The [workspace Sessions directory](./docs/DIVERGENCES.md#private-sessions-directory) supports filtering by creator and reading reported list cost.
+
 What runs today, end to end:
 
 - **The core loop** — the wire-compatible control-plane API over an append-only session event log with SSE streaming, config-driven model providers (Anthropic-protocol and OpenAI-compatible), and the brain orchestration loop.

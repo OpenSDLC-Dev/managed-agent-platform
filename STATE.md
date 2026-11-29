@@ -4,6 +4,8 @@ What is being worked on right now, and how far along it is — nothing else. **S
 
 ## Active work
 
+[Sessions directory #1103](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/1103) supplies the creator filter and row metadata for [Console #311](https://github.com/OpenSDLC-Dev/managed-agent-console/issues/311).
+
 Agents workspace overview for the native Console. See the [private report contract](./docs/DIVERGENCES.md#private-agents-workspace-report).
 
 ## Tasks
