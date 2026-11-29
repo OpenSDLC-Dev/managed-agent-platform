@@ -48,7 +48,17 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	}
 	other := secondWorkspace(t, s.tserver)
 	oa, oe := fixture(t, other)
-	foreign := createSession(t, other, map[string]any{"agent": oa, "environment_id": oe})["id"].(string)
+	outsider := seedOrganizationMember(t, s, "Research author", "developer", "console")
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO workspace_memberships(workspace_id,principal_id,role) VALUES('research',$1,'developer')`, outsider); err != nil {
+		t.Fatal(err)
+	}
+	foreignHeaders := headers(outsider)
+	foreignHeaders.Set("x-workspace-id", "wrkspc_00000000000000000000000002")
+	foreignBody, _ := json.Marshal(map[string]any{"agent": oa, "environment_id": oe})
+	var foreign struct{ ID string }
+	if err := json.Unmarshal(expectManagement(t, s, "POST", "/api/organizations/default/proxy/v1/sessions", string(foreignBody), foreignHeaders, 200), &foreign); err != nil {
+		t.Fatal(err)
+	}
 	type creator struct{ ID, Name, Type string }
 	type row struct {
 		ID, Status string
@@ -85,8 +95,11 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	if got := read("id=" + unknown); len(got.Data) != 1 || got.Data[0].CreatedBy != nil {
 		t.Fatalf("unknown creator %+v", got)
 	}
-	if got := read("id=" + foreign); len(got.Data) != 0 {
+	if got := read("id=" + foreign.ID); len(got.Data) != 0 {
 		t.Fatalf("foreign session %+v", got)
+	}
+	if got := read("creator=" + principal.PublicID(outsider, "user")); len(got.Data) != 0 {
+		t.Fatalf("foreign creator %+v", got)
 	}
 	var choices struct{ Data []creator }
 	if err := json.Unmarshal(expectManagement(t, s, "GET", base+"/session_creators", "", devHeaders, 200), &choices); err != nil {
@@ -94,6 +107,10 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	}
 	if len(choices.Data) != 2 || choices.Data[0].Name != "Ada" || choices.Data[1].Name != "Sam" {
 		t.Fatalf("choices %+v", choices)
+	}
+	researchCreators := strings.Replace(base, "workspaces/default", "workspaces/wrkspc_00000000000000000000000002", 1) + "/session_creators"
+	if err := json.Unmarshal(expectManagement(t, s, "GET", researchCreators, "", foreignHeaders, 200), &choices); err != nil || len(choices.Data) != 1 || choices.Data[0].ID != principal.PublicID(outsider, "user") {
+		t.Fatalf("research choices %+v, err=%v", choices, err)
 	}
 	// An automatic run can borrow a principal's authority without being
 	// attributed to that person. This survives changing the deployment owner.
@@ -132,5 +149,13 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	}
 	if got := read("creator=" + strings.Replace(owner, "user_", "svac_", 1)); len(got.Data) != 0 {
 		t.Fatalf("wrong creator kind matched %+v", got)
+	}
+	if _, err := s.pool.Exec(t.Context(), `UPDATE principals SET status='deactivated',email='',display_name='' WHERE id=$1`, dev); err != nil {
+		t.Fatal(err)
+	}
+	scrubbed := principal.PublicID(dev, "user")
+	var historical struct{ Data []row }
+	if err := json.Unmarshal(expectManagement(t, s, "GET", base+"/sessions?creator="+scrubbed, "", adminHeaders, 200), &historical); err != nil || len(historical.Data) != 1 || historical.Data[0].ID != browser.ID || historical.Data[0].CreatedBy == nil || historical.Data[0].CreatedBy.Name != scrubbed {
+		t.Fatalf("scrubbed creator %+v, err=%v", historical, err)
 	}
 }
