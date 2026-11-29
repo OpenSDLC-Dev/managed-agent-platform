@@ -290,6 +290,10 @@ func TestWebFetchAnswersWithTextBlock(t *testing.T) {
 	if r.ToolUseID != uses[0].ID.String() || r.IsError {
 		t.Errorf("result = %+v, want a non-error answer", r)
 	}
+	var fetches int
+	if err := h.pool.QueryRow(t.Context(), `SELECT fetches FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''`, h.sid.String()).Scan(&fetches); err != nil || fetches != 1 {
+		t.Fatalf("web fetch usage = %d, %v", fetches, err)
+	}
 	if len(r.Content) != 1 || r.Content[0].Type != "text" || r.Content[0].Text != "# The Page\n\nBody text." {
 		t.Errorf("content = %+v, want one text block with the page markdown", r.Content)
 	}

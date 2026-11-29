@@ -30,6 +30,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/transcript"
@@ -101,7 +102,7 @@ func (b *Brain) runGrading(ctx context.Context, item *queue.Item, agent domain.R
 		return b.settleVerdict(ctx, item, nil, active, startID,
 			domain.OutcomeResultFailed,
 			"The outcome's definition event is missing from the session log; the rubric cannot be applied.",
-			domain.ModelUsage{}, watermark, false)
+			nil, watermark, false)
 	}
 
 	p, err := b.registry.ProviderForClaim(agent.Model.ID, item.InferenceToken)
@@ -110,7 +111,7 @@ func (b *Brain) runGrading(ctx context.Context, item *queue.Item, agent domain.R
 			return fmt.Errorf("grader lease keeper: %w", err)
 		}
 		return b.settleGraderError(ctx, item, active,
-			fmt.Sprintf("no provider for grader model %q: %v", agent.Model.ID, err), watermark)
+			fmt.Sprintf("no provider for grader model %q: %v", agent.Model.ID, err), watermark, events.AppendOptions{})
 	}
 	desc, _ := b.registry.Describe(agent.Model.ID)
 
@@ -177,12 +178,16 @@ func (b *Brain) runGrading(ctx context.Context, item *queue.Item, agent domain.R
 		return fmt.Errorf("grader lease keeper: %w", err)
 	}
 	if streamErr != nil {
+		if paused, err := b.pauseAfterRefusal(ctx, item, nil); err != nil || paused {
+			oe.Finish("", err)
+			return err
+		}
 		var ie infraError
 		if errors.As(streamErr, &ie) {
 			oe.Finish("", streamErr)
 			return streamErr
 		}
-		err := b.settleGraderError(ctx, item, active, streamErr.Error(), watermark)
+		err := b.settleGraderError(ctx, item, active, streamErr.Error(), watermark, events.AppendOptions{CostCall: sessioncost.CallID(item.ID.String(), item.InferenceGeneration), ReportedUsage: usage})
 		// The span must carry the grader's failure even when the settlement
 		// committed cleanly (err nil would export a healthy cycle); Join
 		// keeps a settlement failure visible alongside it.
@@ -214,11 +219,7 @@ func (b *Brain) runGrading(ctx context.Context, item *queue.Item, agent domain.R
 		result = domain.OutcomeResultMaxIterationsReached
 	}
 
-	u := domain.ModelUsage{}
-	if usage != nil {
-		u = *usage
-	}
-	err = b.settleVerdict(ctx, item, oe, active, startID, result, explanation, u, watermark, lastCycle)
+	err = b.settleVerdict(ctx, item, oe, active, startID, result, explanation, usage, watermark, lastCycle)
 	oe.Finish(result, err)
 	return err
 }
@@ -349,7 +350,11 @@ func liveChildMessage(ctx context.Context, tx pgx.Tx, sid domain.ID, watermark i
 // max_iterations), after which no further evaluation can run.
 func (b *Brain) settleVerdict(ctx context.Context, item *queue.Item, oe *events.OutcomeEvaluation,
 	active domain.OutcomeEvaluation, startID domain.ID,
-	result, explanation string, usage domain.ModelUsage, watermark int64, lastCycle bool) error {
+	result, explanation string, reported *domain.ModelUsage, watermark int64, lastCycle bool) error {
+	var usage domain.ModelUsage
+	if reported != nil {
+		usage = *reported
+	}
 
 	sid := item.SessionID
 	tx, err := b.pool.Begin(ctx)
@@ -426,6 +431,10 @@ func (b *Brain) settleVerdict(ctx context.Context, item *queue.Item, oe *events.
 			return evals, nil
 		},
 	}
+	if oe != nil {
+		opts.CostCall = sessioncost.CallID(item.ID.String(), item.InferenceGeneration)
+		opts.ReportedUsage = reported
+	}
 
 	switch {
 	case result == verdictNeedsRevision:
@@ -491,7 +500,7 @@ func (b *Brain) settleVerdict(ctx context.Context, item *queue.Item, oe *events.
 // settles exactly like a failed model turn (session.error + retries_exhausted;
 // the platform's no-automatic-retry posture). The outcome resumes with the
 // session's next wake. Ours, INFERRED. watermark is settleVerdict's.
-func (b *Brain) settleGraderError(ctx context.Context, item *queue.Item, active domain.OutcomeEvaluation, msg string, watermark int64) error {
+func (b *Brain) settleGraderError(ctx context.Context, item *queue.Item, active domain.OutcomeEvaluation, msg string, watermark int64, opts events.AppendOptions) error {
 	// Owned here, not by the callers: msg lands in a jsonb payload, and
 	// Postgres jsonb rejects NUL (#228's failure mode on any unsanitized path).
 	msg = toolset.SanitizeText(msg)
@@ -521,15 +530,13 @@ func (b *Brain) settleGraderError(ctx context.Context, item *queue.Item, active 
 		return err
 	}
 	batch := []events.NewEvent{{Type: domain.EventSessionError, Payload: errPayload}}
-	opts := events.AppendOptions{
-		MutateOutcomes: func(evals []domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
-			for i := range evals {
-				if evals[i].OutcomeID == active.OutcomeID && evals[i].Result == domain.OutcomeResultEvaluating {
-					evals[i].Result = domain.OutcomeResultRunning
-				}
+	opts.MutateOutcomes = func(evals []domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
+		for i := range evals {
+			if evals[i].OutcomeID == active.OutcomeID && evals[i].Result == domain.OutcomeResultEvaluating {
+				evals[i].Result = domain.OutcomeResultRunning
 			}
-			return evals, nil
-		},
+		}
+		return evals, nil
 	}
 	if chained {
 		opts.Then = func(ctx context.Context, tx pgx.Tx) error {

@@ -294,6 +294,8 @@ func PreviewTransition(ctx context.Context, q Querier, sessionID domain.ID, t Th
 func stopRank(t domain.StopReasonType) int {
 	switch t {
 	case domain.StopRequiresAction:
+		return 4
+	case domain.StopBudgetReached:
 		return 3
 	case domain.StopRetriesExhausted:
 		return 2

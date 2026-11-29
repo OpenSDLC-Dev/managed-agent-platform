@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -37,21 +38,34 @@ var sessionStatusTypes = map[domain.EventType]bool{
 // append, which knows the stamps only once the batch's order has settled
 // them.
 func withUsageSnapshots(evs []NewEvent) []NewEvent {
-	n := 0
-	for _, ev := range evs {
-		if ev.Type == domain.EventSessionStatusIdle {
-			n++
+	var out []NewEvent
+	for i, ev := range evs {
+		snapshotBefore := ev.Type == domain.EventSessionStatusIdle
+		snapshotAfter := false
+		if ev.Type == domain.EventSessionThreadStatusIdle && (i+1 == len(evs) || evs[i+1].Type != domain.EventSessionStatusIdle) {
+			var idle struct {
+				Stop domain.StopReason `json:"stop_reason"`
+			}
+			snapshotAfter = json.Unmarshal(ev.Payload, &idle) == nil && idle.Stop.Type == domain.StopBudgetReached
 		}
-	}
-	if n == 0 {
-		return evs
-	}
-	out := make([]NewEvent, 0, len(evs)+n)
-	for _, ev := range evs {
-		if ev.Type == domain.EventSessionStatusIdle {
-			out = append(out, NewEvent{Type: domain.EventSessionUsage, ProcessedAt: ev.ProcessedAt, Restated: ev.Restated})
+		if out == nil && (snapshotBefore || snapshotAfter) {
+			out = make([]NewEvent, 0, len(evs)+1)
+			out = append(out, evs[:i]...)
+		}
+		if out == nil {
+			continue
+		}
+		snapshot := NewEvent{Type: domain.EventSessionUsage, ProcessedAt: ev.ProcessedAt, Restated: ev.Restated}
+		if snapshotBefore {
+			out = append(out, snapshot)
 		}
 		out = append(out, ev)
+		if snapshotAfter {
+			out = append(out, snapshot)
+		}
+	}
+	if out == nil {
+		return evs
 	}
 	return out
 }
@@ -127,13 +141,23 @@ func writeSessionClock(ctx context.Context, tx pgx.Tx, sessionID domain.ID, cloc
 	return err
 }
 
-// usageSnapshot is a session.usage body: the session's token totals and its
-// running time, in the reference's shape for a session without a budget —
-// which omits the budget key rather than writing a null. It carries no
-// list_cost and no server_tool_use: the platform has no price table and
-// counts no server tool requests (plan 68 decision 3).
-func usageSnapshot(usage domain.Usage, active float64) (json.RawMessage, error) {
+// pricedSnapshot reports cumulative usage at the same timestamp as the idle event.
+func pricedSnapshot(u domain.Usage, active float64, sum sessioncost.Snapshot, cap *string) (json.RawMessage, error) {
+	type usage struct {
+		domain.SessionUsage
+		ListCost      *domain.MonetaryAmount `json:"list_cost,omitempty"`
+		ServerToolUse *domain.ServerToolUse  `json:"server_tool_use,omitempty"`
+	}
+	snapshot := usage{SessionUsage: domain.NewSessionUsage(u, active)}
+	if sum.Cents != nil {
+		v := domain.USDCents(*sum.Cents)
+		snapshot.ListCost = &v
+	}
+	if sum.Searches+sum.Fetches > 0 {
+		snapshot.ServerToolUse = &domain.ServerToolUse{WebSearchRequests: sum.Searches, WebFetchRequests: sum.Fetches}
+	}
 	return json.Marshal(struct {
-		Usage domain.SessionUsage `json:"usage"`
-	}{domain.NewSessionUsage(usage, active)})
+		Usage  usage                 `json:"usage"`
+		Budget *domain.SessionBudget `json:"budget,omitempty"`
+	}{snapshot, domain.BudgetLimit(cap)})
 }

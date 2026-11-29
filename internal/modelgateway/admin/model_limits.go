@@ -52,7 +52,16 @@ func (h *handler) putModelLimit(r *http.Request) (any, error) {
 		return nil, err
 	}
 	limit.Model = r.PathValue("model")
-	limit, err = h.cfg.Store.PutModelLimit(r.Context(), limit, func(tx pgx.Tx) error {
+	limit, err = h.cfg.Store.PutModelLimit(r.Context(), limit, h.organizationAdminFence(r))
+	if err != nil {
+		return nil, err
+	}
+	return modelLimitView{limit.Model, limit.RPM, limit.ITPM, limit.OTPM}, nil
+}
+
+// Reauthenticate the billing administrator under the principal mutation lock.
+func (h *handler) organizationAdminFence(r *http.Request) func(pgx.Tx) error {
+	return func(tx pgx.Tx) error {
 		// Principal-first mutation fence: an admin who loses
 		// authority while this waits cannot widen the organization's budget.
 		if _, err := tx.Exec(r.Context(), `LOCK TABLE principals IN SHARE ROW EXCLUSIVE MODE`); err != nil {
@@ -63,49 +72,52 @@ func (h *handler) putModelLimit(r *http.Request) (any, error) {
 			return err
 		}
 		return requireRole(context.WithValue(r.Context(), roleKey{}, session.Role), identity.RoleAdmin)
-	})
-	if err != nil {
-		return nil, err
 	}
-	return modelLimitView{limit.Model, limit.RPM, limit.ITPM, limit.OTPM}, nil
 }
 
 // Budget replacement requires each exact field once. Struct decoding accepts
 // case variants and duplicate keys, which can silently turn a budget into null.
 func decodeModelLimit(b []byte) (store.ModelLimit, error) {
 	var limit store.ModelLimit
-	fields := map[string]**int64{
+	fields := map[string]any{
 		"requests_per_minute": &limit.RPM, "input_tokens_per_minute": &limit.ITPM, "output_tokens_per_minute": &limit.OTPM,
 	}
+	err := decodeBillingFields(b, fields)
+	return limit, err
+}
+
+// Billing replacements require each exact field once. A misspelling or a
+// duplicate must never silently clear a limit or set a tariff to free.
+func decodeBillingFields(b []byte, fields map[string]any) error {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
-		return limit, invalid("rate limits must be a JSON object")
+		return invalid("billing settings must be a JSON object")
 	}
 	seen := map[string]bool{}
 	for dec.More() {
 		token, err := dec.Token()
 		if err != nil {
-			return limit, invalid("invalid JSON: %s", err)
+			return invalid("invalid JSON: %s", err)
 		}
 		name, ok := token.(string)
 		if !ok || fields[name] == nil || seen[name] {
-			return limit, invalid("unknown or repeated rate-limit field %q", token)
+			return invalid("unknown or repeated billing field %q", token)
 		}
 		seen[name] = true
 		if err := dec.Decode(fields[name]); err != nil {
-			return limit, invalid("%s: %s", name, err)
+			return invalid("%s: %s", name, err)
 		}
 	}
 	if token, err := dec.Token(); err != nil || token != json.Delim('}') {
-		return limit, invalid("invalid rate-limit JSON object")
+		return invalid("invalid billing JSON object")
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return limit, invalid("invalid JSON: data after the value")
+		return invalid("invalid JSON: data after the value")
 	}
-	for _, name := range []string{"requests_per_minute", "input_tokens_per_minute", "output_tokens_per_minute"} {
+	for name := range fields {
 		if !seen[name] {
-			return limit, invalid("%s is required; use null for no limit", name)
+			return invalid("%s is required; use null to clear it", name)
 		}
 	}
-	return limit, nil
+	return nil
 }

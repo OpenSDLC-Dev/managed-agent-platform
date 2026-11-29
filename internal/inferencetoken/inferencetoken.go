@@ -51,6 +51,8 @@ type Principal struct {
 	PrincipalID                    string
 	SessionID                      string
 	WorkID                         string
+	ThreadID                       string
+	Generation                     int64
 }
 
 // Mint commits with the claim whose work-item lock the caller holds. The
@@ -80,7 +82,7 @@ func Authenticate(ctx context.Context, db Querier, tokens ...string) (Principal,
 		hashes[i] = gatetoken.HashToken(token)
 	}
 	var p Principal
-	err := db.QueryRow(ctx, `SELECT t.principal_id,w.session_id,w.id,ws.id,ws.public_id
+	err := db.QueryRow(ctx, `SELECT t.principal_id,w.session_id,w.id,ws.id,ws.public_id,coalesce(w.thread_id,''),w.inference_generation
 		FROM inference_tokens t
 		JOIN work_items w ON w.id=t.work_id AND w.inference_generation=t.claim_generation
 		JOIN sessions s ON (s.id,s.workspace_id)=(w.session_id,w.workspace_id)
@@ -89,7 +91,7 @@ func Authenticate(ctx context.Context, db Querier, tokens ...string) (Principal,
 		WHERE t.token_hash=ANY($1) AND w.kind='model_turn' AND w.state='active'
 		AND w.lease_expires_at>clock_timestamp() AND s.archived_at IS NULL
 		AND workspace_can_continue(t.principal_id,s.workspace_id,s.workspace_grant_generation) LIMIT 1`,
-		hashes).Scan(&p.PrincipalID, &p.SessionID, &p.WorkID, &p.WorkspaceID, &p.WorkspacePublicID)
+		hashes).Scan(&p.PrincipalID, &p.SessionID, &p.WorkID, &p.WorkspaceID, &p.WorkspacePublicID, &p.ThreadID, &p.Generation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, nil
 	}

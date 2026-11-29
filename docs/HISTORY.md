@@ -48,9 +48,9 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
-## Plan 79 — Session list cost and budget (#1102)
+## Plan 79 — Session list cost and budget (#1102, #432)
 
-The maintainer chose read-only delivery and Gateway-configured model pricing. The [PostgreSQL contract](../internal/api/session_cost_test.go) reads a 14-cent session, its 30-cent cap and an independently reported zero-cent child through the resource endpoints. A second workspace cannot read them. The [plan](./plan/79_session-cost-budget.md) records the pricing and budget decisions for #432.
+The maintainer chose read-only delivery and Gateway-configured model pricing. The [PostgreSQL contract](../internal/api/session_cost_test.go) reads a 14-cent session, its 30-cent cap and an independently reported zero-cent child through the resource endpoints. A second workspace cannot read them. The [plan](./plan/79_session-cost-budget.md) records the accepted USD rate sources and precision. The [gateway rehearsal](../acceptance/session_budget_test.go) covers tool-result settlement, budget pause and automatic recovery by a fresh brain after a cap change.
 
 ## Plan 78 — Sessions directory (#1103)
 

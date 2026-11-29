@@ -336,14 +336,35 @@ func NewRegistry(routes []Route, factories map[string]Factory) (*Registry, error
 // telemetry can name the backend without being handed a Config, which carries
 // the credential — the redaction is the type's shape, not a caller's discipline.
 type Descriptor struct {
-	Protocol string
-	Model    string
+	Delegated bool
+	Protocol  string
+	Model     string
 	// Route tells routes apart by where a request goes and how the adapter
 	// renders it — the protocol, the base URL, the headers and key a gateway
 	// may route by, and flatten_search_results — digested so it names none of
 	// them. A model's thinking is bound to it (#67): a block produced over one
 	// route does not go back over another.
 	Route string
+}
+
+// BillingRoutes describes which configured models use the managed gateway.
+// Only public model names enter the shared admission configuration.
+func (r *Registry) BillingRoutes() map[string]*string {
+	routes := make(map[string]*string, len(r.routes)+1)
+	add := func(model string, c Config) {
+		if c.DelegatedInference {
+			routes[model] = &c.Model
+		} else {
+			routes[model] = nil
+		}
+	}
+	for model, c := range r.routes {
+		add(model, c)
+	}
+	if r.fallback != nil {
+		add("*", *r.fallback)
+	}
+	return routes
 }
 
 // Describe resolves a model string to its backend's Descriptor, reporting
@@ -354,7 +375,7 @@ func (r *Registry) Describe(model string) (Descriptor, bool) {
 	if !ok {
 		return Descriptor{}, false
 	}
-	return Descriptor{Protocol: cfg.Protocol, Model: cfg.Model, Route: routeDigest(cfg)}, true
+	return Descriptor{Delegated: cfg.DelegatedInference, Protocol: cfg.Protocol, Model: cfg.Model, Route: routeDigest(cfg)}, true
 }
 
 // routeDigest is Descriptor.Route. What it covers is digested rather than

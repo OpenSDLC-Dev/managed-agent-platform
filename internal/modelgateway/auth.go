@@ -8,6 +8,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/apikey"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/clioauth"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/inferencetoken"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
@@ -18,8 +19,14 @@ type caller struct {
 	keyID                          string // its api_keys id
 	principalID                    string
 	sessionID                      string // delegated calls use the claim's session, never a caller header
+	workID, threadID               string
+	generation                     int64
 	delegated                      bool
 	playground                     bool
+}
+
+func (c caller) sessionCall() store.SessionCall {
+	return store.SessionCall{Workspace: c.workspaceID, Session: c.sessionID, Thread: c.threadID, Work: c.workID, Generation: c.generation}
 }
 
 // authenticate checks a delegated claim, CLI grant or owned key.
@@ -56,7 +63,7 @@ func (h *handler) credential(r *http.Request, path string, openAI bool) (caller,
 			return caller{}, internal(r, "inference token lookup failed", err)
 		}
 		if p.WorkID != "" {
-			return caller{workspaceID: p.WorkspaceID, workspacePublicID: p.WorkspacePublicID, principalID: p.PrincipalID, sessionID: p.SessionID, delegated: true}, nil
+			return caller{workspaceID: p.WorkspaceID, workspacePublicID: p.WorkspacePublicID, principalID: p.PrincipalID, sessionID: p.SessionID, workID: p.WorkID, threadID: p.ThreadID, generation: p.Generation, delegated: true}, nil
 		}
 		return caller{}, unauthenticated("invalid inference token")
 	}

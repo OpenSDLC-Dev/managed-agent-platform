@@ -455,6 +455,7 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	// dialed here.
 	var (
 		name, envID, agentID, workspaceID string
+		cap                               *string
 		agentVersion                      int
 		vaultIDs                          []string
 		initial, rawResources             []byte
@@ -463,12 +464,12 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	)
 	err = tx.QueryRow(ctx, `
 		SELECT d.name, environment_id, agent_id, agent_version, vault_ids, initial_events, resources,
-		       schedule_expression, schedule_timezone, schedule_resumed_at, workspace_id
+		       schedule_expression, schedule_timezone, schedule_resumed_at, workspace_id,budget_usd_cents
 		  FROM deployments d JOIN workspaces ws ON ws.id=d.workspace_id AND ws.archived_at IS NULL
 		 WHERE d.id = $1 AND d.archived_at IS NULL AND paused_at IS NULL
 		 FOR SHARE`, f.deploymentID).
 		Scan(&name, &envID, &agentID, &agentVersion, &vaultIDs, &initial, &rawResources,
-			&curExpr, &curTZ, &curResumedAt, &workspaceID)
+			&curExpr, &curTZ, &curResumedAt, &workspaceID, &cap)
 	if errors.Is(err, pgx.ErrNoRows) || isLostRace(err) {
 		return fireOutcomeLost, "", nil
 	}
@@ -509,7 +510,7 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 		return "", "", err
 	}
 
-	in, err := deploymentSessionIn(f.deploymentID, name, envID, agentID, agentVersion, vaultIDs, initial, rawResources)
+	in, err := deploymentSessionIn(f.deploymentID, name, envID, agentID, agentVersion, vaultIDs, initial, rawResources, cap)
 	if err != nil {
 		return "", "", err
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/codes"
@@ -167,6 +168,11 @@ func (e *Executor) runWebTools(ctx context.Context, sid domain.ID, progress func
 		} else if answered {
 			continue
 		}
+		if u.name == "web_search" {
+			if err := sessioncost.QuoteSearch(ctx, e.pool, sid.String(), u.thread.String(), u.id.String()); err != nil {
+				return results, nil, err
+			}
+		}
 		cctx, stop := e.answeredWatch(ctx, sid, u.id, e.cfg.LeaseTTL/3)
 		start := time.Now()
 		res := e.runWebTool(cctx, sid, u)
@@ -181,6 +187,9 @@ func (e *Executor) runWebTools(ctx context.Context, sid domain.ID, progress func
 		ev, err := toolResultEvent(u.id, res)
 		if err != nil {
 			return results, nil, err
+		}
+		if !res.IsError {
+			ev.WebTool, ev.WebToolCall = u.name, u.id.String()
 		}
 		ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
 		results = append(results, ev)

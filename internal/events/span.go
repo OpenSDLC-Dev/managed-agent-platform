@@ -146,6 +146,18 @@ func (m *ModelRequest) ModelDone(usage *domain.ModelUsage) {
 	}
 }
 
+// CallUsage distinguishes an attempted call without a reading from a failure
+// during request assembly, before the provider saw any request.
+func (m *ModelRequest) CallUsage() (*domain.ModelUsage, bool) {
+	if m == nil || m.called.IsZero() {
+		return nil, false
+	}
+	if !m.hasUsage {
+		return nil, true
+	}
+	return &m.usage, true
+}
+
 // SetAttributes records extra attributes on the model_request span — per-turn
 // facts known only after the span opens, such as Level-1 skill injection. Kept
 // off the wire event: these are trace-only observability, not conversation state.

@@ -104,7 +104,8 @@ func (r sessionRow) wireStatus() string {
 const sessionStatusExpr = `CASE WHEN archived_at IS NOT NULL THEN 'terminated' ELSE status END`
 
 const sessionColumns = `id, resolved_agent, environment_id, status, title,
-	metadata, usage, active_seconds, running_since, clock_timestamp(), resources, outcome_evaluations, vault_ids, deployment_id, created_at, updated_at, archived_at, budget_usd_cents`
+	metadata, CASE WHEN running_since IS NOT NULL OR session_cost_has_orphan(id,'') THEN session_cost_usage(usage,id,'',running_since) ELSE usage END,
+	active_seconds, running_since, statement_timestamp(), resources, outcome_evaluations, vault_ids, deployment_id, created_at, updated_at, archived_at, budget_usd_cents`
 
 func (r *sessionRow) scanFields() []any {
 	return []any{&r.id, &r.agentJSON, &r.environmentID, &r.status, &r.title,
@@ -248,7 +249,7 @@ func renderSession(r sessionRow) (sessionJSON, error) {
 	return sessionJSON{
 		ID: r.id, Type: "session", Agent: agent, EnvironmentID: r.environmentID,
 		Status: status, Title: r.title, Metadata: metadata, Budget: budget,
-		Usage: sessionUsageJSON{domain.NewSessionUsage(usage.Usage, active), usage.ListCost},
+		Usage: sessionUsageJSON{domain.NewSessionUsage(usage.Usage, active), usage.ListCost, usage.ServerToolUse},
 		Stats: statsJSON{}, OutcomeEvaluations: outcomes,
 		Resources: resources, VaultIDs: r.vaultIDs, DeploymentID: r.deploymentID,
 		CreatedAt: r.createdAt.UTC(), UpdatedAt: r.updatedAt.UTC(), ArchivedAt: utcPtr(r.archivedAt),
@@ -639,7 +640,11 @@ func (s *server) createSession(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if err := rejectUnknownKeys(obj, "agent", "environment_id", "title", "metadata",
-		"resources", "vault_ids", "initial_events"); err != nil {
+		"resources", "vault_ids", "initial_events", "budget"); err != nil {
+		return nil, err
+	}
+	cap, err := parseBudget(obj["budget"])
+	if err != nil {
 		return nil, err
 	}
 	rawInitial, err := parseInitialEvents(obj, false)
@@ -710,7 +715,7 @@ func (s *server) createSession(r *http.Request) (any, error) {
 	created, err := s.createSessionInTx(ctx, tx, createSessionIn{
 		envID: envID, agentRaw: agentRaw, title: title, metadata: metadata,
 		resourceInputs: resourceInputs, sealedTokens: sealedTokens,
-		vaultIDs: vaultIDs, rawInitial: rawInitial,
+		vaultIDs: vaultIDs, rawInitial: rawInitial, budgetCents: cap,
 	})
 	if err != nil {
 		return nil, requestWording(err)
@@ -816,6 +821,7 @@ type createSessionIn struct {
 	vaultIDs       []string
 	rawInitial     []json.RawMessage
 	deploymentID   *string
+	budgetCents    *string
 	// The dream runner supplies these before it links dreams.session_id.
 	// Public creates resolve their audit creator in the insert trigger.
 	initiatorPrincipalID *string
@@ -898,6 +904,11 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 	if err != nil {
 		return createdSession{}, err
 	}
+	if in.budgetCents != nil {
+		if err := checkBudgetPrices(ctx, tx, agent); err != nil {
+			return createdSession{}, err
+		}
+	}
 	if err := admitMCPServers(envConfig, agent.MCPServers); err != nil {
 		return createdSession{}, err
 	}
@@ -959,15 +970,15 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 		metaJSON: mustJSON(in.metadata), usageJSON: []byte(`{}`), resourcesJSON: resourcesJSON,
 		outcomesJSON: []byte(`[]`),
 		vaultIDs:     in.vaultIDs,
-		deploymentID: in.deploymentID,
+		deploymentID: in.deploymentID, budgetCents: in.budgetCents,
 	}
 	err = tx.QueryRow(ctx,
 		`INSERT INTO sessions (workspace_id, id, agent_id, agent_version, resolved_agent, environment_id,
 		   status, title, metadata, resources, vault_ids, created_by, deployment_id,
-		   initiator_principal_id, initiator_api_key_id)
-		 VALUES ($15, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		   initiator_principal_id, initiator_api_key_id,budget_usd_cents)
+		 VALUES ($15, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,$16)
 		 RETURNING created_at, updated_at`,
-		id, agent.ID, agent.Version, agentJSON, in.envID, row.status, in.title, in.metadata, resourcesJSON, in.vaultIDs, createdBy, in.deploymentID, in.initiatorPrincipalID, in.initiatorAPIKeyID, workspace.ID(ctx)).
+		id, agent.ID, agent.Version, agentJSON, in.envID, row.status, in.title, in.metadata, resourcesJSON, in.vaultIDs, createdBy, in.deploymentID, in.initiatorPrincipalID, in.initiatorAPIKeyID, workspace.ID(ctx), in.budgetCents).
 		Scan(&row.createdAt, &row.updatedAt)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23503" { // foreign_key_violation backstop
@@ -1179,7 +1190,7 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectUnknownKeys(obj, "title", "metadata", "agent", "vault_ids"); err != nil {
+	if err := rejectUnknownKeys(obj, "title", "metadata", "agent", "vault_ids", "budget"); err != nil {
 		return nil, err
 	}
 	if _, ok := obj["vault_ids"]; ok {
@@ -1374,6 +1385,13 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 	// semantic, not byte-wise: the previous values come back jsonb-normalized
 	// (Postgres's spacing and key order), which never byte-matches a fresh Go
 	// marshal even for identical content.
+	budgetChanged := false
+	if raw, ok := obj["budget"]; ok {
+		budgetChanged, err = changeBudget(ctx, tx, &row, raw)
+		if err != nil {
+			return nil, err
+		}
+	}
 	metaChanged := !jsonEqual(row.metaJSON, prevMetaJSON)
 	agentChanged := !jsonEqual(row.agentJSON, prevAgentJSON)
 	payload := map[string]any{}
@@ -1386,7 +1404,10 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 	if agentChanged {
 		payload["agent"] = materializedAgentSnapshot(row.agentJSON)
 	}
-	changed := row.title != prevTitle || metaChanged || agentChanged
+	if budgetChanged {
+		payload["budget"] = domain.BudgetLimit(row.budgetCents)
+	}
+	changed := row.title != prevTitle || metaChanged || agentChanged || budgetChanged
 	if changed {
 		if _, err := s.log.AppendInTx(ctx, tx, domain.ID(id), []events.NewEvent{
 			{Type: domain.EventSessionUpdated, Payload: mustJSON(payload)},
@@ -1395,6 +1416,11 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 		}
 	}
 
+	if budgetChanged {
+		if err := s.resumeBudget(ctx, tx, row); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

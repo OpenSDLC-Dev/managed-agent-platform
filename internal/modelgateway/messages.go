@@ -388,6 +388,13 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		return
 	}
 	out := &outcome{}
+	if c.delegated {
+		out.finishReceipt = func(tokens *store.Tokens, complete bool) error {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+			defer cancel()
+			return h.cfg.Store.FinishSessionCall(ctx, c.sessionCall(), tokens, complete)
+		}
+	}
 	defer h.record(w, r, c, a.Name, model, surface, routes[surface].proto, start, out)
 	call := call{
 		proto:             proto,
@@ -436,6 +443,19 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 			break
 		}
 		n++
+		if c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens" {
+			allowed, err := h.cfg.Store.AdmitSessionAttempt(r.Context(), c.sessionCall(), requestID(r), at.Deployment.ID)
+			if err != nil {
+				writeError(w, r, internal(r, "session budget admission failed", err))
+				return
+			}
+			if !allowed {
+				out.sessionQuoted = false
+				writeError(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
+				return
+			}
+			out.sessionQuoted = true
+		}
 		f, retry := h.tracedAttempt(w, r, call, at, strip)
 		if f == nil {
 			return
@@ -903,6 +923,9 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 				err: fmt.Errorf("upstream answer could not be converted: %w", red.Error(err))}, false
 		}
 	}
+	if err := c.out.settleSession(true); err != nil {
+		return &failure{status: http.StatusServiceUnavailable, typ: "api_error", err: errors.New("session usage could not be recorded")}, false
+	}
 	if unchecked {
 		w.Header().Set(provider.ThinkingPrefixHeader, "unchecked")
 	}
@@ -1101,6 +1124,12 @@ func relayStream(w http.ResponseWriter, events *upstream.Reader, held []byte, fi
 			c.out.ttft = time.Since(c.start)
 		}
 		out, last := p.event(e)
+		if last {
+			if err := c.out.settleSession(true); err != nil {
+				c.out.errType = "api_error"
+				out = p.failure("api_error", "session usage could not be recorded")
+			}
+		}
 		if out != nil {
 			send(out)
 		}
@@ -1132,6 +1161,11 @@ func relayStream(w http.ResponseWriter, events *upstream.Reader, held []byte, fi
 		// A stream that has said all it will has ended, however it closed.
 		why := p.ended()
 		if why == "" {
+			if err := c.out.settleSession(true); err != nil {
+				c.out.errType = "api_error"
+				send(p.failure("api_error", "session usage could not be recorded"))
+				return
+			}
 			if end := p.closing(); end != nil {
 				send(end)
 			}

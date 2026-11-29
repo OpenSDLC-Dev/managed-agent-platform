@@ -36,13 +36,10 @@ const (
 	deploymentResourcesMax   = 500
 )
 
-// deploymentCreateKeys and deploymentUpdateKeys are the allow-lists. `budget`
-// is on neither: this platform has no session budgets, so a request carrying
-// one is a 400 rather than an unenforced ceiling an operator would believe in
-// (plan 37 §8.1 entry 2, #432).
+// Session budget is a template copied on each manual or scheduled run.
 var (
 	deploymentCreateKeys = []string{"name", "description", "agent", "environment_id",
-		"vault_ids", "initial_events", "resources", "metadata", "schedule"}
+		"vault_ids", "initial_events", "resources", "metadata", "schedule", "budget"}
 	deploymentUpdateKeys = deploymentCreateKeys
 )
 
@@ -50,7 +47,7 @@ var (
 // scanDeployment reads it.
 const deploymentColumns = `id, name, description, agent_id, agent_version, environment_id,
 	vault_ids, initial_events, resources, metadata, schedule_expression, schedule_timezone,
-	paused_at, paused_kind, paused_error_type, created_at, updated_at, archived_at`
+	paused_at, paused_kind, paused_error_type, created_at, updated_at, archived_at,budget_usd_cents`
 
 // scanDeployment reads one row into the domain type. The schedule's two
 // computed members are left unset; fillScheduleTimestamps needs a query of its
@@ -59,6 +56,7 @@ func scanDeployment(row pgx.Row) (domain.Deployment, error) {
 	var (
 		d                         domain.Deployment
 		description               string
+		cap                       *string
 		agentID                   string
 		agentVersion              int
 		vaultIDs                  []string
@@ -68,7 +66,7 @@ func scanDeployment(row pgx.Row) (domain.Deployment, error) {
 	)
 	if err := row.Scan(&d.ID, &d.Name, &description, &agentID, &agentVersion, &d.EnvironmentID,
 		&vaultIDs, &initial, &resources, &meta, &expr, &tz,
-		&d.PausedAt, &pausedKind, &pausedErrType, &d.CreatedAt, &d.UpdatedAt, &d.ArchivedAt); err != nil {
+		&d.PausedAt, &pausedKind, &pausedErrType, &d.CreatedAt, &d.UpdatedAt, &d.ArchivedAt, &cap); err != nil {
 		return d, err
 	}
 
@@ -76,6 +74,7 @@ func scanDeployment(row pgx.Row) (domain.Deployment, error) {
 	// is nullable, and null is how the reference spells unset. A description
 	// explicitly set to "" therefore reads back as null — the one asymmetry
 	// the two representations cannot both hold (docs/DIVERGENCES.md).
+	d.Budget = domain.BudgetLimit(cap)
 	if description != "" {
 		d.Description = &description
 	}
@@ -317,15 +316,19 @@ func (s *server) createDeployment(r *http.Request) (any, error) {
 	if err := validateDeploymentResources(ctx, tx, resourceInputs); err != nil {
 		return nil, err
 	}
+	cap, err := parseBudget(obj["budget"])
+	if err != nil {
+		return nil, err
+	}
 	stored := deploymentResourcesFrom(resourceInputs, sealed)
 	d, err := scanDeployment(tx.QueryRow(ctx,
 		`INSERT INTO deployments (workspace_id, id, name, description, agent_id, agent_version, environment_id,
-			vault_ids, initial_events, resources, metadata, schedule_expression, schedule_timezone, created_by)
-		 VALUES ($14, $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			vault_ids, initial_events, resources, metadata, schedule_expression, schedule_timezone, created_by,budget_usd_cents)
+		 VALUES ($14, $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$15)
 		 RETURNING `+deploymentColumns,
 		id, name, derefOr(description, ""), string(agent.ID), agent.Version, envID,
 		vaultIDs, mustJSON(initial), mustJSON(stored), metadata,
-		nullableText(expr), nullableText(tz), principalPtr(ctx), workspace.ID(ctx)))
+		nullableText(expr), nullableText(tz), principalPtr(ctx), workspace.ID(ctx), cap))
 	if err != nil {
 		return nil, err
 	}
@@ -679,16 +682,26 @@ func (s *server) updateDeployment(r *http.Request) (any, error) {
 		return nil, err
 	}
 
+	var cap *string
+	if d.Budget != nil {
+		cap = &d.Budget.MaxListCost.Amount
+	}
+	if raw, ok := obj["budget"]; ok {
+		cap, err = parseBudget(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
 	updated, err := scanDeployment(tx.QueryRow(ctx,
 		`UPDATE deployments SET
 		   name = $2, description = $3, agent_id = $4, agent_version = $5, environment_id = $6,
 		   vault_ids = $7, initial_events = $8, resources = $9, metadata = $10,
-		   schedule_expression = $11, schedule_timezone = $12, updated_at = now()
+		   schedule_expression = $11, schedule_timezone = $12, budget_usd_cents=$14,updated_at = now()
 		 WHERE deployments.workspace_id = $13 AND id = $1
 		 RETURNING `+deploymentColumns,
 		id, name, derefOr(description, ""), string(agent.ID), agent.Version, envID,
 		vaultIDs, mustJSON(storedInitial), resourcesJSON, metadata,
-		nullableText(newExpr), nullableText(newTZ), workspace.ID(ctx)))
+		nullableText(newExpr), nullableText(newTZ), workspace.ID(ctx), cap))
 	if err != nil {
 		return nil, err
 	}

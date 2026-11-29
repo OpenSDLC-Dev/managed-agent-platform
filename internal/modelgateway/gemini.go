@@ -134,5 +134,5 @@ func geminiUsageOf(raw json.RawMessage) *store.Tokens {
 	cached, _ := countOf(u["cachedContentTokenCount"])
 	in := prompt + tool
 	cached = min(cached, in)
-	return &store.Tokens{Input: in - cached, Output: candidates + thoughts, CacheRead: cached}
+	return &store.Tokens{Input: in - cached, Output: candidates + thoughts, CacheRead: cached, InputMissing: !okPrompt, OutputMissing: !okCandidates}
 }

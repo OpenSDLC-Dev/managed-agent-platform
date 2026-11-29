@@ -91,27 +91,39 @@ func TestCreateDeploymentRendersTheWholeRequiredList(t *testing.T) {
 	}
 }
 
-// budget is documented on the reference's create and update params and on its
-// CLI's flags, so refusing it breaks a real client path — deliberately, because
-// storing an unenforced ceiling would let an operator believe one exists.
-func TestDeploymentRejectsBudget(t *testing.T) {
+func TestDeploymentBudgetTemplate(t *testing.T) {
 	s := newTestServer(t)
-	agentID, envID := fixture(t, s)
-
-	// The reference's own budget shape, so the refusal is of a request a real
-	// client would send rather than of an invented one.
-	body := deploymentBody(agentID, envID)
-	body["budget"] = map[string]any{
-		"type":          "limit",
-		"max_list_cost": map[string]any{"amount": "2000", "currency": "USD"},
+	agent, env := fixture(t, s)
+	priceBudgetFixture(t, s)
+	body := deploymentBody(agent, env)
+	body["budget"] = budgetLimit("20")
+	d := createDeployment(t, s, body)
+	path := "/v1/deployments/" + d["id"].(string)
+	run := func(want any) string {
+		t.Helper()
+		code, run := s.do("POST", path+"/run", nil)
+		if code != 200 || run["session_id"] == nil {
+			t.Fatalf("run = %d %v", code, run)
+		}
+		id := run["session_id"].(string)
+		_, session := s.do("GET", "/v1/sessions/"+id, nil)
+		if !reflect.DeepEqual(session["budget"], want) {
+			t.Fatalf("run cap = %v", session["budget"])
+		}
+		return id
 	}
-	status, res := s.do(http.MethodPost, "/v1/deployments", body)
-	wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
-
-	d := createDeployment(t, s, deploymentBody(agentID, envID))
-	status, res = s.do(http.MethodPost, "/v1/deployments/"+d["id"].(string),
-		map[string]any{"budget": nil})
-	wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
+	first := run(budgetLimit("20"))
+	for _, next := range []any{nil, budgetLimit("5")} {
+		code, result := s.do("POST", path, map[string]any{"budget": next})
+		if code != 200 || !reflect.DeepEqual(result["budget"], next) {
+			t.Fatalf("template = %d %v", code, result)
+		}
+		run(next)
+	}
+	_, existing := s.do("GET", "/v1/sessions/"+first, nil)
+	if !reflect.DeepEqual(existing["budget"], budgetLimit("20")) {
+		t.Fatal(existing)
+	}
 }
 
 // A deployment admits system.message where a session does not — the one arm

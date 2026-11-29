@@ -1074,11 +1074,8 @@ func chainCapped(threadID domain.ID, agentName string) (events.NewEvent, error) 
 // runExhausted is the session.error a refused claim leaves — chainCapped's
 // session-wide sibling (#447). The type is this platform's own: the reference
 // publishes no bound of any kind on autonomous agent-to-agent activity, so
-// there is no name of theirs to reuse. Its one activity ceiling, `budget`, is
-// a monetary ceiling on tracked list cost, and its `budget_reached` tells a
-// client to raise the budget to continue — a remedy that does not exist here,
-// where `budget` is null and a POST of one is refused. docs/DIVERGENCES.md
-// carries the argument.
+// there is no name of theirs to reuse. The delegation ceiling and the shared
+// monetary budget have distinct causes and recovery actions.
 func runExhausted(threadID domain.ID, agentName string) (events.NewEvent, error) {
 	payload, err := json.Marshal(map[string]any{"error": map[string]any{
 		"type": "session_delegation_exhausted_error",

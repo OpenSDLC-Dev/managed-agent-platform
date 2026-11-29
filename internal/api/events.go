@@ -16,6 +16,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
@@ -110,11 +111,12 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	var envKind, status string
 	var envID domain.ID
 	var sessionArchivedAt *time.Time
+	var cap *string
 	err = tx.QueryRow(ctx,
-		`SELECT e.kind, s.status, s.environment_id, s.archived_at
+		`SELECT e.kind, s.status, s.environment_id, s.archived_at,s.budget_usd_cents
 		 FROM sessions s JOIN environments e ON e.id = s.environment_id
 		 WHERE s.id = $1 AND s.workspace_id = $2 FOR UPDATE OF s`,
-		id, workspace.ID(ctx)).Scan(&envKind, &status, &envID, &sessionArchivedAt)
+		id, workspace.ID(ctx)).Scan(&envKind, &status, &envID, &sessionArchivedAt, &cap)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNotFound("session %s not found", id)
 	}
@@ -139,6 +141,26 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	}
 	if err != nil {
 		return nil, errInvalid("%s", err)
+	}
+	budgetIdle := false
+	if cap != nil {
+		sum, err := sessioncost.Current(ctx, tx, id, cap)
+		if err != nil {
+			return nil, err
+		}
+		if sum.Blocked {
+			if status == string(domain.SessionIdle) {
+				err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM session_threads WHERE session_id=$1 AND archived_at IS NULL AND stop_reason->>'type'='requires_action')`, id).Scan(&budgetIdle)
+				if err != nil {
+					return nil, err
+				}
+			}
+			for _, ev := range newEvents {
+				if !budgetAdmits(ev.Type) {
+					return nil, errInvalid("Session budget reached. Only user.custom_tool_result, user.tool_confirmation, user.tool_result and user.interrupt events are accepted")
+				}
+			}
+		}
 	}
 	if err := validateEventFileSources(ctx, tx, newEvents); err != nil {
 		return nil, err
@@ -194,7 +216,8 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	echoed := newEvents
 	var sent []int
 	var dropped, doubled []events.NewEvent
-	if len(drops.Answered) > 0 || len(drops.Doubled) > 0 {
+	ephemeral := map[int]json.RawMessage{}
+	if budgetIdle || len(drops.Answered) > 0 || len(drops.Doubled) > 0 {
 		answered := make([]bool, len(newEvents))
 		for _, i := range drops.Answered {
 			answered[i] = true
@@ -206,6 +229,14 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 				return nil, errInvalid("events[%d]: the preceding tool result was already resolved, so this `system.message` was not applied; "+
 					"if this batch is a retry of one that succeeded, no action is needed — otherwise re-send the bare tool result "+
 					"(its 200 no-op re-wakes the agent), then send the instruction in a `user.message`", i)
+			}
+			if budgetIdle && ev.Type == domain.EventUserInterrupt {
+				reply, err := eventWire(domain.Event{ID: domain.NewID(domain.PrefixEvent), SessionID: domain.ID(id), ThreadID: ev.ThreadID, Type: ev.Type, Body: ev.Payload}, events.ScopeSession)
+				if err != nil {
+					return nil, err
+				}
+				ephemeral[i] = reply
+				continue
 			}
 			if answered[i] {
 				dropped = append(dropped, ev)
@@ -219,7 +250,13 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 		}
 		if len(kept) == 0 {
 			logDropped(ctx, id, dropped, nil)
-			return map[string]any{"data": []any{}}, nil
+			replies := make([]json.RawMessage, 0, len(ephemeral))
+			for i := range echoed {
+				if reply, ok := ephemeral[i]; ok {
+					replies = append(replies, reply)
+				}
+			}
+			return map[string]any{"data": replies}, nil
 		}
 		newEvents, scoped = kept, keptScoped
 	}
@@ -862,6 +899,10 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	}
 	data := make([]any, 0, len(echoed))
 	for i, ev := range echoed {
+		if reply, ok := ephemeral[i]; ok {
+			data = append(data, reply)
+			continue
+		}
 		var echo domain.Event
 		if eid, ok := stored[i]; ok {
 			echo = *posted[eid]

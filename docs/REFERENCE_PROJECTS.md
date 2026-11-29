@@ -67,7 +67,7 @@ its anchor was checked against, arrived at (`since`) or was missing at (`absent 
 necessarily the pin**: read the anchor at that tag, with `git show <tag>:<path>` or the
 module cache, never in a working tree that has moved on;
 new surface in a checkout is not an invitation to build ahead of the backlog, and pinned
-surface the platform deliberately leaves unbuilt — memory stores, the advisor, budgets —
+surface the platform deliberately leaves unbuilt — the advisor, for example —
 is registered in docs/DIVERGENCES.md rather than built. (Session threads were on that
 list until plan 35 built them.)
 

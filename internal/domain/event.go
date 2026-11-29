@@ -190,6 +190,7 @@ type StopReasonType string
 
 const (
 	StopRequiresAction   StopReasonType = "requires_action"
+	StopBudgetReached    StopReasonType = "budget_reached"
 	StopEndTurn          StopReasonType = "end_turn"
 	StopRetriesExhausted StopReasonType = "retries_exhausted"
 )
@@ -229,6 +230,9 @@ type SearchResultCitations struct {
 // event (wire field model_usage). All counters are always present on the
 // wire; speed is nullable ("standard" | "fast").
 type ModelUsage struct {
+	Incomplete bool `json:"-"` // required upstream counters were missing
+	// Reported 1-hour cache writes are part of the flat model_usage wire counter.
+	CacheWrite1h             int64   `json:"-"`
 	CacheCreationInputTokens int64   `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int64   `json:"cache_read_input_tokens"`
 	InputTokens              int64   `json:"input_tokens"`

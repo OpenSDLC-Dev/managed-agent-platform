@@ -61,7 +61,8 @@ type threadRow struct {
 	resolvedAgent        []byte
 }
 
-const threadColumns = `t.id, t.session_id, t.parent_thread_id, t.agent, t.agent_name, t.status, t.usage,
+const threadColumns = `t.id, t.session_id, t.parent_thread_id, t.agent, t.agent_name, t.status,
+    CASE WHEN session_cost_has_orphan(t.session_id,t.id) THEN t.usage-'list_cost' ELSE t.usage END,
 	t.created_at, t.updated_at, t.archived_at, t.transitioned, s.resolved_agent`
 
 func scanThread(row pgx.Row) (threadRow, error) {
