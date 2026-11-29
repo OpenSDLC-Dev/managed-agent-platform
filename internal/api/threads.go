@@ -107,11 +107,11 @@ func renderThread(r threadRow) (threadJSON, error) {
 	// usage back to the first idle; every recording shows the two null or
 	// present together, a running child's usage included, and this follows
 	// the recordings (docs/DIVERGENCES.md, the session threads entry).
-	var usage usageJSON
-	if err := json.Unmarshal(r.usageJSON, &usage); err != nil {
+	usage, err := readUsage(r.usageJSON)
+	if err != nil {
 		return threadJSON{}, fmt.Errorf("decode stored thread usage: %w", err)
 	}
-	if r.moved(usage) {
+	if r.moved(usage.Usage) {
 		out.Usage, out.Stats = &usage, &threadStatsJSON{}
 	}
 	return out, nil
@@ -124,9 +124,9 @@ func renderThread(r threadRow) (threadJSON, error) {
 // 0045), and reading the row first keeps the threads a replica on an earlier
 // build wrote or moved, unflagged, from rendering null, but for the one kind
 // the migration's comment names.
-func (r threadRow) moved(usage usageJSON) bool {
+func (r threadRow) moved(usage domain.Usage) bool {
 	return r.transitioned || r.parent != nil || r.status != string(domain.SessionIdle) ||
-		usage != (usageJSON{})
+		usage != (domain.Usage{})
 }
 
 // threadMaxLimit is the threads list's cap and default: the list param

@@ -32,12 +32,6 @@ import (
 // renderSession resolves for the echo.
 type sessionAgentJSON = domain.ResolvedAgent
 
-// usageJSON is the token usage wire shape — the domain type (nested
-// cache_creation, unlike the event-level usage on span.model_request_end). A
-// thread renders it as is; the session renders it with its running time
-// beside it (domain.SessionUsage).
-type usageJSON = domain.Usage
-
 type statsJSON struct {
 	ActiveSeconds   float64 `json:"active_seconds"`
 	DurationSeconds float64 `json:"duration_seconds"`
@@ -45,23 +39,23 @@ type statsJSON struct {
 
 // sessionJSON is the BetaManagedAgentsSession wire shape.
 type sessionJSON struct {
-	ID                 string              `json:"id"`
-	Type               string              `json:"type"` // "session"
-	Agent              sessionAgentJSON    `json:"agent"`
-	EnvironmentID      string              `json:"environment_id"`
-	Status             string              `json:"status"`
-	Title              string              `json:"title"`
-	Metadata           map[string]string   `json:"metadata"`
-	Usage              domain.SessionUsage `json:"usage"`
-	Stats              statsJSON           `json:"stats"`
-	OutcomeEvaluations []json.RawMessage   `json:"outcome_evaluations"`
-	Resources          []json.RawMessage   `json:"resources"`
-	VaultIDs           []string            `json:"vault_ids"`
-	DeploymentID       *string             `json:"deployment_id"` // set only by a deployment fire; null otherwise
-	Budget             *json.RawMessage    `json:"budget"`        // budgets are not built: always null, which is what the reference renders for a session created without one (recorded; docs/DIVERGENCES.md)
-	CreatedAt          time.Time           `json:"created_at"`
-	UpdatedAt          time.Time           `json:"updated_at"`
-	ArchivedAt         *time.Time          `json:"archived_at"`
+	ID                 string            `json:"id"`
+	Type               string            `json:"type"` // "session"
+	Agent              sessionAgentJSON  `json:"agent"`
+	EnvironmentID      string            `json:"environment_id"`
+	Status             string            `json:"status"`
+	Title              string            `json:"title"`
+	Metadata           map[string]string `json:"metadata"`
+	Usage              sessionUsageJSON  `json:"usage"`
+	Stats              statsJSON         `json:"stats"`
+	OutcomeEvaluations []json.RawMessage `json:"outcome_evaluations"`
+	Resources          []json.RawMessage `json:"resources"`
+	VaultIDs           []string          `json:"vault_ids"`
+	DeploymentID       *string           `json:"deployment_id"` // set only by a deployment fire; null otherwise
+	Budget             *sessionBudget    `json:"budget"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
+	ArchivedAt         *time.Time        `json:"archived_at"`
 }
 
 // normalizeSessionID maps the alternate wire spelling session_… onto the
@@ -87,6 +81,7 @@ type sessionRow struct {
 	outcomesJSON         []byte
 	vaultIDs             []string
 	deploymentID         *string
+	budgetCents          *string
 	createdAt, updatedAt time.Time
 	archivedAt           *time.Time
 }
@@ -109,12 +104,12 @@ func (r sessionRow) wireStatus() string {
 const sessionStatusExpr = `CASE WHEN archived_at IS NOT NULL THEN 'terminated' ELSE status END`
 
 const sessionColumns = `id, resolved_agent, environment_id, status, title,
-	metadata, usage, active_seconds, running_since, clock_timestamp(), resources, outcome_evaluations, vault_ids, deployment_id, created_at, updated_at, archived_at`
+	metadata, usage, active_seconds, running_since, clock_timestamp(), resources, outcome_evaluations, vault_ids, deployment_id, created_at, updated_at, archived_at, budget_usd_cents`
 
 func (r *sessionRow) scanFields() []any {
 	return []any{&r.id, &r.agentJSON, &r.environmentID, &r.status, &r.title,
 		&r.metaJSON, &r.usageJSON, &r.activeSeconds, &r.runningSince, &r.readAt, &r.resourcesJSON, &r.outcomesJSON, &r.vaultIDs,
-		&r.deploymentID, &r.createdAt, &r.updatedAt, &r.archivedAt}
+		&r.deploymentID, &r.createdAt, &r.updatedAt, &r.archivedAt, &r.budgetCents}
 }
 
 func scanSession(row pgx.Row) (sessionRow, error) {
@@ -191,8 +186,8 @@ func renderSession(r sessionRow) (sessionJSON, error) {
 	if err := json.Unmarshal(r.metaJSON, &metadata); err != nil {
 		return sessionJSON{}, err
 	}
-	var usage usageJSON
-	if err := json.Unmarshal(r.usageJSON, &usage); err != nil {
+	usage, err := readUsage(r.usageJSON)
+	if err != nil {
 		return sessionJSON{}, err
 	}
 	resources := []json.RawMessage{}
@@ -246,9 +241,14 @@ func renderSession(r sessionRow) (sessionJSON, error) {
 	if r.status == string(domain.SessionRunning) {
 		active = events.ActiveSecondsAt(r.activeSeconds, r.runningSince, r.readAt)
 	}
+	var budget *sessionBudget
+	if r.budgetCents != nil {
+		budget = &sessionBudget{Type: "limit", MaxListCost: monetaryAmount{Amount: *r.budgetCents, Currency: "USD"}}
+	}
 	return sessionJSON{
 		ID: r.id, Type: "session", Agent: agent, EnvironmentID: r.environmentID,
-		Status: status, Title: r.title, Metadata: metadata, Usage: domain.NewSessionUsage(usage, active),
+		Status: status, Title: r.title, Metadata: metadata, Budget: budget,
+		Usage: sessionUsageJSON{domain.NewSessionUsage(usage.Usage, active), usage.ListCost},
 		Stats: statsJSON{}, OutcomeEvaluations: outcomes,
 		Resources: resources, VaultIDs: r.vaultIDs, DeploymentID: r.deploymentID,
 		CreatedAt: r.createdAt.UTC(), UpdatedAt: r.updatedAt.UTC(), ArchivedAt: utcPtr(r.archivedAt),
@@ -1442,7 +1442,7 @@ func (s *server) readSessions(r *http.Request, directory bool) (any, error) {
 	query := `SELECT ` + sessionColumns + ` FROM sessions WHERE workspace_id = $1`
 	args := []any{workspace.ID(ctx)}
 	if directory {
-		query = `SELECT ` + sessionColumns + `, creator_key,creator_kind,creator_name,usage->'list_cost' FROM (` + sessionCreatorSQL + `) dir WHERE workspace_id=$1`
+		query = `SELECT ` + sessionColumns + `, creator_key,creator_kind,creator_name FROM (` + sessionCreatorSQL + `) dir WHERE workspace_id=$1`
 		for _, key := range []string{"creator", "id"} {
 			if ids, ok := q[key]; ok && (len(ids) != 1 || ids[0] == "" || len(ids[0]) > 256 || !utf8.ValidString(ids[0]) || strings.ContainsRune(ids[0], 0)) {
 				return nil, errInvalid("%s must be a single ID", key)
@@ -1595,10 +1595,9 @@ func (s *server) readSessions(r *http.Request, directory bool) (any, error) {
 		}
 		var row sessionRow
 		var creator sessionCreator
-		var cost json.RawMessage
 		fields := row.scanFields()
 		if directory {
-			fields = append(fields, &creator.ID, &creator.Type, &creator.Name, &cost)
+			fields = append(fields, &creator.ID, &creator.Type, &creator.Name)
 		}
 		if err := rows.Scan(fields...); err != nil {
 			return nil, err
@@ -1608,7 +1607,7 @@ func (s *server) readSessions(r *http.Request, directory bool) (any, error) {
 			return nil, err
 		}
 		if directory {
-			data = append(data, directoryEntry(rendered, cost, creator))
+			data = append(data, directoryEntry(rendered, creator))
 		} else {
 			data = append(data, rendered)
 		}
