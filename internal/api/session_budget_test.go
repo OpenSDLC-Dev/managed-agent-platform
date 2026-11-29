@@ -1,0 +1,303 @@
+package api_test
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
+)
+
+func budgetLimit(cents string) map[string]any {
+	return map[string]any{"type": "limit", "max_list_cost": map[string]any{"currency": "USD", "amount": cents}}
+}
+
+func TestSessionBudgetRefusesMissingTariff(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	status, body := s.do("POST", "/v1/sessions", map[string]any{"agent": agent, "environment_id": env, "budget": budgetLimit("1")})
+	if status != 400 || !strings.Contains(body["error"].(map[string]any)["message"].(string), "price") {
+		t.Fatalf("budget admission with no prices = %d %v", status, body)
+	}
+	if _, body := s.do("GET", "/v1/sessions", nil); len(listData(t, body)) != 0 {
+		t.Fatal("a refused budget created a session")
+	}
+}
+
+// Configure actual gateway catalog rows so budget admission uses the same
+// eligible targets as a delegated Messages request.
+func priceBudgetFixture(t *testing.T, s *tserver) {
+	t.Helper()
+	_, err := s.pool.Exec(t.Context(), `
+		INSERT INTO session_billing_routes(routes) VALUES ('{"*":""}');
+		INSERT INTO modelgateway.providers(id,name,profile,anthropic_base_url) VALUES ('provider','pricing','anthropic-generic','https://test.invalid');
+		INSERT INTO modelgateway.credentials(id,provider_id,ciphertext,key_id,last_four,protocols)
+		   VALUES ('cred','provider','x','k','0000',ARRAY['anthropic']);
+		INSERT INTO modelgateway.deployments(id,provider_id,upstream_model,kind,price_input,price_output,price_cache_read,price_cache_write,price_currency)
+		    VALUES ('serving','provider','custom','chat',3,15,0,0,'USD');
+		INSERT INTO modelgateway.aliases(name,kind) VALUES ('claude-opus-4-8','chat');
+		INSERT INTO modelgateway.alias_targets(alias,deployment_id) VALUES ('claude-opus-4-8','serving');
+		INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request) VALUES (0,NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBudgetLifecycleAndExactAdmission(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	priceBudgetFixture(t, s)
+	created := createSession(t, s, map[string]any{"agent": agent, "environment_id": env, "budget": budgetLimit("30")})
+	sid := created["id"].(string)
+	path := "/v1/sessions/" + sid
+	if !reflect.DeepEqual(created["budget"], budgetLimit("30")) {
+		t.Fatalf("create = %v", created)
+	}
+	// $0.296 and $0.304 both display as thirty cents. Only the first admits
+	// another input under a thirty-cent cap.
+	modelCharge := func(key string, tokens int64) {
+		t.Helper()
+		tx, err := s.pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(t.Context())
+		thread := sessioncost.Thread(sid, "")
+		ok, err := sessioncost.Quote(t.Context(), tx, "default", sid, thread, key, key, "serving")
+		if err != nil || !ok {
+			t.Fatalf("quote %v %v", ok, err)
+		}
+		u := &domain.ModelUsage{InputTokens: tokens}
+		for range 2 {
+			if err := sessioncost.FinishModel(t.Context(), tx, sid, thread, key, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := sessioncost.Refresh(t.Context(), tx, sid, thread); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.pool.Exec(t.Context(), `UPDATE modelgateway.deployments SET price_input=1 WHERE id='serving'`); err != nil {
+		t.Fatal(err)
+	}
+	modelCharge("first", 296000)
+	post := func(body any, want int) {
+		t.Helper()
+		status, v := s.do("POST", path, body)
+		if status != want {
+			t.Fatalf("update %v = %d %v", body, status, v)
+		}
+	}
+	post(map[string]any{"budget": budgetLimit("30")}, 200)
+	modelCharge("second", 8000)
+	post(map[string]any{"budget": budgetLimit("30"), "title": "must roll back"}, 400)
+	status, read := s.do("GET", path, nil)
+	if status != 200 || read["title"] == "must roll back" || read["usage"].(map[string]any)["list_cost"].(map[string]any)["amount"] != "30" {
+		t.Fatalf("after refused write: %v", read)
+	}
+	status, body := s.do("POST", path+"/events", map[string]any{"events": []any{map[string]any{"type": "user.message", "content": []any{map[string]any{"type": "text", "text": "not admitted"}}}}})
+	if status != 400 || !strings.Contains(body["error"].(map[string]any)["message"].(string), "user.tool_confirmation") {
+		t.Fatalf("over budget %d %v", status, body)
+	}
+	post(map[string]any{"budget": budgetLimit("31")}, 200)
+	post(map[string]any{"budget": nil}, 200)
+	post(map[string]any{"budget": budgetLimit("40")}, 400)
+}
+
+func TestBudgetValidatesEveryEligiblePrice(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	priceBudgetFixture(t, s)
+	create := func(a string, want int) {
+		t.Helper()
+		status, b := s.do("POST", "/v1/sessions", map[string]any{"agent": a, "environment_id": env, "budget": budgetLimit("1")})
+		if status != want {
+			t.Fatalf("create %d %v", status, b)
+		}
+	}
+	_, err := s.pool.Exec(t.Context(), `INSERT INTO modelgateway.deployments(id,provider_id,upstream_model,kind,price_input,price_output,price_cache_read,price_cache_write,price_currency)
+		    VALUES ('fallback','provider','second','chat',0,0,0,0,'CNY');
+		INSERT INTO modelgateway.alias_targets(alias,deployment_id,priority) VALUES ('claude-opus-4-8','fallback',1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create(agent, 400)
+	if _, err = s.pool.Exec(t.Context(), `UPDATE modelgateway.deployments SET enabled=false WHERE id='fallback'`); err != nil {
+		t.Fatal(err)
+	}
+	create(agent, 200)
+	search := createAgent(t, s, map[string]any{"name": "search", "model": "claude-opus-4-8", "tools": []any{map[string]any{"type": "agent_toolset_20260401"}}})
+	create(search["id"].(string), 400)
+	if _, err = s.pool.Exec(t.Context(), `INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request) VALUES (0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	create(search["id"].(string), 200)
+	for _, cap := range []any{budgetLimit("0"), budgetLimit("01"), budgetLimit("1.0"), map[string]any{"type": "limit", "max_list_cost": map[string]any{"amount": "10", "currency": "CNY"}}, map[string]any{"type": "limit", "max_list_cost": map[string]any{"amount": 10, "currency": "USD"}}} {
+		if status, b := s.do("POST", "/v1/sessions", map[string]any{"agent": agent, "environment_id": env, "budget": cap}); status != 400 {
+			t.Fatalf("accepted %v: %v", cap, b)
+		}
+	}
+}
+
+func TestSettledPricesAndRuntimeTariffBoundaries(t *testing.T) {
+	s := newTestServer(t)
+	sid := eventsFixture(t, s)
+	child := insertChild(t, s, sid, "idle")
+	priceBudgetFixture(t, s)
+	ctx := t.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	// A single session interval spans two prices. A late replay of the
+	// closed interval cannot charge twice, and neither child owns its time.
+	for i, price := range []string{"1.8", "3.6"} {
+		if _, err := tx.Exec(ctx, `INSERT INTO modelgateway.session_tariffs(effective_at,runtime_usd_per_hour,search_usd_per_request) VALUES ($1,$2,0.01)`, base.Add(time.Duration(i)*time.Second), price); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := sessioncost.CloseRuntime(ctx, tx, sid, base, base.Add(2*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE modelgateway.deployments SET price_input=1,price_output=2,price_cache_read=0.25,price_cache_write=5`); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := sessioncost.Quote(ctx, tx, "default", sid, child, "frozen", "request", "serving")
+	if !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE modelgateway.deployments SET price_input=900,price_currency='CNY'`); err != nil {
+		t.Fatal(err)
+	}
+	u := &domain.ModelUsage{InputTokens: 2500, OutputTokens: 1000, CacheReadInputTokens: 4000, CacheCreationInputTokens: 1000, CacheWrite1h: 712}
+	if err := sessioncost.FinishModel(ctx, tx, sid, child, "frozen", u); err != nil {
+		t.Fatal(err)
+	}
+	var short, long int
+	if err := tx.QueryRow(ctx, `SELECT (quantities#>>'{cache_creation,ephemeral_5m_input_tokens}')::int,
+		(quantities#>>'{cache_creation,ephemeral_1h_input_tokens}')::int FROM session_cost_entries WHERE session_id=$1 AND source_id='frozen'`, sid).Scan(&short, &long); err != nil || short != 288 || long != 712 {
+		t.Fatalf("recorded cache writes = %d / %d: %v", short, long, err)
+	}
+	sum, err := sessioncost.Read(ctx, tx, sid, child, nil, base, nil)
+	if err != nil || sum.Cents == nil || *sum.Cents != "1" {
+		t.Fatalf("frozen child %+v %v", sum, err)
+	}
+	// Search prices are also frozen before the backend answers. Explicit zero
+	// is distinct from the initial missing search tariff.
+	if _, err := tx.Exec(ctx, `INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request) VALUES(0,0.01)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessioncost.QuoteSearch(ctx, tx, sid, child, "search"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request) VALUES(0,NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := sessioncost.SettleWebTool(ctx, tx, sid, child, "web_search", "search"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var units string
+	if err := tx.QueryRow(ctx, `SELECT trim_scale(units)::text FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''`, sid).Scan(&units); err != nil || units != "79200000" {
+		t.Fatalf("session exact units = %s, %v", units, err)
+	}
+	if err := sessioncost.FinishModel(ctx, tx, sid, child, "unobserved", nil); err != nil {
+		t.Fatal(err)
+	}
+	sum, err = sessioncost.Read(ctx, tx, sid, "", nil, base, nil)
+	if err != nil || sum.Cents != nil || !sum.Unknown || sum.Searches != 1 {
+		t.Fatalf("partially priced session = %+v %v", sum, err)
+	}
+}
+
+func TestBudgetUsesActualFallbackAndDetectsLostObservation(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	priceBudgetFixture(t, s)
+	ctx := t.Context()
+	create := func(want int) map[string]any {
+		t.Helper()
+		status, v := s.do("POST", "/v1/sessions", map[string]any{"agent": agent, "environment_id": env, "budget": budgetLimit("9")})
+		if status != want {
+			t.Fatalf("budget create = %d %v, want %d", status, v, want)
+		}
+		return v
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE session_billing_routes SET routes='{"*":"","claude-opus-4-8":null}'`); err != nil {
+		t.Fatal(err)
+	}
+	create(400)
+	if _, err := s.pool.Exec(ctx, `UPDATE session_billing_routes SET routes='{"claude-opus-4-8":"custom-public"}';
+		INSERT INTO modelgateway.aliases(name,kind) VALUES('custom-public','chat');
+		INSERT INTO modelgateway.alias_targets(alias,deployment_id) VALUES('custom-public','serving');
+		INSERT INTO modelgateway.deployments(id,provider_id,upstream_model,kind,price_input,price_output,price_cache_read,price_cache_write,price_currency)
+		VALUES('fallback','provider','fallback-model','chat',120,0,0,0,'USD')`); err != nil {
+		t.Fatal(err)
+	}
+	sid := create(200)["id"].(string)
+	thread := sessioncost.Thread(sid, "")
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	quote := func(request, deployment string, want bool) {
+		t.Helper()
+		ok, err := sessioncost.Quote(ctx, tx, "default", sid, thread, "orphan/1", request, deployment)
+		if err != nil || ok != want {
+			t.Fatalf("%s %s = %t %v, want %t", request, deployment, ok, err, want)
+		}
+	}
+	quote("original", "serving", true)
+	quote("other concurrent request", "fallback", false)
+	quote("original", "fallback", true)
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// A claimed work item no longer backs this upstream request. The read
+	// paths and cap edits immediately reflect its missing observation.
+	if _, err = s.pool.Exec(ctx, `UPDATE sessions SET usage=usage||'{"list_cost":{"amount":"1","currency":"USD"}}' WHERE id=$1`, sid); err != nil {
+		t.Fatal(err)
+	}
+	status, v := s.do("GET", "/v1/sessions/"+sid, nil)
+	if status != 200 || v["usage"].(map[string]any)["list_cost"] != nil {
+		t.Fatalf("orphan read = %d %v", status, v)
+	}
+	if status, v = s.do("POST", "/v1/sessions/"+sid, map[string]any{"budget": budgetLimit("12")}); status != 400 {
+		t.Fatalf("orphan cap = %d %v", status, v)
+	}
+	tx, err = s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	for range 2 {
+		if err = sessioncost.FinishModel(ctx, tx, sid, thread, "orphan/1", &domain.ModelUsage{InputTokens: 1000}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = sessioncost.Refresh(ctx, tx, sid, thread); err != nil {
+		t.Fatal(err)
+	}
+	cap := "9"
+	after, err := sessioncost.Current(ctx, tx, sid, &cap)
+	if err != nil || after.Unknown || !after.Blocked || after.Cents == nil || *after.Cents != "12" {
+		t.Fatalf("fallback receipt = %+v %v", after, err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, v = s.do("POST", "/v1/sessions/"+sid, map[string]any{"budget": budgetLimit("13")}); status != 200 {
+		t.Fatalf("reconciled cap = %d %v", status, v)
+	}
+}

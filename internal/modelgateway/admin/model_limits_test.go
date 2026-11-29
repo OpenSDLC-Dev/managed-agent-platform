@@ -225,3 +225,39 @@ func TestModelLimitReplacementRejectsAmbiguousFields(t *testing.T) {
 		t.Fatalf("ambiguous replacement changed the budget: %+v %v", limits, err)
 	}
 }
+
+func TestSessionTariffsAreExplicitAndRequireCurrentAdmin(t *testing.T) {
+	ctx := t.Context()
+	f := newGrantFixture(t, ctx)
+	const path = "/admin/v1/session-tariff"
+	write := func(body string, want int) {
+		t.Helper()
+		rr := grantCall(ctx, f.handler, "PUT", path, strings.NewReader(body), cookieAdminHeaders(f.issued))
+		if rr.Code != want {
+			t.Fatalf("PUT = %d, want %d: %s", rr.Code, want, rr.Body.String())
+		}
+	}
+	for _, bad := range []string{`{}`, `{"runtime_usd_per_hour":"0","search_usd_per_request":"-1"}`, `{"runtime_usd_per_hour":"1","runtime_usd_per_hour":"0","search_usd_per_request":null}`} {
+		write(bad, 400)
+	}
+	write(`{"runtime_usd_per_hour":"0","search_usd_per_request":null}`, 200)
+	rr := grantCall(ctx, f.handler, "GET", path, nil, cookieAdminHeaders(f.issued))
+	if rr.Code != 200 || !strings.Contains(rr.Body.String(), `"runtime_usd_per_hour":"0"`) || !strings.Contains(rr.Body.String(), `"search_usd_per_request":null`) {
+		t.Fatalf("GET = %d %s", rr.Code, rr.Body.String())
+	}
+	body := newGrantBody(ctx)
+	body.prefix = strings.NewReader(`{"runtime_usd_per_hour":"1","search_usd_per_request":"0.01"`)
+	late := startGrantRequest(t, ctx, f.handler, "PUT", path, body, cookieAdminHeaders(f.issued))
+	late.await(t, body.entered, "tariff body after admission")
+	if _, err := f.e.pool.Exec(ctx, `UPDATE principals SET role='developer' WHERE id=$1`, f.caller); err != nil {
+		t.Fatal(err)
+	}
+	body.unblock()
+	if rr := late.result(t); rr.Code != 403 {
+		t.Fatalf("demoted write = %d %s", rr.Code, rr.Body.String())
+	}
+	value, err := f.e.store.SessionTariff(ctx)
+	if err != nil || value.Runtime == nil || *value.Runtime != "0" || value.Search != nil {
+		t.Fatalf("unauthorized change: %+v %v", value, err)
+	}
+}

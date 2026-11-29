@@ -436,6 +436,19 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 			break
 		}
 		n++
+		if c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens" {
+			allowed, err := h.cfg.Store.AdmitSessionAttempt(r.Context(), c.sessionCall(), requestID(r), at.Deployment.ID)
+			if err != nil {
+				writeError(w, r, internal(r, "session budget admission failed", err))
+				return
+			}
+			if !allowed {
+				out.sessionQuoted = false
+				writeError(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
+				return
+			}
+			out.sessionQuoted = true
+		}
 		f, retry := h.tracedAttempt(w, r, call, at, strip)
 		if f == nil {
 			return

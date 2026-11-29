@@ -25,6 +25,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
@@ -94,6 +95,10 @@ func New(pool *pgxpool.Pool, registry *provider.Registry, blobs blob.Store, cfg 
 // Run claims and executes turns until the context ends. Infra errors are
 // logged and retried — the turn's lease expires and is reclaimed.
 func (b *Brain) Run(ctx context.Context) error {
+	if _, err := b.pool.Exec(ctx, `INSERT INTO session_billing_routes(routes) VALUES($1) ON CONFLICT(singleton)
+		DO UPDATE SET routes=EXCLUDED.routes WHERE session_billing_routes.routes IS DISTINCT FROM EXCLUDED.routes`, b.registry.BillingRoutes()); err != nil {
+		return fmt.Errorf("publish billing routes: %w", err)
+	}
 	for {
 		found, err := b.RunOnce(ctx)
 		if err != nil && !found && !errors.Is(err, context.Canceled) {
@@ -544,6 +549,10 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 		return fmt.Errorf("lease keeper: %w", err)
 	}
 	if streamErr != nil {
+		if paused, err := b.pauseAfterRefusal(sctx, item, span); err != nil || paused {
+			span.Finish(sctx, true, err)
+			return err
+		}
 		var ie infraError
 		if errors.As(streamErr, &ie) {
 			span.Finish(sctx, true, streamErr)
@@ -631,18 +640,25 @@ func (b *Brain) claimLiveSession(ctx context.Context, item *queue.Item) (agentJS
 		tid = domain.PrimaryThreadID(item.SessionID)
 	}
 	var status string
+	var stop string
+	var cap *string
 	var archivedAt, threadArchivedAt *time.Time
 	var threadAgent []byte
 	err = tx.QueryRow(ctx,
 		`SELECT s.resolved_agent, s.resources, s.outcome_evaluations, COALESCE(t.status, s.status),
-		        s.archived_at, t.archived_at, t.agent, e.kind
+		        s.archived_at, t.archived_at, t.agent, e.kind,coalesce(t.stop_reason->>'type',''),s.budget_usd_cents
 		   FROM sessions s JOIN environments e ON e.id = s.environment_id
 		   LEFT JOIN session_threads t ON t.session_id = s.id AND t.id = $2
 		  WHERE s.id = $1 FOR UPDATE OF s`,
 		item.SessionID.String(), tid.String()).Scan(&agentJSON, &resourcesJSON, &outcomesJSON, &status,
-		&archivedAt, &threadArchivedAt, &threadAgent, &envKind)
+		&archivedAt, &threadArchivedAt, &threadAgent, &envKind, &stop, &cap)
 	if err != nil {
 		return nil, nil, nil, "", false, fmt.Errorf("load session: %w", err)
+	}
+	if item.Reclaimed {
+		if err := sessioncost.Refresh(ctx, tx, item.SessionID.String(), tid.String()); err != nil {
+			return nil, nil, nil, "", false, err
+		}
 	}
 	if item.ThreadID != "" {
 		if threadAgent == nil {
@@ -651,6 +667,26 @@ func (b *Brain) claimLiveSession(ctx context.Context, item *queue.Item) (agentJS
 			status = string(domain.SessionTerminated)
 		}
 		agentJSON = threadAgent
+	}
+	if status == string(domain.SessionIdle) && stop == string(domain.StopBudgetReached) && archivedAt == nil && threadArchivedAt == nil {
+		ready := true
+		if cap != nil {
+			sum, err := sessioncost.Current(ctx, tx, item.SessionID.String(), cap)
+			if err != nil {
+				return nil, nil, nil, "", false, err
+			}
+			ready = !sum.Blocked
+		}
+		if ready {
+			pair, _, err := events.TransitionThread(ctx, tx, item.SessionID, events.ThreadTransition{ThreadID: item.ThreadID, Status: domain.SessionRunning})
+			if err != nil {
+				return nil, nil, nil, "", false, err
+			}
+			if _, err = b.log.AppendInTx(ctx, tx, item.SessionID, pair, events.AppendOptions{}); err != nil {
+				return nil, nil, nil, "", false, err
+			}
+			status = string(domain.SessionRunning)
+		}
 	}
 	if status != string(domain.SessionRunning) || archivedAt != nil || threadArchivedAt != nil {
 		if err := b.queue.Complete(ctx, tx, item); err != nil {
@@ -683,6 +719,18 @@ func (b *Brain) claimLiveSession(ctx context.Context, item *queue.Item) (agentJS
 			events.RecordSessionStatus(ctx, *moved)
 		}
 		return nil, nil, nil, "", false, nil
+	}
+	if cap != nil {
+		blocked, err := b.budgetBlocks(ctx, tx, item, agentJSON, cap)
+		if err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		if blocked {
+			if err := b.pauseBudget(ctx, tx, item); err != nil {
+				return nil, nil, nil, "", false, err
+			}
+			return nil, nil, nil, "", false, tx.Commit(ctx)
+		}
 	}
 	return agentJSON, resourcesJSON, outcomesJSON, envKind, true, tx.Commit(ctx)
 }
@@ -1030,7 +1078,7 @@ func (b *Brain) commitTurn(ctx context.Context, sid domain.ID, item *queue.Item,
 	// since is the next request's to stamp.
 	opts := events.AppendOptions{
 		ThreadID: item.ThreadID,
-		AddUsage: &usage,
+		AddUsage: &usage, CostCall: sessioncost.CallID(item.ID.String(), item.InferenceGeneration), ReportedUsage: turn.usage,
 	}
 	// A turn's thinking is kept only beside an answer: a reply of thinking
 	// alone is no assistant turn the Messages API accepts back (#67).

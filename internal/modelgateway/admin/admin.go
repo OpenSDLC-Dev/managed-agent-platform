@@ -111,6 +111,7 @@ func New(cfg Config) (http.Handler, error) {
 
 func (h *handler) routes() {
 	read, write := identity.RoleDeveloper, identity.RoleAdmin
+	h.route("/admin/v1/session-tariff", ep("GET", read, h.getSessionTariff), ep("PUT", write, h.setSessionTariff))
 	h.route("/admin/v1/profiles", ep("GET", read, h.listProfiles))
 	h.route("/admin/v1/profiles/{name}", ep("GET", read, h.getProfile))
 	h.route("/admin/v1/providers", ep("GET", read, h.listProviders), ep("POST", write, h.createProvider))

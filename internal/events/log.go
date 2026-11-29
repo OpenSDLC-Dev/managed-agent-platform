@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -93,10 +94,11 @@ var (
 // NewEvent is one event to append. Payload holds the normalized type-specific
 // wire fields only — never id/type/processed_at, which live on the envelope.
 type NewEvent struct {
-	ID          domain.ID // optional; generated when empty (previews pre-allocate)
-	Type        domain.EventType
-	Payload     json.RawMessage
-	ProcessedAt *time.Time // nil = queued, awaiting in-order processing
+	WebTool, WebToolCall string    // successful backend call, internal only
+	ID                   domain.ID // optional; generated when empty (previews pre-allocate)
+	Type                 domain.EventType
+	Payload              json.RawMessage
+	ProcessedAt          *time.Time // nil = queued, awaiting in-order processing
 	// ThreadID is the emitting child thread; zero means the primary thread
 	// (plan 35 decision 2). CrossPosted marks a child's event the session
 	// view — the primary thread's own — also surfaces: a child's status
@@ -138,7 +140,9 @@ type AppendOptions struct {
 	SetStatus *domain.SessionStatus
 	// AddUsage folds one model turn's usage into sessions.usage and the
 	// thread's.
-	AddUsage *domain.ModelUsage
+	AddUsage      *domain.ModelUsage
+	CostCall      string
+	ReportedUsage *domain.ModelUsage
 	// MarkProcessedThrough stamps processed_at on the thread's
 	// still-unprocessed request inputs (RequestInputTypes) at seq <= the
 	// watermark. Zero means no stamping. A request's start stamps what it
@@ -239,11 +243,12 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 		agentName   *string
 		storedUsage []byte
 		stored      sessionClock
+		cap         *string
 	)
 	err := tx.QueryRow(ctx,
-		`SELECT archived_at, resolved_agent->>'name', usage, active_seconds, running_since, workspace_id
+		`SELECT archived_at, resolved_agent->>'name', usage, active_seconds, running_since, workspace_id,budget_usd_cents
 		   FROM sessions WHERE id = $1 FOR UPDATE`,
-		sessionID.String()).Scan(&archivedAt, &agentName, &storedUsage, &stored.active, &stored.since, &workspaceID)
+		sessionID.String()).Scan(&archivedAt, &agentName, &storedUsage, &stored.active, &stored.since, &workspaceID, &cap)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrSessionNotFound
 	}
@@ -257,6 +262,19 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 		agentName = new(string)
 	}
 
+	sid := sessionID.String()
+	for _, ev := range evs {
+		if ev.WebToolCall != "" {
+			if err := sessioncost.SettleWebTool(ctx, tx, sid, ev.ThreadID.String(), ev.WebTool, ev.WebToolCall); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if opts.CostCall != "" {
+		if err := sessioncost.FinishModel(ctx, tx, sid, sessioncost.Thread(sid, opts.ThreadID.String()), opts.CostCall, opts.ReportedUsage); err != nil {
+			return nil, err
+		}
+	}
 	// A session.usage before each session idle, and the session's running
 	// time from its status events (plan 68, usage.go) — both from the row read
 	// under the lock above, so the stamps they take and read are this append's.
@@ -265,7 +283,7 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 		clock     *sessionClock
 		snapUsage domain.Usage
 	)
-	if slices.ContainsFunc(evs, func(ev NewEvent) bool { return sessionStatusTypes[ev.Type] }) {
+	if slices.ContainsFunc(evs, func(ev NewEvent) bool { return sessionStatusTypes[ev.Type] || ev.Type == domain.EventSessionUsage }) {
 		clock = &stored
 	}
 	if slices.ContainsFunc(evs, func(ev NewEvent) bool { return ev.Type == domain.EventSessionUsage }) {
@@ -373,7 +391,7 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 		}
 		// A usage and the idle after it share one stamp, so the snapshot
 		// reads exactly the running time the idle leaves stored.
-		if ev.Type == domain.EventSessionUsage && i+1 < len(evs) && evs[i+1].ProcessedAt == nil {
+		if ev.Type == domain.EventSessionUsage && i+1 < len(evs) && evs[i+1].Type == domain.EventSessionStatusIdle && evs[i+1].ProcessedAt == nil {
 			stamp := *ev.ProcessedAt
 			evs[i+1].ProcessedAt = &stamp
 		}
@@ -385,7 +403,32 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 				if ev.Restated {
 					active = clock.active // its idle drops the open interval
 				}
-				if payload, err = usageSnapshot(snapUsage, active); err != nil {
+				since := clock.since
+				if ev.Restated {
+					since = nil
+				}
+				sum, readErr := sessioncost.Read(ctx, tx, sid, "", since, *ev.ProcessedAt, cap)
+				if readErr != nil {
+					return nil, readErr
+				}
+				if sum.Blocked && i+1 < len(evs) && evs[i+1].Type == domain.EventSessionStatusIdle {
+					var idle struct {
+						Stop *domain.StopReason `json:"stop_reason"`
+					}
+					if err := json.Unmarshal(evs[i+1].Payload, &idle); err != nil {
+						return nil, err
+					}
+					if idle.Stop != nil && idle.Stop.Type == domain.StopEndTurn {
+						idle.Stop = &domain.StopReason{Type: domain.StopBudgetReached}
+						evs[i+1].Payload = mustJSON(idle)
+					}
+				}
+				if payload, err = pricedSnapshot(snapUsage, active, sum, cap); err != nil {
+					return nil, err
+				}
+			}
+			if clock.since != nil && !ev.Restated && sessionStatusTypes[ev.Type] && ev.Type != domain.EventSessionStatusRunning {
+				if err := sessioncost.CloseRuntime(ctx, tx, sid, *clock.since, *ev.ProcessedAt); err != nil {
 					return nil, err
 				}
 			}
@@ -477,7 +520,7 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx,
-			`UPDATE sessions SET usage = $2, updated_at = now() WHERE id = $1`,
+			`UPDATE sessions SET usage = usage || $2::jsonb, updated_at = now() WHERE id = $1`,
 			sessionID.String(), usage); err != nil {
 			return nil, err
 		}
@@ -501,10 +544,15 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 			}
 			threadUsage.Add(*opts.AddUsage)
 			if _, err := tx.Exec(ctx,
-				`UPDATE session_threads SET usage = $2, updated_at = now() WHERE id = $1`,
+				`UPDATE session_threads SET usage = usage || $2::jsonb, updated_at = now() WHERE id = $1`,
 				tid.String(), threadUsage); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if opts.CostCall != "" || (clock != nil && clock.changed && clock.since == nil) {
+		if err := sessioncost.Refresh(ctx, tx, sid, sessioncost.Thread(sid, opts.ThreadID.String())); err != nil {
+			return nil, err
 		}
 	}
 	if opts.MutateOutcomes != nil {

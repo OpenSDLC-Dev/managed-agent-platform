@@ -141,7 +141,8 @@ type Item struct {
 	TraceContext map[string]string
 	// InferenceToken is minted only for an admitted model-turn claim. Empty
 	// means its initiator was refused. Never log it or expose it on the work API.
-	InferenceToken string
+	InferenceToken      string
+	InferenceGeneration int64
 }
 
 // Work is a work_items row projected for the wire work API (poll/get/list and
@@ -377,6 +378,7 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) 
 		return nil, fmt.Errorf("queue: claim %s: %w", kind, err)
 	}
 	it.Reclaimed = prevState == "active"
+	it.InferenceGeneration = generation
 	if kind == ModelTurn {
 		var principalID *string
 		var allowed bool

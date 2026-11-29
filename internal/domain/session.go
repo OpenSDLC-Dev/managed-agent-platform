@@ -48,14 +48,21 @@ type CacheCreation struct {
 	Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
 }
 
-// Add folds one model turn's usage into the session totals. The flat
-// cache_creation_input_tokens counter lands in the 5-minute bucket: providers
-// don't report a TTL split, and 5m is the protocol's default cache TTL.
+// CacheWrites preserves a reported 1-hour bucket. The default TTL for a
+// provider reporting only a flat count is five minutes.
+func (m ModelUsage) CacheWrites() CacheCreation {
+	hour := min(max(m.CacheWrite1h, 0), m.CacheCreationInputTokens)
+	return CacheCreation{Ephemeral1h: hour, Ephemeral5m: m.CacheCreationInputTokens - hour}
+}
+
+// Add folds one model turn's usage into the session totals.
 func (u *Usage) Add(m ModelUsage) {
 	u.InputTokens += m.InputTokens
 	u.OutputTokens += m.OutputTokens
 	u.CacheReadInputTokens += m.CacheReadInputTokens
-	u.CacheCreation.Ephemeral5m += m.CacheCreationInputTokens
+	writes := m.CacheWrites()
+	u.CacheCreation.Ephemeral1h += writes.Ephemeral1h
+	u.CacheCreation.Ephemeral5m += writes.Ephemeral5m
 }
 
 // Scope is the reserved multi-tenant scoping carried by every core resource.

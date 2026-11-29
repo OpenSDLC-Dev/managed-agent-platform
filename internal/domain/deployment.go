@@ -113,7 +113,7 @@ type PausedReason struct {
 // columns by MarshalJSON — the invariant "paused_reason is non-null exactly
 // when status is paused" is one a single renderer can hold and two
 // independently-written columns cannot. `budget` is the seventeenth property,
-// outside the required list, and this platform never emits it (§8.1 entry 2).
+// and appears when the deployment defines a cap.
 type Deployment struct {
 	Scope
 
@@ -132,6 +132,7 @@ type Deployment struct {
 	Resources []json.RawMessage `json:"resources"`
 	Metadata  map[string]string `json:"metadata"`
 	Schedule  *Schedule         `json:"schedule"`
+	Budget    *SessionBudget    `json:"budget,omitempty"`
 
 	// The three stored pause columns. They are storage, not wire: emitting
 	// them beside paused_reason would publish a second, unschema'd spelling of

@@ -158,7 +158,7 @@ they point at is a committed row the listener re-reads for itself.
    sandbox reaper — never the brain), replays, and
    continues until the model stops calling tools, then writes `session.status_idle`
    with `stop_reason.end_turn`. Every session idle, whichever path writes it, follows
-   a `session.usage` that `Log.AppendInTx` places before it (plan 68).
+   a `session.usage` that `Log.AppendInTx` places before it. Managed sessions price the served Gateway deployment, successful searches and the shared running interval. Exact spend controls admission before each new call. Pending tools can settle at the cap, and raising or clearing it queues saved continuations. [Session accounting and budget contract](./plan/79_session-cost-budget.md)
 
 **Outcome grading** (plan 21). A session with an active outcome (`user.define_outcome`)
 does not idle on `end_turn`: the settlement commits `span.outcome_evaluation_start`,

@@ -19,12 +19,13 @@ import (
 // outcome is what one admitted request reports to the ledger, filled in as
 // it is served.
 type outcome struct {
-	at       *catalog.Attempt // the attempt that answered, or the last one made
-	status   int              // the HTTP status the caller was given
-	upstream int              // the HTTP status the last attempt's upstream answered, zero when it answered none
-	errType  string           // the error the caller was given, "" when none
-	tokens   *store.Tokens    // as the upstream reported them; nil when it did not
-	ttft     time.Duration    // until a stream's first event that is not a keep-alive; zero for a whole answer
+	sessionQuoted bool
+	at            *catalog.Attempt // the attempt that answered, or the last one made
+	status        int              // the HTTP status the caller was given
+	upstream      int              // the HTTP status the last attempt's upstream answered, zero when it answered none
+	errType       string           // the error the caller was given, "" when none
+	tokens        *store.Tokens    // as the upstream reported them; nil when it did not
+	ttft          time.Duration    // until a stream's first event that is not a keep-alive; zero for a whole answer
 }
 
 // recordTimeout bounds the ledger write a finished request makes.
@@ -57,6 +58,11 @@ func (h *handler) record(w http.ResponseWriter, r *http.Request, c caller, alias
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
 	defer cancel()
+	if out.sessionQuoted && out.at != nil {
+		if err := h.cfg.Store.FinishSessionCall(ctx, c.sessionCall(), out.tokens); err != nil {
+			slog.ErrorContext(ctx, "modelgateway: session settlement failed", "request_id", u.RequestID, "error", err)
+		}
+	}
 	cost, err := h.cfg.Store.RecordUsage(ctx, u)
 	if err != nil {
 		slog.ErrorContext(ctx, "modelgateway: usage could not be recorded", "request_id", u.RequestID,
@@ -155,6 +161,12 @@ func usageOf(prev *store.Tokens, raw json.RawMessage) *store.Tokens {
 		if n, ok := countOf(u[c.key]); ok {
 			*c.get(&t) = n
 			read = true
+		}
+	}
+	var split map[string]json.RawMessage
+	if json.Unmarshal(u["cache_creation"], &split) == nil {
+		if hour, ok := countOf(split["ephemeral_1h_input_tokens"]); ok {
+			t.CacheWrite1h = hour
 		}
 	}
 	if !read {

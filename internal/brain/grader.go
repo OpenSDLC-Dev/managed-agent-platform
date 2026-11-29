@@ -30,6 +30,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/transcript"
@@ -177,6 +178,10 @@ func (b *Brain) runGrading(ctx context.Context, item *queue.Item, agent domain.R
 		return fmt.Errorf("grader lease keeper: %w", err)
 	}
 	if streamErr != nil {
+		if paused, err := b.pauseAfterRefusal(ctx, item, nil); err != nil || paused {
+			oe.Finish("", err)
+			return err
+		}
 		var ie infraError
 		if errors.As(streamErr, &ie) {
 			oe.Finish("", streamErr)
@@ -425,6 +430,10 @@ func (b *Brain) settleVerdict(ctx context.Context, item *queue.Item, oe *events.
 			}
 			return evals, nil
 		},
+	}
+	if oe != nil {
+		opts.CostCall = sessioncost.CallID(item.ID.String(), item.InferenceGeneration)
+		opts.ReportedUsage = &usage
 	}
 
 	switch {

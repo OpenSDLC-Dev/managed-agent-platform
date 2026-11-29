@@ -303,6 +303,7 @@ func (s *stream) Next() bool {
 				u := ev.Message.Usage
 				s.usage.InputTokens = u.InputTokens
 				s.usage.CacheCreationInputTokens = u.CacheCreationInputTokens
+				s.usage.CacheWrite1h = u.CacheCreation.Ephemeral1hInputTokens
 				s.usage.CacheReadInputTokens = u.CacheReadInputTokens
 				// The official API's output count here is partial and the final
 				// message_delta supersedes it, so taking it costs nothing there.

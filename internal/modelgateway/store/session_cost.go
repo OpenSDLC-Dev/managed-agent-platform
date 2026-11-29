@@ -1,0 +1,99 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
+	"github.com/jackc/pgx/v5"
+)
+
+type SessionCall struct {
+	Workspace, Session, Thread, Work string
+	Generation                       int64
+}
+
+// AdmitSessionAttempt serializes model admission against sibling settlements
+// and cap writes. Only the authenticated claim supplies these identifiers.
+func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request, dep string) (bool, error) {
+	var allowed bool
+	err := pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
+		var cap *string
+		err := tx.QueryRow(ctx, `SELECT s.budget_usd_cents FROM sessions s JOIN work_items w ON w.session_id=s.id
+			WHERE s.workspace_id=$1 AND s.id=$2 AND w.id=$3 AND w.inference_generation=$4
+			  AND w.state='active' AND w.lease_expires_at>clock_timestamp() FOR UPDATE OF s`, c.Workspace, c.Session, c.Work, c.Generation).Scan(&cap)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cap != nil {
+			sum, err := sessioncost.Current(ctx, tx, c.Session, cap)
+			if err != nil {
+				return err
+			}
+			if sum.Blocked {
+				return nil
+			}
+		}
+		allowed, err = sessioncost.Quote(ctx, tx, c.Workspace, c.Session, sessioncost.Thread(c.Session, c.Thread), sessioncost.CallID(c.Work, c.Generation), request, dep)
+		if err != nil {
+			return err
+		}
+		if !allowed && cap != nil {
+			_, err = tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND EXISTS
+			    (SELECT FROM modelgateway.deployments WHERE id=$2 AND
+			    (price_currency<>'USD' OR num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)<4))`, c.Session, dep)
+		}
+		return err
+	})
+	return allowed, err
+}
+
+func (s *Store) FinishSessionCall(ctx context.Context, c SessionCall, tokens *Tokens) error {
+	var u *domain.ModelUsage
+	if tokens != nil {
+		u = &domain.ModelUsage{InputTokens: tokens.Input, OutputTokens: tokens.Output, CacheReadInputTokens: tokens.CacheRead, CacheCreationInputTokens: tokens.CacheWrite, CacheWrite1h: tokens.CacheWrite1h}
+	}
+	return pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id=$1 AND workspace_id=$2 FOR UPDATE`, c.Session, c.Workspace); err != nil {
+			return err
+		}
+		thread := sessioncost.Thread(c.Session, c.Thread)
+		if err := sessioncost.FinishModel(ctx, tx, c.Session, thread, sessioncost.CallID(c.Work, c.Generation), u); err != nil {
+			return err
+		}
+		return sessioncost.Refresh(ctx, tx, c.Session, thread)
+	})
+}
+
+type SessionTariff struct {
+	EffectiveAt *time.Time `json:"effective_at"`
+	Runtime     *string    `json:"runtime_usd_per_hour"`
+	Search      *string    `json:"search_usd_per_request"`
+}
+
+func (s *Store) SessionTariff(ctx context.Context) (SessionTariff, error) {
+	var t SessionTariff
+	err := s.pool.QueryRow(ctx, `SELECT effective_at,runtime_usd_per_hour::text,search_usd_per_request::text
+	    FROM modelgateway.session_tariffs WHERE effective_at<=clock_timestamp() ORDER BY effective_at DESC LIMIT 1`).Scan(&t.EffectiveAt, &t.Runtime, &t.Search)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	}
+	return t, err
+}
+
+func (s *Store) SetSessionTariff(ctx context.Context, runtime, search *string, authorize func(pgx.Tx) error) (SessionTariff, error) {
+	var t SessionTariff
+	err := pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
+		if err := authorize(tx); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request)
+			VALUES ($1::numeric,$2::numeric) RETURNING effective_at,runtime_usd_per_hour::text,search_usd_per_request::text`, runtime, search).Scan(&t.EffectiveAt, &t.Runtime, &t.Search)
+	})
+	return t, err
+}
