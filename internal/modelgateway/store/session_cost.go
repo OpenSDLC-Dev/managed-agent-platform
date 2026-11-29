@@ -80,10 +80,10 @@ func (c SessionCall) recordBudgetRefusal(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
-func (s *Store) FinishSessionCall(ctx context.Context, c SessionCall, tokens *Tokens) error {
+func (s *Store) FinishSessionCall(ctx context.Context, c SessionCall, tokens *Tokens, complete bool) error {
 	var u *domain.ModelUsage
 	if tokens != nil {
-		u = &domain.ModelUsage{InputTokens: tokens.Input, OutputTokens: tokens.Output, CacheReadInputTokens: tokens.CacheRead, CacheCreationInputTokens: tokens.CacheWrite, CacheWrite1h: tokens.CacheWrite1h, Incomplete: tokens.InputMissing || tokens.OutputMissing}
+		u = &domain.ModelUsage{InputTokens: tokens.Input, OutputTokens: tokens.Output, CacheReadInputTokens: tokens.CacheRead, CacheCreationInputTokens: tokens.CacheWrite, CacheWrite1h: tokens.CacheWrite1h, Incomplete: !complete || tokens.InputMissing || tokens.OutputMissing}
 	}
 	return pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id=$1 AND workspace_id=$2 FOR UPDATE`, c.Session, c.Workspace); err != nil {

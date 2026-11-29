@@ -63,14 +63,18 @@ func TestLeaseExpiresWhileWaitingForSessionBillingLock(t *testing.T) {
 
 func TestIncompleteUpstreamUsageBlocksBudgetWhileExplicitZeroIsFree(t *testing.T) {
 	for _, tc := range []struct {
-		name, usage string
-		unknown     bool
-	}{{"missing_output", `{"input_tokens":0}`, true}, {"explicit_zero", `{"input_tokens":0,"output_tokens":0}`, false}} {
+		name, usage        string
+		unknown, truncated bool
+	}{{"missing_output", `{"input_tokens":0}`, true, false}, {"explicit_zero", `{"input_tokens":0,"output_tokens":0}`, false, false}, {"broken_stream", `{"input_tokens":0,"output_tokens":1}`, true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
 			up := newFake(t, func(w http.ResponseWriter, _ *http.Request, _ fakeCall) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_one\",\"model\":\"meter\",\"usage\":%s}}\n\n", tc.usage)
+				if tc.truncated {
+					fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"partial output\"}}\n\n")
+					return
+				}
 				fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"answer\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 			})
 			p := e.provider(up.URL)
@@ -84,7 +88,11 @@ func TestIncompleteUpstreamUsageBlocksBudgetWhileExplicitZeroIsFree(t *testing.T
 			e.must(err)
 			e.start()
 			res, b := e.do("POST", "/v1/messages", `{"model":"meter","messages":[],"max_tokens":9,"stream":true}`, map[string]string{"x-api-key": it.InferenceToken})
-			if res.StatusCode != 200 || !strings.Contains(string(b), "message_stop") {
+			terminal := "event: message_stop"
+			if tc.truncated {
+				terminal = "event: error"
+			}
+			if res.StatusCode != 200 || !strings.Contains(string(b), terminal) {
 				t.Fatalf("stream = %d %s", res.StatusCode, b)
 			}
 			var unknown bool
@@ -187,7 +195,15 @@ func TestTwoAdmittedThreadsFinishAcrossTheSharedBudget(t *testing.T) {
 	if cents != "2" {
 		t.Fatalf("sum of two in-flight calls = %s, want 2 cents", cents)
 	}
-	res, _ := e.do("POST", "/v1/messages", `{"model":"meter","messages":[],"max_tokens":9}`, map[string]string{"x-api-key": first.InferenceToken})
+	e.must(q.Complete(ctx, e.pool, first))
+	_, err = q.Enqueue(ctx, e.pool, first.EnvironmentID, first.SessionID, queue.ModelTurn)
+	e.must(err)
+	next, err := q.Claim(ctx, queue.ModelTurn, time.Minute)
+	e.must(err)
+	if next == nil {
+		t.Fatal("missing fresh claim after sibling settlement")
+	}
+	res, _ := e.do("POST", "/v1/messages", `{"model":"meter","messages":[],"max_tokens":9}`, map[string]string{"x-api-key": next.InferenceToken})
 	if res.StatusCode != 400 || len(up.recorded()) != 2 {
 		t.Fatalf("next admission = %d, %d upstream calls", res.StatusCode, len(up.recorded()))
 	}

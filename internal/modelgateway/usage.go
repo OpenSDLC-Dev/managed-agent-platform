@@ -20,7 +20,8 @@ import (
 // it is served.
 type outcome struct {
 	sessionQuoted bool
-	finishReceipt func(*store.Tokens) error
+	finishReceipt func(*store.Tokens, bool) error
+	completeUsage bool
 	at            *catalog.Attempt // the attempt that answered, or the last one made
 	status        int              // the HTTP status the caller was given
 	upstream      int              // the HTTP status the last attempt's upstream answered, zero when it answered none
@@ -31,11 +32,14 @@ type outcome struct {
 
 // The caller may act on a terminal frame before the HTTP handler returns.
 // Commit the actual upstream counters before exposing that frame.
-func (o *outcome) settleSession() error {
+func (o *outcome) settleSession(atTerminal bool) error {
 	if !o.sessionQuoted || o.finishReceipt == nil {
 		return nil
 	}
-	if err := o.finishReceipt(o.tokens); err != nil {
+	// A stream can end with an error after both provisional counters
+	// appeared at message_start. Keep those quantities for diagnosis.
+	o.completeUsage = o.completeUsage || (atTerminal && o.errType == "")
+	if err := o.finishReceipt(o.tokens, o.completeUsage); err != nil {
 		return err
 	}
 	o.sessionQuoted = false
@@ -72,7 +76,7 @@ func (h *handler) record(w http.ResponseWriter, r *http.Request, c caller, alias
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
 	defer cancel()
-	if err := out.settleSession(); err != nil {
+	if err := out.settleSession(false); err != nil {
 		slog.ErrorContext(ctx, "modelgateway: session settlement failed", "request_id", u.RequestID, "error", err)
 	}
 	cost, err := h.cfg.Store.RecordUsage(ctx, u)

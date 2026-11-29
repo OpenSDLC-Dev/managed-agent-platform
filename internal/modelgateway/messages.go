@@ -389,10 +389,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	}
 	out := &outcome{}
 	if c.delegated {
-		out.finishReceipt = func(tokens *store.Tokens) error {
+		out.finishReceipt = func(tokens *store.Tokens, complete bool) error {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
 			defer cancel()
-			return h.cfg.Store.FinishSessionCall(ctx, c.sessionCall(), tokens)
+			return h.cfg.Store.FinishSessionCall(ctx, c.sessionCall(), tokens, complete)
 		}
 	}
 	defer h.record(w, r, c, a.Name, model, surface, routes[surface].proto, start, out)
@@ -923,7 +923,7 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 				err: fmt.Errorf("upstream answer could not be converted: %w", red.Error(err))}, false
 		}
 	}
-	if err := c.out.settleSession(); err != nil {
+	if err := c.out.settleSession(true); err != nil {
 		return &failure{status: http.StatusServiceUnavailable, typ: "api_error", err: errors.New("session usage could not be recorded")}, false
 	}
 	if unchecked {
@@ -1125,7 +1125,7 @@ func relayStream(w http.ResponseWriter, events *upstream.Reader, held []byte, fi
 		}
 		out, last := p.event(e)
 		if last {
-			if err := c.out.settleSession(); err != nil {
+			if err := c.out.settleSession(true); err != nil {
 				c.out.errType = "api_error"
 				out = p.failure("api_error", "session usage could not be recorded")
 			}
@@ -1161,7 +1161,7 @@ func relayStream(w http.ResponseWriter, events *upstream.Reader, held []byte, fi
 		// A stream that has said all it will has ended, however it closed.
 		why := p.ended()
 		if why == "" {
-			if err := c.out.settleSession(); err != nil {
+			if err := c.out.settleSession(true); err != nil {
 				c.out.errType = "api_error"
 				send(p.failure("api_error", "session usage could not be recorded"))
 				return
