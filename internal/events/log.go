@@ -271,7 +271,7 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 		}
 	}
 	if opts.CostCall != "" {
-		if err := sessioncost.FinishModel(ctx, tx, sid, sessioncost.Thread(sid, opts.ThreadID.String()), opts.CostCall, opts.ReportedUsage); err != nil {
+		if err := sessioncost.RecordBrainUsage(ctx, tx, sid, sessioncost.Thread(sid, opts.ThreadID.String()), opts.CostCall, opts.ReportedUsage); err != nil {
 			return nil, err
 		}
 	}

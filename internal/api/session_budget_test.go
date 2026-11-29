@@ -301,3 +301,45 @@ func TestBudgetUsesActualFallbackAndDetectsLostObservation(t *testing.T) {
 		t.Fatalf("reconciled cap = %d %v", status, v)
 	}
 }
+
+func TestAuthoritativeReceiptWinsBothCompletionOrders(t *testing.T) {
+	s := newTestServer(t)
+	sid := eventsFixture(t, s)
+	priceBudgetFixture(t, s)
+	ctx := t.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	thread := sessioncost.Thread(sid, "")
+	for _, first := range []string{"brain", "gateway"} {
+		ok, err := sessioncost.Quote(ctx, tx, "default", sid, thread, first, first, "serving")
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		brain := func() {
+			t.Helper()
+			if err := sessioncost.RecordBrainUsage(ctx, tx, sid, thread, first, &domain.ModelUsage{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gateway := func() {
+			t.Helper()
+			if err := sessioncost.FinishModel(ctx, tx, sid, thread, first, &domain.ModelUsage{InputTokens: 10, Incomplete: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if first == "brain" {
+			brain()
+			gateway()
+		} else {
+			gateway()
+			brain()
+		}
+		var unknown bool
+		if err := tx.QueryRow(ctx, `SELECT units IS NULL AND settled AND quantities->>'input_tokens'='10' FROM session_cost_entries WHERE session_id=$1 AND source_id=$2`, sid, first).Scan(&unknown); err != nil || !unknown {
+			t.Fatalf("%s finished first: unknown=%t, %v", first, unknown, err)
+		}
+	}
+}

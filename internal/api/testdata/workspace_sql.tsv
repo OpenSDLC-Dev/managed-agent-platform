@@ -197,7 +197,7 @@ internal/modelgateway/store/providers.go.DeleteProvider	310c872d6e04de14 b93ea53
 internal/modelgateway/store/providers.go.GetProvider	1690395fe2e15a4c	Organization-operated model catalog and provider configuration.
 internal/modelgateway/store/providers.go.UpdateProvider	274f100c9665da1b e1dfbb3152b0c97f	Organization-operated model catalog and provider configuration.
 internal/modelgateway/store/providers.go.listProviders	9d75028d9c15130d	Organization-operated model catalog and provider configuration.
-internal/modelgateway/store/session_cost.go.AdmitSessionAttempt	6c30801131f80a15	The delegated claim has already locked its workspace-bound session and verified the live inference generation. The serving deployment belongs to the operator catalog.
+internal/modelgateway/store/session_cost.go.AdmitSessionAttempt	6c30801131f80a15 92544111973fdcb0	The delegated claim has already locked its workspace-bound session and verified the live inference generation. The serving deployment belongs to the operator catalog.
 internal/modelgateway/store/session_cost.go.recordBudgetRefusal	1a03da13285772a5	The workspace-bound session and active inference generation were verified and locked before the gateway records its refusal.
 internal/modelgateway/store/usage.go.ListDailyUsage	4512bf18712de4ab 4b5333eafe8de90c	Both rollup sources apply the selected workspace before ordering or limiting. An organization summary requires organization Billing or Admin.
 internal/modelgateway/store/usage.go.ListUsage	8203fe1c862fa513	The common ledger predicate checks the selected workspace for both the page and its cursor.

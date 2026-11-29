@@ -97,7 +97,7 @@ CREATE TRIGGER session_cost_settlement AFTER INSERT OR UPDATE OF settled ON sess
 
 -- Unknown rates matter only for quantities that were actually consumed.
 CREATE FUNCTION token_cost_units(q jsonb, rates jsonb) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$
-    SELECT CASE WHEN q IS NULL OR rates->>'currency' IS DISTINCT FROM 'USD'
+    SELECT CASE WHEN q IS NULL OR q->>'incomplete'='true' OR rates->>'currency' IS DISTINCT FROM 'USD'
         OR bool_or(n>0 AND price IS NULL) THEN NULL ELSE sum(n*coalesce(price,0))*3600 END
     FROM (VALUES
         ((q->>'input_tokens')::numeric,(rates->>'input')::numeric),

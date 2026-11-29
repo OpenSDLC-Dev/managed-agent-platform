@@ -19,11 +19,12 @@ import (
 // Anthropic's terms: Input excludes the cached tokens, which CacheWrite and
 // CacheRead count.
 type Tokens struct {
-	Input        int64
-	Output       int64
-	CacheWrite   int64
-	CacheWrite1h int64 // included in CacheWrite
-	CacheRead    int64
+	Input                       int64
+	Output                      int64
+	CacheWrite                  int64
+	CacheWrite1h                int64 // included in CacheWrite
+	CacheRead                   int64
+	InputMissing, OutputMissing bool // the upstream omitted a required counter
 }
 
 // Usage is one request in the ledger. A deployment test's attempt (the admin

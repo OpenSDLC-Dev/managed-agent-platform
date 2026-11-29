@@ -21,13 +21,26 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 	var allowed bool
 	err := pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
 		var cap *string
-		err := tx.QueryRow(ctx, `SELECT s.budget_usd_cents FROM sessions s JOIN work_items w ON w.session_id=s.id
-			WHERE s.workspace_id=$1 AND s.id=$2 AND w.id=$3 AND w.inference_generation=$4
-			  AND w.state='active' AND w.lease_expires_at>clock_timestamp() FOR UPDATE OF s`, c.Workspace, c.Session, c.Work, c.Generation).Scan(&cap)
+		err := tx.QueryRow(ctx, `SELECT budget_usd_cents FROM sessions WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, c.Workspace, c.Session).Scan(&cap)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
+			return err
+		}
+		// A session settlement can hold the first lock past this claim's lease.
+		// Read and lock its work item with a fresh snapshot before taking a quote.
+		var expires time.Time
+		err = tx.QueryRow(ctx, `SELECT lease_expires_at FROM work_items WHERE id=$1 AND session_id=$2
+			AND inference_generation=$3 AND state='active' FOR UPDATE`, c.Work, c.Session, c.Generation).Scan(&expires)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var live bool
+		if err = tx.QueryRow(ctx, `SELECT $1::timestamptz>clock_timestamp()`, expires).Scan(&live); err != nil || !live {
 			return err
 		}
 		if cap != nil {
@@ -70,7 +83,7 @@ func (c SessionCall) recordBudgetRefusal(ctx context.Context, tx pgx.Tx) error {
 func (s *Store) FinishSessionCall(ctx context.Context, c SessionCall, tokens *Tokens) error {
 	var u *domain.ModelUsage
 	if tokens != nil {
-		u = &domain.ModelUsage{InputTokens: tokens.Input, OutputTokens: tokens.Output, CacheReadInputTokens: tokens.CacheRead, CacheCreationInputTokens: tokens.CacheWrite, CacheWrite1h: tokens.CacheWrite1h}
+		u = &domain.ModelUsage{InputTokens: tokens.Input, OutputTokens: tokens.Output, CacheReadInputTokens: tokens.CacheRead, CacheCreationInputTokens: tokens.CacheWrite, CacheWrite1h: tokens.CacheWrite1h, Incomplete: tokens.InputMissing || tokens.OutputMissing}
 	}
 	return pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id=$1 AND workspace_id=$2 FOR UPDATE`, c.Session, c.Workspace); err != nil {

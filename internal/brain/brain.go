@@ -1328,7 +1328,12 @@ func (b *Brain) failTurn(ctx context.Context, sid domain.ID, item *queue.Item, s
 	if len(msg) > maxFailureMessage {
 		msg = toolset.TruncateRunes(msg, maxFailureMessage) + "[truncated]"
 	}
-	err := b.commitFailure(ctx, sid, item, span, watermark, msg, envKind, events.AppendOptions{})
+	opts := events.AppendOptions{ThreadID: item.ThreadID}
+	if usage, called := span.CallUsage(); called {
+		opts.CostCall = sessioncost.CallID(item.ID.String(), item.InferenceGeneration)
+		opts.ReportedUsage = usage
+	}
+	err := b.commitFailure(ctx, sid, item, span, watermark, msg, envKind, opts)
 	if span != nil {
 		span.Finish(ctx, true, err)
 	}

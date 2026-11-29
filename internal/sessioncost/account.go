@@ -120,19 +120,29 @@ func Quote(ctx context.Context, tx pgx.Tx, space, sid, thread, call, request, de
 	return allowed, err
 }
 
+// FinishModel records the actual serving gateway's observation. An event
+// fold can only settle an unquoted direct provider call: a protocol adapter
+// may synthesize counts to make its caller's response schema valid.
 func FinishModel(ctx context.Context, tx pgx.Tx, sid, thread, call string, u *domain.ModelUsage) error {
+	return finishModel(ctx, tx, sid, thread, call, u, true)
+}
+func RecordBrainUsage(ctx context.Context, tx pgx.Tx, sid, thread, call string, u *domain.ModelUsage) error {
+	return finishModel(ctx, tx, sid, thread, call, u, false)
+}
+func finishModel(ctx context.Context, tx pgx.Tx, sid, thread, call string, u *domain.ModelUsage, gateway bool) error {
 	var q json.RawMessage
 	if u != nil {
 		q, _ = json.Marshal(struct {
 			*domain.ModelUsage
 			CacheCreation domain.CacheCreation `json:"cache_creation"`
-		}{u, u.CacheWrites()})
+			Incomplete    bool                 `json:"incomplete,omitempty"`
+		}{u, u.CacheWrites(), u.Incomplete})
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO session_cost_entries(workspace_id,session_id,thread_id,kind,source_id,rates,quantities,units,settled)
 		SELECT workspace_id,id,$2,'model',$3,'{}',$4::jsonb,NULL,true FROM sessions WHERE id=$1
 		ON CONFLICT (session_id,kind,source_id) DO UPDATE SET quantities=EXCLUDED.quantities,
 		    units=token_cost_units(EXCLUDED.quantities,session_cost_entries.rates),settled=true
-		    WHERE NOT session_cost_entries.settled`, sid, thread, call, q)
+		    WHERE NOT session_cost_entries.settled AND ($5 OR session_cost_entries.gateway_request IS NULL)`, sid, thread, call, q, gateway)
 	return err
 }
 

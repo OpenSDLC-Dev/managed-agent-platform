@@ -978,3 +978,26 @@ func TestAGraderThatLostItsItemNeverCallsItsModel(t *testing.T) {
 		t.Errorf("provider calls = %d, want the agent's alone", n)
 	}
 }
+
+func TestUnreportedGraderUsageStaysUnknownAndRefreshesPrimary(t *testing.T) {
+	grade := graderReply("all criteria met", "satisfied")
+	grade[len(grade)-1].Usage = nil
+	h := newHarness(t, [][]provider.Chunk{agentReply("done"), grade}, nil)
+	h.wakeOutcome(t, "complete the task", 2)
+	h.runOnce(t)
+	// The direct grader's response has no usage. This also exercises a
+	// primary projection whose last known amount must be invalidated.
+	_, err := h.pool.Exec(t.Context(), `UPDATE session_threads SET usage=usage||'{"list_cost":{"amount":"7","currency":"USD"}}' WHERE session_id=$1 AND parent_thread_id IS NULL`, h.sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.runOnce(t)
+	var absent bool
+	if err = h.pool.QueryRow(t.Context(), `SELECT NOT (usage ? 'list_cost') FROM session_threads WHERE session_id=$1 AND parent_thread_id IS NULL`, h.sessionID).Scan(&absent); err != nil || !absent {
+		t.Fatalf("primary retained stale cost: %v %v", absent, err)
+	}
+	var missing int
+	if err = h.pool.QueryRow(t.Context(), `SELECT count(*) FROM session_cost_entries WHERE session_id=$1 AND kind='model' AND quantities IS NULL AND units IS NULL`, h.sessionID).Scan(&missing); err != nil || missing != 1 {
+		t.Fatalf("missing grader receipt: %d %v", missing, err)
+	}
+}

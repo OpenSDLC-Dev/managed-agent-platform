@@ -1,0 +1,194 @@
+package modelgateway_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+)
+
+func TestLeaseExpiresWhileWaitingForSessionBillingLock(t *testing.T) {
+	e := newEnv(t)
+	_, item := e.delegated("principal_pgtest")
+	dep := e.deployment(e.provider("http://localhost"), "billing")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	lock, err := e.pool.Begin(ctx)
+	e.must(err)
+	defer lock.Rollback(ctx)
+	_, err = lock.Exec(ctx, `SELECT 1 FROM sessions WHERE id=$1 FOR UPDATE`, item.SessionID)
+	e.must(err)
+	type result struct {
+		allowed bool
+		err     error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		ok, err := e.s.AdmitSessionAttempt(ctx, store.SessionCall{Workspace: "default", Session: item.SessionID.String(), Work: item.ID.String(), Generation: item.InferenceGeneration}, "waiting", dep.ID)
+		finished <- result{ok, err}
+	}()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		var waiting bool
+		e.must(e.pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1::integer=ANY(pg_blocking_pids(pid)))`, lock.Conn().PgConn().PID()).Scan(&waiting))
+		if waiting {
+			break
+		}
+		select {
+		case <-poll.C:
+		case <-ctx.Done():
+			t.Fatal("request did not block on the session lock")
+		}
+	}
+	_, err = lock.Exec(ctx, `UPDATE work_items SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, item.ID)
+	e.must(err)
+	e.must(lock.Commit(ctx))
+	res := <-finished
+	if res.err != nil || res.allowed {
+		t.Fatalf("expired admission = %t %v", res.allowed, res.err)
+	}
+	var quotes int
+	e.must(e.pool.QueryRow(ctx, `SELECT count(*) FROM session_cost_entries WHERE session_id=$1`, item.SessionID).Scan(&quotes))
+	if quotes != 0 {
+		t.Fatalf("expired lease left %d quotes", quotes)
+	}
+}
+
+func TestIncompleteUpstreamUsageBlocksBudgetWhileExplicitZeroIsFree(t *testing.T) {
+	for _, tc := range []struct {
+		name, usage string
+		unknown     bool
+	}{{"missing_output", `{"input_tokens":0}`, true}, {"explicit_zero", `{"input_tokens":0,"output_tokens":0}`, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			up := newFake(t, func(w http.ResponseWriter, _ *http.Request, _ fakeCall) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_one\",\"model\":\"meter\",\"usage\":%s}}\n\n", tc.usage)
+				fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"answer\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			})
+			p := e.provider(up.URL)
+			e.credential(p, "sk-meter", 1)
+			dep := e.deployment(p, "meter")
+			e.alias("meter", target(dep, 0))
+			_, err := e.pool.Exec(e.ctx, `UPDATE modelgateway.deployments SET price_currency='USD',price_input=1,price_output=1,price_cache_read=0,price_cache_write=0 WHERE id=$1`, dep.ID)
+			e.must(err)
+			q, it := e.delegated("principal_pgtest")
+			_, err = e.pool.Exec(e.ctx, `UPDATE sessions SET budget_usd_cents='1' WHERE id=$1`, it.SessionID)
+			e.must(err)
+			e.start()
+			res, b := e.do("POST", "/v1/messages", `{"model":"meter","messages":[],"max_tokens":9,"stream":true}`, map[string]string{"x-api-key": it.InferenceToken})
+			if res.StatusCode != 200 || !strings.Contains(string(b), "message_stop") {
+				t.Fatalf("stream = %d %s", res.StatusCode, b)
+			}
+			var unknown bool
+			e.must(e.pool.QueryRow(e.ctx, `SELECT unknown_count>0 FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''`, it.SessionID).Scan(&unknown))
+			if unknown != tc.unknown {
+				t.Fatalf("partial observation marked unknown=%t, want %t", unknown, tc.unknown)
+			}
+			e.must(q.Complete(e.ctx, e.pool, it))
+			_, err = q.Enqueue(e.ctx, e.pool, it.EnvironmentID, it.SessionID, queue.ModelTurn)
+			e.must(err)
+			next, err := q.Claim(e.ctx, queue.ModelTurn, time.Minute)
+			e.must(err)
+			if next == nil {
+				t.Fatal("missing next claim")
+			}
+			res, _ = e.do("POST", "/v1/messages", `{"model":"meter","messages":[],"max_tokens":9,"stream":true}`, map[string]string{"x-api-key": next.InferenceToken})
+			wantCode, wantCalls := 200, 2
+			if tc.unknown {
+				wantCode, wantCalls = 400, 1
+			}
+			if res.StatusCode != wantCode || len(up.recorded()) != wantCalls {
+				t.Fatalf("subsequent inference = %d, calls=%d", res.StatusCode, len(up.recorded()))
+			}
+		})
+	}
+}
+
+func TestTwoAdmittedThreadsFinishAcrossTheSharedBudget(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	up := newFake(t, func(w http.ResponseWriter, r *http.Request, c fakeCall) {
+		select {
+		case arrived <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return
+		}
+		writeBody(w, 200, `{"id":"msg_a","type":"message","role":"assistant","model":"meter","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10000,"output_tokens":0}}`)
+	})
+	p := e.provider(up.URL)
+	e.credential(p, "sk-twin", 1)
+	dep := e.deployment(p, "meter")
+	e.alias("meter", target(dep, 0))
+	_, err := e.pool.Exec(ctx, `UPDATE modelgateway.deployments SET price_currency='USD',price_input=1,price_output=1,price_cache_read=0,price_cache_write=0 WHERE id=$1`, dep.ID)
+	e.must(err)
+	q, first := e.delegated("principal_pgtest")
+	_, err = e.pool.Exec(ctx, `UPDATE sessions SET budget_usd_cents='1' WHERE id=$1`, first.SessionID)
+	e.must(err)
+	child := domain.NewID(domain.PrefixSessionThread)
+	_, err = e.pool.Exec(ctx, `INSERT INTO session_threads(id,session_id,parent_thread_id,agent,agent_name,status) SELECT $1,id,$3,resolved_agent,'worker','running' FROM sessions WHERE id=$2`, child, first.SessionID, domain.PrimaryThreadID(first.SessionID))
+	e.must(err)
+	_, err = q.EnqueueThread(ctx, e.pool, first.EnvironmentID, first.SessionID, child, queue.ModelTurn)
+	e.must(err)
+	second, err := q.Claim(ctx, queue.ModelTurn, time.Minute)
+	e.must(err)
+	if second == nil {
+		t.Fatal("missing child claim")
+	}
+	e.start()
+	status := make(chan int, 2)
+	for _, it := range []*queue.Item{first, second} {
+		go func() {
+			res, _ := e.do("POST", "/v1/messages", `{"model":"meter","messages":[],"max_tokens":9}`, map[string]string{"x-api-key": it.InferenceToken})
+			status <- res.StatusCode
+		}()
+	}
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			t.Fatal("both threads must reach upstream before settlement")
+		}
+	}
+	close(release)
+	for range 2 {
+		select {
+		case code := <-status:
+			if code != 200 {
+				t.Fatalf("admitted call = %d", code)
+			}
+		case <-ctx.Done():
+			t.Fatal("calls did not settle")
+		}
+	}
+	var cents string
+	e.must(e.pool.QueryRow(ctx, `SELECT usage#>>'{list_cost,amount}' FROM sessions WHERE id=$1`, first.SessionID).Scan(&cents))
+	if cents != "2" {
+		t.Fatalf("sum of two in-flight calls = %s, want 2 cents", cents)
+	}
+	res, _ := e.do("POST", "/v1/messages", `{"model":"meter","messages":[],"max_tokens":9}`, map[string]string{"x-api-key": first.InferenceToken})
+	if res.StatusCode != 400 || len(up.recorded()) != 2 {
+		t.Fatalf("next admission = %d, %d upstream calls", res.StatusCode, len(up.recorded()))
+	}
+}
