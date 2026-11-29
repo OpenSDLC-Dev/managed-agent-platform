@@ -18,7 +18,10 @@ func TestReportedSessionAndThreadMoney(t *testing.T) {
 		t.Helper()
 		usage, _ := record["usage"].(map[string]any)
 		cost, _ := usage["list_cost"].(map[string]any)
-		if want == "" && usage["list_cost"] == nil {
+		if want == "" {
+			if usage["list_cost"] != nil {
+				t.Fatalf("%v expected an unavailable cost, got %v", record["id"], usage["list_cost"])
+			}
 			return
 		}
 		if cost["amount"] != want || cost["currency"] != "USD" {
