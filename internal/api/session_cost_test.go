@@ -24,8 +24,8 @@ func TestReportedSessionAndThreadMoney(t *testing.T) {
 			}
 			return
 		}
-		if cost["amount"] != want || cost["currency"] != "USD" {
-			t.Fatalf("%v cost = %v, want %q USD", record["id"], usage["list_cost"], want)
+		if cost["amount"] != want || cost["currency"] != "CNY" {
+			t.Fatalf("%v cost = %v, want %q CNY", record["id"], usage["list_cost"], want)
 		}
 	}
 	before := get(path)
@@ -34,22 +34,22 @@ func TestReportedSessionAndThreadMoney(t *testing.T) {
 		t.Fatalf("fresh budget = %v, present = %t", budget, exists)
 	}
 	child := insertChild(t, s, sid, "idle")
-	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET usage=usage||'{"list_cost":{"amount":"14","currency":"USD"}}'::jsonb WHERE id=$1`, sid); err != nil {
+	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET usage=usage||'{"list_cost":{"amount":"14","currency":"CNY"}}'::jsonb WHERE id=$1`, sid); err != nil {
 		t.Fatal(err)
 	}
 	checkCost(get(path), "14")
-	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET budget_usd_cents='30' WHERE id=$1`, sid); err != nil {
+	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET budget_minor='30' WHERE id=$1`, sid); err != nil {
 		t.Fatal(err)
 	}
 	for _, session := range []map[string]any{get(path), listData(t, get("/v1/sessions"))[0]} {
 		checkCost(session, "14")
 		budget, _ := session["budget"].(map[string]any)
 		cap, _ := budget["max_list_cost"].(map[string]any)
-		if budget["type"] != "limit" || cap["amount"] != "30" || cap["currency"] != "USD" {
+		if budget["type"] != "limit" || cap["amount"] != "30" || cap["currency"] != "CNY" {
 			t.Fatalf("session budget = %v", budget)
 		}
 	}
-	if _, err := s.pool.Exec(t.Context(), `UPDATE session_threads SET usage=usage||'{"list_cost":{"amount":"0","currency":"USD"}}'::jsonb WHERE id=$1`, child); err != nil {
+	if _, err := s.pool.Exec(t.Context(), `UPDATE session_threads SET usage=usage||'{"list_cost":{"amount":"0","currency":"CNY"}}'::jsonb WHERE id=$1`, child); err != nil {
 		t.Fatal(err)
 	}
 	checkCost(get(path+"/threads/"+child), "0")
@@ -70,11 +70,11 @@ func TestReportedSessionAndThreadMoney(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"0", "-1", "01", "1.02", ""} {
-		if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET budget_usd_cents=$2 WHERE id=$1`, sid, bad); err == nil {
+		if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET budget_minor=$2 WHERE id=$1`, sid, bad); err == nil {
 			t.Fatalf("stored invalid cap %q", bad)
 		}
 	}
-	for _, bad := range []string{`{"amount":"0","currency":"EUR"}`, `{"amount":14,"currency":"USD"}`, `{"amount":"0.5","currency":"USD"}`, `null`} {
+	for _, bad := range []string{`{"amount":"0","currency":"EUR"}`, `{"amount":14,"currency":"CNY"}`, `{"amount":"0.5","currency":"CNY"}`, `null`} {
 		if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET usage=jsonb_set(usage,'{list_cost}',$2::jsonb) WHERE id=$1`, sid, bad); err != nil {
 			t.Fatal(err)
 		}

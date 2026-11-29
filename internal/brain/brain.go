@@ -646,7 +646,7 @@ func (b *Brain) claimLiveSession(ctx context.Context, item *queue.Item) (agentJS
 	var threadAgent []byte
 	err = tx.QueryRow(ctx,
 		`SELECT s.resolved_agent, s.resources, s.outcome_evaluations, COALESCE(t.status, s.status),
-		        s.archived_at, t.archived_at, t.agent, e.kind,coalesce(t.stop_reason->>'type',''),s.budget_usd_cents
+		        s.archived_at, t.archived_at, t.agent, e.kind,coalesce(t.stop_reason->>'type',''),s.budget_minor
 		   FROM sessions s JOIN environments e ON e.id = s.environment_id
 		   LEFT JOIN session_threads t ON t.session_id = s.id AND t.id = $2
 		  WHERE s.id = $1 FOR UPDATE OF s`,

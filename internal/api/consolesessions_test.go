@@ -130,7 +130,7 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	if got := read("creator=" + service.ID); len(got.Data) != 1 || got.Data[0].ID != serviceSession || got.Data[0].CreatedBy == nil || got.Data[0].CreatedBy.Name != "worker" {
 		t.Fatalf("service account %+v", got)
 	}
-	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET usage=usage||'{"list_cost":{"amount":"187","currency":"USD"}}'::jsonb,budget_usd_cents='250' WHERE id=$1`, first); err != nil {
+	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET usage=usage||'{"list_cost":{"amount":"187","currency":"CNY"}}'::jsonb,budget_minor='250' WHERE id=$1`, first); err != nil {
 		t.Fatal(err)
 	}
 	var costs struct {

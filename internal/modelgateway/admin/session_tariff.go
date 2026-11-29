@@ -19,7 +19,7 @@ func (h *handler) setSessionTariff(r *http.Request) (any, error) {
 		return nil, err
 	}
 	var runtime, search *string
-	if err := decodeBillingFields(body, map[string]any{"runtime_usd_per_hour": &runtime, "search_usd_per_request": &search}); err != nil {
+	if err := decodeBillingFields(body, map[string]any{"runtime_cny_per_hour": &runtime, "search_cny_per_request": &search}); err != nil {
 		return nil, err
 	}
 	for _, value := range []*string{runtime, search} {

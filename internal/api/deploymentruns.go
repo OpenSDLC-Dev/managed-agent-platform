@@ -93,15 +93,16 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	var (
 		name, envID, agentID  string
 		cap                   *string
+		currency              string
 		agentVersion          int
 		vaultIDs              []string
 		initial, rawResources []byte
 		archivedAt            *time.Time
 	)
 	err = tx.QueryRow(ctx,
-		`SELECT name, environment_id, agent_id, agent_version, vault_ids, initial_events, resources, archived_at,budget_usd_cents
+		`SELECT name, environment_id, agent_id, agent_version, vault_ids, initial_events, resources, archived_at,budget_minor,budget_currency
 		   FROM deployments WHERE deployments.workspace_id = $2 AND id = $1 FOR SHARE`, id, workspace.ID(ctx)).
-		Scan(&name, &envID, &agentID, &agentVersion, &vaultIDs, &initial, &rawResources, &archivedAt, &cap)
+		Scan(&name, &envID, &agentID, &agentVersion, &vaultIDs, &initial, &rawResources, &archivedAt, &cap, &currency)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNotFound("deployment %s not found", id)
 	}
@@ -128,7 +129,7 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 		return nil, err
 	}
 
-	in, err := deploymentSessionIn(id, name, envID, agentID, agentVersion, vaultIDs, initial, rawResources, cap)
+	in, err := deploymentSessionIn(id, name, envID, agentID, agentVersion, vaultIDs, initial, rawResources, cap, currency)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +205,7 @@ func settleRun(ctx context.Context, tx pgx.Tx, sql string, args ...any) error {
 // scheduled fire, whose ticker ctx carries no principal, creates
 // unattributed (plan §9's NULL is the schedule's, not this path's).
 func deploymentSessionIn(deplID, name, envID, agentID string, agentVersion int,
-	vaultIDs []string, initial, rawResources []byte, cap *string) (createSessionIn, error) {
+	vaultIDs []string, initial, rawResources []byte, cap *string, currency string) (createSessionIn, error) {
 	var stored []deploymentResource
 	if err := json.Unmarshal(rawResources, &stored); err != nil {
 		return createSessionIn{}, err
@@ -228,7 +229,7 @@ func deploymentSessionIn(deplID, name, envID, agentID string, agentVersion int,
 		sealedTokens:   sealed,
 		vaultIDs:       vaultIDs,
 		rawInitial:     rawInitial,
-		deploymentID:   &deplID, budgetCents: cap,
+		deploymentID:   &deplID, budgetMinor: cap, budgetCurrency: currency,
 	}, nil
 }
 

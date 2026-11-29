@@ -28,8 +28,8 @@ func parseBudget(raw json.RawMessage) (*string, error) {
 		return nil, errInvalid("budget.max_list_cost: %s", err)
 	}
 	var m domain.MonetaryAmount
-	if err := json.Unmarshal(b.Max, &m); err != nil || m.Currency != "USD" || !wholeCents.MatchString(m.Amount) || m.Amount == "0" {
-		return nil, errInvalid("budget.max_list_cost must be a positive whole number of USD cents in a canonical decimal string")
+	if err := json.Unmarshal(b.Max, &m); err != nil || m.Currency != domain.SessionCurrency || !wholeCents.MatchString(m.Amount) || m.Amount == "0" {
+		return nil, errInvalid("budget.max_list_cost must be a positive whole number of CNY fen in a canonical decimal string")
 	}
 	return &m.Amount, nil
 }
@@ -50,13 +50,16 @@ func changeBudget(ctx context.Context, tx pgx.Tx, row *sessionRow, raw json.RawM
 	if err != nil {
 		return false, err
 	}
-	if row.budgetCents == nil {
+	if row.budgetMinor == nil {
 		if next != nil {
 			return false, errInvalid("Cannot add a budget to a session created without one")
 		}
 		return false, nil
 	}
 	if next != nil {
+		if row.billingCurrency != domain.SessionCurrency {
+			return false, errInvalid("Cannot apply a CNY budget to a session settled in %s", row.billingCurrency)
+		}
 		sum, err := sessioncost.Current(ctx, tx, row.id, next)
 		if err != nil {
 			return false, err
@@ -64,15 +67,15 @@ func changeBudget(ctx context.Context, tx pgx.Tx, row *sessionRow, raw json.RawM
 		if sum.Blocked {
 			return false, errInvalid("`budget.max_list_cost` must be greater than the session's consumed list cost and its price must be known")
 		}
-		if *next == *row.budgetCents {
+		if *next == *row.budgetMinor {
 			return false, nil
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE sessions SET budget_usd_cents=$2,budget_price_unknown=false WHERE id=$1`, row.id, next)
+	_, err = tx.Exec(ctx, `UPDATE sessions SET budget_minor=$2,budget_price_unknown=false WHERE id=$1`, row.id, next)
 	if err != nil {
 		return false, err
 	}
-	row.budgetCents = next
+	row.budgetMinor = next
 	return true, nil
 }
 

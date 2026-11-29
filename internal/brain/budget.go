@@ -56,7 +56,7 @@ func (b *Brain) pauseAfterRefusal(ctx context.Context, item *queue.Item, span *e
 	defer tx.Rollback(ctx)
 	var cap *string
 	var denied bool
-	if err = tx.QueryRow(ctx, `SELECT s.budget_usd_cents, EXISTS (SELECT FROM work_items w WHERE w.session_id=s.id AND w.id=$2
+	if err = tx.QueryRow(ctx, `SELECT s.budget_minor, EXISTS (SELECT FROM work_items w WHERE w.session_id=s.id AND w.id=$2
 		AND w.metadata->>'budget_refusal_generation'=$3::bigint::text) FROM sessions s WHERE s.id=$1 FOR UPDATE OF s`,
 		item.SessionID.String(), item.ID.String(), item.InferenceGeneration).Scan(&cap, &denied); err != nil || !denied {
 		return false, err

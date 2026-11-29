@@ -38,7 +38,7 @@ func readUsage(raw []byte) (usageJSON, error) {
 	usage := usageJSON{Usage: stored.Usage, ServerToolUse: stored.ServerToolUse}
 	var cost monetaryAmount
 	if len(stored.ListCost) > 0 && json.Unmarshal(stored.ListCost, &cost) == nil &&
-		cost.Currency == "USD" && wholeCents.MatchString(cost.Amount) {
+		(cost.Currency == domain.SessionCurrency || cost.Currency == "USD") && wholeCents.MatchString(cost.Amount) {
 		usage.ListCost = &cost
 	}
 	return usage, nil

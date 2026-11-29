@@ -21,7 +21,7 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 	var allowed bool
 	err := pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
 		var cap *string
-		err := tx.QueryRow(ctx, `SELECT budget_usd_cents FROM sessions WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, c.Workspace, c.Session).Scan(&cap)
+		err := tx.QueryRow(ctx, `SELECT budget_minor FROM sessions WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, c.Workspace, c.Session).Scan(&cap)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -59,7 +59,7 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 		if !allowed && cap != nil {
 			tag, updateErr := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND EXISTS
 			    (SELECT FROM modelgateway.deployments WHERE id=$2 AND
-			    (price_currency<>'USD' OR num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)<4))`, c.Session, dep)
+			    (price_currency<>sessions.billing_currency OR num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)<4))`, c.Session, dep)
 			if updateErr != nil {
 				return updateErr
 			}
@@ -99,14 +99,14 @@ func (s *Store) FinishSessionCall(ctx context.Context, c SessionCall, tokens *To
 
 type SessionTariff struct {
 	EffectiveAt *time.Time `json:"effective_at"`
-	Runtime     *string    `json:"runtime_usd_per_hour"`
-	Search      *string    `json:"search_usd_per_request"`
+	Runtime     *string    `json:"runtime_cny_per_hour"`
+	Search      *string    `json:"search_cny_per_request"`
 }
 
 func (s *Store) SessionTariff(ctx context.Context) (SessionTariff, error) {
 	var t SessionTariff
-	err := s.pool.QueryRow(ctx, `SELECT effective_at,runtime_usd_per_hour::text,search_usd_per_request::text
-	    FROM modelgateway.session_tariffs WHERE effective_at<=clock_timestamp() ORDER BY effective_at DESC LIMIT 1`).Scan(&t.EffectiveAt, &t.Runtime, &t.Search)
+	err := s.pool.QueryRow(ctx, `SELECT effective_at,runtime_per_hour::text,search_per_request::text
+	    FROM modelgateway.session_tariffs WHERE currency='CNY' AND effective_at<=clock_timestamp() ORDER BY effective_at DESC LIMIT 1`).Scan(&t.EffectiveAt, &t.Runtime, &t.Search)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
@@ -119,8 +119,8 @@ func (s *Store) SetSessionTariff(ctx context.Context, runtime, search *string, a
 		if err := authorize(tx); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request)
-			VALUES ($1::numeric,$2::numeric) RETURNING effective_at,runtime_usd_per_hour::text,search_usd_per_request::text`, runtime, search).Scan(&t.EffectiveAt, &t.Runtime, &t.Search)
+		return tx.QueryRow(ctx, `INSERT INTO modelgateway.session_tariffs(runtime_per_hour,search_per_request)
+			VALUES ($1::numeric,$2::numeric) RETURNING effective_at,runtime_per_hour::text,search_per_request::text`, runtime, search).Scan(&t.EffectiveAt, &t.Runtime, &t.Search)
 	})
 	return t, err
 }

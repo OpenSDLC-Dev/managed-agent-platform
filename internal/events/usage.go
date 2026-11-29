@@ -149,8 +149,8 @@ func pricedSnapshot(u domain.Usage, active float64, sum sessioncost.Snapshot, ca
 		ServerToolUse *domain.ServerToolUse  `json:"server_tool_use,omitempty"`
 	}
 	snapshot := usage{SessionUsage: domain.NewSessionUsage(u, active)}
-	if sum.Cents != nil {
-		v := domain.USDCents(*sum.Cents)
+	if sum.Minor != nil {
+		v := domain.MonetaryAmount{Amount: *sum.Minor, Currency: sum.Currency}
 		snapshot.ListCost = &v
 	}
 	if sum.Searches+sum.Fetches > 0 {
@@ -159,5 +159,5 @@ func pricedSnapshot(u domain.Usage, active float64, sum sessioncost.Snapshot, ca
 	return json.Marshal(struct {
 		Usage  usage                 `json:"usage"`
 		Budget *domain.SessionBudget `json:"budget,omitempty"`
-	}{snapshot, domain.BudgetLimit(cap)})
+	}{snapshot, domain.BudgetLimit(cap, sum.Currency)})
 }

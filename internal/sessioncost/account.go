@@ -23,7 +23,8 @@ func CallID(work string, generation int64) string { return fmt.Sprintf("%s/%d", 
 // Snapshot includes the open session interval through 'at'. Only closed
 // intervals are in totals. Thread totals exclude the session clock.
 type Snapshot struct {
-	Cents             *string
+	Minor             *string
+	Currency          string
 	Blocked           bool
 	Unknown           bool
 	Searches, Fetches int64
@@ -35,9 +36,9 @@ func Read(ctx context.Context, db DB, sid, thread string, since *time.Time, at t
 		SELECT CASE WHEN observed AND NOT unknown THEN div(units+18000000,36000000)::text END,
             $5::text IS NOT NULL AND (unknown OR price_unknown OR CASE WHEN length($5::text)>131072 THEN false
                 ELSE div(units,36000000)>=$5::numeric END),
-            unknown OR price_unknown, searches, fetches
+            unknown OR price_unknown, searches, fetches, currency
         FROM session_cost_snapshot($1,$2,$3,$4)`,
-		sid, thread, since, at, cap).Scan(&s.Cents, &s.Blocked, &s.Unknown, &s.Searches, &s.Fetches)
+		sid, thread, since, at, cap).Scan(&s.Minor, &s.Blocked, &s.Unknown, &s.Searches, &s.Fetches, &s.Currency)
 	return s, err
 }
 
@@ -52,8 +53,8 @@ func Current(ctx context.Context, db DB, sid string, cap *string) (Snapshot, err
 
 func (s Snapshot) Fields() map[string]any {
 	fields := map[string]any{}
-	if s.Cents != nil {
-		fields["list_cost"] = domain.USDCents(*s.Cents)
+	if s.Minor != nil {
+		fields["list_cost"] = domain.MonetaryAmount{Amount: *s.Minor, Currency: s.Currency}
 	}
 	if s.Searches+s.Fetches > 0 {
 		fields["server_tool_use"] = domain.ServerToolUse{WebSearchRequests: s.Searches, WebFetchRequests: s.Fetches}
@@ -93,9 +94,9 @@ func Refresh(ctx context.Context, tx pgx.Tx, sid, thread string) error {
 func CloseRuntime(ctx context.Context, tx pgx.Tx, sid string, since, at time.Time) error {
 	_, err := tx.Exec(ctx, `INSERT INTO session_cost_entries(workspace_id,session_id,kind,source_id,rates,quantities,units,settled)
 		SELECT s.workspace_id,s.id,'runtime',extract(epoch FROM p.starts)::text,
-		       jsonb_build_object('usd_per_hour',p.usd),jsonb_build_object('from',p.starts,'to',p.ends),
-		       extract(epoch FROM p.ends-p.starts)*1000000*p.usd,true
-		FROM sessions s CROSS JOIN session_runtime_parts($2,$3) p WHERE s.id=$1
+		       jsonb_build_object(lower(s.billing_currency)||'_per_hour',p.price),jsonb_build_object('from',p.starts,'to',p.ends),
+		       extract(epoch FROM p.ends-p.starts)*1000000*p.price,true
+		FROM sessions s CROSS JOIN session_runtime_parts($2,$3,s.billing_currency) p WHERE s.id=$1
 		ON CONFLICT DO NOTHING`, sid, since, at)
 	return err
 }
@@ -108,12 +109,12 @@ func Quote(ctx context.Context, tx pgx.Tx, space, sid, thread, call, request, de
 	  SELECT jsonb_build_object('currency',price_currency,'input',price_input,'output',price_output,
 	         'cache_read',price_cache_read,'cache_write',price_cache_write,'deployment',id,
 	         'provider',provider_id,'model',upstream_model,'effective_at',updated_at) AS terms,
-	         price_currency='USD' AND num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)=4 AS complete
+	         price_currency, num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)=4 AS complete
 	  FROM modelgateway.deployments WHERE id=$5
 	), quoted AS (
 	  INSERT INTO session_cost_entries(workspace_id,session_id,thread_id,kind,source_id,rates,gateway_request)
 	  SELECT s.workspace_id,s.id,$3,'model',$4,r.terms,$6 FROM sessions s CROSS JOIN rate r
-	  WHERE s.workspace_id=$1 AND s.id=$2 AND (s.budget_usd_cents IS NULL OR r.complete)
+	  WHERE s.workspace_id=$1 AND s.id=$2 AND (s.budget_minor IS NULL OR (r.complete AND r.price_currency=s.billing_currency))
 	  ON CONFLICT (session_id,kind,source_id) DO UPDATE SET rates=EXCLUDED.rates
 	    WHERE NOT session_cost_entries.settled AND session_cost_entries.gateway_request=EXCLUDED.gateway_request RETURNING 1
 	) SELECT EXISTS(SELECT FROM quoted)`, space, sid, thread, call, dep, request).Scan(&allowed)
@@ -141,7 +142,7 @@ func finishModel(ctx context.Context, tx pgx.Tx, sid, thread, call string, u *do
 	_, err := tx.Exec(ctx, `INSERT INTO session_cost_entries(workspace_id,session_id,thread_id,kind,source_id,rates,quantities,units,settled)
 		SELECT workspace_id,id,$2,'model',$3,'{}',$4::jsonb,NULL,true FROM sessions WHERE id=$1
 		ON CONFLICT (session_id,kind,source_id) DO UPDATE SET quantities=EXCLUDED.quantities,
-		    units=token_cost_units(EXCLUDED.quantities,session_cost_entries.rates),settled=true
+		    units=token_cost_units(EXCLUDED.quantities,session_cost_entries.rates,(SELECT billing_currency FROM sessions WHERE id=$1)),settled=true
 		    WHERE NOT session_cost_entries.settled AND ($5 OR session_cost_entries.gateway_request IS NULL)`, sid, thread, call, q, gateway)
 	return err
 }

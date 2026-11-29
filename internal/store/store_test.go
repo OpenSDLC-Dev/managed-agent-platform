@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 76
+const wantMigrations = 77
 
 func TestSessionBudgetUpgradePreservesExistingSessions(t *testing.T) {
 	ctx := t.Context()
@@ -55,11 +55,55 @@ func TestSessionBudgetUpgradePreservesExistingSessions(t *testing.T) {
 	}
 	var cap *string
 	var tokens int
-	if err := pool.QueryRow(ctx, `SELECT budget_usd_cents, (usage->>'input_tokens')::int FROM sessions WHERE id='sesn_1'`).Scan(&cap, &tokens); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT budget_minor, (usage->>'input_tokens')::int FROM sessions WHERE id='sesn_1'`).Scan(&cap, &tokens); err != nil {
 		t.Fatal(err)
 	}
 	if cap != nil || tokens != 17 {
 		t.Fatalf("migrated cap = %v, tokens = %d", cap, tokens)
+	}
+}
+
+func TestSessionCurrencyUpgradeKeepsDollarHistory(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, pgtest.FreshDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := store.MigrateThrough(ctx, pool, "0076_session_settlement.sql"); err != nil {
+		t.Fatal(err)
+	}
+	seedSessionChain(t, pool)
+	if _, err := pool.Exec(ctx, `
+		UPDATE sessions SET budget_usd_cents='1' WHERE id='sesn_1';
+		INSERT INTO session_cost_entries(workspace_id,session_id,kind,source_id,rates,quantities,units,settled)
+		    VALUES ('default','sesn_1','model','paid','{"currency":"USD","input":20,"output":100}',
+		            '{"input_tokens":129,"output_tokens":512}',193608000,true);
+		INSERT INTO deployments(id,name,agent_id,agent_version,environment_id,budget_usd_cents)
+		    VALUES ('depl_1','legacy','agent_1',1,'env_1','3');
+		INSERT INTO sessions(id,agent_id,agent_version,resolved_agent,environment_id)
+		    VALUES ('sesn_unused','agent_1',1,'{}','env_1');
+		INSERT INTO modelgateway.session_tariffs(runtime_usd_per_hour,search_usd_per_request)
+		    VALUES (1.8,0.01)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var oldCurrency, cap, costCurrency, amount, templateCurrency, templateCap, unusedCurrency string
+	var newTariffs, oldTariffs int
+	err = pool.QueryRow(ctx, `SELECT s.billing_currency,s.budget_minor,
+	        cost->>'currency',cost->>'amount',d.budget_currency,d.budget_minor,u.billing_currency,
+	        (SELECT count(*) FROM modelgateway.session_tariffs WHERE currency='CNY'),
+	        (SELECT count(*) FROM modelgateway.session_tariffs WHERE currency='USD' AND runtime_per_hour=1.8 AND search_per_request=0.01)
+	    FROM sessions s CROSS JOIN deployments d CROSS JOIN sessions u
+	    CROSS JOIN LATERAL (SELECT session_cost_usage(s.usage,s.id,'',NULL)->'list_cost' AS cost) money
+	    WHERE s.id='sesn_1' AND d.id='depl_1' AND u.id='sesn_unused'`).
+		Scan(&oldCurrency, &cap, &costCurrency, &amount, &templateCurrency, &templateCap, &unusedCurrency, &newTariffs, &oldTariffs)
+	if err != nil || oldCurrency != "USD" || cap != "1" || costCurrency != "USD" || amount != "5" ||
+		templateCurrency != "USD" || templateCap != "3" || unusedCurrency != "CNY" || newTariffs != 0 || oldTariffs != 1 {
+		t.Fatalf("upgraded session %s %s, cost %s %s, template %s %s, unused %s, tariff counts %d/%d: %v",
+			oldCurrency, cap, costCurrency, amount, templateCurrency, templateCap, unusedCurrency, newTariffs, oldTariffs, err)
 	}
 }
 

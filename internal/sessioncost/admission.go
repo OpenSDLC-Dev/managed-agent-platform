@@ -54,7 +54,7 @@ func Priceable(ctx context.Context, db DB, agent domain.ResolvedAgent) (bool, er
 		    LEFT JOIN LATERAL (SELECT a.name,a.kind FROM modelgateway.aliases a WHERE m.name IS NOT NULL AND a.name IN (m.name,'*')
 		                       ORDER BY (a.name=m.name) DESC LIMIT 1) a ON true
 		    LEFT JOIN LATERAL (
-		      SELECT d.price_currency='USD' AND num_nonnulls(d.price_input,d.price_output,d.price_cache_read,d.price_cache_write)=4 AS complete
+		      SELECT d.price_currency='CNY' AND num_nonnulls(d.price_input,d.price_output,d.price_cache_read,d.price_cache_write)=4 AS complete
 		      FROM modelgateway.alias_targets t JOIN modelgateway.deployments d ON d.id=t.deployment_id AND d.enabled
 		      JOIN modelgateway.providers p ON p.id=d.provider_id AND p.enabled
 		      WHERE t.alias=a.name AND a.kind='chat' AND EXISTS (
@@ -63,8 +63,8 @@ func Priceable(ctx context.Context, db DB, agent domain.ResolvedAgent) (bool, er
 		         OR p.openai_base_url IS NOT NULL AND 'openai'=ANY(c.protocols)
 		         OR p.gemini_base_url IS NOT NULL AND 'gemini'=ANY(c.protocols)))) eligible ON true
 		) SELECT NOT EXISTS(SELECT FROM routes WHERE complete IS NOT TRUE) AND coalesce((
-			SELECT runtime_usd_per_hour IS NOT NULL AND (NOT $2 OR search_usd_per_request IS NOT NULL)
-		    FROM modelgateway.session_tariffs WHERE effective_at<=clock_timestamp() ORDER BY effective_at DESC LIMIT 1),false)`,
+			SELECT runtime_per_hour IS NOT NULL AND (NOT $2 OR search_per_request IS NOT NULL)
+		    FROM modelgateway.session_tariffs WHERE currency='CNY' AND effective_at<=clock_timestamp() ORDER BY effective_at DESC LIMIT 1),false)`,
 		models, search).Scan(&ok)
 	return ok, err
 }
