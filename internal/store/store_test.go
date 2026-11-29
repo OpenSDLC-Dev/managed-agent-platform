@@ -34,7 +34,34 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 74
+const wantMigrations = 75
+
+func TestSessionBudgetUpgradePreservesExistingSessions(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, pgtest.FreshDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := store.MigrateThrough(ctx, pool, "0074_workspace_lifecycle.sql"); err != nil {
+		t.Fatal(err)
+	}
+	seedSessionChain(t, pool)
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET usage='{"input_tokens":17}' WHERE id='sesn_1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var cap *string
+	var tokens int
+	if err := pool.QueryRow(ctx, `SELECT budget_usd_cents, (usage->>'input_tokens')::int FROM sessions WHERE id='sesn_1'`).Scan(&cap, &tokens); err != nil {
+		t.Fatal(err)
+	}
+	if cap != nil || tokens != 17 {
+		t.Fatalf("migrated cap = %v, tokens = %d", cap, tokens)
+	}
+}
 
 func open(t *testing.T, dsn string) *pgxpool.Pool {
 	t.Helper()

@@ -130,11 +130,14 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	if got := read("creator=" + service.ID); len(got.Data) != 1 || got.Data[0].ID != serviceSession || got.Data[0].CreatedBy == nil || got.Data[0].CreatedBy.Name != "worker" {
 		t.Fatalf("service account %+v", got)
 	}
-	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET usage=usage||'{"list_cost":{"amount":"187","currency":"USD"}}'::jsonb WHERE id=$1`, first); err != nil {
+	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET usage=usage||'{"list_cost":{"amount":"187","currency":"USD"}}'::jsonb,budget_usd_cents='250' WHERE id=$1`, first); err != nil {
 		t.Fatal(err)
 	}
 	var costs struct {
 		Data []struct {
+			Budget *struct {
+				Cap struct{ Amount string } `json:"max_list_cost"`
+			} `json:"budget"`
 			Usage struct {
 				Cost *struct{ Amount, Currency string } `json:"list_cost"`
 			} `json:"usage"`
@@ -142,6 +145,9 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	}
 	if err := json.Unmarshal(expectManagement(t, s, "GET", base+"/sessions?creator="+owner+"&include_archived=true&order=asc", "", devHeaders, 200), &costs); err != nil || len(costs.Data) != 2 || costs.Data[0].Usage.Cost == nil || costs.Data[0].Usage.Cost.Amount != "187" || costs.Data[1].Usage.Cost != nil {
 		t.Fatalf("stored vs unavailable cost %+v, err=%v", costs, err)
+	}
+	if costs.Data[0].Budget == nil || costs.Data[0].Budget.Cap.Amount != "250" || costs.Data[1].Budget != nil {
+		t.Fatalf("directory budgets %+v", costs.Data)
 	}
 	expectManagement(t, s, "GET", base+"/sessions?creator=%00", "", devHeaders, 400)
 	if status, public := s.do("GET", "/v1/sessions/"+first, nil); status != 200 || public["created_by"] != nil {
@@ -156,7 +162,7 @@ func TestConsoleSessionDirectory(t *testing.T) {
 		usage, hasUsage := session["usage"].(map[string]any)
 		_, hasCost := usage["list_cost"]
 		_, hasCreator := session["created_by"]
-		if !hasUsage || hasCost || hasCreator {
+		if !hasUsage || hasCost != (session["id"] == first) || hasCreator {
 			t.Fatalf("public list row %v: usage object=%t, list_cost=%t, created_by=%t", session["id"], hasUsage, hasCost, hasCreator)
 		}
 		if session["id"] == first {

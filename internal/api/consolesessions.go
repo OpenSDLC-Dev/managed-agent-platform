@@ -1,11 +1,9 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/principal"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
@@ -61,17 +59,11 @@ func sessionCreatorKey(id string) (string, string) {
 	}
 }
 
-type directoryUsage struct {
-	domain.SessionUsage
-	ListCost json.RawMessage `json:"list_cost,omitempty"`
-}
-
-func directoryEntry(session sessionJSON, cost json.RawMessage, creator sessionCreator) any {
+func directoryEntry(session sessionJSON, creator sessionCreator) any {
 	return struct {
 		sessionJSON
 		CreatedBy *sessionCreator `json:"created_by"`
-		Usage     directoryUsage  `json:"usage"`
-	}{session, creator.public(), directoryUsage{session.Usage, cost}}
+	}{session, creator.public()}
 }
 
 func (s *server) consoleSessions(r *http.Request) (any, error) {
