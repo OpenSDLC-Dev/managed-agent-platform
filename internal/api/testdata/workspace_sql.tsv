@@ -73,7 +73,7 @@ internal/brain/brain.go.pendingInput	fedb60f36a80f530	Claimed model turn supplie
 internal/brain/brain.go.settle	38ec8c99af7127e4	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/brain.go.threadHead	801c8420241814a9	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/budget.go.budgetBlocks	bda5b5aec403fcf3	The active work item supplies the session, whose row the claiming brain locked.
-internal/brain/budget.go.pauseAfterRefusal	f16591102950d01d	The verified model claim supplies the session and is fenced again before committing its pause.
+internal/brain/budget.go.pauseAfterRefusal	6f714636d561b637	The verified model claim supplies the session and is fenced again before committing its pause.
 internal/brain/delegate.go.chainInput	739db936e5d88680	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.commitDelegatedTurn	6287f6393e3b908e	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.createAgent	1b8946e3b286dd4f	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
@@ -198,6 +198,7 @@ internal/modelgateway/store/providers.go.GetProvider	1690395fe2e15a4c	Organizati
 internal/modelgateway/store/providers.go.UpdateProvider	274f100c9665da1b e1dfbb3152b0c97f	Organization-operated model catalog and provider configuration.
 internal/modelgateway/store/providers.go.listProviders	9d75028d9c15130d	Organization-operated model catalog and provider configuration.
 internal/modelgateway/store/session_cost.go.AdmitSessionAttempt	6c30801131f80a15	The delegated claim has already locked its workspace-bound session and verified the live inference generation. The serving deployment belongs to the operator catalog.
+internal/modelgateway/store/session_cost.go.recordBudgetRefusal	1a03da13285772a5	The workspace-bound session and active inference generation were verified and locked before the gateway records its refusal.
 internal/modelgateway/store/usage.go.ListDailyUsage	4512bf18712de4ab 4b5333eafe8de90c	Both rollup sources apply the selected workspace before ordering or limiting. An organization summary requires organization Billing or Admin.
 internal/modelgateway/store/usage.go.ListUsage	8203fe1c862fa513	The common ledger predicate checks the selected workspace for both the page and its cursor.
 internal/modelgateway/store/usage.go.SweepUsage	d65126a88c739203	Retention removes expired ledger rows across the organization after UTC rollup.

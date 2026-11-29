@@ -55,14 +55,14 @@ func (b *Brain) pauseAfterRefusal(ctx context.Context, item *queue.Item, span *e
 	}
 	defer tx.Rollback(ctx)
 	var cap *string
-	if err = tx.QueryRow(ctx, `SELECT budget_usd_cents FROM sessions WHERE id=$1 FOR UPDATE`, item.SessionID.String()).Scan(&cap); err != nil {
+	var denied bool
+	if err = tx.QueryRow(ctx, `SELECT s.budget_usd_cents, EXISTS (SELECT FROM work_items w WHERE w.session_id=s.id AND w.id=$2
+		AND w.metadata->>'budget_refusal_generation'=$3::bigint::text) FROM sessions s WHERE s.id=$1 FOR UPDATE OF s`,
+		item.SessionID.String(), item.ID.String(), item.InferenceGeneration).Scan(&cap, &denied); err != nil || !denied {
 		return false, err
 	}
-	if cap == nil {
-		return false, nil
-	}
 	sum, err := sessioncost.Current(ctx, tx, item.SessionID.String(), cap)
-	if err != nil || !sum.Blocked {
+	if err != nil {
 		return false, err
 	}
 	if err = b.queue.Assert(ctx, tx, item); err != nil {
@@ -78,7 +78,14 @@ func (b *Brain) pauseAfterRefusal(ctx context.Context, item *queue.Item, span *e
 			return false, err
 		}
 	}
-	if err = b.pauseBudget(ctx, tx, item); err != nil {
+	if sum.Blocked {
+		err = b.pauseBudget(ctx, tx, item)
+	} else {
+		// The administrator reopened admission before this response arrived.
+		// Retain the current user input under its existing work item.
+		err = b.queue.Requeue(ctx, tx, item)
+	}
+	if err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,14 @@ import (
 // answer drains without a second upstream request. A new brain then resumes
 // the saved continuation using the updated budget and the second tariff.
 func TestBudgetedGatewayPauseAndResume(t *testing.T) {
+	testBudgetedGateway(t, false)
+}
+
+func TestRaisingBudgetWhileGatewayRefusalIsInFlight(t *testing.T) {
+	testBudgetedGateway(t, true)
+}
+
+func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	ctx := t.Context()
 	pool := pgtest.NewPool(t)
 	blobs := blobtest.Mem()
@@ -37,7 +46,40 @@ func TestBudgetedGatewayPauseAndResume(t *testing.T) {
 	key := apitest.SetupKey(t, pool, cp.URL)
 	up := newScriptedAnthropicUpstream(t, []sseTurn{{toolID: "toolu_budget", toolName: "receipt", toolInput: "{}", stop: "tool_use"}, {text: "settled", stop: "end_turn"}})
 	gw, _ := startGateway(t, ctx, pool, cipher, up.srv.URL)
-	reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{Protocol: "anthropic", BaseURL: gw.URL, DelegatedInference: true}}}, map[string]provider.Factory{"anthropic": provideranthropic.New})
+	gatewayURL := gw.URL
+	beforeGateway, admit := make(chan struct{}), make(chan struct{})
+	denied, release := make(chan int, 1), make(chan struct{})
+	if raceRaise {
+		var requests atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) != 1 {
+				gw.Config.Handler.ServeHTTP(w, r)
+				return
+			}
+			close(beforeGateway)
+			select {
+			case <-admit:
+			case <-r.Context().Done():
+				return
+			}
+			recorded := httptest.NewRecorder()
+			gw.Config.Handler.ServeHTTP(recorded, r)
+			denied <- recorded.Code
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			for k, vs := range recorded.Header() {
+				w.Header()[k] = vs
+			}
+			w.WriteHeader(recorded.Code)
+			_, _ = w.Write(recorded.Body.Bytes())
+		}))
+		t.Cleanup(proxy.Close)
+		gatewayURL = proxy.URL
+	}
+	reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{Protocol: "anthropic", BaseURL: gatewayURL, DelegatedInference: true}}}, map[string]provider.Factory{"anthropic": provideranthropic.New})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +148,70 @@ func TestBudgetedGatewayPauseAndResume(t *testing.T) {
 			}
 		}
 		return reason, log
+	}
+	if raceRaise {
+		handled := make(chan error, 1)
+		go func() {
+			b := brain.New(pool, reg, blobs, brain.Config{LeaseTTL: time.Minute})
+			_, err := b.RunOnce(ctx)
+			handled <- err
+		}()
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		defer func() {
+			select {
+			case <-admit:
+			default:
+				close(admit)
+			}
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		select {
+		case <-beforeGateway:
+		case <-timer.C:
+			t.Fatal("brain did not reach gateway")
+		}
+		// Another thread has just settled one cent between the brain's check
+		// and final admission at the gateway.
+		if _, err := pool.Exec(ctx, `INSERT INTO session_cost_entries(workspace_id,session_id,kind,source_id,rates,quantities,units,settled)
+			SELECT workspace_id,id,'model','sibling','{}','{}',36000000,true FROM sessions WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+		close(admit)
+		select {
+		case code := <-denied:
+			if code != 400 {
+				t.Fatalf("gateway at cap = %d", code)
+			}
+		case <-timer.C:
+			t.Fatal("no gateway refusal")
+		}
+		call("POST", path, map[string]any{"budget": limit("10")}, 200)
+		close(release)
+		select {
+		case err := <-handled:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-timer.C:
+			t.Fatal("brain failed to handle refusal")
+		}
+		step(true)
+		step(false)
+		reason, log := latest()
+		for _, raw := range log {
+			if raw.(map[string]any)["type"] == "session.error" {
+				t.Fatal("budget refusal became a model error")
+			}
+		}
+		if reason != "requires_action" || len(up.recordedCalls()) != 1 {
+			t.Fatalf("same turn retry: %s, %d upstream calls", reason, len(up.recordedCalls()))
+		}
+		return
 	}
 	step(true)
 	reason, log := latest()

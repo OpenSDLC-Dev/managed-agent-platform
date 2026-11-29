@@ -36,7 +36,7 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 				return err
 			}
 			if sum.Blocked {
-				return nil
+				return c.recordBudgetRefusal(ctx, tx)
 			}
 		}
 		allowed, err = sessioncost.Quote(ctx, tx, c.Workspace, c.Session, sessioncost.Thread(c.Session, c.Thread), sessioncost.CallID(c.Work, c.Generation), request, dep)
@@ -44,13 +44,27 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 			return err
 		}
 		if !allowed && cap != nil {
-			_, err = tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND EXISTS
+			tag, updateErr := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND EXISTS
 			    (SELECT FROM modelgateway.deployments WHERE id=$2 AND
 			    (price_currency<>'USD' OR num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)<4))`, c.Session, dep)
+			if updateErr != nil {
+				return updateErr
+			}
+			if tag.RowsAffected() > 0 {
+				return c.recordBudgetRefusal(ctx, tx)
+			}
 		}
 		return err
 	})
 	return allowed, err
+}
+
+// Persist the reason with this generation before replying. A cap edit can
+// otherwise erase the reason between the HTTP response and its consumer.
+func (c SessionCall) recordBudgetRefusal(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `UPDATE work_items SET metadata=jsonb_set(metadata,'{budget_refusal_generation}',to_jsonb(inference_generation))
+		WHERE id=$1 AND session_id=$2 AND inference_generation=$3`, c.Work, c.Session, c.Generation)
+	return err
 }
 
 func (s *Store) FinishSessionCall(ctx context.Context, c SessionCall, tokens *Tokens) error {
