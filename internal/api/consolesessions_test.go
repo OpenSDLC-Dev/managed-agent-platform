@@ -147,6 +147,25 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	if status, public := s.do("GET", "/v1/sessions/"+first, nil); status != 200 || public["created_by"] != nil {
 		t.Fatalf("public session response contains private directory data, status %d", status)
 	}
+	status, publicList := s.do("GET", "/v1/sessions?include_archived=true", nil)
+	if status != http.StatusOK {
+		t.Fatalf("public list status %d", status)
+	}
+	foundPriced := false
+	for _, session := range listData(t, publicList) {
+		usage, hasUsage := session["usage"].(map[string]any)
+		_, hasCost := usage["list_cost"]
+		_, hasCreator := session["created_by"]
+		if !hasUsage || hasCost || hasCreator {
+			t.Fatalf("public list row %v: usage object=%t, list_cost=%t, created_by=%t", session["id"], hasUsage, hasCost, hasCreator)
+		}
+		if session["id"] == first {
+			foundPriced = true
+		}
+	}
+	if !foundPriced {
+		t.Fatal("public list did not include the session with a stored cost")
+	}
 	if got := read("creator=" + strings.Replace(owner, "user_", "svac_", 1)); len(got.Data) != 0 {
 		t.Fatalf("wrong creator kind matched %+v", got)
 	}
