@@ -114,7 +114,7 @@ func (s *server) requireCookie(next *http.ServeMux) http.Handler {
 		case "/api/auth/session", "/api/auth/workspaces", "/api/auth/logout":
 			// Every active signed-in account can inspect its own session and leave it.
 			role = identity.RoleUser
-		case consoleProxyPath, consoleProxyRootPath, consoleAgentsOverviewPath, consoleTokensPath, consoleRevokePath:
+		case consoleProxyPath, consoleProxyRootPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleTokensPath, consoleRevokePath:
 			role = session.WorkspaceRole.ResourceRole()
 		case consoleWorkspacesPath:
 			// The directory lists the workspaces this person administers across tabs.
@@ -214,7 +214,7 @@ func (s *server) dispatchLoginAuth(next *http.ServeMux) http.Handler {
 			privatePattern = pattern
 		}
 		switch privatePattern {
-		case consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleProxyPath, consoleProxyRootPath:
+		case consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleProxyPath, consoleProxyRootPath:
 			cookieOnly = true
 		}
 		if cookieOnly {
