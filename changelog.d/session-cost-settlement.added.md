@@ -1,1 +1,1 @@
-- Sessions settle served model tokens, server searches and shared runtime at configured rates. A USD budget pauses new inference at its exact limit. Raising or clearing it resumes saved work, and deployment templates apply a cap to future sessions.
+- Sessions settle served model tokens, server searches and shared runtime at configured rates. Reaching the session budget pauses new inference. Raising or clearing it resumes saved work, and deployment templates apply a cap to future sessions.
