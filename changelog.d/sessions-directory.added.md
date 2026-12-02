@@ -1,1 +1,0 @@
-- **Sessions directory** — Workspace members with session access can filter by creator before paging. The Console can read the creator and any reported session list cost together with each row.

@@ -54,8 +54,8 @@ schedule. Preconditions:
    edited after folding. The v0.2.0 cut refreshed one stale figure in the
    assembled text and reverted it under review. A defect in an entry is fixed
    in the fragment before this step runs, never in the section after.
-4. Bump `deploy/helm/managed-agent-platform/Chart.yaml`: `version` and
-   `appVersion`, both to `X.Y.Z`.
+4. Set `version` and `appVersion` in `deploy/helm/managed-agent-platform/Chart.yaml`
+   to `X.Y.Z`. Set the `executor.gateImage` tag in the chart's `values.yaml` to the same version.
 5. Update README.md's status line if the release changes what it says.
 6. Re-point in-repo citations of the section that just moved: search the
    docs with a **fixed-string** match — `grep -rF '§ [Unreleased]' docs/`

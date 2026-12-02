@@ -299,8 +299,9 @@ jobs:
           echo "ok: keyless GCS mode"
       - name: gate is enabled by default, overridable, and can be disabled
         run: |
+          app_version="$(helm show chart "$CHART" | sed -n 's/^appVersion: //p')"
           out="$(helm template t "$CHART" -f "$VALUES" --show-only templates/executor-deployment.yaml)"
-          echo "$out" | grep -A1 'name: EXECUTOR_GATE_IMAGE$' | grep 'value: "ghcr.io/opensdlc-dev/managed-agent-platform/gate:0.6.0"' > /dev/null \
+          echo "$out" | grep -A1 'name: EXECUTOR_GATE_IMAGE$' | grep -F "value: \"ghcr.io/opensdlc-dev/managed-agent-platform/gate:$app_version\"" > /dev/null \
             || { echo "default values must set EXECUTOR_GATE_IMAGE to the chart's published gate image" >&2; exit 1; }
           echo "$out" | grep 'name: CONTROLPLANE_URL$' > /dev/null \
             || { echo "default values must set CONTROLPLANE_URL alongside EXECUTOR_GATE_IMAGE" >&2; exit 1; }

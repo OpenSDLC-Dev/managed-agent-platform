@@ -1,1 +1,0 @@
-- Sessions settle served model tokens, server searches and shared runtime at configured rates. Reaching the session budget pauses new inference. Raising or clearing it resumes saved work, and deployment templates apply a cap to future sessions.

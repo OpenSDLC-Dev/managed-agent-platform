@@ -1,1 +1,0 @@
-- **Reported session and thread costs** — Sessions expose stored list cost in its recorded currency and the shared session cap on workspace-scoped list and detail reads. Threads expose their own reported cost. Sessions without a cap report a null budget. [Plan 79](./docs/plan/79_session-cost-budget.md) specifies the self-hosted pricing and execution contract for #432.

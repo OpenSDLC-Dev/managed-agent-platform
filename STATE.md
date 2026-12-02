@@ -4,9 +4,13 @@ What is being worked on right now, and how far along it is — nothing else. **S
 
 ## Active work
 
+Cutting [v0.7.0](./CHANGELOG.md#070---2026-12-02).
+
 Agents workspace overview for the native Console. See the [private report contract](./docs/DIVERGENCES.md#private-agents-workspace-report).
 
 ## Tasks
+
+Publish the annotated tag after the release PR merges. Archive the v0.7.0 section after its release workflow passes.
 
 The [session currency upgrade](./docs/plan/79_session-cost-budget.md#upgrade-from-usd) defines CNY settlement and preservation of historical amounts.
 
