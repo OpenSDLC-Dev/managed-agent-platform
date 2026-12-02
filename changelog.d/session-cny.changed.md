@@ -1,1 +1,0 @@
-- New sessions and deployment budgets use Chinese yuan. List costs use the serving Model Gateway deployment’s CNY prices, with budgets enforced in whole fen. Existing USD records retain their denomination. [Upgrade instructions](./docs/plan/79_session-cost-budget.md#upgrade-from-usd)
