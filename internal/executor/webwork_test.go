@@ -318,9 +318,10 @@ func TestWebFetchDocumentEmptyAndCappedBodies(t *testing.T) {
 				return
 			}
 			body, marked := strings.CutSuffix(b.Source.Data, "\n[output truncated]")
-			if b.Title != "AB" || !marked || !strings.HasPrefix(body, "Title: AB\n\n猫") ||
-				strings.ContainsRune(body, '\uFFFD') || len(body)+len(b.Title) > toolset.MaxOutputBytes {
-				t.Errorf("capped title = %q, body bytes = %d, marked = %t", b.Title, len(body), marked)
+			unused := toolset.MaxOutputBytes - len(b.Title) - len(body)
+			if b.Title != "AB" || !marked || unused < 0 || unused >= len("猫") ||
+				!strings.HasPrefix(strings.ReplaceAll(tc.page, "\x00", ""), body) || !strings.HasSuffix(body, "猫") {
+				t.Errorf("capped title = %q, unused bytes = %d, marked = %t", b.Title, unused, marked)
 			}
 		})
 	}

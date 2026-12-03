@@ -18,7 +18,7 @@ placeholder, output cap, text errors, URL provenance, and fetch accounting.
 
 Replay the document as-is over Anthropic Messages. Convert plain-text document
 sources to their original body text inside tool results at the OpenAI Chat
-Completions and Gemini adapters. Both adapters currently reject those blocks.
+Completions and Gemini adapters. Both adapters previously rejected those blocks.
 Continue to reject other unsupported document sources at those boundaries.
 Grading and Dream transcripts read the same page text that older events carry.
 
