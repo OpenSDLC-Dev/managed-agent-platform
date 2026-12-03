@@ -290,6 +290,7 @@ read takes a child's banner in with the file's bytes.
 Both backends require `tee` and `wc` for single-file writes and `tar` for batch
 delivery of skills, memory and package material. Batches use the workdir for
 bookkeeping and fall back to `/tmp` if the sandbox user cannot write there.
+If both directories are unavailable, the first target's directory holds the bookkeeping.
 Kubernetes also requires `setsid` for command
 execution and `stat -c` for reads. On Docker, preserving an existing file's
 permissions requires `stat -c`.

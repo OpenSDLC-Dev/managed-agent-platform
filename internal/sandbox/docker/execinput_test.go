@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun/uidguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
@@ -33,6 +35,49 @@ func upgradeExec(t *testing.T, w http.ResponseWriter, r *http.Request) (net.Conn
 		t.Fatal(err)
 	}
 	return conn, rw
+}
+
+func TestDockerWriteReportsAnEarlyExecExit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/containers/abc/exec":
+			var cfg execConfig
+			if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+				t.Error(err)
+			}
+			if !cfg.AttachStdin { // best-effort cleanup after startup exits
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			io.WriteString(w, `{"Id":"early"}`)
+		case "/exec/early/start":
+			conn, rw := upgradeExec(t, w, r)
+			defer conn.Close()
+			_, _ = conn.Write(frame(streamStderr, "image startup\n"))
+			_ = conn.(*net.TCPConn).CloseWrite()
+			// The Docker output is complete while the caller still owns an open upload.
+			_, _ = io.Copy(io.Discard, rw)
+		case "/exec/early/json":
+			io.WriteString(w, `{"Running":false,"ExitCode":7}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	p, err := New(Config{Host: "tcp://" + strings.TrimPrefix(srv.URL, "http://"), StallTimeout: 500 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, producer := io.Pipe()
+	defer source.Close()
+	defer producer.Close()
+	c := p.attach("abc", "/workspace", "")
+	err = c.WriteFileStream(context.Background(), "/workspace/target", source, 4<<20)
+	var startup *sandbox.StartupExitError
+	if !errors.As(err, &startup) || startup.Status != 7 {
+		t.Fatalf("finished command with outstanding stdin: %v, want startup exit 7", err)
+	}
 }
 
 // Only the three exec endpoints are served. A daemon filesystem write or an

@@ -97,9 +97,16 @@ func (c *apiClient) execInput(ctx context.Context, id string, src io.Reader) (sa
 	defer stop()
 	sent := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(progressWriter{wire, guard}, src)
-		closeErr := peer.CloseWrite()
-		sent <- errors.Join(err, closeErr)
+		out := &progressWriter{w: wire, guard: guard}
+		_, err := io.Copy(out, src)
+		if out.err != nil {
+			// The receiver can exit while stdin is still arriving. Its complete
+			// output and inspected exit status supply the command's answer.
+			err = nil
+		}
+		// Publish any source failure before EOF lets the command finish.
+		sent <- err
+		_ = peer.CloseWrite()
 	}()
 	res, err := readExecOutput(sandbox.ProgressReadCloser(resp.Body, guard))
 	if err != nil {
@@ -108,27 +115,30 @@ func (c *apiClient) execInput(ctx context.Context, id string, src io.Reader) (sa
 		}
 		return res, guard.Cause(err)
 	}
+	if err := gctx.Err(); err != nil {
+		return res, guard.Cause(err)
+	}
 	select {
 	case err := <-sent:
-		if gctx.Err() != nil {
-			return res, guard.Cause(gctx.Err())
-		}
 		if err != nil {
 			return res, fmt.Errorf("docker: send exec stdin: %w", err)
 		}
-		return res, nil
-	case <-gctx.Done():
-		return res, guard.Cause(gctx.Err())
+	default:
+		// Output reached a clean EOF before the source completed. Return to
+		// fileExec to inspect the exited process and release the upload socket.
 	}
+	return res, nil
 }
 
 type progressWriter struct {
 	w     io.Writer
 	guard *sandbox.StallGuard
+	err   error
 }
 
-func (w progressWriter) Write(p []byte) (int, error) {
+func (w *progressWriter) Write(p []byte) (int, error) {
 	n, err := w.w.Write(p)
+	w.err = err
 	if n > 0 {
 		w.guard.Progress()
 	}

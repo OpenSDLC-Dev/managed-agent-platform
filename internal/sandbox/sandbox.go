@@ -729,7 +729,8 @@ type Sandbox interface {
 	// CheckWriteSize, taken before the target's directory is created and before
 	// any byte is carried to the sandbox, so it costs nothing and leaves
 	// nothing — not a stray parent directory, and not a 500 MB body pushed into
-	// a container that was always going to reject it.
+	// a container that was always going to reject it. On interruption the writer
+	// may close an io.Closer source to release a blocked read.
 	WriteFileStream(ctx context.Context, path string, src io.Reader, size int64) error
 	// WriteFiles writes a whole set of files, each exactly as WriteFile writes
 	// one — creating parent directories, overwriting, landing under a temporary
@@ -742,6 +743,8 @@ type Sandbox interface {
 	// batch naming the same target twice lands them in order, so the last wins.
 	//
 	// Both backends stream the batch into one exec for extraction and rename.
+	// When neither the workdir nor /tmp can hold the bookkeeping, the directory
+	// of the first target holds the manifest and directory list.
 	// The retry and cleanup paths use the same sandbox identity.
 	//
 	// The batch is NOT a transaction, and deliberately not: the first failure

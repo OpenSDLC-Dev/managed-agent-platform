@@ -66,6 +66,11 @@ func (w ExecFileWriter) WriteFileStream(ctx context.Context, target string, src 
 	args := []string{"map-write", target, dir, strconv.FormatInt(size, 10), tmp}
 	res, err := w.run(ctx, "write", "the write of "+target, WriteFileShell, args, stdin)
 	if err != nil {
+		// Closing the exec socket cannot release an uploader blocked in the
+		// source's Read. Leave successful uploads under the caller's ownership.
+		if closer, ok := src.(io.Closer); ok && stdin != nil {
+			_ = closer.Close()
+		}
 		if !errors.Is(err, ErrStalled) && !errors.Is(err, ErrNotFound) {
 			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), fileCleanupBudget)
 			defer cancel()
@@ -152,12 +157,11 @@ func (w ExecFileWriter) WriteFiles(ctx context.Context, files []FileWrite) error
 	if err == nil && res.ExitCode == exitBulkWorkdir && path.Dir(b.Manifest) != "/tmp" {
 		// A volume can give the sandbox user a read-only workdir. This exit
 		// happens before extraction, so the first attempt has nothing to shed.
-		b.Manifest = path.Join("/tmp", path.Base(b.Manifest))
-		b.DirList = b.Manifest + ".dirs"
+		b.bookkeepingIn("/tmp")
 		res, err = w.writeBatch(ctx, b)
 	}
 	if err == nil && res.ExitCode == exitBulkWorkdir {
-		return &PathNotWritableError{Path: path.Dir(b.Manifest), Reason: "cannot create batch bookkeeping"}
+		res, err = w.writeBatchBesideTarget(ctx, b)
 	}
 	if err == nil && res.ExitCode != 0 {
 		err = b.Fault(w.Backend, res.ExitCode, res.Stderr)
@@ -168,6 +172,32 @@ func (w ExecFileWriter) WriteFiles(ctx context.Context, files []FileWrite) error
 		_, _ = w.bulk(clean, b, "bulkshed", "the bulk write's shed", bulkDiscardScript, bytes.NewReader(b.manifest))
 	}
 	return err
+}
+
+// If an image exposes only the target directories, create the directory list
+// beside the first target. The ordinary writer can create missing parents and
+// report permission failures. The batch still validates its complete archive
+// before renaming any member.
+func (w ExecFileWriter) writeBatchBesideTarget(ctx context.Context, b *BulkWrite) (ExecResult, error) {
+	first := b.files[0].Path
+	b.bookkeepingIn(path.Dir(first))
+	if err := w.WriteFileStream(ctx, b.DirList, bytes.NewReader(b.dirs), int64(len(b.dirs))); err != nil {
+		var denied *PathNotWritableError
+		if errors.As(err, &denied) {
+			if fault := w.RefusedBulk(ctx, b, bytes.NewReader(b.manifest)); fault != nil {
+				return ExecResult{}, fault
+			}
+			if denied.Path == b.DirList {
+				err = &PathNotWritableError{Path: first, Reason: denied.Reason}
+			}
+		}
+		return ExecResult{}, err
+	}
+	res, err := w.writeBatch(ctx, b)
+	if err == nil && res.ExitCode == exitBulkWorkdir {
+		err = &PathNotWritableError{Path: first, Reason: "directory is no longer writable"}
+	}
+	return res, err
 }
 
 func (w ExecFileWriter) writeBatch(ctx context.Context, b *BulkWrite) (ExecResult, error) {
@@ -185,15 +215,20 @@ func (w ExecFileWriter) writeBatch(ctx context.Context, b *BulkWrite) (ExecResul
 	if err != nil || res.ExitCode != ExitBulkExtract {
 		return res, err
 	}
-	if err := w.RefusedBulk(ctx, b); err != nil {
+	if err := w.RefusedBulk(ctx, b, nil); err != nil {
 		return res, err
 	}
 	return res, fmt.Errorf("%s: bulk write: could not extract the archive: %s", w.Backend, strings.TrimSpace(res.Stderr))
 }
 
-// RefusedBulk classifies the first unwriteable member while its manifest is still present.
-func (w ExecFileWriter) RefusedBulk(ctx context.Context, b *BulkWrite) error {
-	res, err := w.bulk(ctx, b, "bulkrefused", "the bulk write's refusal probe", bulkRefusedScript, nil)
+// RefusedBulk classifies the first unwritable member. A supplied manifest also
+// works when the sandbox could not create the bookkeeping files.
+func (w ExecFileWriter) RefusedBulk(ctx context.Context, b *BulkWrite, manifest io.Reader) error {
+	script := bulkRefusedScript
+	if manifest != nil {
+		script = BulkRefusedShell + `__map_bulk_refused /dev/stdin`
+	}
+	res, err := w.bulk(ctx, b, "bulkrefused", "the bulk write's refusal probe", script, manifest)
 	if err != nil {
 		return nil
 	}

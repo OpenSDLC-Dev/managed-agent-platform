@@ -3104,7 +3104,7 @@ func TestTheRefusedBulkScriptAnswersInTheSingleWritesTerms(t *testing.T) {
 		}
 	}
 
-	if err := pd.fileWriter().RefusedBulk(context.Background(), b); err != nil {
+	if err := pd.fileWriter().RefusedBulk(context.Background(), b, nil); err != nil {
 		t.Errorf("refusedBulk over an exec that could not run = %v, want nil", err)
 	}
 	mu.Lock()

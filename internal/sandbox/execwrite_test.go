@@ -63,6 +63,40 @@ func TestEmptyWriteBoundsItsSourceProbe(t *testing.T) {
 	}
 }
 
+func TestCancelledWriteReleasesBlockedSource(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	reading := make(chan struct{})
+	exited := make(chan struct{})
+	w := ExecFileWriter{Backend: "test", Exec: func(ctx context.Context, argv []string, stdin io.Reader) (ExecResult, error) {
+		if stdin == nil { // detached cleanup
+			return ExecResult{}, nil
+		}
+		go func() {
+			close(reading)
+			_, _ = io.Copy(io.Discard, stdin)
+			close(exited)
+		}()
+		<-ctx.Done()
+		return ExecResult{}, ctx.Err()
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- w.WriteFileStream(ctx, "/tmp/file", reader, 1) }()
+	<-reading
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled write: %v", err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(time.Second):
+		t.Fatal("upload still reads the source after the cancelled write returned")
+	}
+}
+
 func TestBulkCleanupUsesOriginalTemporaryNames(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")

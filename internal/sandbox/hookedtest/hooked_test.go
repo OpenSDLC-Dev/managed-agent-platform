@@ -405,6 +405,10 @@ func TestPlatformScriptsTakeNoStatusAStartupChose(t *testing.T) {
 			x := []byte("x")
 
 			if b.Name == "docker" {
+				const largeFile = "/workspace/interrupted-upload"
+				arm(sb, "write", 7)
+				ended(sb, "write", 7, sb.WriteFile(ctx, largeFile, bytes.Repeat(x, 8<<20)))
+				absent(largeFile)
 				arm(ro, "pathfault", sandbox.ExitPathNotDirectory)
 				_, err := ro.ReadFile(ctx, "/etc/passwd/x")
 				unclassified(ro, "pathfault", sandbox.ExitPathNotDirectory, err, sandbox.ErrNotDirectory)

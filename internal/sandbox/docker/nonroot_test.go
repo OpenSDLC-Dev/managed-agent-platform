@@ -1,6 +1,7 @@
 package docker_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -35,7 +36,7 @@ func TestBulkWriteOnANonRootImage(t *testing.T) {
 		{"read-only root", sandbox.Hardening{ReadOnlyRootfs: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bulkWriteOnANonRootImage(t, image, tc.hardening)
+			bulkWriteOnANonRootImage(t, image, "/workspace", tc.hardening)
 		})
 	}
 }
@@ -43,20 +44,46 @@ func TestBulkWriteOnANonRootImage(t *testing.T) {
 func TestBulkWriteWithOnlyAWritableWorkdir(t *testing.T) {
 	const dockerfile = `FROM debian:stable-slim
 RUN useradd -m app && mkdir /workspace && chown app:app /workspace && chmod 0755 /tmp
+ENV BASH_ENV=/workspace/transfer-fixture
 USER app
 `
 	image := dockertest.ImageFrom(t, "nonroot-locked-tmp", dockerfile, "--host", docker.DaemonHost())
-	bulkWriteOnANonRootImage(t, image, sandbox.Hardening{})
+	t.Run("writable workdir", func(t *testing.T) {
+		bulkWriteOnANonRootImage(t, image, "/workspace", sandbox.Hardening{})
+	})
+	t.Run("only target writable", func(t *testing.T) {
+		sb := bulkWriteOnANonRootImage(t, image, "/", sandbox.Hardening{})
+		ctx := context.Background()
+		// Interrupt extraction after the first member and part of the second.
+		const fixture = `tar() { head -c 4096 | command tar "$@"; local status=$?; cat >/dev/null; return "$status"; }`
+		if err := sb.WriteFile(ctx, "/workspace/transfer-fixture", []byte(fixture)); err != nil {
+			t.Fatal(err)
+		}
+		first := "/workspace/single/deep/a.txt"
+		err := sb.WriteFiles(ctx, []sandbox.FileWrite{
+			{Path: first, Data: []byte("replacement")},
+			{Path: "/workspace/second", Data: bytes.Repeat([]byte("x"), 128<<10)},
+		})
+		if err == nil {
+			t.Fatal("a short batch reported success")
+		}
+		if got, err := sb.ReadFile(ctx, first); err != nil || string(got) != "one" {
+			t.Fatalf("first target after a short batch: %q, %v", got, err)
+		}
+		if _, err := sb.ReadFile(ctx, "/workspace/second"); !errors.Is(err, sandbox.ErrFileNotExist) {
+			t.Fatalf("second target after a short batch: %v", err)
+		}
+	})
 }
 
-func bulkWriteOnANonRootImage(t *testing.T, image string, hardening sandbox.Hardening) {
+func bulkWriteOnANonRootImage(t *testing.T, image, workdir string, hardening sandbox.Hardening) sandbox.Sandbox {
 	p, err := docker.New(docker.Config{})
 	if err != nil {
 		t.Fatalf("provider: %v", err)
 	}
 	ctx := context.Background()
 	sb, err := p.Provision(ctx, sandbox.Spec{
-		SessionID: domain.NewID("sesn"), Image: image, Workdir: "/workspace", Hardening: hardening,
+		SessionID: domain.NewID("sesn"), Image: image, Workdir: workdir, Hardening: hardening,
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
@@ -111,6 +138,7 @@ func bulkWriteOnANonRootImage(t *testing.T, image string, hardening sandbox.Hard
 	if got := strings.TrimSpace(res.Stdout); got != "0" {
 		t.Errorf("%s files left in the workdir = %s, want 0", sandbox.TempPrefix, got)
 	}
+	return sb
 }
 
 // hookedDockerfile is the non-root image contract plus a bash startup hook the

@@ -113,6 +113,11 @@ func NewBulkWrite(workdir string, files []FileWrite) (*BulkWrite, error) {
 	return b, nil
 }
 
+func (b *BulkWrite) bookkeepingIn(dir string) {
+	b.Manifest = gopath.Join(dir, gopath.Base(b.Manifest))
+	b.DirList = b.Manifest + ".dirs"
+}
+
 // Archive emits only regular files. Omitting directory headers preserves the
 // permissions of existing directories. Bookkeeping comes first so an incomplete
 // delivery can still identify a blocked member.
@@ -314,7 +319,7 @@ __map_bulk_prepare() {
 // available. Read mountinfo once for all the targets.
 const BulkRefusedShell = `
 __map_bulk_refused() {
-  [ -f "$1" ] || return 0
+  [ "$1" = /dev/stdin ] || [ -f "$1" ] || return 0
   export LC_ALL=C
   __mps=()
   if [ -r /proc/self/mountinfo ]; then
