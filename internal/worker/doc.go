@@ -29,8 +29,8 @@
 // Two boundaries are worth knowing before changing anything here. The wire is
 // the whole contract, and it is narrow: Poll serves this worker exactly one
 // thing — a tool_exec item on its own self_hosted environment. Never a
-// model_turn row, never web_exec, outputs_harvest or mcp_exec, and never
-// another environment's work. Those kinds are claimed in-process by the brain
+// model_turn row, a web, MCP or harvest item, or another
+// environment's work. Those kinds are claimed in-process by the brain
 // and the platform executor, which hold the database handle this package
 // deliberately does not (internal/queue's Kind constants record why each falls
 // where it does). And a

@@ -1,6 +1,5 @@
 // Package queue is the internal work queue over Postgres (FOR UPDATE SKIP
-// LOCKED, per the plan's component 4). Five kinds share the work_items table —
-// model_turn, tool_exec, web_exec, outputs_harvest and mcp_exec — and there are
+// LOCKED, per the plan's component 4). The kinds below share the work_items table. There are
 // two ways to take one, which is the distinction to hold on to.
 //
 // Claim is the in-process lane, for a caller holding a database handle: the
@@ -60,14 +59,11 @@ const (
 	// sandbox — for cloud AND self_hosted sessions alike. Poll never serves
 	// it; the official worker implements only the six sandbox tools.
 	WebExec Kind = "web_exec"
-	// OutputsHarvest is the deliverables harvest (docs/plan/21_outcomes.md
-	// Decision 8, docs/plan/38): the cloud executor snapshots
-	// /mnt/session/outputs/ into the files registry, before a grading pass or
-	// whenever the session folds idle — Item.ChainGrading says which, since
-	// only the first chains a turn. Internal-only — the brain enqueues it for
-	// cloud environments alone, and Poll never serves it (a self_hosted sandbox
-	// is unreachable from the platform; the reference worker has no file lane).
+	// OutputsHarvest serves grading work and existing harvests from older producers.
 	OutputsHarvest Kind = "outputs_harvest"
+	// IdleOutputsHarvest reserves a newly idle session's snapshot for an
+	// executor capable of collecting it. Both harvest kinds are internal.
+	IdleOutputsHarvest Kind = "idle_outputs_harvest"
 	// MCPExec is the MCP work (docs/plan/29_mcp-toolset.md): the executor's
 	// MCP driver discovers a session's MCP servers' tools into mcp_catalogs,
 	// and answers the session's MCP tool calls. One item does one of the two —
@@ -125,10 +121,8 @@ type Item struct {
 	// for Chain's reason (the claimant may be a different executor) and because
 	// the session row cannot answer it: once an outcome is no longer
 	// evaluating, a cycle that a user.interrupt settled and a session that
-	// never had an outcome look identical there. False on a fresh item and on
-	// every kind but outputs_harvest; the settlement that reads it is
-	// internal/executor/harvest.go's, and it reads the live outcome state
-	// first — see settleHarvest.
+	// never had an outcome look identical there. See settleHarvest for how a live grading cycle
+	// takes over an idle harvest.
 	ChainGrading bool
 	// ArchiveHarvest marks the final snapshot scheduled by the archive
 	// transaction. It may attach to an archived session's sandbox and never
@@ -229,7 +223,7 @@ func (q *Queue) EnqueueThread(ctx context.Context, db DB, envID, sessionID, thre
 	// its own model_request span per turn and never reads this back, so
 	// capturing it there would only persist an unread payload; leave it NULL.
 	var traceCtx any
-	if kind == ToolExec || kind == WebExec || kind == OutputsHarvest || kind == MCPExec {
+	if kind == ToolExec || kind == WebExec || kind == OutputsHarvest || kind == IdleOutputsHarvest || kind == MCPExec {
 		traceCtx = traceContextArg(ctx)
 	}
 	tag, err := db.Exec(ctx,
@@ -257,16 +251,8 @@ func (q *Queue) EnqueueThread(ctx context.Context, db DB, envID, sessionID, thre
 	return created, nil
 }
 
-// EnqueueOutputsHarvest is Enqueue for the deliverables harvest, stamping the
-// one fact its settlement cannot recover from the session row: which trigger
-// scheduled it (docs/plan/38). chainGrading marks a grading cycle's own
-// harvest — the one whose settlement chains the grading turn; a session's idle
-// passes false, and that harvest publishes and stops. The flag rides
-// work_items.metadata, the column the settlement count already uses, so the
-// kind, its dispatch and the schema are all unchanged — and so is the live
-// dedup key, which means the two flavors share one live slot per session and
-// the settlement must reconcile a stale flag against live outcome state rather
-// than trust it (internal/executor/harvest.go's settleHarvest).
+// EnqueueOutputsHarvest shares one live slot between grading and idle work.
+// The idle dispatch key lets older executors continue serving grading work.
 func (q *Queue) EnqueueOutputsHarvest(ctx context.Context, db DB, envID, sessionID domain.ID, chainGrading bool) (bool, error) {
 	return q.enqueueHarvest(ctx, db, envID, sessionID, chainGrading, false)
 }
@@ -279,16 +265,21 @@ func (q *Queue) EnqueueArchiveHarvest(ctx context.Context, db DB, envID, session
 }
 
 func (q *Queue) enqueueHarvest(ctx context.Context, db DB, envID, sessionID domain.ID, chainGrading, archiveHarvest bool) (bool, error) {
+	kind := OutputsHarvest
+	if !chainGrading {
+		kind = IdleOutputsHarvest
+	}
 	tag, err := db.Exec(ctx,
 		`INSERT INTO work_items (id, environment_id, session_id, kind, trace_context, metadata, workspace_id)
 		 VALUES ($1, $2, $3, $4, $5::jsonb, jsonb_build_object('chain_grading', $6::bool, 'archive_harvest', $7::bool),
 		   (SELECT s.workspace_id FROM sessions s JOIN workspaces ws ON ws.id=s.workspace_id AND ws.archived_at IS NULL
 		    WHERE s.id=$3 AND s.environment_id=$2 FOR SHARE OF ws))
-		 ON CONFLICT (session_id, thread_id, kind) WHERE state IN ('queued', 'starting', 'active')
+		 ON CONFLICT (session_id, thread_id)
+		     WHERE kind IN ('outputs_harvest', 'idle_outputs_harvest') AND state IN ('queued','starting','active')
 		 DO NOTHING`,
-		domain.NewID("work"), envID, sessionID, OutputsHarvest, traceContextArg(ctx), chainGrading, archiveHarvest)
+		domain.NewID("work"), envID, sessionID, kind, traceContextArg(ctx), chainGrading, archiveHarvest)
 	if err != nil {
-		return false, fmt.Errorf("queue: enqueue %s for %s: %w", OutputsHarvest, sessionID, err)
+		return false, fmt.Errorf("queue: enqueue %s for %s: %w", kind, sessionID, err)
 	}
 	return tag.RowsAffected() == 1, nil
 }
@@ -341,43 +332,44 @@ func (q *Queue) Claim(ctx context.Context, kind Kind, ttl time.Duration) (*Item,
 }
 
 func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) (*Item, error) {
-	var it Item
-	var prevState string
+	it := Item{Kind: kind}
 	var generation int64
 	err := db.QueryRow(ctx,
 		`WITH picked AS (
-		    SELECT w.id, w.state FROM work_items w
+		    SELECT w.id, w.lease_expires_at IS NOT NULL AND w.state <> 'queued' AS reclaimed
+		    FROM work_items w
 		    JOIN environments e ON e.id = w.environment_id
 		    JOIN workspaces ws ON ws.id = w.workspace_id AND ws.archived_at IS NULL
-		    WHERE w.kind = $1
-		      AND (w.kind <> 'tool_exec' OR e.kind = 'cloud')
-		      AND ((w.state = 'queued' AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
-		           OR (w.state = 'active' AND w.lease_expires_at < now()))
+		    WHERE (w.kind = $1 AND (w.kind <> 'tool_exec' OR e.kind = 'cloud')
+		           AND ((w.state = 'queued' AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
+		                OR (w.state = 'active' AND w.lease_expires_at < now())))
+		       OR ($1 = 'idle_outputs_harvest' AND w.kind = 'outputs_harvest' AND w.state = 'starting'
+		           AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
 		    ORDER BY w.created_at
 		    FOR SHARE OF ws SKIP LOCKED FOR UPDATE OF w SKIP LOCKED
 		    LIMIT 1
 		 )
 		 UPDATE work_items w
-		 SET state = 'active',
+		 SET state = CASE WHEN $1 = 'idle_outputs_harvest' THEN 'starting' ELSE 'active' END,
+		     kind = CASE WHEN $1 = 'idle_outputs_harvest' THEN 'outputs_harvest' ELSE w.kind END,
 		     lease_expires_at = now() + make_interval(secs => $2),
 		     updated_at = now()
 		 FROM picked p
 		 WHERE w.id = p.id
-		 RETURNING w.id, w.environment_id, w.session_id, COALESCE(w.thread_id, ''), w.kind,
-		           w.lease_expires_at, p.state, w.trace_context,
+		 RETURNING w.id, w.environment_id, w.session_id, COALESCE(w.thread_id, ''),
+		           w.lease_expires_at, p.reclaimed, w.trace_context,
 		           CASE WHEN jsonb_typeof(w.metadata->'settlement_chain') = 'number'
 		                THEN (w.metadata->>'settlement_chain')::int ELSE 0 END,
 		           COALESCE((w.metadata->>'chain_grading')::bool, false),
 		           COALESCE(w.metadata @> '{"archive_harvest":true}', false), w.inference_generation, w.workspace_id`,
-		kind, ttl.Seconds()).Scan(&it.ID, &it.EnvironmentID, &it.SessionID, &it.ThreadID, &it.Kind, &it.Lease,
-		&prevState, &it.TraceContext, &it.Chain, &it.ChainGrading, &it.ArchiveHarvest, &generation, &it.WorkspaceID)
+		kind, ttl.Seconds()).Scan(&it.ID, &it.EnvironmentID, &it.SessionID, &it.ThreadID, &it.Lease,
+		&it.Reclaimed, &it.TraceContext, &it.Chain, &it.ChainGrading, &it.ArchiveHarvest, &generation, &it.WorkspaceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("queue: claim %s: %w", kind, err)
 	}
-	it.Reclaimed = prevState == "active"
 	it.InferenceGeneration = generation
 	if kind == ModelTurn {
 		var principalID *string
@@ -614,15 +606,25 @@ func (q *Queue) FinalizeAbandoned(ctx context.Context, db DB, envID, workID doma
 	return tag.RowsAffected() > 0, nil
 }
 
+// Deployed tool executors look for outputs_harvest in starting/active before
+// touching the sandbox. A protected idle lease uses starting so that this
+// fence sees it and an older harvest consumer cannot reclaim it on expiry.
+func (item *Item) leaseState() string {
+	if item.Kind == IdleOutputsHarvest {
+		return "starting"
+	}
+	return "active"
+}
+
 // Extend renews the claimant's lease mid-work (long provider streams) and
 // returns the new lease proof.
 func (q *Queue) Extend(ctx context.Context, item *Item, ttl time.Duration) error {
 	err := q.pool.QueryRow(ctx,
 		`UPDATE work_items
 		 SET lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
-		 WHERE id = $1 AND state = 'active' AND lease_expires_at = $2
+		 WHERE id = $1 AND state = $4 AND lease_expires_at = $2
 		 RETURNING lease_expires_at`,
-		item.ID, item.Lease, ttl.Seconds()).Scan(&item.Lease)
+		item.ID, item.Lease, ttl.Seconds(), item.leaseState()).Scan(&item.Lease)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("queue: extend %s: %w", item.ID, ErrLeaseLost)
 	}
@@ -639,9 +641,9 @@ func (q *Queue) renewLive(ctx context.Context, item *Item, ttl time.Duration) er
 	err := q.pool.QueryRow(ctx,
 		`UPDATE work_items
 		 SET lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
-		 WHERE id = $1 AND state = 'active' AND lease_expires_at = $2 AND lease_expires_at > now()
+		 WHERE id = $1 AND state = $4 AND lease_expires_at = $2 AND lease_expires_at > now()
 		 RETURNING lease_expires_at`,
-		item.ID, item.Lease, ttl.Seconds()).Scan(&item.Lease)
+		item.ID, item.Lease, ttl.Seconds(), item.leaseState()).Scan(&item.Lease)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("queue: renew %s: %w", item.ID, ErrLeaseLost)
 	}
@@ -698,8 +700,8 @@ func (q *Queue) RequeueAsGrading(ctx context.Context, db DB, item *Item) error {
 		`UPDATE work_items
 		 SET state = 'queued', lease_expires_at = NULL, updated_at = now(),
 		     metadata = jsonb_set(metadata, '{chain_grading}', 'true'::jsonb, true)
-		 WHERE id = $1 AND state = 'active' AND lease_expires_at = $2`,
-		item.ID, item.Lease)
+		 WHERE id = $1 AND state = $3 AND lease_expires_at = $2`,
+		item.ID, item.Lease, item.leaseState())
 	if err != nil {
 		return fmt.Errorf("queue: requeue as grading %s: %w", item.ID, err)
 	}
@@ -730,8 +732,8 @@ func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay
 		     metadata = CASE WHEN $3::int > 0
 		                     THEN jsonb_set(metadata, '{settlement_chain}', to_jsonb($3::int), true)
 		                     ELSE metadata - 'settlement_chain' END
-		 WHERE id = $1 AND state = 'active' AND lease_expires_at = $2`,
-		item.ID, item.Lease, chain, delay.Seconds())
+		 WHERE id = $1 AND state = $5 AND lease_expires_at = $2`,
+		item.ID, item.Lease, chain, delay.Seconds(), item.leaseState())
 	if err != nil {
 		return fmt.Errorf("queue: requeue %s: %w", item.ID, err)
 	}
@@ -762,8 +764,8 @@ func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay
 func (q *Queue) Assert(ctx context.Context, db DB, item *Item) error {
 	var one int
 	err := db.QueryRow(ctx,
-		`SELECT 1 FROM work_items WHERE id = $1 AND state = 'active' AND lease_expires_at = $2 FOR UPDATE`,
-		item.ID, item.Lease).Scan(&one)
+		`SELECT 1 FROM work_items WHERE id = $1 AND state = $3 AND lease_expires_at = $2 FOR UPDATE`,
+		item.ID, item.Lease, item.leaseState()).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("queue: assert %s: %w", item.ID, ErrLeaseLost)
 	}
@@ -840,8 +842,8 @@ func (q *Queue) Complete(ctx context.Context, db DB, item *Item) error {
 	tag, err := db.Exec(ctx,
 		`UPDATE work_items
 		 SET state = 'stopped', lease_expires_at = NULL, updated_at = now()
-		 WHERE id = $1 AND state = 'active' AND lease_expires_at = $2`,
-		item.ID, item.Lease)
+		 WHERE id = $1 AND state = $3 AND lease_expires_at = $2`,
+		item.ID, item.Lease, item.leaseState())
 	if err != nil {
 		return fmt.Errorf("queue: complete %s: %w", item.ID, err)
 	}

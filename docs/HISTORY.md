@@ -48,6 +48,13 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 82 — Rolling upgrades of idle output collection (#587)
+
+The PostgreSQL upgrade contract exercises the previous schema and its claim
+predicate, including an expired idle lease and a grading handoff. The executor
+contract publishes the files from a single idle fold after a legacy poll.
+[Plan 82](./plan/82_idle-harvest-rollout.md)
+
 ## Plan 81 — Docker file delivery (#863, #209)
 
 The shared non-root contract rewrote a mode-0751 file in sticky `/tmp` through all three write methods. Each rename failed on the previous Docker implementation. Docker and Kubernetes now return the original mode, the sandbox UID and the replacement bytes. A 32 MiB local Docker benchmark with five iterations per method measured buffered, streamed and batched delivery at 100, 96 and 121 MB/s before the switch and 169, 173 and 153 MB/s in the independent run after it. [Acceptance plan](./plan/81_docker-write-identity.md)

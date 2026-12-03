@@ -3116,8 +3116,8 @@ func TestDelegationBoundRefusalHarvestsOnCloud(t *testing.T) {
 	if s := h.status(t); s != "idle" {
 		t.Fatalf("session = %q, want idle", s)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 1 {
-		t.Fatalf("live outputs_harvest = %d, want 1 (the refusal folds the session idle)", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 1 {
+		t.Fatalf("live idle_outputs_harvest = %d, want 1 (the refusal folds the session idle)", n)
 	}
 	if h.harvestChainGrading(t) {
 		t.Error("chain_grading = true; no outcome is grading this session")
@@ -3442,8 +3442,8 @@ func TestCappedDelegationChainEnqueuesOutputsHarvest(t *testing.T) {
 	if s := h.status(t); s != "idle" {
 		t.Fatalf("session = %q, want idle once the chain is cut", s)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 1 {
-		t.Fatalf("live outputs_harvest = %d, want 1", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 1 {
+		t.Fatalf("live idle_outputs_harvest = %d, want 1", n)
 	}
 	if h.harvestChainGrading(t) {
 		t.Error("chain_grading = true; no outcome is grading this session")
@@ -3470,7 +3470,7 @@ func TestParkedCoordinatorWithLiveChildrenSkipsHarvest(t *testing.T) {
 	if s := h.status(t); s != "running" {
 		t.Fatalf("session = %q, want running while its child runs", s)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 0 {
-		t.Errorf("live outputs_harvest = %d, want 0 (the session has not idled)", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 0 {
+		t.Errorf("live idle_outputs_harvest = %d, want 0 (the session has not idled)", n)
 	}
 }

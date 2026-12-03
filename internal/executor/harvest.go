@@ -1,18 +1,9 @@
 package executor
 
-// The outputs_harvest consumer (docs/plan/21_outcomes.md Decision 8, extended
-// by docs/plan/38). A cloud session's brain enqueues one outputs_harvest item
-// for either of two reasons: a turn settling into an outcome-grading cycle
-// (in place of the grading turn, which this file chains once the snapshot is
-// in, so the grader never reads a stale one), or the session simply folding
-// idle with no outcome at all (nothing to chain — the snapshot is the point).
-// The API can also schedule the latter on a session interrupt or archive.
-// Either way this file walks /mnt/session/outputs/ in the session's sandbox and
-// publishes the tree into the files registry as a per-path snapshot, so the
-// caller sees the deliverables through GET /v1/files. The work is identical
-// whichever trigger scheduled it; only settleHarvest branches. The kind is
-// internal: Poll never serves it, so nothing of this appears on the worker
-// wire.
+// The executor snapshots /mnt/session/outputs/ into the files registry for
+// cloud sessions. An idle harvest attaches to an existing sandbox. A grading
+// harvest can provision one and hands its snapshot to the grading turn.
+// Both dispatch keys use the same settlement and share a live queue slot.
 
 import (
 	"context"

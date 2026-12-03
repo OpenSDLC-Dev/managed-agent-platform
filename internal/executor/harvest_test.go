@@ -59,6 +59,11 @@ func (h *harness) enqueueIdleHarvest(t *testing.T) {
 	}
 }
 
+func (h *harness) liveHarvests(t *testing.T) int {
+	t.Helper()
+	return h.liveOf(t, queue.OutputsHarvest) + h.liveOf(t, queue.IdleOutputsHarvest)
+}
+
 // chainGradingOf reads the live outputs_harvest item's chain_grading flag — how
 // a test tells a requeued grading harvest from the idle-tagged item it began as.
 func (h *harness) chainGradingOf(t *testing.T) bool {
@@ -775,6 +780,12 @@ func TestIdleHarvestPublishesSnapshotWithoutChainingATurn(t *testing.T) {
 	h.prov.markRunning(h.sid)
 	h.enqueueIdleHarvest(t)
 
+	// A pre-idle executor polls this kind and completes any idle session
+	// unread. The only idle fold must survive that poll during a rollout.
+	if old, err := h.queue.Claim(t.Context(), queue.OutputsHarvest, time.Minute); err != nil || old != nil {
+		t.Fatalf("legacy executor claimed the idle harvest: %+v, %v", old, err)
+	}
+
 	h.stepOnce(t)
 
 	rows := h.fileRows(t)
@@ -795,7 +806,7 @@ func TestIdleHarvestPublishesSnapshotWithoutChainingATurn(t *testing.T) {
 	if got := h.liveOf(t, queue.ModelTurn); got != 0 {
 		t.Errorf("model_turn live = %d, want 0 (nothing is grading this snapshot)", got)
 	}
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 0 {
+	if got := h.liveHarvests(t); got != 0 {
 		t.Errorf("outputs_harvest live = %d, want 0 (completed)", got)
 	}
 }
@@ -856,7 +867,7 @@ func TestFreshOutcomeGradingReclaimsAStaleIdleHarvestSlot(t *testing.T) {
 	if got := h.liveOf(t, queue.ModelTurn); got != 1 {
 		t.Errorf("model_turn live = %d, want 1 (the grading turn the fresh cycle waits on)", got)
 	}
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 0 {
+	if got := h.liveHarvests(t); got != 0 {
 		t.Errorf("outputs_harvest live = %d, want 0 (completed)", got)
 	}
 }
@@ -874,7 +885,7 @@ func TestIdleHarvestDeadSessionDrains(t *testing.T) {
 	if rows := h.fileRows(t); len(rows) != 0 {
 		t.Errorf("files rows = %d, want 0 (a dead session never harvests)", len(rows))
 	}
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 0 {
+	if got := h.liveHarvests(t); got != 0 {
 		t.Errorf("outputs_harvest live = %d, want 0 (drained)", got)
 	}
 	if got := h.liveOf(t, queue.ModelTurn); got != 0 {
@@ -911,7 +922,7 @@ func TestToollessIdleHarvestNeverProvisions(t *testing.T) {
 	if len(rows) != 1 || rows[0].id != prev.String() {
 		t.Errorf("rows = %+v, want only the pre-existing snapshot (no walk, no delete-all)", rows)
 	}
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 0 {
+	if got := h.liveHarvests(t); got != 0 {
 		t.Errorf("outputs_harvest live = %d, want 0 (completed as a no-op, not reclaim-looping)", got)
 	}
 	if got := h.liveOf(t, queue.ModelTurn); got != 0 {
@@ -935,7 +946,7 @@ func TestIdleHarvestOnCorruptOutcomeStateDrains(t *testing.T) {
 
 	h.stepOnce(t)
 
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 0 {
+	if got := h.liveHarvests(t); got != 0 {
 		t.Errorf("outputs_harvest live = %d, want 0 (completed, not reclaim-looping on corrupt state)", got)
 	}
 	if rows := h.fileRows(t); len(rows) != 0 {
@@ -968,7 +979,7 @@ func TestIdleHarvestWithoutBlobStoreCompletesSilently(t *testing.T) {
 	if got := h.liveOf(t, queue.ModelTurn); got != 0 {
 		t.Errorf("model_turn live = %d, want 0 (no cycle to chain)", got)
 	}
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 0 {
+	if got := h.liveHarvests(t); got != 0 {
 		t.Errorf("outputs_harvest live = %d, want 0 (completed)", got)
 	}
 }
@@ -994,7 +1005,7 @@ func TestIdleHarvestTransientAttachErrorReclaims(t *testing.T) {
 	if faulted == nil {
 		t.Fatal("no fault reported for a transient Attach error (it was taken for no-sandbox and dropped)")
 	}
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 1 {
+	if got := h.liveHarvests(t); got != 1 {
 		t.Errorf("outputs_harvest live = %d, want 1 (a transient reclaims, not silently drops)", got)
 	}
 	if rows := h.fileRows(t); len(rows) != 0 {
@@ -1029,7 +1040,7 @@ func TestIdleHarvestOnCorruptAgentStateDrains(t *testing.T) {
 	if faulted != nil {
 		t.Errorf("idle harvest faulted on corrupt resolved_agent: %v (it must skip the decode it does not need)", faulted)
 	}
-	if got := h.liveOf(t, queue.OutputsHarvest); got != 0 {
+	if got := h.liveHarvests(t); got != 0 {
 		t.Errorf("outputs_harvest live = %d, want 0 (drained, not reclaim-looping on corrupt agent state)", got)
 	}
 	if rows := h.fileRows(t); len(rows) != 0 {

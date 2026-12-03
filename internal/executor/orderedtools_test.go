@@ -70,7 +70,7 @@ func TestPlatformToolIdleHarvestIsCloudOnly(t *testing.T) {
 				if envKind == "cloud" {
 					wantHarvest = 1
 				}
-				if got := h.liveOf(t, queue.OutputsHarvest); got != wantHarvest {
+				if got := h.liveOf(t, queue.IdleOutputsHarvest); got != wantHarvest {
 					t.Fatalf("idle harvest=%d, want %d for %s", got, wantHarvest, envKind)
 				}
 			})
@@ -192,7 +192,7 @@ func TestIdleHarvestAndToolsDoNotOverlap(t *testing.T) {
 			h.exec.cfg.PollInterval = time.Minute
 			ctx := context.Background()
 			h.enqueueIdleHarvest(t)
-			harvest, err := h.queue.Claim(ctx, queue.OutputsHarvest, time.Minute)
+			harvest, err := h.queue.Claim(ctx, queue.IdleOutputsHarvest, time.Minute)
 			if err != nil || harvest == nil {
 				t.Fatalf("claim harvest: %v %v", harvest, err)
 			}

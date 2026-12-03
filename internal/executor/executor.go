@@ -5,15 +5,14 @@
 // is the platform-managed one, embedding the Docker sandbox provider.
 //
 // tool_exec is the loop this package is named for but not the whole of it. The
-// same process claims three more kinds, each with its own driver file, and two
-// of them run in the executor's own process with no sandbox at all: web_exec
+// same process claims additional kinds. Two run in the executor's own process with no sandbox at all: web_exec
 // (webwork.go — web_fetch and web_search, for BOTH environment kinds, since the
 // reference's worker implements only the six sandbox tools) and mcp_exec
 // (mcpwork.go for the discovery that fills mcp_catalogs, mcpexec.go for the
 // call itself, mcpspill.go for an answer too large to inline, mcpcred.go for
 // the credential — likewise both kinds, since only this platform's driver
-// answers an MCP call). The fourth, outputs_harvest (harvest.go), is a cloud
-// session's alone: it snapshots the deliverables out of the sandbox — to open
+// answers an MCP call). The harvest kinds (harvest.go) serve cloud
+// sessions alone and snapshot the deliverables out of the sandbox — to open
 // an outcome-grading cycle, or simply because the session went idle
 // (docs/plan/38) — and a self_hosted sandbox has no file lane to read.
 // What goes INTO a sandbox lives beside them — skills.go, files.go, repos.go
@@ -413,7 +412,7 @@ func (e *Executor) Run(ctx context.Context) error {
 func (e *Executor) step(ctx context.Context) (bool, error) {
 	// Faults are reported by the processors themselves, from inside their
 	// spans — see report. kindOffset is loop-local state: Run is one goroutine.
-	kinds := [4]queue.Kind{queue.WebExec, queue.ToolExec, queue.OutputsHarvest, queue.MCPExec}
+	kinds := [...]queue.Kind{queue.WebExec, queue.ToolExec, queue.OutputsHarvest, queue.MCPExec, queue.IdleOutputsHarvest}
 	start := e.kindOffset
 	e.kindOffset = (e.kindOffset + 1) % len(kinds)
 	for i := range kinds {
@@ -429,7 +428,7 @@ func (e *Executor) step(ctx context.Context) (bool, error) {
 		switch kind {
 		case queue.WebExec:
 			_ = e.processWeb(ctx, item)
-		case queue.OutputsHarvest:
+		case queue.OutputsHarvest, queue.IdleOutputsHarvest:
 			_ = e.processHarvest(ctx, item)
 		case queue.MCPExec:
 			_ = e.processMCP(ctx, item)
@@ -1127,7 +1126,7 @@ func (e *Executor) sessionForRun(ctx context.Context, item *queue.Item) (session
 	// just stopped working, so requiring running would drain every one of them
 	// unread. An archive-triggered harvest is admitted after the archive
 	// freezes the idle session. All other work on an archived session drains.
-	harvest := item.Kind == queue.OutputsHarvest
+	harvest := item.Kind == queue.OutputsHarvest || item.Kind == queue.IdleOutputsHarvest
 	idle := status == string(domain.SessionIdle)
 	live := archivedAt == nil && (status == string(domain.SessionRunning) || (harvest && idle))
 	if item.ArchiveHarvest {

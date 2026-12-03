@@ -867,8 +867,8 @@ func TestEndTurnWithNoOutcomeHarvestsAtIdle(t *testing.T) {
 	if got := h.status(t); got != "idle" {
 		t.Fatalf("status = %q, want idle", got)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 1 {
-		t.Fatalf("live outputs_harvest = %d, want 1", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 1 {
+		t.Fatalf("live idle_outputs_harvest = %d, want 1", n)
 	}
 	if h.harvestChainGrading(t) {
 		t.Error("chain_grading = true; an idle with no outcome chains no grading turn")
@@ -888,8 +888,8 @@ func TestEndTurnOnSelfHostedNeverHarvests(t *testing.T) {
 	if got := h.status(t); got != "idle" {
 		t.Fatalf("status = %q, want idle", got)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 0 {
-		t.Errorf("live outputs_harvest = %d, want 0 (no file lane on self_hosted)", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 0 {
+		t.Errorf("live idle_outputs_harvest = %d, want 0 (no file lane on self_hosted)", n)
 	}
 }
 
@@ -908,8 +908,8 @@ func TestChildEndingThatWakesItsCoordinatorSkipsHarvest(t *testing.T) {
 	if s := h.status(t); s != "running" {
 		t.Fatalf("session = %q, want running with its woken coordinator", s)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 0 {
-		t.Errorf("live outputs_harvest = %d, want 0 (the session did not idle)", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 0 {
+		t.Errorf("live idle_outputs_harvest = %d, want 0 (the session did not idle)", n)
 	}
 	h.wakeThenDelivery(t, "", "session.thread_status_running", "agent.thread_message_received")
 }

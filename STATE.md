@@ -8,6 +8,8 @@ Agents workspace overview for the native Console. See the [private report contra
 
 ## Tasks
 
+The [mixed-version harvest contract](./internal/store/harvest_upgrade_test.go) covers idle queue routing and lease recovery for #587.
+
 The next release includes updated [Docker sandbox image requirements](./docs/self-hosted-security.md#1-sandbox-image-hardening) for #863 and #209.
 
 Web fetch document results passed the [plan 80 contracts](./docs/HISTORY.md#plan-80--web-fetch-document-results-547).
