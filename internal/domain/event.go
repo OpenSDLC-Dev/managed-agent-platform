@@ -209,6 +209,19 @@ type ContentBlock struct {
 	Text string `json:"text,omitempty"`
 }
 
+// TextDocumentBlock is a web_fetch page in an agent.tool_result.
+type TextDocumentBlock struct {
+	Type   string             `json:"type"`
+	Title  string             `json:"title,omitempty"`
+	Source TextDocumentSource `json:"source"`
+}
+
+type TextDocumentSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 // SearchResultBlock is one web_search hit as an agent.tool_result carries it —
 // the SDK's BetaManagedAgentsSearchResultBlock, field for field: the citation
 // settings, the hit's text content, the source URL, the page title, and type

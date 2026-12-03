@@ -214,6 +214,19 @@ func TestGeminiRequestSearchResult(t *testing.T) {
 	}
 }
 
+func TestGeminiRequestPlainTextDocumentToolResult(t *testing.T) {
+	got := geminiRequest(t, `{"max_tokens":8,"messages":[
+		{"role":"user","content":"Fetch a page"},
+		{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"web_fetch","input":{"url":"https://example.com/"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[
+			{"type":"document","title":"The Page","source":{"type":"text","media_type":"text/plain","data":"# The Page\n\nBody text."}}]}]}]}`)
+	turn := got["contents"].([]any)[2]
+	want := decoded(t, `{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"web_fetch","response":{"output":"# The Page\n\nBody text."}}}]}`)
+	if !reflect.DeepEqual(turn, want) {
+		t.Errorf("function response = %v, want %v", turn, want)
+	}
+}
+
 // Turns of one role in a row are one turn, as the Messages API reads them;
 // so are those a dropped turn leaves adjacent — an assistant turn holding
 // only thinking contributes no part.

@@ -88,12 +88,9 @@ const (
 // happens to the tool call then is the executor's decision, not the model's.
 type Result struct {
 	Content string
-	// SearchResults, when non-nil, is the structured content of a web_search
-	// answer: the tool_result carries these search_result blocks instead of a
-	// text block (an empty non-nil slice is an empty content array — a search
-	// with no hits). Only the executor's web driver sets it; nil keeps today's
-	// text shape byte-identical.
+	// SearchResults holds the structured hits of a successful web_search.
 	SearchResults []domain.SearchResultBlock
+	Document      *domain.TextDocumentBlock // a successful web_fetch
 	IsError       bool
 	// ReadPath is the path a read that succeeded read, as the tool resolved
 	// it, for the executor's scan of the skills above it (plan 65 decision
@@ -454,10 +451,16 @@ func TruncateRunes(s string, n int) string {
 // results outside this Runner and must honor the SAME log budget — one cap,
 // one meaning, whatever process ran the tool.
 func CapOutput(s string) string {
-	if len(s) <= MaxOutputBytes {
+	return CapOutputTo(s, MaxOutputBytes)
+}
+
+// CapOutputTo takes a nonnegative body budget in bytes. A truncated body
+// carries the same trailing notice as CapOutput.
+func CapOutputTo(s string, budget int) string {
+	if len(s) <= budget {
 		return s
 	}
-	return TruncateRunes(s, MaxOutputBytes) + "\n" + truncationNotice
+	return TruncateRunes(s, budget) + "\n" + truncationNotice
 }
 
 // capWithTrailer caps body so that body + trailer still fits MaxOutputBytes with
