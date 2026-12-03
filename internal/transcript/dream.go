@@ -187,7 +187,7 @@ func renderDreamEvent(ev domain.Event) string {
 		return section("tool call: "+Redact(p.Name), elide(Redact(string(p.Input)), dreamToolInputBudget))
 	case domain.EventUserToolResult, domain.EventUserCustomToolRes,
 		domain.EventAgentToolResult, domain.EventAgentMCPToolResult:
-		return section("tool result", elide(Redact(dreamContentText(ev.Body)), dreamToolResultBudget))
+		return section("tool result", elide(Redact(toolResultText(ev, dreamContentText)), dreamToolResultBudget))
 	case domain.EventAgentThreadMessageReceived:
 		// The kept half of the delegation pair: in the session view this is the
 		// only carrier of a child's result, because the child's own

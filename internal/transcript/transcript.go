@@ -8,6 +8,7 @@
 package transcript
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -73,7 +74,7 @@ func Render(history []domain.Event) string {
 				}
 			case domain.EventUserToolResult, domain.EventUserCustomToolRes,
 				domain.EventAgentToolResult, domain.EventAgentMCPToolResult:
-				add("tool result", ContentText(ev.Body))
+				add("tool result", toolResultText(ev, ContentText))
 			}
 		}
 	}
@@ -89,6 +90,24 @@ func Render(history []domain.Event) string {
 		out = out[:GraderTranscriptBudget] + "\n[transcript truncated]"
 	}
 	return out
+}
+
+// A successful web_fetch carries the same reader text that older sessions
+// stored in a text block. Give both renderers that text before applying their
+// respective redaction and size budgets.
+func toolResultText(ev domain.Event, fallback func([]byte) string) string {
+	if ev.Type == domain.EventAgentToolResult && bytes.Contains(ev.Body, []byte(`"document"`)) {
+		var body struct {
+			Content []domain.TextDocumentBlock `json:"content"`
+		}
+		if json.Unmarshal(ev.Body, &body) == nil && len(body.Content) == 1 {
+			doc := body.Content[0]
+			if doc.Type == "document" && doc.Source.Type == "text" && doc.Source.MediaType == "text/plain" && doc.Source.Data != "" {
+				return doc.Source.Data
+			}
+		}
+	}
+	return fallback(ev.Body)
 }
 
 // ContentText flattens an event body's content — a string or a block array —

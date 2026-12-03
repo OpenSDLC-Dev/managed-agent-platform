@@ -25,9 +25,9 @@
 //     tool loop — every Anthropic upstream signs its blocks;
 //   - a tool_result's is_error is dropped, as a tool message has no such
 //     field; its content, which says what failed, goes on;
-//   - an image in a user turn becomes an image_url part, a base64 source as
-//     a data URL; anywhere else, and every other block — a document, a
-//     search_result outside a tool_result, a server tool's — is refused;
+//   - an image in a user turn becomes an image_url part. In a tool_result,
+//     a plain-text document contributes its source data and a search_result
+//     contributes its rendered hit. Unsupported blocks are refused.
 //   - a tool name past the 64 characters a function name takes goes out
 //     shortened (FunctionName) and comes back as the tool's own (Names), and
 //     two tools that would go out under one name are refused.
@@ -40,6 +40,7 @@ import (
 	"strings"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/unknownkey"
 )
 
 // Message is one Anthropic turn: its role, and its content, a string or an
@@ -238,11 +239,8 @@ func arguments(raw json.RawMessage) (string, error) {
 	return buf.String(), nil
 }
 
-// resultText flattens a tool_result's content, a string or an array of
-// blocks, into the text a tool message carries. A search_result renders
-// through provider.SearchResultText, which provider/anthropic's
-// flatten_search_results and the gateway's profiles share; any other block,
-// an image among them, has no place in a tool message and is refused.
+// resultText flattens text, plain-text documents and search hits into a
+// Chat Completions tool message.
 func resultText(raw json.RawMessage) (string, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
@@ -266,6 +264,12 @@ func resultText(raw json.RawMessage) (string, error) {
 				return "", fmt.Errorf("[%d].text: must be a string", j)
 			}
 			out = append(out, t)
+		case "document":
+			data, err := plainTextDocument(b)
+			if err != nil {
+				return "", fmt.Errorf("[%d].%w", j, err)
+			}
+			out = append(out, data)
 		case "search_result":
 			title, _ := text(b, "title")
 			flat, err := provider.SearchResultText(title, b["source"], b["content"])
@@ -283,6 +287,36 @@ func resultText(raw json.RawMessage) (string, error) {
 		}
 	}
 	return strings.Join(out, ""), nil
+}
+
+// plainTextDocument reads the source data of a web_fetch document for text
+// tool responses. Its title is reader metadata. Other document features,
+// such as citation requests, have no representation in the flattened result.
+func plainTextDocument(block map[string]json.RawMessage) (string, error) {
+	if k, ok := unknownkey.Least(block, "type", "title", "source", "cache_control"); ok {
+		return "", fmt.Errorf("%s: unsupported document field", k)
+	}
+	if _, ok := text(block, "title"); !ok && !null(block["title"]) {
+		return "", fmt.Errorf("title: must be a string")
+	}
+	var src map[string]json.RawMessage
+	if json.Unmarshal(block["source"], &src) != nil || src == nil {
+		return "", fmt.Errorf("source: must be an object")
+	}
+	if typ, _ := text(src, "type"); typ != "text" {
+		return "", fmt.Errorf("source.type: unsupported document source %q", typ)
+	}
+	if media, _ := text(src, "media_type"); media != "text/plain" {
+		return "", fmt.Errorf("source.media_type: expected text/plain")
+	}
+	if k, ok := unknownkey.Least(src, "type", "media_type", "data"); ok {
+		return "", fmt.Errorf("source.%s: unsupported document source field", k)
+	}
+	data, ok := text(src, "data")
+	if !ok || data == "" {
+		return "", fmt.Errorf("source.data: must be a non-empty string")
+	}
+	return data, nil
 }
 
 // text is obj[key] when it is a JSON string; null and anything else is

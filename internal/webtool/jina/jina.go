@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webtool"
+	"go.yaml.in/yaml/v3"
 )
 
 // DefaultBaseURL is Jina Reader's public endpoint. A deployment may point the
@@ -89,5 +91,39 @@ func (c *Client) Fetch(ctx context.Context, target string) (webtool.FetchResult,
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return webtool.FetchResult{}, webtool.HTTPError("jina fetch", resp.Status, data, c.key)
 	}
-	return webtool.FetchResult{Content: string(data), Truncated: truncated}, nil
+	content := string(data)
+	return webtool.FetchResult{Title: readerTitle(content), Content: content, Truncated: truncated}, nil
+}
+
+var frontmatterEnd = regexp.MustCompile(`(?m)^---\r?$`)
+
+// readerTitle recognizes Reader's leading Title line or YAML frontmatter.
+// Keep metadata parsing bounded even when the reader returns a very large page.
+func readerTitle(content string) string {
+	const maxMetadataBytes = 8 << 10
+	if len(content) > maxMetadataBytes {
+		end := strings.LastIndexByte(content[:maxMetadataBytes], '\n')
+		if end < 0 {
+			return ""
+		}
+		content = content[:end]
+	}
+	first, rest, _ := strings.Cut(strings.TrimPrefix(content, "\uFEFF"), "\n")
+	if title, ok := strings.CutPrefix(first, "Title:"); ok {
+		return strings.TrimSpace(title)
+	}
+	if strings.TrimSuffix(first, "\r") != "---" {
+		return ""
+	}
+	end := frontmatterEnd.FindStringIndex(rest)
+	if end == nil {
+		return ""
+	}
+	var metadata struct {
+		Title string `yaml:"title"`
+	}
+	if err := yaml.Unmarshal([]byte(rest[:end[0]]), &metadata); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(metadata.Title)
 }

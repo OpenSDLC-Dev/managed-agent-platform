@@ -25,6 +25,32 @@ func TestFetcherContract(t *testing.T) {
 	})
 }
 
+func TestFetchReaderTitle(t *testing.T) {
+	for _, tc := range []struct{ name, body, title string }{
+		{"reader", "Title: A: B\r\n\r\nURL Source: https://example.com\r\n", "A: B"},
+		{"frontmatter", "---\r\nmeta-viewport: mobile\r\ntitle: 'A: B'\r\n---\r\n# Heading\n", "A: B"},
+		{"large page", "---\ntitle: Brief\n---\n" + strings.Repeat("x", 16<<10), "Brief"},
+		{"body only", "Markdown Content:\nTitle: in the body", ""},
+		{"incomplete", "---\ntitle: Not metadata\n# Body", ""},
+		{"malformed", "---\ntitle: [unterminated\n---\nPage", ""},
+		{"oversize", "Title: " + strings.Repeat("x", 16<<10) + "\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			page, err := jina.New(srv.URL, "").Fetch(t.Context(), "https://example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if page.Title != tc.title || page.Content != tc.body {
+				t.Errorf("title = %q, want %q, body preserved = %t", page.Title, tc.title, page.Content == tc.body)
+			}
+		})
+	}
+}
+
 func TestFetchRequestShape(t *testing.T) {
 	var uri, auth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

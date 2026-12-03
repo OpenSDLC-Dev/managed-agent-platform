@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
@@ -19,6 +20,22 @@ import (
 // update rewrites the fixtures after a deliberate layout change:
 // `go test ./internal/transcript/ -update`, then read the diff.
 var update = flag.Bool("update", false, "rewrite the golden files")
+
+func TestWebFetchDocumentRendersAsItsPageText(t *testing.T) {
+	page := "API_KEY=abcdefgh123456\n" + strings.Repeat("page text\n", 600)
+	result := func(block any) domain.Event {
+		return mustEvent(t, 1, domain.EventAgentToolResult, map[string]any{"content": []any{block}})
+	}
+	legacy := result(map[string]string{"type": "text", "text": page})
+	doc := result(map[string]any{"type": "document", "title": "Reader title",
+		"source": map[string]string{"type": "text", "media_type": "text/plain", "data": page}})
+	if got, want := Render([]domain.Event{doc}), Render([]domain.Event{legacy}); got != want {
+		t.Errorf("grader transcript differs from the page text (got %d bytes, want %d)", len(got), len(want))
+	}
+	if got, want := string(renderEvents(t, doc).Text), string(renderEvents(t, legacy).Text); got != want {
+		t.Errorf("dream transcript differs from the redacted, budgeted page text (got %d bytes, want %d)", len(got), len(want))
+	}
+}
 
 // checkGolden compares a rendered transcript against its fixture. The runner
 // never parses this text — the model reads it — so what a golden file buys is
