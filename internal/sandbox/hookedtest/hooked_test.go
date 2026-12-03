@@ -404,50 +404,15 @@ func TestPlatformScriptsTakeNoStatusAStartupChose(t *testing.T) {
 			}
 			x := []byte("x")
 
-			switch b.Name {
-			case "docker":
-				for _, status := range []int{0, 1, sandbox.ExitPathNotDirectory} {
-					dir := fmt.Sprintf("/workspace/mkdir%d", status)
-					arm(sb, "mkdir", status)
-					ended(sb, "mkdir", status, sb.WriteFile(ctx, dir+"/f", x))
-					absent(dir + "/f")
-				}
-				for _, status := range []int{0, 1, sandbox.ExitPathIsDirectory, sandbox.ExitPathNotReplaceable} {
-					path := fmt.Sprintf("/workspace/rename%d", status)
-					arm(sb, "rename", status)
-					ended(sb, "rename", status, sb.WriteFile(ctx, path, x))
-					absent(path)
-				}
-				for _, label := range []string{"bulkprepare", "bulkrename"} {
-					for _, status := range []int{0, sandbox.ExitPathIsDirectory, sandbox.ExitPathNotReplaceable, sandbox.ExitPathNotWritable} {
-						dir := fmt.Sprintf("/workspace/%s%d", label, status)
-						arm(sb, label, status)
-						ended(sb, label, status, sb.WriteFiles(ctx, batch(dir)))
-						absent(dir + "/a.md")
-					}
-				}
-				// A read-only root refuses every archive PUT, and a read through a
-				// file is a daemon error, so each probe below classifies a
-				// refusal the daemon already made.
+			if b.Name == "docker" {
+				const largeFile = "/workspace/interrupted-upload"
+				arm(sb, "write", 7)
+				ended(sb, "write", 7, sb.WriteFile(ctx, largeFile, bytes.Repeat(x, 8<<20)))
+				absent(largeFile)
 				arm(ro, "pathfault", sandbox.ExitPathNotDirectory)
 				_, err := ro.ReadFile(ctx, "/etc/passwd/x")
 				unclassified(ro, "pathfault", sandbox.ExitPathNotDirectory, err, sandbox.ErrNotDirectory)
-				for status, wrong := range map[int]error{sandbox.ExitPathIsDirectory: sandbox.ErrIsDirectory, sandbox.ExitPathNotReplaceable: sandbox.ErrNotReplaceable} {
-					arm(ro, "replaceable", status)
-					err := ro.WriteFile(ctx, "/etc/map-replaceable", x)
-					unclassified(ro, "replaceable", status, err, wrong)
-					// The replaceability probe answered nothing, so the writability
-					// probe after it, unarmed, names the read-only root.
-					if !errors.Is(err, sandbox.ErrNotWritable) {
-						t.Errorf("replaceable ended with %d: %v; want the writability probe's answer", status, err)
-					}
-				}
-				arm(ro, "writable", sandbox.ExitPathNotWritable)
-				unclassified(ro, "writable", sandbox.ExitPathNotWritable, ro.WriteFile(ctx, "/etc/map-writable", x), sandbox.ErrNotWritable)
-				arm(ro, "bulkrefused", sandbox.ExitPathIsDirectory)
-				unclassified(ro, "bulkrefused", sandbox.ExitPathIsDirectory,
-					ro.WriteFiles(ctx, []sandbox.FileWrite{{Path: "/etc/map-bulk.md", Data: x}}), sandbox.ErrIsDirectory)
-			case "k8s":
+			} else {
 				if err := sb.WriteFile(ctx, "/workspace/present", []byte("here")); err != nil {
 					t.Fatalf("write: %v", err)
 				}
@@ -459,38 +424,6 @@ func TestPlatformScriptsTakeNoStatusAStartupChose(t *testing.T) {
 						t.Errorf("read ended with %d answered %q", status, got)
 					}
 				}
-				for _, status := range []int{0, 14, sandbox.ExitPathNotDirectory, sandbox.ExitPathIsDirectory, sandbox.ExitPathNotReplaceable, sandbox.ExitPathNotWritable} {
-					path := fmt.Sprintf("/workspace/write%d", status)
-					arm(sb, "write", status)
-					ended(sb, "write", status, sb.WriteFile(ctx, path, x))
-					absent(path)
-				}
-				for _, status := range []int{0, sandbox.ExitPathIsDirectory, sandbox.ExitBulkExtract, sandbox.ExitPathNotReplaceable, sandbox.ExitPathNotWritable} {
-					dir := fmt.Sprintf("/workspace/bulk%d", status)
-					arm(sb, "bulkwrite", status)
-					ended(sb, "bulkwrite", status, sb.WriteFiles(ctx, batch(dir)))
-					absent(dir + "/a.md")
-				}
-				// A member a file blocks fails the extraction, which runs the
-				// prepare pass.
-				if err := sb.WriteFile(ctx, "/workspace/blocker", x); err != nil {
-					t.Fatalf("write: %v", err)
-				}
-				for _, status := range []int{0, sandbox.ExitPathNotDirectory} {
-					arm(sb, "bulkprepare", status)
-					ended(sb, "bulkprepare", status, sb.WriteFiles(ctx, batch("/workspace/blocker/sub")))
-				}
-				// A directory the sandbox user cannot create in fails the
-				// extraction after the prepare pass, which runs the refusal probe.
-				for _, status := range []int{sandbox.ExitPathNotWritable, sandbox.ExitPathIsDirectory} {
-					wrong := sandbox.ErrNotWritable
-					if status == sandbox.ExitPathIsDirectory {
-						wrong = sandbox.ErrIsDirectory
-					}
-					arm(ro, "bulkrefused", status)
-					unclassified(ro, "bulkrefused", status,
-						ro.WriteFiles(ctx, []sandbox.FileWrite{{Path: "/etc/map-bulk.md", Data: x}}), wrong)
-				}
 				// The exec's own exit record: the command that arms it has run.
 				for _, status := range []int{0, 7} {
 					_, err := sh(sb, hookedtest.ExitArm("exit", status))
@@ -500,6 +433,39 @@ func TestPlatformScriptsTakeNoStatusAStartupChose(t *testing.T) {
 					}
 					ended(sb, "exit", status, err)
 				}
+			}
+
+			for _, status := range []int{0, 14, sandbox.ExitPathNotDirectory, sandbox.ExitPathIsDirectory, sandbox.ExitPathNotReplaceable, sandbox.ExitPathNotWritable} {
+				path := fmt.Sprintf("/workspace/write%d", status)
+				arm(sb, "write", status)
+				ended(sb, "write", status, sb.WriteFile(ctx, path, x))
+				absent(path)
+			}
+			for _, status := range []int{0, sandbox.ExitPathIsDirectory, sandbox.ExitBulkExtract, sandbox.ExitPathNotReplaceable, sandbox.ExitPathNotWritable} {
+				dir := fmt.Sprintf("/workspace/bulk%d", status)
+				arm(sb, "bulkwrite", status)
+				ended(sb, "bulkwrite", status, sb.WriteFiles(ctx, batch(dir)))
+				absent(dir + "/a.md")
+			}
+			// A member a file blocks fails the extraction, which runs the
+			// prepare pass.
+			if err := sb.WriteFile(ctx, "/workspace/blocker", x); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			for _, status := range []int{0, sandbox.ExitPathNotDirectory} {
+				arm(sb, "bulkprepare", status)
+				ended(sb, "bulkprepare", status, sb.WriteFiles(ctx, batch("/workspace/blocker/sub")))
+			}
+			// A directory the sandbox user cannot create in fails the
+			// extraction after the prepare pass, which runs the refusal probe.
+			for _, status := range []int{sandbox.ExitPathNotWritable, sandbox.ExitPathIsDirectory} {
+				wrong := sandbox.ErrNotWritable
+				if status == sandbox.ExitPathIsDirectory {
+					wrong = sandbox.ErrIsDirectory
+				}
+				arm(ro, "bulkrefused", status)
+				unclassified(ro, "bulkrefused", status,
+					ro.WriteFiles(ctx, []sandbox.FileWrite{{Path: "/etc/map-bulk.md", Data: x}}), wrong)
 			}
 		})
 	}

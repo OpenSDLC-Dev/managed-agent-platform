@@ -838,23 +838,11 @@ effective UID before entering the image's startup command or a tool exec.
   cgroup limits and capability drops (`sandbox.Hardening`, defaults on), which is also
   the only containment for a process that escaped the exec deadline's process-group
   kill by calling `setsid`.
-- **The platform runs nothing in a sandbox as anyone but the sandbox's own user.** No
-  privileged exec, on either backend — the operator's `SANDBOX_RUN_AS_USER` (or the
-  image's own user) is who every command runs as, cleanup included. One place had to be
-  designed around it: docker's daemon lands a write's temporary as root, so a refused
-  write leaves one where the sandbox uid cannot unlink, and the obvious `exec -u 0`
-  cleanup was measured to be unboundable — `docker exec -u 0` starts with `AT_SECURE=0`
-  and runs the image's own binary and libraries, so an image's `BASH_ENV`, `LD_PRELOAD`
-  or `LD_DEBUG_OUTPUT`, or an `/etc/ld.so.preload` no environment setting closes, all
-  reach it. The daemon empties what it landed instead, executing nothing (#310) — and
-  the same for a **batch**, whose two sheds now name on stdout what their own `rm` could
-  not take so the daemon can empty what is left in one archive — one per directory
-  under a read-only root, cut as that root's deliveries are (#316, #859) — best
-  effort, and with the exec-error branch's carve-out, exactly as the single write's. What
-  pins the invariant is structural — docker's `execConfig` carries no `User` field to
-  set, so no exec can name one — with a real-image row
-  (`TestTheRootShedRunsNoAgentCodeOnANonRootImage`) covering the shell-hook channel
-  behind it; what an operator must configure around it is docs/self-hosted-security.md.
+- **Sandbox writes run as the sandbox user.** Docker and Kubernetes stream file
+  contents into an exec as the image user or configured UID. The shared file
+  writer stages data beside its target, checks transfer completion and renames
+  it into place. Batch writes extract inside the sandbox, and cleanup uses the
+  same credentials. The Docker UID guard applies to both command and file execs.
 - **A skill archive is verified before it is extracted.** The registry records the
   archive's sha256 at upload (Postgres) while the bytes live in object storage; both
   materialization halves check the object they read back against that digest before

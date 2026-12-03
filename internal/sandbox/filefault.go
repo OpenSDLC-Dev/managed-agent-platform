@@ -30,10 +30,7 @@ const (
 	// promised — the manifest names a temporary file that is not there.
 	ExitBulkIncomplete = 17
 	// ExitBulkExtract: a bulk write's archive could not be extracted by the
-	// sandbox itself. Only a backend that extracts in-sandbox can report it (the
-	// docker daemon extracts on the host, and answers over HTTP instead), but the
-	// number is reserved here with the rest so no backend's private codes collide
-	// with it.
+	// sandbox user. The caller can classify the refusal and retry delivery.
 	ExitBulkExtract = 18
 	// ExitPathNotReplaceable: the target of a write cannot be renamed onto — a
 	// device node, or a mount point (a file bind-mounted into the sandbox). The
@@ -110,22 +107,9 @@ __map_path_fault() {
 // land the replacing file world-writable. What the rename replaces is the link, and
 // a link has no mode worth having. A FIFO, socket or device node is skipped the
 // same way. Where there is nothing to carry over, the temporary file keeps its own
-// mode — 0644 on both backends, by two routes the platform fixes rather than the
-// image: the docker backend's tar header says so, and the k8s write script sets
-// `umask 022` and then chmods the file it creates to 0644 outright, because a
-// parent directory's default POSIX ACL decides those bits over the umask (#212,
-// #213).
-//
-// Every failure here is silent, and deliberately so: the bytes are landed and the
-// write is one `mv` from succeeding, so a step that cannot run costs the mode
-// rather than the write. Two paths reach it. An image whose `stat` cannot do `-c`
-// keeps the mode behavior it had before this existed. And on the docker backend the
-// temporary file is extracted by the daemon rather than created by the sandbox
-// user, so an image whose default user is not root cannot chmod it and the write
-// still lands 0644 — where the k8s backend, whose `tee` creates the file as the
-// sandbox user, preserves the mode. That residual divergence is measured and
-// tracked (#209); the contract suite runs root-default images, so it does not see
-// it.
+// mode. The write script explicitly sets 0644 for a new regular file. The
+// sandbox user owns the temporary and can carry the target's permissions onto it.
+// If stat or chmod is unavailable, the write retains the temporary's mode.
 //
 // `stat` and `chmod` come off the agent's own PATH, as `mkdir`, `tee`, `mv` and
 // `rm` in both write paths already do, so a planted `stat` chooses what mode this

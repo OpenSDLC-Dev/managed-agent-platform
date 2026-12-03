@@ -71,7 +71,7 @@ func TestDockerTransportStallContract(t *testing.T) {
 				}
 			})
 			t.Cleanup(func() { close(unblock) })
-			return p.attach("abc", "/workspace", "", false)
+			return p.attach("abc", "/workspace", "")
 		},
 
 		WedgedExecStream: func(t *testing.T, stall time.Duration) sandbox.Sandbox {
@@ -90,7 +90,7 @@ func TestDockerTransportStallContract(t *testing.T) {
 				}
 			})
 			t.Cleanup(func() { close(unblock) })
-			return p.attach("abc", "/workspace", "", false)
+			return p.attach("abc", "/workspace", "")
 		},
 
 		WedgedReadFile: func(t *testing.T, stall time.Duration) sandbox.Sandbox {
@@ -107,21 +107,27 @@ func TestDockerTransportStallContract(t *testing.T) {
 				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			})
 			t.Cleanup(func() { close(unblock) })
-			return p.attach("abc", "/workspace", "", false)
+			return p.attach("abc", "/workspace", "")
 		},
 
 		WedgedWriteFile: func(t *testing.T, stall time.Duration) sandbox.Sandbox {
 			unblock := make(chan struct{})
 			p := stallFakeDaemon(t, stall, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPut && r.URL.Path == "/containers/abc/archive" {
-					_, _ = io.Copy(io.Discard, r.Body)
+				switch r.URL.Path {
+				case "/containers/abc/exec":
+					_, _ = io.WriteString(w, `{"Id":"write"}`)
+					return
+				case "/exec/write/start":
+					conn, rw := upgradeExec(t, w, r)
+					defer conn.Close()
+					_, _ = io.Copy(io.Discard, rw)
 					<-unblock
 					return
 				}
 				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			})
 			t.Cleanup(func() { close(unblock) })
-			return p.attach("abc", "/workspace", "", false)
+			return p.attach("abc", "/workspace", "")
 		},
 	})
 }
@@ -161,7 +167,7 @@ func TestDockerStallGuardCoversUnixSocketAndControlRPCs(t *testing.T) {
 			<-unblock
 		})
 		t.Cleanup(func() { close(unblock) })
-		_, err := p.attach("abc", "/workspace", "", false).Exec(context.Background(), sandbox.ExecRequest{
+		_, err := p.attach("abc", "/workspace", "").Exec(context.Background(), sandbox.ExecRequest{
 			Command: "echo hi", Timeout: 10 * time.Second,
 		})
 		if !errors.Is(err, sandbox.ErrStalled) {
@@ -185,7 +191,7 @@ func TestDockerStallGuardCoversUnixSocketAndControlRPCs(t *testing.T) {
 			}
 		})
 		t.Cleanup(func() { close(unblock) })
-		_, err := p.attach("abc", "/workspace", "", false).Exec(context.Background(), sandbox.ExecRequest{Command: "echo done"})
+		_, err := p.attach("abc", "/workspace", "").Exec(context.Background(), sandbox.ExecRequest{Command: "echo done"})
 		if !errors.Is(err, sandbox.ErrStalled) {
 			t.Fatalf("wedged execInspect err = %v, want ErrStalled", err)
 		}
@@ -265,10 +271,7 @@ func TestDockerStallGuardCoversUnixSocketAndControlRPCs(t *testing.T) {
 		const chunks = 8
 		const chunkSize = 1024
 		payload := bytes.Repeat([]byte("r"), chunks*chunkSize)
-		tarball, err := tarFile("a.txt", payload)
-		if err != nil {
-			t.Fatal(err)
-		}
+		tarball := tarball(t, &tar.Header{Name: "a.txt", Mode: 0644, Size: int64(len(payload))}, string(payload))
 		p := stallFakeDaemon(t, budget, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			flusher := w.(http.Flusher)
@@ -284,7 +287,7 @@ func TestDockerStallGuardCoversUnixSocketAndControlRPCs(t *testing.T) {
 				}
 			}
 		})
-		rc, size, err := p.attach("abc", "/workspace", "", false).ReadFileStream(context.Background(), "/workspace/a.txt", sandbox.MaxFileBytes)
+		rc, size, err := p.attach("abc", "/workspace", "").ReadFileStream(context.Background(), "/workspace/a.txt", sandbox.MaxFileBytes)
 		if err != nil {
 			t.Fatalf("ReadFileStream: %v", err)
 		}
