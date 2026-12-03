@@ -48,6 +48,13 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 80 — Web fetch document results (#547)
+
+The PostgreSQL executor contract reads the recorded document shape through the
+pinned SDK. OpenAI Chat Completions and Gemini request tests assert that the
+next tool response carries the page text. Grading and Dream transcript tests
+compare the new result with a historical text result. [Plan 80](./plan/80_web-fetch-document.md)
+
 ## Plan 79 — Session list cost and budget (#1102, #432)
 
 The maintainer chose read-only delivery and Gateway-configured model pricing. The [PostgreSQL contract](../internal/api/session_cost_test.go) reads a session costing 14 fen, its 30-fen cap and an independently reported zero-cost child through the resource endpoints. A second workspace cannot read them. The original contract used USD. The maintainer subsequently selected the serving Gateway deployment’s CNY rates for new sessions, as recorded in the [upgrade decision](./plan/79_session-cost-budget.md#upgrade-from-usd). The [gateway rehearsal](../acceptance/session_budget_test.go) covers tool-result settlement, budget pause and automatic recovery by a fresh brain after a cap change.

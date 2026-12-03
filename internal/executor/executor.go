@@ -1023,11 +1023,10 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.
 
 // toolResultEvent renders a Result as an agent.tool_result event body:
 // tool_use_id + content blocks + is_error, matching the wire's
-// BetaManagedAgentsAgentToolResultEvent and what replay reads back. A
-// SearchResults set (a web_search answer) IS the content — search_result
-// blocks (the web driver answers a no-hit search with a text block, so the
-// array is never empty in practice). Otherwise empty output (a read of an
-// empty file) becomes the reference runner's toolset.NoOutput text block
+// BetaManagedAgentsAgentToolResultEvent and what replay reads back. The web
+// driver supplies document blocks for fetches and search_result blocks for
+// hits. Empty text output, such as a read of an empty file, becomes the
+// reference runner's toolset.NoOutput text block
 // (since anthropic-sdk-go v1.63.1 — betasessiontoolrunner.go
 // toToolResultContent), never a text block with an empty string — a Messages
 // endpoint rejects an empty text block, and that request is what the brain
@@ -1037,9 +1036,12 @@ func toolResultEvent(useID domain.ID, res toolset.Result) (events.NewEvent, erro
 	// a backend's err.Error() (which can quote a server-controlled body) and
 	// never passes Runner.dispatch, so this is the last stop before jsonb.
 	var content any
-	if res.SearchResults != nil {
+	switch {
+	case res.Document != nil:
+		content = []*domain.TextDocumentBlock{res.Document}
+	case res.SearchResults != nil:
 		content = res.SearchResults
-	} else {
+	default:
 		text := toolset.SanitizeText(res.Content)
 		if text == "" {
 			text = toolset.NoOutput

@@ -147,6 +147,38 @@ func TestRequestMessages(t *testing.T) {
 	}
 }
 
+func TestRequestPlainTextDocumentToolResult(t *testing.T) {
+	got := request(t, `{"model":"a","max_tokens":8,"messages":[
+		{"role":"user","content":"Fetch a page"},
+		{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"web_fetch","input":{"url":"https://example.com/"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[
+			{"type":"document","title":"The Page","source":{"type":"text","media_type":"text/plain","data":"# The Page\n\nBody text."}}]}]}]}`)
+	msg := got["messages"].([]any)[2]
+	want := decoded(t, `{"role":"tool","tool_call_id":"call_1","content":"# The Page\n\nBody text."}`)
+	if !reflect.DeepEqual(msg, want) {
+		t.Errorf("tool message = %v, want %v", msg, want)
+	}
+}
+
+func TestDocumentToolResultRefusals(t *testing.T) {
+	const source = `"source":{"type":"text","media_type":"text/plain","data":"body"}`
+	for _, tc := range []struct{ fields, want string }{
+		{`"source":{"type":"url","url":"https://example.com"}`, "source.type"},
+		{`"source":{"type":"text","media_type":"text/html","data":"body"}`, "source.media_type"},
+		{`"source":{"type":"text","media_type":"text/plain","data":3}`, "source.data"},
+		{`"source":{"type":"text","media_type":"text/plain","data":"body","extra":true}`, "source.extra"},
+		{source + `,"title":[]`, "title"},
+		{source + `,"citations":{"enabled":true}`, "citations"},
+		{source + `,"context":"instructions for reading the page"`, "context"},
+	} {
+		body := `[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document",` + tc.fields + `}]}]`
+		_, err := convert.Messages("", []convert.Message{{Role: "user", Content: json.RawMessage(body)}})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("document with %s: error = %v, want %s", tc.fields, err, tc.want)
+		}
+	}
+}
+
 // What has no Chat Completions counterpart, and changes what the caller can
 // rely on, is refused, naming the field as the caller wrote it — and so is
 // a field the conversion does not know.

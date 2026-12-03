@@ -346,7 +346,15 @@ func (e *Executor) runWebTool(ctx context.Context, sid domain.ID, u toolUse) too
 		// so a transport-truncated page is always also log-capped here and the
 		// model sees the truncation notice either way. Sanitized for the same
 		// jsonb reason as the search strings above.
-		return toolset.Result{Content: toolset.CapOutput(toolset.SanitizeText(page.Content))}
+		title := capLabel(page.Title)
+		body := toolset.CapOutputTo(toolset.SanitizeText(page.Content), toolset.MaxOutputBytes-len(title))
+		if body == "" {
+			body = toolset.NoOutput
+		}
+		return toolset.Result{Document: &domain.TextDocumentBlock{
+			Type: "document", Title: title,
+			Source: domain.TextDocumentSource{Type: "text", MediaType: "text/plain", Data: body},
+		}}
 	}
 	// Unreachable while IsWebTool and this switch agree; the check is what
 	// keeps them agreeing.

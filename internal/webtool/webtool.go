@@ -35,6 +35,7 @@ type Searcher interface {
 // FetchResult is a fetched page. Truncated reports that Content stopped at
 // MaxContentBytes rather than at the page's own end.
 type FetchResult struct {
+	Title     string // optional page title from reader metadata
 	Content   string
 	Truncated bool
 }

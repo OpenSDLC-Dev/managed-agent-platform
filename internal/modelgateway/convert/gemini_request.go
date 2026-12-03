@@ -95,12 +95,12 @@ type geminiResult struct {
 // In the turns, a user turn is user and an assistant turn model; consecutive
 // turns of one role are one turn, as the Messages API reads them. Text is
 // text, an empty one sent as nothing; a base64 image is inlineData, and every
-// other source and block is refused — a document, a search_result outside a
-// tool_result, a server tool's. A tool_use is a functionCall under its id and
+// other top-level source and block is refused. A tool_use is a functionCall under its id and
 // its GeminiName; a tool_result a functionResponse naming the tool its
 // tool_use called, its text the response's output, or its error under
 // is_error, its images the response's parts, and a search_result in it the
-// text provider.SearchResultText renders. A thinking block carries back only the
+// text provider.SearchResultText renders. A plain-text document in a tool
+// result contributes its source data. A thinking block carries back only the
 // Gemini signature it may hold, onto the turn's first functionCall, where a
 // call with none carries skipSignature; its text goes nowhere, nor does
 // another protocol's thinking or redacted_thinking.
@@ -442,6 +442,12 @@ func geminiResultContent(raw json.RawMessage) (string, []geminiPart, error) {
 				return "", nil, fmt.Errorf("[%d].text: must be a string", j)
 			}
 			out = append(out, t)
+		case "document":
+			data, err := plainTextDocument(b)
+			if err != nil {
+				return "", nil, fmt.Errorf("[%d].%w", j, err)
+			}
+			out = append(out, data)
 		case "search_result":
 			title, _ := text(b, "title")
 			flat, err := provider.SearchResultText(title, b["source"], b["content"])

@@ -17,6 +17,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webtool"
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -74,24 +75,7 @@ func fetchUse(url string) string {
 	return string(b)
 }
 
-// toolResults decodes the session's agent.tool_result bodies.
-type resultBody struct {
-	ToolUseID string `json:"tool_use_id"`
-	IsError   bool   `json:"is_error"`
-	Content   []struct {
-		Type      string `json:"type"`
-		Text      string `json:"text"`
-		Title     string `json:"title"`
-		Source    string `json:"source"`
-		Citations *struct {
-			Enabled bool `json:"enabled"`
-		} `json:"citations"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	} `json:"content"`
-}
+type resultBody = anthropic.BetaManagedAgentsAgentToolResultEvent
 
 func (h *harness) toolResults(t *testing.T) []resultBody {
 	t.Helper()
@@ -147,7 +131,7 @@ func TestWebSearchAnswersWithSearchResultBlocks(t *testing.T) {
 		t.Fatalf("content = %+v, want two search_result blocks", r.Content)
 	}
 	first := r.Content[0]
-	if first.Title != "Go docs" || first.Source != "https://go.dev/doc/" {
+	if first.Title != "Go docs" || first.Source.OfString != "https://go.dev/doc/" {
 		t.Errorf("hit = %+v, want the Tavily hit's title and URL", first)
 	}
 	if len(first.Content) != 1 || first.Content[0].Type != "text" || first.Content[0].Text != "How to write Go." {
@@ -156,7 +140,7 @@ func TestWebSearchAnswersWithSearchResultBlocks(t *testing.T) {
 	// Every block, not just the first: the flag is set per block, so a partial
 	// enablement has to fail here rather than hide behind hit one.
 	for i, b := range r.Content {
-		if b.Citations == nil || !b.Citations.Enabled {
+		if !b.JSON.Citations.Valid() || !b.Citations.Enabled {
 			t.Errorf("block %d citations = %+v, want present with enabled true", i, b.Citations)
 		}
 	}
@@ -264,10 +248,10 @@ func TestWebSearchBoundsAndNormalizesTheAnswer(t *testing.T) {
 	if len(blocks[0].Content) != 1 || len(blocks[1].Content) != 0 {
 		t.Errorf("budget split = %d/%d content blocks, want 1/0", len(blocks[0].Content), len(blocks[1].Content))
 	}
-	if blocks[1].Title != "second" || blocks[1].Source != "https://b.example/" {
+	if blocks[1].Title != "second" || blocks[1].Source.OfString != "https://b.example/" {
 		t.Errorf("over-budget hit lost its identity: %+v", blocks[1])
 	}
-	if blocks[2].Title != "thirdthird" || blocks[2].Source != "https://c.example/" {
+	if blocks[2].Title != "thirdthird" || blocks[2].Source.OfString != "https://c.example/" {
 		t.Errorf("NUL sanitation: %+v", blocks[2])
 	}
 	if blocks[3].Title != "https://d.example/" {
@@ -275,8 +259,9 @@ func TestWebSearchBoundsAndNormalizesTheAnswer(t *testing.T) {
 	}
 }
 
-func TestWebFetchAnswersWithTextBlock(t *testing.T) {
-	h := webHarness(t, "", "# The Page\n\nBody text.")
+func TestWebFetchAnswersWithDocumentBlock(t *testing.T) {
+	const body = "---\nmeta-viewport: width=device-width\ntitle: The Page\n---\n\n# The Page\n\nBody text."
+	h := webHarness(t, "", body)
 	h.userSays(t, "Summarize https://example.com/page please.")
 	uses := h.suspendWeb(t, fetchUse("https://example.com/page"))
 
@@ -294,11 +279,50 @@ func TestWebFetchAnswersWithTextBlock(t *testing.T) {
 	if err := h.pool.QueryRow(t.Context(), `SELECT fetches FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''`, h.sid.String()).Scan(&fetches); err != nil || fetches != 1 {
 		t.Fatalf("web fetch usage = %d, %v", fetches, err)
 	}
-	if len(r.Content) != 1 || r.Content[0].Type != "text" || r.Content[0].Text != "# The Page\n\nBody text." {
-		t.Errorf("content = %+v, want one text block with the page markdown", r.Content)
+	if len(r.Content) != 1 || r.Content[0].Type != "document" {
+		t.Fatalf("content = %+v, want one document block", r.Content)
+	}
+	block := r.Content[0]
+	if block.Title != "The Page" || block.Source.Type != "text" ||
+		block.Source.MediaType != "text/plain" || block.Source.Data != body {
+		t.Errorf("document = %s, want reader title and unchanged markdown in a text/plain source", block.RawJSON())
 	}
 	if h.prov.provisions != 0 {
 		t.Errorf("provisions = %d, want 0", h.prov.provisions)
+	}
+}
+
+func TestWebFetchDocumentEmptyAndCappedBodies(t *testing.T) {
+	const url = "https://example.com/page"
+	for _, tc := range []struct{ name, page string }{
+		{"empty", ""},
+		{"capped", "Title: A\x00B\n\n" + strings.Repeat("猫", toolset.MaxOutputBytes/2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := webHarness(t, "", tc.page)
+			h.userSays(t, url)
+			h.suspendWeb(t, fetchUse(url))
+			h.stepOnce(t)
+			results := h.toolResults(t)
+			if len(results) != 1 || results[0].IsError || len(results[0].Content) != 1 {
+				t.Fatalf("unexpected fetch results: %d", len(results))
+			}
+			b := results[0].Content[0]
+			if b.Type != "document" || b.Source.Type != "text" || b.Source.MediaType != "text/plain" {
+				t.Fatalf("unexpected document source %q/%q/%q", b.Type, b.Source.Type, b.Source.MediaType)
+			}
+			if tc.page == "" {
+				if b.JSON.Title.Valid() || b.Source.Data != toolset.NoOutput {
+					t.Errorf("empty document = %s", b.RawJSON())
+				}
+				return
+			}
+			body, marked := strings.CutSuffix(b.Source.Data, "\n[output truncated]")
+			if b.Title != "AB" || !marked || !strings.HasPrefix(body, "Title: AB\n\n猫") ||
+				strings.ContainsRune(body, '\uFFFD') || len(body)+len(b.Title) > toolset.MaxOutputBytes {
+				t.Errorf("capped title = %q, body bytes = %d, marked = %t", b.Title, len(body), marked)
+			}
+		})
 	}
 }
 
