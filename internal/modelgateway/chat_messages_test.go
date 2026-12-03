@@ -58,7 +58,17 @@ func TestChatCompletionsOnMessagesCredential(t *testing.T) {
 
 func TestChatMessagesToolRoundTrip(t *testing.T) {
 	e := newEnv(t)
-	f := newFake(t, thinkingThenCall)
+	f := newFake(t, func(w http.ResponseWriter, r *http.Request, c fakeCall) {
+		if string(c.Body["thinking"]) != `{"type":"disabled"}` {
+			writeBody(w, 400, `{"error":{"type":"invalid_request_error","message":"tool continuation would require signed thinking"}}`)
+			return
+		}
+		if strings.Contains(string(c.Body["messages"]), "tool_result") {
+			message("noon")(w, r, c)
+			return
+		}
+		writeBody(w, 200, `{"content":[{"type":"tool_use","id":"toolu_1","name":"get_time","input":{"tz":"UTC"}}],"stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":4}}`)
+	})
 	e.alias("tools", target(e.deployment(onProfile(e, "anthropic-generic", f.URL), "private"), 0))
 	key := e.key()
 	e.start()
@@ -68,7 +78,7 @@ func TestChatMessagesToolRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.Choices) != 1 || first.Choices[0].FinishReason != "tool_calls" || strings.Contains(first.RawJSON(), "sig-up") {
+	if len(first.Choices) != 1 || first.Choices[0].FinishReason != "tool_calls" {
 		t.Fatal(first.RawJSON())
 	}
 	msg := first.Choices[0].Message
@@ -115,7 +125,7 @@ func TestChatMessagesRefusalsAndFallback(t *testing.T) {
 		r, b := e.do("POST", "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],%s}`, model, fields), map[string]string{"Authorization": "Bearer " + key})
 		return r.StatusCode, string(b)
 	}
-	for _, tc := range []struct{ fields, field string }{{`"n":2`, "n:"}, {`"stop":"END"`, "stop:"}} {
+	for _, tc := range []struct{ fields, field string }{{`"n":2`, "n:"}, {`"stop":"END"`, "stop:"}, {`"tools":[{"type":"function","function":{"name":"get_time"}}],"reasoning_effort":"high"`, "reasoning_effort:"}, {`"response_format":{"type":"json_schema","json_schema":{"description":"Report cents","schema":{"type":"object","description":"A price"}}}`, "response_format.json_schema.description"}} {
 		code, body := ask("anth", tc.fields)
 		if code != 400 || !strings.Contains(body, tc.field) {
 			t.Fatalf("%d %s", code, body)
@@ -125,7 +135,7 @@ func TestChatMessagesRefusalsAndFallback(t *testing.T) {
 			t.Fatalf("%d %s", code, body)
 		}
 	}
-	if len(messages.recorded()) != 0 || len(e.ledger()) != 2 {
+	if len(messages.recorded()) != 0 || len(e.ledger()) != 4 {
 		t.Fatalf("refused conversion was admitted: %+v", messages.recorded())
 	}
 	if code, b := ask("busy", `"stream":true`); code != 529 || strings.Contains(b, "sk-anthropic-generic-key1") || strings.Contains(b, `"type":"error"`) || !strings.Contains(b, "overloaded_error") {
@@ -134,7 +144,7 @@ func TestChatMessagesRefusalsAndFallback(t *testing.T) {
 	if code, b := ask("retry", `"stream":true`); code != 200 || !strings.Contains(b, "[DONE]") || strings.Contains(b, "busy") {
 		t.Fatalf("%d %s", code, b)
 	}
-	if len(early.recorded()) != 2 || len(native.recorded()) != 3 {
+	if len(early.recorded()) != 2 || len(native.recorded()) != 5 {
 		t.Fatal("unexpected retry count")
 	}
 }

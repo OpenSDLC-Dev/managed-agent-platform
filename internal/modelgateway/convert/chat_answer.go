@@ -70,10 +70,12 @@ func ChatAnswer(b []byte, m ChatMeta) ([]byte, error) {
 	out := map[string]any{"role": "assistant", "content": nil, "refusal": nil}
 	var content, reasoning strings.Builder
 	var calls []ToolCall
+	thought := false
 	for i, blk := range blocks {
 		typ, _ := text(blk, "type")
 		switch typ {
 		case "text", "thinking":
+			thought = thought || typ == "thinking"
 			s, ok := text(blk, typ)
 			if !ok {
 				return nil, fmt.Errorf("content[%d].%s: expected text", i, typ)
@@ -84,6 +86,7 @@ func ChatAnswer(b []byte, m ChatMeta) ([]byte, error) {
 				reasoning.WriteString(s)
 			}
 		case "redacted_thinking":
+			thought = true
 		case "tool_use":
 			c, err := chatCall(blk)
 			if err != nil {
@@ -101,6 +104,9 @@ func ChatAnswer(b []byte, m ChatMeta) ([]byte, error) {
 		out["reasoning_content"] = reasoning.String()
 	}
 	if len(calls) > 0 {
+		if thought {
+			return nil, fmt.Errorf("Messages returned thinking with a tool call; its continuation requires signed blocks")
+		}
 		out["tool_calls"] = calls
 	}
 	stop, _ := text(msg, "stop_reason")

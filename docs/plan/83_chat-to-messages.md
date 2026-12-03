@@ -18,7 +18,9 @@ client omits one, following the Responses route.
 Return one Chat Completions choice, preserving the public alias, finish reason
 and token usage. Stream deltas incrementally with stable tool indices and an
 optional usage chunk before [DONE]. Keep Messages signatures private and
-record usage under the inbound Chat Completions endpoint.
+record usage under the inbound Chat Completions endpoint. Tool turns use
+disabled thinking so ordinary OpenAI clients can replay them. Explicit
+reasoning with tools requires a native attempt.
 
 Verify with the pinned OpenAI client against a controlled Messages upstream,
 including tool history, native fallback, unsupported fields, early and late

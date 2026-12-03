@@ -41,7 +41,16 @@ func honoring(attempts []catalog.Attempt, req, asChat, asMessages map[string]jso
 			}
 		}
 		if at.Protocol == profile.Anthropic && asMessages != nil {
-			asked, named = asMessages, chatField
+			asked = asMessages
+			named = func(f string) string {
+				if f == "thinking.type" && req["reasoning_effort"] == nil {
+					if asMessages["tools"] != nil {
+						return "tools"
+					}
+					return "messages"
+				}
+				return chatField(f)
+			}
 		}
 		if ignores != nil {
 			if field := named(ignores(at.Deployment.UpstreamModel, asked)); field != "" {

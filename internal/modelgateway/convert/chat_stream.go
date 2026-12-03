@@ -16,6 +16,7 @@ type ChatStream struct {
 	tools        int
 	hasArgs      bool
 	initialArgs  bool
+	thought      bool
 	started      bool
 	finish       string
 }
@@ -123,6 +124,12 @@ func (s *ChatStream) start(raw json.RawMessage) ([]byte, error) {
 		return nil, fmt.Errorf("invalid content_block_start")
 	}
 	s.block, _ = text(b, "type")
+	if s.block == "thinking" || s.block == "redacted_thinking" {
+		s.thought = true
+	}
+	if s.thought && (s.tools > 0 || s.block == "tool_use") {
+		return nil, fmt.Errorf("Messages returned thinking with a tool call; its continuation requires signed blocks")
+	}
 	switch s.block {
 	case "tool_use":
 		c, err := chatCall(b)

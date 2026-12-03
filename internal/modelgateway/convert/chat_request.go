@@ -151,7 +151,7 @@ func ChatRequest(top map[string]json.RawMessage, defaultLimit int64) (map[string
 				break
 			}
 			_ = json.Unmarshal(format["json_schema"], &schema)
-			if err := chatFields(schema, "response_format.json_schema", "schema", "name", "description", "strict"); err != nil {
+			if err := chatFields(schema, "response_format.json_schema", "schema", "name", "strict"); err != nil {
 				return nil, err
 			}
 			if typ != "json_schema" || null(schema["schema"]) {
@@ -180,6 +180,16 @@ func ChatRequest(top map[string]json.RawMessage, defaultLimit int64) (map[string
 	}
 	if len(system) > 0 {
 		out["system"] = encode(strings.Join(system, "\n\n"))
+	}
+	// Chat clients cannot replay signed thinking in a tool continuation.
+	// Disable thinking from the first tool call, including when the
+	// client omits tools on the final tool-result request.
+	offersTools := out["tools"] != nil && choice["type"] != "none"
+	if offersTools || turns[len(turns)-1].results > 0 {
+		if effort, _ := text(top, "reasoning_effort"); effort != "" && effort != "none" {
+			return nil, fmt.Errorf("reasoning_effort: Messages tool calls require signed thinking in their continuation; use none or a native OpenAI endpoint")
+		}
+		out["thinking"] = encode(map[string]string{"type": "disabled"})
 	}
 	out["messages"] = encode(turns)
 	return out, nil
@@ -237,6 +247,9 @@ func chatTurns(raw json.RawMessage) ([]string, []turn, error) {
 			if err != nil {
 				return nil, nil, err
 			}
+			if len(calls) > 0 && !null(msg["reasoning_content"]) && string(msg["reasoning_content"]) != `""` {
+				return nil, nil, fmt.Errorf("%s.reasoning_content: a Messages tool continuation requires the original signed thinking block", path)
+			}
 			blocks = append(blocks, calls...)
 		case "tool":
 			id, _ := text(msg, "tool_call_id")
@@ -248,10 +261,12 @@ func chatTurns(raw json.RawMessage) ([]string, []turn, error) {
 			if i > 0 {
 				if prev, _ := text(msgs[i-1], "role"); prev == "tool" {
 					turns[len(turns)-1].Content = append(turns[len(turns)-1].Content, result)
+					turns[len(turns)-1].results++
 					continue
 				}
 			}
-			role, blocks = "user", []any{result}
+			turns = append(turns, turn{Role: "user", Content: []any{result}, results: 1})
+			continue
 		}
 		if len(blocks) == 0 {
 			return nil, nil, fmt.Errorf("%s.content: expected text, an image or a tool call", path)
