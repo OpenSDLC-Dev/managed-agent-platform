@@ -1,6 +1,7 @@
 package modelgateway_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -122,10 +123,22 @@ func TestChatMessagesRefusalsAndFallback(t *testing.T) {
 	key := e.key()
 	e.start()
 	ask := func(model, fields string) (int, string) {
-		r, b := e.do("POST", "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],%s}`, model, fields), map[string]string{"Authorization": "Bearer " + key})
+		top := map[string]json.RawMessage{"messages": json.RawMessage(`[{"role":"user","content":"hi"}]`)}
+		e.must(json.Unmarshal([]byte("{"+fields+"}"), &top))
+		top["model"], _ = json.Marshal(model)
+		raw, err := json.Marshal(top)
+		e.must(err)
+		r, b := e.do("POST", "/v1/chat/completions", string(raw), map[string]string{"Authorization": "Bearer " + key})
 		return r.StatusCode, string(b)
 	}
-	for _, tc := range []struct{ fields, field string }{{`"n":2`, "n:"}, {`"stop":"END"`, "stop:"}, {`"tools":[{"type":"function","function":{"name":"get_time"}}],"reasoning_effort":"high"`, "reasoning_effort:"}, {`"response_format":{"type":"json_schema","json_schema":{"description":"Report cents","schema":{"type":"object","description":"A price"}}}`, "response_format.json_schema.description"}} {
+	cases := []struct{ fields, field string }{
+		{`"n":2`, "n:"},
+		{`"stop":"END"`, "stop:"},
+		{`"tools":[{"type":"function","function":{"name":"get_time"}}],"reasoning_effort":"high"`, "reasoning_effort:"},
+		{`"response_format":{"type":"json_schema","json_schema":{"description":"Report cents","schema":{"type":"object","description":"A price"}}}`, "response_format.json_schema.description"},
+		{`"messages":[{"role":"user","content":"Give an example"},{"role":"assistant","content":"One example is"}]`, "messages[1].role"},
+	}
+	for _, tc := range cases {
 		code, body := ask("anth", tc.fields)
 		if code != 400 || !strings.Contains(body, tc.field) {
 			t.Fatalf("%d %s", code, body)
@@ -135,7 +148,7 @@ func TestChatMessagesRefusalsAndFallback(t *testing.T) {
 			t.Fatalf("%d %s", code, body)
 		}
 	}
-	if len(messages.recorded()) != 0 || len(e.ledger()) != 4 {
+	if len(messages.recorded()) != 0 || len(e.ledger()) != len(cases) {
 		t.Fatalf("refused conversion was admitted: %+v", messages.recorded())
 	}
 	if code, b := ask("busy", `"stream":true`); code != 529 || strings.Contains(b, "sk-anthropic-generic-key1") || strings.Contains(b, `"type":"error"`) || !strings.Contains(b, "overloaded_error") {
@@ -144,7 +157,7 @@ func TestChatMessagesRefusalsAndFallback(t *testing.T) {
 	if code, b := ask("retry", `"stream":true`); code != 200 || !strings.Contains(b, "[DONE]") || strings.Contains(b, "busy") {
 		t.Fatalf("%d %s", code, b)
 	}
-	if len(early.recorded()) != 2 || len(native.recorded()) != 5 {
+	if len(early.recorded()) != 2 || len(native.recorded()) != len(cases)+1 {
 		t.Fatal("unexpected retry count")
 	}
 }

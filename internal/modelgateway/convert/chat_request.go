@@ -276,6 +276,9 @@ func chatTurns(raw json.RawMessage) ([]string, []turn, error) {
 	if len(turns) == 0 {
 		return nil, nil, fmt.Errorf("messages: expected a conversation after the instructions")
 	}
+	if turns[len(turns)-1].Role == "assistant" {
+		return nil, nil, fmt.Errorf("messages[%d].role: Messages would continue the final assistant turn as a prefill", len(msgs)-1)
+	}
 	return system, turns, nil
 }
 
