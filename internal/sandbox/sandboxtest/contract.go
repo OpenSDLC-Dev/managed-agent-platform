@@ -24,10 +24,7 @@ import (
 )
 
 // Harness is one backend under test. Image must name a Linux image carrying
-// /bin/bash (the plan's image contract) and a POSIX userland — plus `tar`, which
-// a backend that extracts a bulk write's archive inside the sandbox needs (the
-// k8s backend does; the docker daemon extracts on the host, so that backend does
-// not).
+// /bin/bash, a POSIX userland and tar for extracting file batches.
 //
 // Gate, when non-nil, declares that the backend runs the per-session egress
 // gate: it is called once per gated subtest and returns the fixture those rows
@@ -967,11 +964,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
-	// A write *onto* a directory fails, and leaves the directory whole. The docker
-	// daemon's archive extraction does the opposite when left to itself: it deletes
-	// the directory, puts the file in its place, and reports success — everything
-	// the directory held, gone on a write the model thought it was making to one
-	// file (issue #71).
+	// Writing onto a directory must preserve its contents (#71).
 	t.Run("WriteOntoDirectory", func(t *testing.T) {
 		sb, _, _ := provision(t, unrestricted)
 		ctx := context.Background()
@@ -1053,9 +1046,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if got := strings.TrimSpace(res.Stdout); got != "char" {
 			t.Errorf("/dev/null is %q after the refused writes, want the character device intact", got)
 		}
-		// This sees what the sandbox can see: the k8s tee'd temporary, which the
-		// refusal must shed. Docker's daemon-side copy lands on the overlay under
-		// the tmpfs at /dev, invisible to any in-container observer either way.
+		// A refusal must leave the device directory free of staged files.
 		res, err = sb.Exec(ctx, sandbox.ExecRequest{Command: "ls /dev/" + sandbox.TempPrefix + "* 2>/dev/null | wc -l"})
 		if err != nil {
 			t.Fatalf("count write residue: %v", err)
@@ -1065,13 +1056,8 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
-	// The classification must not depend on the target's parent being writable.
-	// Under a read-only root the write fails before the rename script can ask
-	// anything — docker's daemon refuses the archive PUT outright, k8s's tee
-	// cannot create the temporary — and both used to surface the raw refusal:
-	// the unclassified fault the executor retries until the lease runs out. So
-	// docker asks the probe in its own exec when the PUT is refused, and k8s
-	// asks it before creating the temporary file (#303).
+	// The shared write script checks the target before staging so a read-only
+	// parent still yields the specific mount or device refusal (#303).
 	t.Run("WriteOntoUnreplaceableTargetUnderReadOnlyRoot", func(t *testing.T) {
 		sb := provisionHardened(t, sandbox.Hardening{ReadOnlyRootfs: true})
 		ctx := context.Background()
@@ -1096,19 +1082,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
-	// The other route to the same unreachable classification: a uid that cannot
-	// create the temporary file next to the target, because /etc and /dev are
-	// root-owned. k8s used to surface the raw creation failure where docker's
-	// daemon-side temporary (extracted as root) still classified; asking the
-	// probe before the temporary keeps the backends identical (#303). RunAsUser
-	// travels with ReadOnlyRootfs for the reason HardeningRunsAsTheConfiguredUser
-	// states — the entrypoint's `mkdir -p <workdir>` runs as this uid — and that
-	// pairing is also this row's honest bound: with the read-only root along,
-	// the refusal fires for both reasons at once, so the row cannot isolate the
-	// uid mechanism. What it pins is the shipped posture — the probe, its
-	// mountinfo read, and docker's classify-on-refusal exec running end-to-end
-	// as uid 65534, where a probe that ever came to need root would fail here
-	// and nowhere else.
+	// Exercise the mount and device checks under the hardened non-root identity (#303).
 	t.Run("WriteOntoUnreplaceableTargetAsNonRoot", func(t *testing.T) {
 		uid := int64(65534)
 		sb := provisionHardened(t, sandbox.Hardening{RunAsUser: &uid, ReadOnlyRootfs: true})
@@ -1186,18 +1160,8 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if err := sb.WriteFile(ctx, script, []byte("#!/bin/sh\necho first\n")); err != nil {
 			t.Fatalf("stage the script: %v", err)
 		}
-		// A target that did not exist has no mode to carry over, and every backend
-		// lands the same one — the convergence the preservation is built on. It is
-		// 0644 by two different routes, and the platform fixes both: the docker
-		// backend's tar header says so, and the k8s write script creates the file
-		// itself and chmods it to 0644 before the bytes stream, under a `umask 022`
-		// it sets for what the chmod cannot reach. Until #212 the k8s half of that
-		// came from the image instead, so this row held there by the coincidence of
-		// the suite's image running a 022 umask; the umask alone then still lost to
-		// a parent directory's default POSIX ACL, which the chmod answers (#213).
-		// Neither is visible from here — this image runs 022 and carries no ACLs —
-		// so what this row pins is the convergence, and the k8s script's own suite
-		// pins the mechanism.
+		// The shared write script fixes the create mode even under a restrictive
+		// umask or an inherited default POSIX ACL (#212, #213).
 		if got := fileMode(t, sb, script); got != "644" {
 			t.Errorf("a file that did not exist lands mode %s, want 644", got)
 		}
@@ -1294,9 +1258,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if got := fileMode(t, sb, root+"/deep/nested"); got != "755" {
 			t.Errorf("a directory the batch created has mode %s, want 755", got)
 		}
-		// A member's own mode lands whichever side extracted the archive: the
-		// header carries it through a root untar, the manifest through the rename
-		// pass after a sandbox user's untar under its umask.
+		// The rename pass restores the requested mode after extraction under umask.
 		if got := fileMode(t, sb, root+"/rw.md"); got != "666" {
 			t.Errorf("a member written with Mode 0666 has mode %s, want 666", got)
 		}
@@ -1560,20 +1522,36 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		assertNoWriteResidue(t, sb, workdir, pack)
 	})
 
-	// The same under a uid the image did not choose, for HardeningRunsAsTheConfiguredUser's
-	// reason, and in /tmp because that is the mount both backends make writable to
-	// it: Kubernetes' emptyDirs are world-writable, and Docker's volume takes the
-	// image's own 1777 /tmp — where its workdir volume is root-owned unless the
-	// image ships one (TestBulkWriteOnANonRootImage covers that on Docker). What the
-	// row pins is what such a sandbox needs of a batch: the directories it made are
-	// its own, so it can work in them, and what landed is readable and — for a
-	// 0666 member, the memory store's — appendable in place by it. Who owns a
-	// *member* is not asserted: the docker daemon lands it root-owned, the pod's
-	// `tar` as the sandbox user, which is why the memory store asks for 0666. That
-	// is also why no member sits directly in /tmp here: it is sticky, and a
-	// root-owned temporary there is one the sandbox user may not rename — on
-	// Docker, a single write's as much as a batch's — so the members go under a
-	// directory the batch makes, as package credentials do.
+	t.Run("NonRootFileOwnershipAndMode", func(t *testing.T) {
+		uid := int64(65534)
+		sb := provisionHardened(t, sandbox.Hardening{RunAsUser: &uid, ReadOnlyRootfs: true})
+		ctx := context.Background()
+		for _, name := range []string{"buffered", "streamed", "batch"} {
+			t.Run(name, func(t *testing.T) {
+				path := "/tmp/map-identity-" + name
+				res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "touch " + path + " && chmod 0751 " + path})
+				if err != nil || res.ExitCode != 0 {
+					t.Fatalf("create executable: %+v, %v", res, err)
+				}
+				switch name {
+				case "buffered":
+					err = sb.WriteFile(ctx, path, []byte("updated"))
+				case "streamed":
+					err = sb.WriteFileStream(ctx, path, strings.NewReader("updated"), 7)
+				case "batch":
+					err = sb.WriteFiles(ctx, []sandbox.FileWrite{{Path: path, Data: []byte("updated")}})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err = sb.Exec(ctx, sandbox.ExecRequest{Command: "stat -c '%u %a' " + path + " && cat " + path})
+				if err != nil || res.ExitCode != 0 || res.Stdout != "65534 751\nupdated" {
+					t.Errorf("rewritten file: %+v, %v", res, err)
+				}
+			})
+		}
+	})
+
 	t.Run("BulkWriteUnderReadOnlyRootAsNonRoot", func(t *testing.T) {
 		uid := int64(65534)
 		sb := provisionHardened(t, sandbox.Hardening{RunAsUser: &uid, ReadOnlyRootfs: true})
@@ -1612,49 +1590,18 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 		assertNoWriteResidue(t, sb, "/tmp/nonroot", "/tmp/nonroot/skills/pack", "/tmp/nonroot/memory")
 
-		// The workdir is where the bookkeeping lands, and on Docker it is
-		// root-owned here: the sandbox user's `rm` cannot take what the daemon
-		// landed, so the daemon empties it (#316) — its names stay, its payload
-		// may not. A batch whose members land there too fails at its renames,
-		// and its members are emptied the same way, a directory at a time. On a
-		// workdir the sandbox user can write (Kubernetes' emptyDir) the batch
-		// lands and nothing is left at all.
-		big := bytes.Repeat([]byte("P"), 4096)
-		err = sb.WriteFiles(ctx, []sandbox.FileWrite{
-			{Path: workdir + "/map-859-a.txt", Data: big},
-			{Path: workdir + "/map-859-b.txt", Data: big},
-		})
-		res, rerr := sb.Exec(ctx, sandbox.ExecRequest{
-			Command: "[ -w " + workdir + " ] && echo writable; " +
-				"find " + workdir + " -maxdepth 1 -name '" + sandbox.TempPrefix + "*' -printf '%s %f\\n'",
-		})
-		if rerr != nil || res.ExitCode != 0 {
-			t.Fatalf("list the workdir's temporaries: %+v, %v", res, rerr)
+		// Docker's workdir volume can be root-owned. Refusing a batch there
+		// must leave it free of both member temporaries and bookkeeping.
+		res, err = sb.Exec(ctx, sandbox.ExecRequest{Command: "test -w " + workdir})
+		if err != nil {
+			t.Fatal(err)
 		}
-		lines := strings.Split(strings.TrimSpace(res.Stdout), "\n")
-		if lines[0] == "writable" {
-			if err != nil || len(lines) != 1 {
-				t.Errorf("a batch into a workdir the sandbox user can write: err = %v, left %q", err, lines[1:])
-			}
-		} else {
-			if err == nil {
-				t.Error("a batch renamed into a workdir the sandbox user cannot write reported success")
-			}
-			// This batch's two members' temporaries, and both batches'
-			// bookkeeping — every one of them emptied.
-			var members int
-			for _, line := range lines {
-				if !strings.HasPrefix(line, "0 ") {
-					t.Errorf("temporary %q in the workdir still holds a payload, want it emptied", line)
-				}
-				if strings.HasSuffix(line, "-0") || strings.HasSuffix(line, "-1") {
-					members++
-				}
-			}
-			if members != 2 || len(lines) != 6 {
-				t.Errorf("the workdir holds temporaries %q, want this batch's two members' and both batches' bookkeeping", lines)
-			}
+		writable := res.ExitCode == 0
+		err = sb.WriteFiles(ctx, []sandbox.FileWrite{{Path: workdir + "/map-859-a.txt", Data: []byte("a")}, {Path: workdir + "/map-859-b.txt", Data: []byte("b")}})
+		if (writable && err != nil) || (!writable && !errors.Is(err, sandbox.ErrNotWritable)) {
+			t.Errorf("workdir writable=%v, write error=%v", writable, err)
 		}
+		assertNoWriteResidue(t, sb, workdir, "/tmp")
 	})
 
 	// Files and commands see one filesystem — the whole point of the sandbox.
@@ -2128,16 +2075,8 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if err := sb.WriteFile(ctx, workdir+"/probe.txt", []byte("hi")); err != nil {
 			t.Errorf("WriteFile on a read-only-rootfs sandbox: %v", err)
 		}
-		// A large streamed write to a *replaceable* path the read-only root
-		// still blocks — no mount, no device, so the refusal is not #303's:
-		// docker's daemon rejects the archive PUT and k8s cannot create the
-		// temporary file, whose failure branch must drain the body it cannot
-		// land or the exec stream deadlocks instead of answering (#304 — its
-		// 64 MiB form deadlocked three of three before the drain). The refusal
-		// is classified: the model's error, not the platform's fault, exactly
-		// as the reference toolset answers every write failure (plan 23,
-		// #306). Large first, so a drain that stops draining hangs here
-		// rather than passes.
+		// A large upload refused under a read-only parent must drain stdin and
+		// return the classified permission error (#304, #306).
 		big := bytes.Repeat([]byte("y"), 256<<10)
 		if err := sb.WriteFileStream(ctx, "/etc/map-304-blocked", bytes.NewReader(big), int64(len(big))); !errors.Is(err, sandbox.ErrNotWritable) {
 			t.Errorf("a quarter-megabyte streamed write onto the read-only root: err = %v, want ErrNotWritable", err)
@@ -2145,10 +2084,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if err := sb.WriteFile(ctx, "/etc/map-306-blocked", []byte("x")); !errors.Is(err, sandbox.ErrNotWritable) {
 			t.Errorf("a buffered write onto the read-only root: err = %v, want ErrNotWritable", err)
 		}
-		// The other route to the same refusal: the parent itself cannot be
-		// made — mkdir of a new top-level directory fails on the read-only
-		// root before any temporary is attempted (docker classifies in
-		// mkdirAll, k8s in the write script's mkdir branch).
+		// A parent that mkdir cannot create gives the same refusal.
 		if err := sb.WriteFile(ctx, "/map-306-newtop/probe.txt", []byte("x")); !errors.Is(err, sandbox.ErrNotWritable) {
 			t.Errorf("a write under an unmakeable parent on the read-only root: err = %v, want ErrNotWritable", err)
 		}

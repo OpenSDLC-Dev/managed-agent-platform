@@ -41,8 +41,8 @@
 //   - write and edit preserve the permission bits of an existing regular file they
 //     replace, where the reference writes a fixed 0644 (its atomicWriteFile chmods
 //     the temporary file to that constant before renaming). Where nothing is
-//     carried over — a new file, a symlink, a docker sandbox whose user cannot
-//     chmod the temporary file (#209) — 0644 is what lands here too. The Claude Code harness preserves
+//     carried over, such as for a new file or a replaced symlink, the mode is
+//     0644. Both backends create the temporary as the sandbox user. The Claude Code harness preserves
 //     them, and the workflow that decided it is ordinary — `chmod +x` a script in
 //     bash, edit it, run it (#204). The rename that makes the write atomic is the
 //     sandbox backends'; both carry the mode over (internal/sandbox/filefault.go).

@@ -49,10 +49,7 @@ type memoryRef struct {
 const (
 	// memorySyncDir holds one baseline file per store (toolset.MemorySyncDir).
 	memorySyncDir = toolset.MemorySyncDir
-	// memoryFileMode is what a memory file lands with (decision 10): the docker
-	// daemon lands a batch's members root-owned, and a root-owned 0644 file
-	// refuses a non-root agent's in-place `>>` even though the file tools'
-	// rename-over succeeds.
+	// Memory-store materialization requests mode 0666 (plan 36, decision 10).
 	memoryFileMode = 0o666
 )
 

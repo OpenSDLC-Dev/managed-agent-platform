@@ -48,6 +48,10 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 81 — Docker file delivery (#863, #209)
+
+The shared non-root contract rewrote a mode-0751 file in sticky `/tmp` through all three write methods. Each rename failed on the previous Docker implementation. Docker and Kubernetes now return the original mode, the sandbox UID and the replacement bytes. A 32 MiB local Docker benchmark with five iterations per method measured buffered, streamed and batched delivery at 100, 96 and 121 MB/s before the switch and 169, 173 and 153 MB/s in the independent run after it. [Acceptance plan](./plan/81_docker-write-identity.md)
+
 ## Plan 80 — Web fetch document results (#547)
 
 The PostgreSQL executor contract reads the recorded document shape through the

@@ -1,6 +1,7 @@
 package docker_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -23,23 +24,10 @@ RUN useradd -m app && mkdir -p /workspace && chown app:app /workspace
 USER app
 `
 
-// A bulk write must work on an image whose default user is not root, and this row
-// exists because it did not: the daemon extracts an archive on the HOST, as root,
-// so the parent directories it created for the members belonged to root, and the
-// rename exec — which runs as the image's user — could move nothing into them.
-// Skill materialization failed outright on every non-root image, where the
-// file-at-a-time loop it replaced had worked, because that loop's own `mkdir -p`
-// ran inside the sandbox. The batch now makes its directories the same way.
-//
-// It is a docker-backend row rather than a contract row because it is the docker
-// backend's problem alone: the k8s backend extracts inside the pod, where
-// everything is already the sandbox user's.
+// The image's named default user owns /workspace in both mount configurations.
 func TestBulkWriteOnANonRootImage(t *testing.T) {
 	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile, "--host", docker.DaemonHost())
 
-	// And under a read-only root, where the workdir is a volume that takes the
-	// image directory's ownership: the batch's archives must then be extracted
-	// inside that volume rather than at `/`, which the daemon refuses (#859).
 	for _, tc := range []struct {
 		name      string
 		hardening sandbox.Hardening
@@ -48,19 +36,54 @@ func TestBulkWriteOnANonRootImage(t *testing.T) {
 		{"read-only root", sandbox.Hardening{ReadOnlyRootfs: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bulkWriteOnANonRootImage(t, image, tc.hardening)
+			bulkWriteOnANonRootImage(t, image, "/workspace", tc.hardening)
 		})
 	}
 }
 
-func bulkWriteOnANonRootImage(t *testing.T, image string, hardening sandbox.Hardening) {
+func TestBulkWriteWithOnlyAWritableWorkdir(t *testing.T) {
+	const dockerfile = `FROM debian:stable-slim
+RUN useradd -m app && mkdir /workspace && chown app:app /workspace && chmod 0755 /tmp
+ENV BASH_ENV=/workspace/transfer-fixture
+USER app
+`
+	image := dockertest.ImageFrom(t, "nonroot-locked-tmp", dockerfile, "--host", docker.DaemonHost())
+	t.Run("writable workdir", func(t *testing.T) {
+		bulkWriteOnANonRootImage(t, image, "/workspace", sandbox.Hardening{})
+	})
+	t.Run("only target writable", func(t *testing.T) {
+		sb := bulkWriteOnANonRootImage(t, image, "/", sandbox.Hardening{})
+		ctx := context.Background()
+		// Interrupt extraction after the first member and part of the second.
+		const fixture = `tar() { head -c 4096 | command tar "$@"; local status=$?; cat >/dev/null; return "$status"; }`
+		if err := sb.WriteFile(ctx, "/workspace/transfer-fixture", []byte(fixture)); err != nil {
+			t.Fatal(err)
+		}
+		first := "/workspace/single/deep/a.txt"
+		err := sb.WriteFiles(ctx, []sandbox.FileWrite{
+			{Path: first, Data: []byte("replacement")},
+			{Path: "/workspace/second", Data: bytes.Repeat([]byte("x"), 128<<10)},
+		})
+		if err == nil {
+			t.Fatal("a short batch reported success")
+		}
+		if got, err := sb.ReadFile(ctx, first); err != nil || string(got) != "one" {
+			t.Fatalf("first target after a short batch: %q, %v", got, err)
+		}
+		if _, err := sb.ReadFile(ctx, "/workspace/second"); !errors.Is(err, sandbox.ErrFileNotExist) {
+			t.Fatalf("second target after a short batch: %v", err)
+		}
+	})
+}
+
+func bulkWriteOnANonRootImage(t *testing.T, image, workdir string, hardening sandbox.Hardening) sandbox.Sandbox {
 	p, err := docker.New(docker.Config{})
 	if err != nil {
 		t.Fatalf("provider: %v", err)
 	}
 	ctx := context.Background()
 	sb, err := p.Provision(ctx, sandbox.Spec{
-		SessionID: domain.NewID("sesn"), Image: image, Workdir: "/workspace", Hardening: hardening,
+		SessionID: domain.NewID("sesn"), Image: image, Workdir: workdir, Hardening: hardening,
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
@@ -83,7 +106,8 @@ func bulkWriteOnANonRootImage(t *testing.T, image string, hardening sandbox.Hard
 
 	batch := []sandbox.FileWrite{
 		{Path: "/workspace/skills/pack/SKILL.md", Data: []byte("# skill")},
-		{Path: "/workspace/skills/pack/scripts/run.sh", Data: []byte("echo hi")},
+		{Path: "/workspace/skills/pack/scripts/run.sh", Data: []byte("echo hi"), Mode: 0o750},
+		{Path: "/workspace/skills/pack/private.txt", Data: []byte("fixture"), Mode: 0o600},
 	}
 	if err := sb.WriteFiles(ctx, batch); err != nil {
 		t.Fatalf("bulk write into a fresh nested directory: %v", err)
@@ -94,19 +118,15 @@ func bulkWriteOnANonRootImage(t *testing.T, image string, hardening sandbox.Hard
 		}
 	}
 
-	// The mechanism, not just the outcome: the directories belong to the sandbox
-	// user, which is the whole reason the batch makes them itself.
 	res, err := sb.Exec(ctx, sandbox.ExecRequest{
-		Command: "stat -c '%U' /workspace/skills /workspace/skills/pack /workspace/skills/pack/scripts",
+		Command: "stat -c '%U:%a' /workspace/single/deep/a.txt /workspace/skills/pack/scripts/run.sh /workspace/skills/pack/private.txt && cat /workspace/skills/pack/private.txt",
 	})
-	if err != nil {
-		t.Fatalf("stat the directories: %v", err)
+	if err != nil || res.ExitCode != 0 || res.Stdout != "app:644\napp:750\napp:600\nfixture" {
+		t.Fatalf("non-root file ownership and modes: %+v, %v", res, err)
 	}
-	for _, owner := range strings.Fields(res.Stdout) {
-		if owner != "app" {
-			t.Errorf("a directory the batch created is owned by %q, want the sandbox user: "+
-				"a root-owned parent is one the sandbox cannot rename into", owner)
-		}
+	res, err = sb.Exec(ctx, sandbox.ExecRequest{Command: "stat -c %U /workspace/skills /workspace/skills/pack /workspace/skills/pack/scripts"})
+	if err != nil || res.ExitCode != 0 || res.Stdout != "app\napp\napp\n" {
+		t.Fatalf("parent directory owners: %+v, %v", res, err)
 	}
 	// And it left nothing of itself behind in the workdir.
 	res, err = sb.Exec(ctx, sandbox.ExecRequest{
@@ -118,6 +138,7 @@ func bulkWriteOnANonRootImage(t *testing.T, image string, hardening sandbox.Hard
 	if got := strings.TrimSpace(res.Stdout); got != "0" {
 		t.Errorf("%s files left in the workdir = %s, want 0", sandbox.TempPrefix, got)
 	}
+	return sb
 }
 
 // hookedDockerfile is the non-root image contract plus a bash startup hook the
@@ -131,16 +152,8 @@ ENV BASH_ENV=/workspace/hook
 USER app
 `
 
-// The platform runs nothing in the sandbox as anyone but the sandbox's own
-// user, and this is the row that keeps it that way. #310's first fix cleaned up
-// with an exec as uid 0, and on this image it executed the agent's file
-// instead: `bash -c` sources $BASH_ENV before it runs anything, so the hook's
-// record came back carrying uid 0 — twice per cleanup, once for the wrapper's
-// shell and once for the command's. No exec does the cleaning now (the daemon
-// empties what it landed), so what this row pins is the invariant rather than
-// one hole in it: the hook still runs for the sandbox's own execs, because that
-// shell is the agent's and its own uid is no escalation, and uid 0 must never
-// be among them.
+// Record the effective UID of the image's own shell hook during an ordinary
+// write and a permission refusal. Every observed exec must use the image user.
 func TestTheRootShedRunsNoAgentCodeOnANonRootImage(t *testing.T) {
 	image := dockertest.ImageFrom(t, "hooked", hookedDockerfile, "--host", docker.DaemonHost())
 
@@ -166,10 +179,8 @@ func TestTheRootShedRunsNoAgentCodeOnANonRootImage(t *testing.T) {
 	if err := sb.WriteFile(ctx, "/workspace/hook", []byte("id -u >> /workspace/ran\n")); err != nil {
 		t.Fatalf("plant the hook: %v", err)
 	}
-	// A write whose rename the sandbox user is refused — the route whose shed is
-	// the daemon's, and the one an exec as uid 0 would have cleaned up.
 	if err := sb.WriteFile(ctx, "/etc/map-310-hooked.txt", []byte("x")); !errors.Is(err, sandbox.ErrNotWritable) {
-		t.Fatalf("err = %v, want ErrNotWritable — the route whose shed needs the daemon's credential", err)
+		t.Fatalf("err = %v, want ErrNotWritable — a write to a protected directory", err)
 	}
 
 	res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "cat /workspace/ran 2>/dev/null || true"})
@@ -190,13 +201,6 @@ func TestTheRootShedRunsNoAgentCodeOnANonRootImage(t *testing.T) {
 	}
 }
 
-// A write into a parent the daemon can extract into but the sandbox user cannot
-// write is the model's error, not the platform's fault (plan 23, #306). The PUT
-// lands the temporary file because the daemon extracts as root; the `mv`,
-// running as the image's user, is what gets refused — so the classification
-// must happen at the rename, where the k8s backend (whose temporary file is
-// created by the sandbox user) classifies the same sandbox at the create. A
-// docker-backend row for TestBulkWriteOnANonRootImage's reason.
 func TestWriteIntoARootOwnedParentOnANonRootImage(t *testing.T) {
 	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile, "--host", docker.DaemonHost())
 
@@ -223,39 +227,12 @@ func TestWriteIntoARootOwnedParentOnANonRootImage(t *testing.T) {
 	}
 	var pnw *sandbox.PathNotWritableError
 	if !errors.As(err, &pnw) || pnw.Reason != "Permission denied" {
-		t.Fatalf("err = %v, want the refused move's reason", err)
+		t.Fatalf("err = %v, want the permission refusal", err)
 	}
 
-	// And the refused write's payload is gone. The temporary landed through the
-	// daemon's root-credentialed extraction, so the sandbox user's own `rm -f`
-	// could not shed it and the refused bytes would sit in a directory it
-	// cannot touch for the container's whole life. The daemon takes back what
-	// it put there, by extracting nothing over it: what is left where the
-	// sandbox cannot unlink is an empty name, not a payload (#310).
-	res, err := sb.Exec(ctx, sandbox.ExecRequest{
-		Command: "cat /etc/" + sandbox.TempPrefix + "* 2>/dev/null | wc -c",
-	})
-	if err != nil {
-		t.Fatalf("size what is left in /etc: %v", err)
-	}
-	if got := strings.TrimSpace(res.Stdout); got != "0" {
-		t.Errorf("%s bytes left in /etc = %s, want 0 (#310)", sandbox.TempPrefix, got)
-	}
+	assertNoProtectedTemps(t, sb)
 }
 
-// The batch's own half of the row above (#316). #310 covered the single write;
-// a bulk write lands the same way — the daemon extracts the members on the host,
-// as root — and its only shed was the sandbox user's `rm`, in the script and in
-// the discard exec alike. So a batch refused under a parent that user cannot
-// write left every member's full payload in the sandbox for its whole life, one
-// per member rather than one per write.
-//
-// The parent has to already exist for the gap to open: a batch makes its
-// missing directories inside the sandbox, so those belong to the sandbox user —
-// but `mkdir -p` leaves one that is already there exactly as it found it, and
-// `/etc` is that directory on any image. Two members, so the row also pins that
-// the emptying reaches the whole batch rather than the one the rename stopped
-// on.
 func TestBulkWriteIntoARootOwnedParentOnANonRootImage(t *testing.T) {
 	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile, "--host", docker.DaemonHost())
 
@@ -281,28 +258,27 @@ func TestBulkWriteIntoARootOwnedParentOnANonRootImage(t *testing.T) {
 		{Path: "/etc/map-316-a.txt", Data: []byte(payload)},
 		{Path: "/etc/map-316-b.txt", Data: []byte(payload)},
 	})
-	if err == nil {
-		t.Fatal("the batch reported success writing into a parent the sandbox user cannot write")
+	if !errors.Is(err, sandbox.ErrNotWritable) {
+		t.Fatalf("expected a permission refusal from batch write, got %v", err)
 	}
 
-	// Neither member was written: the rename is what was refused.
+	// The refused batch created neither target.
 	for _, path := range []string{"/etc/map-316-a.txt", "/etc/map-316-b.txt"} {
 		if _, err := sb.ReadFile(ctx, path); !errors.Is(err, sandbox.ErrFileNotExist) {
 			t.Errorf("%s: %v, want it never to have been written", path, err)
 		}
 	}
 
-	// And what the daemon landed for them is gone. The sandbox user can neither
-	// unlink the temporaries nor read them away, so what closes this is the
-	// daemon emptying what it put there — leaving names without payloads.
-	res, err := sb.Exec(ctx, sandbox.ExecRequest{
-		Command: "cat /etc/" + sandbox.TempPrefix + "* 2>/dev/null | wc -c",
+	assertNoProtectedTemps(t, sb)
+}
+
+func assertNoProtectedTemps(t *testing.T, sb sandbox.Sandbox) {
+	t.Helper()
+	res, err := sb.Exec(context.Background(), sandbox.ExecRequest{
+		Command: "find /etc -maxdepth 1 -name '" + sandbox.TempPrefix + "*' -print",
 	})
-	if err != nil {
-		t.Fatalf("size what is left in /etc: %v", err)
-	}
-	if got := strings.TrimSpace(res.Stdout); got != "0" {
-		t.Errorf("%s bytes left in /etc = %s, want 0 (#316)", sandbox.TempPrefix, got)
+	if err != nil || res.ExitCode != 0 || res.Stdout != "" {
+		t.Fatalf("protected directory after refusal: %+v, %v", res, err)
 	}
 }
 
@@ -316,8 +292,7 @@ USER app
 `
 
 // A long path containing single quotes reaches the normal permission check.
-// The sandbox user cannot remove the temporary in this parent, so the daemon
-// empties the payload after the refused rename (#310).
+// A refused creation leaves the directory untouched.
 func TestWriteToAQuoteHeavyPathInARootOwnedParent(t *testing.T) {
 	image := dockertest.ImageFrom(t, "nonroot-quoted", quotedParentDockerfile, "--host", docker.DaemonHost())
 
@@ -344,15 +319,8 @@ func TestWriteToAQuoteHeavyPathInARootOwnedParent(t *testing.T) {
 		t.Fatalf("write of a %d-byte path = %v, want ErrNotWritable", len(path), err)
 	}
 
-	// The temporary's name is still there — the sandbox user cannot unlink
-	// it — but the daemon emptied it.
-	res, err := sb.Exec(ctx, sandbox.ExecRequest{
-		Command: "find /srv -name '" + sandbox.TempPrefix + "*' -printf '%s\\n'",
-	})
-	if err != nil {
-		t.Fatalf("size what is left under /srv: %v", err)
-	}
-	if got := strings.TrimSpace(res.Stdout); got != "0" {
-		t.Errorf("%s files left under /srv, by size: %q; want one, emptied (#310)", sandbox.TempPrefix, got)
+	res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "find /srv -name '" + sandbox.TempPrefix + "*' -print"})
+	if err != nil || res.ExitCode != 0 || res.Stdout != "" {
+		t.Fatalf("protected directories after refusal: %+v, %v", res, err)
 	}
 }
