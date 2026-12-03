@@ -48,6 +48,10 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 80 — Docker file delivery (#863, #209)
+
+The shared non-root contract rewrote a mode-0751 file in sticky `/tmp` through all three write methods. Each rename failed on the previous Docker implementation. Docker and Kubernetes now return the original mode, the sandbox UID and the replacement bytes. A 32 MiB local Docker benchmark with five iterations per method measured buffered, streamed and batched delivery at 100, 96 and 121 MB/s before the switch and 127, 142 and 161 MB/s after it. [Acceptance plan](./plan/80_docker-write-identity.md)
+
 ## Plan 79 — Session list cost and budget (#1102, #432)
 
 The maintainer chose read-only delivery and Gateway-configured model pricing. The [PostgreSQL contract](../internal/api/session_cost_test.go) reads a session costing 14 fen, its 30-fen cap and an independently reported zero-cost child through the resource endpoints. A second workspace cannot read them. The original contract used USD. The maintainer subsequently selected the serving Gateway deployment’s CNY rates for new sessions, as recorded in the [upgrade decision](./plan/79_session-cost-budget.md#upgrade-from-usd). The [gateway rehearsal](../acceptance/session_budget_test.go) covers tool-result settlement, budget pause and automatic recovery by a fresh brain after a cap change.

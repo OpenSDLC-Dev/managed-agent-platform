@@ -247,11 +247,9 @@ type containerInfo struct {
 	// HostConfig.NetworkMode is the container's fixed-at-create networking. A
 	// gated sandbox must be `container:<gateID>`; adoption checks it so a sandbox
 	// paired with a since-removed gate (or a pre-gate `bridge` sandbox) is rebuilt
-	// rather than adopted with the wrong egress path. ReadonlyRootfs is fixed at
-	// create too, and is how a handle learns its root is read-only (#859).
+	// rather than adopted with the wrong egress path.
 	HostConfig struct {
-		NetworkMode    string `json:"NetworkMode"`
-		ReadonlyRootfs bool   `json:"ReadonlyRootfs"`
+		NetworkMode string `json:"NetworkMode"`
 	} `json:"HostConfig"`
 }
 
@@ -345,14 +343,6 @@ type hostConfig struct {
 
 // Workspace mounts and the gate's guard volume are anonymous. The sandbox
 // borrows the latter read-only, by the name the daemon assigned to the gate.
-//
-// A volume rather than a tmpfs, which would otherwise be the obvious choice:
-// the daemon refuses PUT /containers/{id}/archive on a read-only-rootfs
-// container ("container rootfs is marked read-only") when the destination is a
-// tmpfs, and allows it when the destination resolves into a volume. Every file
-// this backend writes goes through that endpoint, so a tmpfs workdir would give
-// a sandbox that runs commands but can never receive a file — no skills, no
-// files, no write tool. Measured against the daemon, not inferred.
 type mount struct {
 	Type          string         `json:"Type"`
 	Target        string         `json:"Target"`
@@ -476,6 +466,7 @@ func splitImageRef(ref string) (name, tag string) {
 }
 
 type execConfig struct {
+	AttachStdin  bool     `json:"AttachStdin,omitempty"`
 	AttachStdout bool     `json:"AttachStdout"`
 	AttachStderr bool     `json:"AttachStderr"`
 	Cmd          []string `json:"Cmd"`
@@ -547,12 +538,8 @@ func (c *apiClient) processAlive(ctx context.Context, containerID string, pid in
 	return false, nil
 }
 
-// pathExists asks the daemon whether a path is there, without reading it — the
-// archive endpoint's HEAD answers with a stat header or a 404. It is how a
-// failed write learns whether the daemon's own extraction left a temporary
-// behind, in a directory nothing inside the sandbox may be able to read (#310).
-// A container that is gone answers 404 too, which is the right answer here:
-// there is nothing left to reclaim.
+// pathExists checks the watchdog's completion marker through the daemon's archive HEAD.
+// A missing marker or container reports false.
 func (c *apiClient) pathExists(ctx context.Context, id, path string) (bool, error) {
 	resp, err := c.request(ctx, http.MethodHead, "/containers/"+id+"/archive",
 		url.Values{"path": {path}}, nil, "")
@@ -573,19 +560,6 @@ func (c *apiClient) getArchive(ctx context.Context, id, path string) (io.ReadClo
 		return nil, err
 	}
 	return resp.Body, nil
-}
-
-// putArchive PUTs a tar stream to the container's archive endpoint. The body is
-// an io.Reader — a bytes.Reader (WriteFile, Content-Length set) or a pipe
-// (WriteFileStream, chunked) — so a large mount never fully buffers here.
-func (c *apiClient) putArchive(ctx context.Context, id, path string, body io.Reader) error {
-	resp, err := c.request(ctx, http.MethodPut, "/containers/"+id+"/archive",
-		url.Values{"path": {path}}, body, "application/x-tar")
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	return nil
 }
 
 // Docker's exec stream frame ids. Id 0 is stdin and never travels this way;

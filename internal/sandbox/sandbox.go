@@ -485,10 +485,7 @@ func CheckCommand(command string) error {
 //
 //   - errexit and an ERR trap, which set +e leaves on. A `chmod` or an `rm`
 //     the scripts let fail on purpose, a status they read after the command
-//     that set it, would end the script there instead — a bulk write at its
-//     first `chmod` as a non-root user, a shed before it reports what it
-//     left, a rename refusing a directory with the `rm`'s exit and not its
-//     own (#860).
+//     that set it, would end the script before it can classify a refusal.
 //   - Settings that change what a glob matches, or its order: noglob,
 //     GLOBIGNORE, GLOBSORT (bash 5.3), and the shopt options dotglob,
 //     extglob, failglob, globstar, nocaseglob and nullglob. Under noglob the
@@ -707,20 +704,10 @@ type Sandbox interface {
 	//     back first: the temporary file is chmod'd to the target's mode before the
 	//     move, and a script made executable in bash survives being rewritten
 	//     (#204). Only an existing *regular* target has bits worth carrying: one
-	//     that does not exist lands 0644 on either backend, fixed by the platform
-	//     rather than by the image (a tar header on docker; on k8s a `umask 022`
-	//     the write script sets — #212 — and a `chmod 0644` beside it, because a
-	//     parent directory's default POSIX ACL decides those bits over the umask,
-	//     #213), and a symlink or FIFO lands 0644 too — what the rename
-	//     replaces is the name, and a link's own mode is 0777.
-	//     One case still differs between the backends: docker's temporary
-	//     file is extracted by the daemon, so an image whose default user is not
-	//     root cannot chmod it and the write lands 0644 where k8s preserves the
-	//     mode (#209). (The Claude Code harness's atomic write does the same three
-	//     steps — a harness-design observation, not a wire behavior of the
-	//     managed-agents reference; the SDK's host-side toolset (checked against
-	//     anthropic-sdk-go v1.70.1 — fs.go execWrite and execEdit) writes a fixed
-	//     0644 instead.)
+	//     that does not exist lands 0644 on either backend. Both backends
+	//     explicitly set the mode on a temporary owned by the sandbox user,
+	//     including under a default ACL. The SDK's host-side toolset uses a
+	//     fixed 0644 (checked against anthropic-sdk-go v1.70.1 — fs.go execWrite and execEdit).
 	//   - A file bind-mounted into the sandbox cannot be renamed onto at all, and
 	//     a device node could only be *supplanted*, never written through — so
 	//     both are refused with ErrNotReplaceable before the move, identically on
@@ -754,11 +741,8 @@ type Sandbox interface {
 	// device target does not arise (#205). An empty batch writes nothing. A member's Path must be absolute and clean; a
 	// batch naming the same target twice lands them in order, so the last wins.
 	//
-	// What it buys is round trips: the whole batch travels as an archive and costs
-	// a fixed couple of execs — one on the k8s backend, two on docker — where the
-	// same files written one at a time cost one exec each, about 14ms apiece
-	// against a local daemon, which is most of what a small write costs (#206). A
-	// skill of ten thousand files is the case that made it worth a method.
+	// Both backends stream the batch into one exec for extraction and rename.
+	// The retry and cleanup paths use the same sandbox identity.
 	//
 	// The batch is NOT a transaction, and deliberately not: the first failure
 	// stops the run, the members that already landed stay landed, and the rest

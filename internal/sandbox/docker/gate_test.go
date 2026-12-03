@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -345,10 +346,7 @@ func TestGatedDockerHandlesRequireTheActualSandboxGuard(t *testing.T) {
 
 func TestAttachHarvestsLocalOutputAfterGateExit(t *testing.T) {
 	s := gatedSpec(&fakeMinter{})
-	archive, err := tarFile("answer.txt", []byte("finished"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	archive := tarball(t, &tar.Header{Name: "answer.txt", Mode: 0644, Size: 8}, "finished")
 	for _, tc := range []struct {
 		name                           string
 		status                         int
@@ -646,7 +644,7 @@ func TestGatedDockerExecChecksTheRuntimeSelectedUID(t *testing.T) {
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}
 	})
-	c := p.attach("sb1", "/workspace", "gate1", false)
+	c := p.attach("sb1", "/workspace", "gate1")
 	c.guardVolume = "gate-guard"
 	res, err := c.Exec(context.Background(), sandbox.ExecRequest{Command: "exit 77"})
 	if err != nil || res.ExitCode != 77 {
@@ -923,7 +921,7 @@ func TestDestroyRemovesGatePair(t *testing.T) {
 		}
 		t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 	})
-	c := p.attach("sb1", "/workspace", "gate1", false)
+	c := p.attach("sb1", "/workspace", "gate1")
 	if err := c.Destroy(context.Background()); err != nil {
 		t.Fatalf("destroy: %v", err)
 	}
@@ -947,7 +945,7 @@ func TestDestroyBothFailuresSurface(t *testing.T) {
 		}
 		http.Error(w, msg, http.StatusInternalServerError)
 	})
-	err := p.attach("sb1", "/workspace", "gate1", false).Destroy(context.Background())
+	err := p.attach("sb1", "/workspace", "gate1").Destroy(context.Background())
 	if err == nil {
 		t.Fatal("both removals failed but Destroy reported success")
 	}
@@ -1008,7 +1006,7 @@ func TestDestroyUngatedRemovesOnlySandbox(t *testing.T) {
 		}
 		t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 	})
-	c := p.attach("sb1", "/workspace", "", false)
+	c := p.attach("sb1", "/workspace", "")
 	if err := c.Destroy(context.Background()); err != nil {
 		t.Fatalf("destroy: %v", err)
 	}

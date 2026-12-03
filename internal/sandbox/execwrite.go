@@ -1,0 +1,252 @@
+package sandbox
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ExecFileWriter runs file delivery and its cleanup with the sandbox user's identity.
+// Exec supplies the backend's guarded transport, bounded output and process exit code.
+type ExecFileWriter struct {
+	Backend      string
+	StallTimeout time.Duration
+	TempDir      string // preferred directory for batch bookkeeping
+	Exec         func(context.Context, []string, io.Reader) (ExecResult, error)
+}
+
+func (w ExecFileWriter) run(ctx context.Context, label, what, script string, args []string, stdin io.Reader) (ExecResult, error) {
+	f := NewFrame(label)
+	argv := append([]string{"/bin/bash", "-c", f.Wrap(script)}, args...)
+	res, err := w.Exec(ctx, argv, stdin)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return f.Answer(what, res)
+}
+
+const ExitWriteSize = 14
+const fileCleanupBudget = 10 * time.Second
+
+func (w ExecFileWriter) WriteFileStream(ctx context.Context, target string, src io.Reader, size int64) error {
+	if err := CheckWriteSize(size); err != nil {
+		return fmt.Errorf("%s: write %s: %w", w.Backend, target, err)
+	}
+	tmp, err := WriteTempPath(target)
+	if err != nil {
+		return err
+	}
+	mismatch := fmt.Errorf("%s: write %s: short write (expected exactly %d bytes)", w.Backend, target, size)
+	var stdin io.Reader
+	if size == 0 {
+		// Kubernetes needs a stdin-less exec for an empty file (#318).
+		if src != nil {
+			if err := w.checkEmpty(ctx, src, mismatch); err != nil {
+				return err
+			}
+		}
+	} else {
+		if src == nil {
+			return mismatch
+		}
+		// Withhold the last byte until the source confirms EOF. Closing a failed
+		// upload is also EOF to the sandbox. Even an error returned alongside the
+		// final bytes must leave the script's count short of a committable file.
+		reader := bufio.NewReader(src)
+		stdin = io.MultiReader(io.LimitReader(reader, size-1), lastFileByte{reader, mismatch})
+	}
+	dir := path.Dir(tmp)
+	args := []string{"map-write", target, dir, strconv.FormatInt(size, 10), tmp}
+	res, err := w.run(ctx, "write", "the write of "+target, WriteFileShell, args, stdin)
+	if err != nil {
+		if !errors.Is(err, ErrStalled) && !errors.Is(err, ErrNotFound) {
+			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), fileCleanupBudget)
+			defer cancel()
+			_, _ = w.run(clean, "discard", "discarding a file", `rm -f -- "$1"`, []string{"map-discard", tmp}, nil)
+		}
+		return err
+	}
+	switch res.ExitCode {
+	case 0:
+		return nil
+	case ExitWriteSize:
+		return mismatch
+	case ExitPathNotDirectory:
+		return fmt.Errorf("%s: %w", dir, ErrNotDirectory)
+	case ExitPathIsDirectory:
+		return fmt.Errorf("%s: %w", target, ErrIsDirectory)
+	case ExitPathNotReplaceable:
+		return fmt.Errorf("%s: %w", target, ErrNotReplaceable)
+	case ExitPathNotWritable:
+		return &PathNotWritableError{Path: target, Reason: strings.TrimSpace(res.Stdout)}
+	default:
+		return fmt.Errorf("%s: write %s: exit %d: %s", w.Backend, target, res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+}
+
+// The zero-length probe precedes the transport, so give a stalled object reader
+// the same silence bound and caller cancellation as a nonempty upload.
+func (w ExecFileWriter) checkEmpty(ctx context.Context, src io.Reader, mismatch error) error {
+	gctx, guard := NewStallGuard(ctx, w.StallTimeout)
+	defer guard.Stop()
+	checked := make(chan error, 1)
+	go func() {
+		var probe [1]byte
+		n, err := io.ReadFull(src, probe[:])
+		switch {
+		case n != 0:
+			checked <- mismatch
+		case err == io.EOF:
+			checked <- nil
+		default:
+			checked <- err
+		}
+	}()
+	select {
+	case err := <-checked:
+		return err
+	case <-gctx.Done():
+		if closer, ok := src.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		return guard.Cause(gctx.Err())
+	}
+}
+
+type lastFileByte struct {
+	reader   *bufio.Reader
+	mismatch error
+}
+
+func (r lastFileByte) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	b, err := r.reader.Peek(2)
+	if err == io.EOF && len(b) == 1 {
+		p[0] = b[0]
+		return 1, io.EOF
+	}
+	if err != nil && err != io.EOF {
+		return 0, err
+	}
+	return 0, r.mismatch
+}
+
+func (w ExecFileWriter) WriteFiles(ctx context.Context, files []FileWrite) error {
+	if len(files) == 0 {
+		return nil
+	}
+	b, err := NewBulkWrite(w.TempDir, files)
+	if err != nil {
+		return err
+	}
+	res, err := w.writeBatch(ctx, b)
+	if err == nil && res.ExitCode == exitBulkWorkdir && path.Dir(b.Manifest) != "/tmp" {
+		// A volume can give the sandbox user a read-only workdir. This exit
+		// happens before extraction, so the first attempt has nothing to shed.
+		b.Manifest = path.Join("/tmp", path.Base(b.Manifest))
+		b.DirList = b.Manifest + ".dirs"
+		res, err = w.writeBatch(ctx, b)
+	}
+	if err == nil && res.ExitCode == exitBulkWorkdir {
+		return &PathNotWritableError{Path: path.Dir(b.Manifest), Reason: "cannot create batch bookkeeping"}
+	}
+	if err == nil && res.ExitCode != 0 {
+		err = b.Fault(w.Backend, res.ExitCode, res.Stderr)
+	}
+	if err != nil && !errors.Is(err, ErrStalled) && !errors.Is(err, ErrNotFound) {
+		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), fileCleanupBudget)
+		defer cancel()
+		_, _ = w.bulk(clean, b, "bulkshed", "the bulk write's shed", bulkDiscardScript, bytes.NewReader(b.manifest))
+	}
+	return err
+}
+
+func (w ExecFileWriter) writeBatch(ctx context.Context, b *BulkWrite) (ExecResult, error) {
+	res, err := w.deliver(ctx, b)
+	if err != nil || res.ExitCode != ExitBulkExtract {
+		return res, err
+	}
+	// The bookkeeping is the first part of the archive. Use it to classify
+	// a blocked parent and prepare missing directories for one retry.
+	res, err = w.bulk(ctx, b, "bulkprepare", "the bulk write's directories", bulkPrepareScript, nil)
+	if err != nil || res.ExitCode != 0 {
+		return res, err
+	}
+	res, err = w.deliver(ctx, b)
+	if err != nil || res.ExitCode != ExitBulkExtract {
+		return res, err
+	}
+	if err := w.RefusedBulk(ctx, b); err != nil {
+		return res, err
+	}
+	return res, fmt.Errorf("%s: bulk write: could not extract the archive: %s", w.Backend, strings.TrimSpace(res.Stderr))
+}
+
+// RefusedBulk classifies the first unwriteable member while its manifest is still present.
+func (w ExecFileWriter) RefusedBulk(ctx context.Context, b *BulkWrite) error {
+	res, err := w.bulk(ctx, b, "bulkrefused", "the bulk write's refusal probe", bulkRefusedScript, nil)
+	if err != nil {
+		return nil
+	}
+	return b.Refusal(w.Backend, res.ExitCode, res.Stderr)
+}
+
+func (w ExecFileWriter) deliver(ctx context.Context, b *BulkWrite) (ExecResult, error) {
+	pr, pw := io.Pipe()
+	go func() { _ = pw.CloseWithError(b.Archive(pw)) }()
+	defer pr.Close()
+	return w.bulk(ctx, b, "bulkwrite", "the bulk write", BulkWriteShell, pr)
+}
+
+func (w ExecFileWriter) bulk(ctx context.Context, b *BulkWrite, label, what, script string, stdin io.Reader) (ExecResult, error) {
+	args := []string{"map-bulk-write", b.Manifest, b.DirList}
+	return w.run(ctx, label, what, script, args, stdin)
+}
+
+// WriteFileShell stages one file beside its target, checks the delivered size and
+// preserves the original permissions on replacement. Args are target, directory,
+// expected size and temporary path. A refusal drains stdin before replying.
+const WriteFileShell = PathFaultShell + PreserveModeShell + UnreplaceableShell + `
+export LC_ALL=C
+msg=$(mkdir -p "$2" 2>&1) || { ( __map_path_fault "$2" ); pf=$?; cat >/dev/null; [ "$pf" -eq 0 ] && { printf '%s' "${msg##*: }"; exit 20; }; exit "$pf"; }
+if [ -d "$1" ]; then cat >/dev/null; exit 16; fi
+if __map_unreplaceable "$1"; then cat >/dev/null; exit 19; fi
+umask 022
+msg=$({ : > "$4"; } 2>&1) || { cat >/dev/null; printf '%s' "${msg##*: }"; exit 20; }
+chmod 0644 "$4" 2>/dev/null
+set -o pipefail
+sz=$(tee "$4" | wc -c) || { rm -f "$4"; cat >/dev/null; exit 1; }
+[ "$sz" -eq "$3" ] || { rm -f "$4"; exit 14; }
+if __map_unreplaceable "$1"; then rm -f "$4"; exit 19; fi
+__map_preserve_mode "$1" "$4"
+mv -f "$4" "$1" || { rm -f "$4"; exit 1; }
+if [ -d "$1" ]; then rm -f "$1/${4##*/}"; exit 16; fi
+`
+
+const exitBulkWorkdir = 21
+
+// BulkWriteShell extracts a batch and commits its members as the sandbox user.
+const BulkWriteShell = BulkRenameShell + `
+umask 022
+bookdir=${1%/*}
+if [ ! -w "${bookdir:-/}" ] || [ ! -x "${bookdir:-/}" ]; then cat >/dev/null; exit 21; fi
+tar -xf - -C / || { cat >/dev/null; exit 18; }
+__map_bulk_rename "$1" "$2"
+`
+
+const bulkPrepareScript = BulkPrepareShell + `
+__map_bulk_prepare "$2"
+`
+
+const bulkRefusedScript = BulkRefusedShell + `
+__map_bulk_refused "$1"
+`

@@ -244,8 +244,7 @@ end, on an image whose startup does this to every shell, as for any restore
 that cannot succeed. A memory store whose marker read the startup ended is
 neither landed nor synced that pass. A script that began and whose output was lost on
 its way fails as a transport fault, which a retry can clear; a stdout the cap
-cut is the startup's flood, as below. A refused-write probe on Docker that the
-startup ended answers nothing, so it gives the refusal no reason. On
+cut is the startup's flood, as below. A batch refusal probe interrupted by startup leaves the extraction error intact. On
 Kubernetes, an
 exec's exit record whose reader the startup ended fails with an error that
 names the image's startup, rather than read as no record.
@@ -266,14 +265,11 @@ vacancy probe's answer pushed out, is fetched, and the extraction's `rmdir`
 decides whether it lands. A memory store works in neither direction: its listing pushed
 out, it neither lands in the sandbox nor syncs back, logged only. On either
 backend the outputs harvest, its listing pushed out, settles without a new
-snapshot, as one that finds no sandbox does. Not every script is framed. A bulk write's reports — the member it
-failed on, a directory it could not make, what its shed left behind — are
-read from its own marker lines, each printed on a line of its own and the
-last one read, which a banner around them does not displace; a startup
-printing those exact lines, the platform's own markers verbatim, could,
-misreporting a write in its own sandbox. One printing past the cap pushes
-them out too: on Docker a shed's report of what it left is then empty, and
-a failed write's temporaries are not emptied. What a few scripts print is
+snapshot, as one that finds no sandbox does. A bulk write reports a failed member or directory by index on
+stderr inside its frame. If a startup banner fills the output buffer, the
+platform may lose the diagnostic. After a failed transfer, cleanup receives
+the platform's own list of staged paths and runs as the sandbox user.
+What a few scripts print is
 relayed, not parsed: the package install's output, as the session error's
 message; the stderr of a checkpoint's restore and of a repository's
 extraction, in the error each fails with; the memory sync's removals', in the
@@ -291,15 +287,13 @@ channel prints inside the frame, where no line can keep it out: a library an
 in every process it loads into, the scripts' children included. The image
 must do neither: a script either reaches can fail, and on Kubernetes a file
 read takes a child's banner in with the file's bytes.
-The **Kubernetes** backend needs more,
-and needs it hard: `setsid` for its exec wrapper, `tee`/`wc` for the write
-path's delivered-byte count, a `stat` accepting `-c` (GNU or BusyBox), on which
-every file **read** exits, and
-`tar`, which it extracts a bulk write's archive with inside the pod — an image
-without one loses skill materialization outright, where Docker hands the same
-archive to the daemon and needs nothing (#206). `internal/sandbox/k8s/client.go`
-is the exact list. On **Docker** that same `stat` is only wanted, not required
-(below). The `grep` built-in needs no search tool from the image: it runs a
+Both backends require `tee` and `wc` for single-file writes and `tar` for batch
+delivery of skills, memory and package material. Batches use the workdir for
+bookkeeping and fall back to `/tmp` if the sandbox user cannot write there.
+Kubernetes also requires `setsid` for command
+execution and `stat -c` for reads. On Docker, preserving an existing file's
+permissions requires `stat -c`.
+The `grep` built-in needs no search tool from the image: it runs a
 static ripgrep the executor and worker carry, which it writes to
 `/tmp/.map-ripgrep/` the first time a sandbox greps. So it needs a **Linux
 x86_64 or aarch64** sandbox whose `/tmp` the sandbox user can write and
@@ -390,45 +384,15 @@ authenticates normally; upgrade npm; or keep the credential in the entry by
 using a shape this pass does not lift — and accept the exec-audit exposure that
 then remains.
 
-Two things do degrade silently rather than fail, both about file **modes** and
-neither about the correctness of a file's contents. A write preserves the target's
-permission bits by reading them with `stat -c %a` (so a script stays executable
-across an edit); where that cannot run — a Docker image whose `stat` does not
-accept `-c` — the file is written `0644` instead, as every write did before this
-existed. And on Docker the temporary file a write lands under is extracted by the
-daemon rather than created by the sandbox user, so an image whose default user is
-**not** root cannot re-apply the mode and also gets `0644`, where Kubernetes
-preserves it
-([#209](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/209)). If you
-run a non-root image (recommended below) and depend on the executable bit surviving
-a rewrite, that is the case to know about.
+Single-file writes create files with mode `0644`. Batch writes honor the
+requested permission bits, which default to `0644`. Both backends apply the
+mode explicitly so that a directory's default POSIX ACL cannot change it.
+Rewriting an existing regular file preserves its mode when `stat -c %a` and
+`chmod` succeed. The sandbox user owns the replacement file, including on a
+non-root Docker image. Directories created for single files use the image's
+umask and batch extraction sets a `022` umask. [File ownership](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/209)
 
-A file a write **creates** has no bits to preserve, and lands `0644` on both
-backends — the platform's answer rather than the image's: Docker's tar header fixes
-it, and the Kubernetes write script sets `umask 022` before creating the file
-([#212](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/212)). That
-path is not only the agent's `write`/`edit` tools — session-resource mounts,
-uploaded skill files and the persistent shell's own state files all land through
-it — so an image whose default umask is tighter does **not** make any of them
-`0600`; a `chmod` inside the sandbox does, and a later rewrite then preserves it.
-Any umask whose **write** bits differ from `022`'s moves, not only a tighter one
-(the execute bits are inert — a file create asks for `0666`): a group-oriented `007`
-image landed `0660` and now lands `0644`, which **adds** other-read as it drops
-group-write. The **directories** on the way there are not covered: both backends
-`mkdir -p` them under the image's umask, so a hardened image still gets `0700`
-parents and its directory-level gating stands — which is where to put the
-protection if you were relying on the file bits. A **default POSIX ACL** on a
-directory does not move a created file's own bits either, on either backend: the
-kernel would take them from the ACL and ignore the umask, so the Kubernetes write
-script chmods the file it creates to `0644` outright rather than only lowering what
-a create asks for, and a bulk write — the path every uploaded skill lands through —
-chmods its delivered members the same way before renaming them
-([#213](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/213)). The
-batch needed it because a `tar` extracting as a **non-root** sandbox user does not
-restore the header's mode, where a root one and Docker's daemon-side untar both do.
-
-What a default ACL *does* still decide is the **directories** — which is the same
-fallback the paragraph above points you at, so read the two together. A directory
+A directory
 the write or the batch creates inherits its parent's default ACL and takes the
 ACL's bits rather than the umask's, on both backends and all the way down the tree
 as the ACL propagates: measured, under `setfacl -d -m u::rwx,g::rwx,o::rwx` a
@@ -457,84 +421,11 @@ probes the sandbox before the first manager runs and, finding it non-root,
 records a `session.error` with reason `sandbox_not_root` and runs no manager at
 all (an invalid entry, if the config also has one, adds its own `invalid` error). The session itself runs on, without the packages.
 
-**The platform runs nothing in your container as anyone but that user** — no
-privileged exec, anywhere, and one place had to be designed around to keep it
-that way. On Docker the daemon extracts a write's archive as root, so when the
-rename that would finish the write is refused, the temporary is a root-owned
-file your sandbox uid cannot unlink from a directory it cannot write (#310).
-Cleaning it up with a `docker exec -u 0` was tried and abandoned: such an exec
-starts with `AT_SECURE=0` and runs a binary and libraries your *image* supplies,
-so what it really does is decided by the image — and where an agent can write
-part of that image's filesystem, by the agent. Four channels were found and
-measured before the approach was dropped: `bash -c` sourcing an `ENV BASH_ENV`
-file, the loader honouring `ENV LD_PRELOAD`, `ENV LD_DEBUG_OUTPUT` writing
-root-owned files at a path the image names, and `/etc/ld.so.preload`, which no
-environment setting can neutralize. So the daemon takes back what it landed
-instead: the same archive endpoint that extracted the temporary extracts an
-empty file over it, executing nothing. That covers the refused write #310 is
-about and every other failed **single** write whose temporary the daemon landed,
-a transfer that died part way included — there the residue is a partial payload
-rather than an empty name. Where your sandbox cannot unlink, what stays behind
-afterwards is an empty file under the platform's own `.map-write-` name, until
-the container is destroyed.
-
-The **bulk** write (skill materialization) is covered the same way, and used not
-to be (#316). Its shed is your sandbox user's own `rm` — in the rename script and
-in the discard pass alike — so under a parent that user cannot write a failed
-batch left *every* member's full payload, not one file but up to ten thousand.
-What held it back from being reachable was only the caller: the one batch the
-platform writes goes under the workdir, which your sandbox user owns. It was
-never the platform creating a batch's directories inside the container — that
-uses `mkdir -p`, which leaves a root-owned directory that already exists exactly
-as it found it, so an image shipping one under the workdir opened the gap. Both
-sheds now report which of the batch's own files they could not remove, and the
-daemon empties those in a single archive — one round trip for a whole batch, or
-one per directory they sit in under a read-only root (§4) — still executing
-nothing. A batch that *succeeds* is asked too: its last act is to
-remove the two bookkeeping files, which the same root extraction landed in your
-workdir.
-
-The two limits below apply to it unchanged, and it has a third of its own. The
-single write's emptying asks the daemon directly about a path the platform
-generated; a batch's is steered by a report the shed computes **inside** your
-container, from a manifest that lives in your workdir. So a command in the
-sandbox can delete that manifest, and an image can print to the same stream the
-report arrives on. Neither is left to trust — a shed that lost its manifest says
-so, and the branch that knows the members were delivered empties the platform's
-own list instead; and only the lines after the shed's own opening marker are
-read, so an `ENV BASH_ENV` file that prints before the script does is not
-mistaken for it. What remains is narrower: the batch's emptying needs the shed
-exec to have *run*. A sandbox too broken to exec at all keeps a failed batch's
-payload where a single write's would still be taken back — closing that would
-cost a round trip per member, ten thousand of them, to serve a container that is
-about to be destroyed anyway.
-
-Two limits are worth knowing rather than discovering. The emptying is best
-effort: it reports nothing of its own, and a daemon that will not answer leaves
-the payload where it was — the same place the sandbox user could not reach it
-either. And one branch does not ask for it at all: when the rename's *exec*
-fails outright, the script it was running may still be mid-`mv`, and emptying
-the temporary under a live `mv` would put zero bytes onto the file the caller was
-just told it had not touched. Keeping a payload the container will take away is
-the lesser harm than destroying data the write promised to leave alone, so that
-branch unlinks with your sandbox user's own `rm` and stops there.
-
-One limit predates all of this and is tracked in
-[#863](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/863). On a
-**writable** root the daemon's root-credentialed extraction follows a symlink
-your sandbox user made — `ln -s /etc /workspace/x` — into a directory that user
-cannot write. A single write to `/workspace/x/f` hands the daemon `/workspace/x`
-as the directory to extract at, which it resolves to `/etc`; a batch hands it `/`
-and an entry named `workspace/x/.map-write-…`, whose intermediate components the
-untar follows to the same place. Measured on Docker, both alike: the temporary
-lands root-owned in `/etc` with the write's full payload, the sandbox user's
-rename is refused, and the emptying leaves a zero-byte root-owned `.map-write-`
-file there for the container's life. Its name is the platform's, never the
-agent's choice. Where the link leads out of the writable set and is in place
-when the write arrives, the read-only root (§4) refuses the write before anything
-lands, single or batch — §4 says what that does not cover. The Kubernetes
-backend's extraction runs as your sandbox user, so it lands nothing there to
-begin with.
+Docker and Kubernetes stage files, rename them and clean up with the configured
+sandbox user's credentials. Directory permissions apply when the bytes are first
+written. A refused write leaves a protected directory untouched. On a gated
+Docker sandbox, file execs also pass the same UID admission check as commands.
+[Docker write permissions](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/863)
 
 The catch is the **workdir**. The container's entrypoint runs `mkdir -p
 <workdir>` as whatever user the container runs as, and a uid the image did not
@@ -735,36 +626,8 @@ A cloud environment's `config.packages` is refused under this knob for the reaso
 §2 gives for the other one: the same probe finds `/usr` and `/var` unwritable,
 records one `session.error` with reason `rootfs_read_only`, and runs no manager.
 
-Docker uses a volume rather than a `tmpfs` deliberately, and the reason is
-measured rather than stylistic: the daemon refuses `PUT
-/containers/{id}/archive` on a read-only-rootfs container when the destination is
-a tmpfs (`container rootfs is marked read-only`) and allows it when the
-destination resolves into a volume. Every file that backend writes goes through
-that endpoint, so a tmpfs workdir would give you a sandbox that runs commands but
-can never receive a file — no skills, no files, no `write` tool.
-
-What the daemon checks is the one directory a request names: it resolves that
-directory through any symlink, checks where it landed, and then untars the
-archive by path beneath it. The bulk write behind skill and memory-store
-materialization used to name `/` for every batch, so under this knob no skill or
-memory store reached a Docker sandbox: each was refused (`container rootfs is
-marked read-only`), logged and skipped, though every file was bound for a volume
-([#859](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/859)). Under
-this knob a batch is now delivered a directory at a time: each archive is
-extracted at the directory its files land in and names no directory below it, so
-the daemon checks every directory a file lands in as it checks a single write's.
-A symlink your sandbox makes under a volume — `ln -s /etc
-/workspace/skills/pack/scripts` — is then refused rather than followed onto the
-root, whether it was there before the batch or swapped in between the platform
-making the batch's directories and delivering into them (both measured). What
-that does not cover is a link swapped in *inside* the daemon, between its check
-and its untar: that window is the daemon's own, a single write has it too, and
-[#863](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/863) closes
-it structurally by having Docker writes run as your sandbox user instead.
-That costs a request per distinct directory, plus one for the bookkeeping, where
-a writable root still takes two for any batch: measured, a 12-file skill in 2
-directories takes 3, a 61-file one in 10 takes 11. A file outside the set above
-fails in a batch as in a single write, and with the same error.
+The kernel enforces the read-only root and the writable mounts for single files
+and batches. A batch can span multiple writable mounts in one exec.
 
 What is still yours: an **image that tolerates a read-only root elsewhere**. A
 tool that writes outside the set above — a package manager, a language runtime

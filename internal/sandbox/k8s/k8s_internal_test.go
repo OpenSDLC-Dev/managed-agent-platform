@@ -509,7 +509,7 @@ func TestProvisionReclaimsUnreadyPodItCreated(t *testing.T) {
 	}
 }
 
-// writeScript is the one place a short exec stdin stream can be caught, so its
+// sandbox.WriteFileShell is the one place a short exec stdin stream can be caught, so its
 // exit-code contract is pinned here rather than left to the live cluster:
 // declaring a length the stdin bytes do not match reproduces the signature
 // deterministically, on any machine, in milliseconds, without needing a cluster
@@ -530,14 +530,14 @@ func TestWriteScriptVerifiesDeliveredLength(t *testing.T) {
 	runScript := func(t *testing.T, prologue string, stdin []byte, declared int, path string, env ...string) (int, string) {
 		t.Helper()
 		tmp := gopath.Join(gopath.Dir(path), sandbox.TempName())
-		cmd := exec.Command("/bin/bash", "-c", prologue+writeScript, "map-write", path,
+		cmd := exec.Command("/bin/bash", "-c", prologue+sandbox.WriteFileShell, "map-write", path,
 			gopath.Dir(path), strconv.Itoa(declared), tmp)
 		cmd.Env = env // nil inherits, which is what every row but the shimmed one wants
 		cmd.Stdin = bytes.NewReader(stdin)
 		if err := cmd.Run(); err != nil {
 			var ee *exec.ExitError
 			if !errors.As(err, &ee) {
-				t.Fatalf("run writeScript: %v", err)
+				t.Fatalf("run sandbox.WriteFileShell: %v", err)
 			}
 			return ee.ExitCode(), tmp
 		}
@@ -578,8 +578,8 @@ func TestWriteScriptVerifiesDeliveredLength(t *testing.T) {
 	// this is indistinguishable from a successful write.
 	t.Run("NothingDelivered", func(t *testing.T) {
 		code, tmp := run(t, nil, 4, dir+"/lost")
-		if code != writeShort {
-			t.Errorf("exit %d, want %d (short write)", code, writeShort)
+		if code != sandbox.ExitWriteSize {
+			t.Errorf("exit %d, want %d (short write)", code, sandbox.ExitWriteSize)
 		}
 		gone(t, tmp)
 	})
@@ -595,8 +595,8 @@ func TestWriteScriptVerifiesDeliveredLength(t *testing.T) {
 			t.Fatalf("seed the target: %v", err)
 		}
 		code, tmp := run(t, []byte("kept"), 100, path)
-		if code != writeShort {
-			t.Errorf("exit %d, want %d (short write)", code, writeShort)
+		if code != sandbox.ExitWriteSize {
+			t.Errorf("exit %d, want %d (short write)", code, sandbox.ExitWriteSize)
 		}
 		if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
 			t.Errorf("target = %q, %v; want %q untouched", got, err, "original")
@@ -930,7 +930,7 @@ chmod 600 "$4"
 			t.Fatalf("stage a read-only directory: %v", err)
 		}
 		code, _ := run(t, []byte("x"), 1, locked+"/denied")
-		if code == 0 || code == writeShort ||
+		if code == 0 || code == sandbox.ExitWriteSize ||
 			code == sandbox.ExitPathNotDirectory || code == sandbox.ExitPathIsDirectory {
 			t.Errorf("exit %d writing into a read-only directory, want a plain failure", code)
 		}
@@ -2293,7 +2293,7 @@ func TestProbesReadTheirAnswersThroughAStartupFile(t *testing.T) {
 		}
 		f := sandbox.NewFrame("write")
 		path := locked + "/f"
-		out, code := run(t, f, "/bin/bash", writeScript, path, locked, "0", gopath.Join(locked, sandbox.TempName()))
+		out, code := run(t, f, "/bin/bash", sandbox.WriteFileShell, path, locked, "0", gopath.Join(locked, sandbox.TempName()))
 		reason, framed, _ := f.Cut(out, false)
 		if code != sandbox.ExitPathNotWritable || !framed || reason != "Permission denied" {
 			t.Errorf("exit %d, reason %q (framed %v); want %d and the strerror alone", code, reason, framed, sandbox.ExitPathNotWritable)
@@ -3005,10 +3005,7 @@ func TestPodReadyRequiresGateSidecar(t *testing.T) {
 // constants the Go side classifies on, or a drift renames a recoverable extraction
 // failure into an unclassified one and the retry that answers it never runs.
 //
-// The archive is delivered on stdin, so a failed extraction is the one failure this
-// backend can have that the docker backend cannot — its daemon extracts on the host
-// and answers over HTTP instead. The split between the two codes is `tar`'s to
-// make, and it is not the obvious one: bytes that are not an archive fail the
+// The sandbox extracts the archive from stdin on both backends. Invalid bytes fail the
 // extraction (18), but an empty stream, or one truncated to a block of zeros, is a
 // perfectly valid *empty* archive to GNU tar, which exits 0. What catches that is
 // the rename script refusing a manifest that never arrived (17) — the same guard
@@ -3018,13 +3015,13 @@ func TestBulkScriptsClassifyAnArchiveThatDidNotArrive(t *testing.T) {
 	dir := t.TempDir()
 	run := func(stdin []byte) int {
 		t.Helper()
-		cmd := exec.Command("/bin/bash", "-c", bulkWriteScript, "map-bulk-write",
+		cmd := exec.Command("/bin/bash", "-c", sandbox.BulkWriteShell, "map-bulk-write",
 			dir+"/manifest", dir+"/dirs")
 		cmd.Stdin = bytes.NewReader(stdin)
 		if err := cmd.Run(); err != nil {
 			var ee *exec.ExitError
 			if !errors.As(err, &ee) {
-				t.Fatalf("run bulkWriteScript: %v", err)
+				t.Fatalf("run sandbox.BulkWriteShell: %v", err)
 			}
 			return ee.ExitCode()
 		}
@@ -3107,7 +3104,7 @@ func TestTheRefusedBulkScriptAnswersInTheSingleWritesTerms(t *testing.T) {
 		}
 	}
 
-	if err := pd.refusedBulk(context.Background(), b); err != nil {
+	if err := pd.fileWriter().RefusedBulk(context.Background(), b); err != nil {
 		t.Errorf("refusedBulk over an exec that could not run = %v, want nil", err)
 	}
 	mu.Lock()
@@ -3121,7 +3118,9 @@ func TestTheRefusedBulkScriptAnswersInTheSingleWritesTerms(t *testing.T) {
 		t.Fatalf("the pod was asked to run %q, want a script over the batch's bookkeeping", argv)
 	}
 	script, f, ok := sandboxtest.Unwrap(argv[2])
-	if begin, _ := f.Lines(); !ok || script != bulkRefusedScript || !strings.HasPrefix(begin, "\nmap-bulkrefused-begin-") {
+	if begin, _ := f.Lines(); !ok || script != sandbox.BulkRefusedShell+`
+__map_bulk_refused "$1"
+` || !strings.HasPrefix(begin, "\nmap-bulkrefused-begin-") {
 		t.Fatalf("the pod was asked to run %q, want the refused script framed under its own label", argv[2])
 	}
 
@@ -3167,13 +3166,13 @@ func TestWriteScriptSpellsTheUnreplaceableExit(t *testing.T) {
 		strconv.Itoa(sandbox.ExitPathNotReplaceable) + `; fi`
 	late := `if __map_unreplaceable "$1"; then rm -f "$4"; exit ` +
 		strconv.Itoa(sandbox.ExitPathNotReplaceable) + `; fi`
-	ei := strings.Index(writeScript, early)
-	li := strings.Index(writeScript, late)
+	ei := strings.Index(sandbox.WriteFileShell, early)
+	li := strings.Index(sandbox.WriteFileShell, late)
 	if ei < 0 || li < 0 {
-		t.Fatalf("writeScript must spell both unreplaceable refusals — early (drained) %q at %d, late (pre-rename) %q at %d — a missing one drifted from sandbox.ExitPathNotReplaceable or lost its ask", early, ei, late, li)
+		t.Fatalf("sandbox.WriteFileShell must spell both unreplaceable refusals — early (drained) %q at %d, late (pre-rename) %q at %d — a missing one drifted from sandbox.ExitPathNotReplaceable or lost its ask", early, ei, late, li)
 	}
-	ti := strings.Index(writeScript, `tee "$4"`)
-	mi := strings.Index(writeScript, `mv -f "$4"`)
+	ti := strings.Index(sandbox.WriteFileShell, `tee "$4"`)
+	mi := strings.Index(sandbox.WriteFileShell, `mv -f "$4"`)
 	if !(ei < ti && ti < li && li < mi) {
 		t.Fatalf("the early ask must sit ahead of tee and the late ask between tee and the rename (early %d, tee %d, late %d, mv %d) — the reorder is what keeps the refusal both reachable under a read-only root and fresh at the move", ei, ti, li, mi)
 	}
@@ -3198,7 +3197,7 @@ func TestWriteScriptDrainsEveryEarlyExit(t *testing.T) {
 	drainRun := func(t *testing.T, env []string, path, tmp string) (script, producer int, reason string) {
 		t.Helper()
 		f := gopath.Join(t.TempDir(), "writescript.sh")
-		if err := os.WriteFile(f, []byte(writeScript), 0o755); err != nil {
+		if err := os.WriteFile(f, []byte(sandbox.WriteFileShell), 0o755); err != nil {
 			t.Fatalf("stage the script: %v", err)
 		}
 		outFile := gopath.Join(t.TempDir(), "stdout")
@@ -3208,7 +3207,7 @@ func TestWriteScriptDrainsEveryEarlyExit(t *testing.T) {
 		cmd.Env = env
 		out, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("run writeScript through the pipe: %v", err)
+			t.Fatalf("run sandbox.WriteFileShell through the pipe: %v", err)
 		}
 		fields := strings.Fields(strings.TrimSpace(string(out)))
 		if len(fields) != 2 {
@@ -3326,7 +3325,8 @@ func execsAsked(t *testing.T) (*pod, func() []string) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/exec") {
 			mu.Lock()
-			asked = append(asked, r.URL.Query().Get("stdin"))
+			argv := r.URL.Query()["command"]
+			asked = append(asked, argv[3]+" stdin="+r.URL.Query().Get("stdin"))
 			mu.Unlock()
 		}
 		w.WriteHeader(http.StatusInternalServerError)
@@ -3358,14 +3358,9 @@ func TestAnEmptyWriteAsksForNoStdinStream(t *testing.T) {
 	_ = pd.WriteFile(ctx, sandbox.DefaultWorkdir+"/one.txt", []byte("x"))
 
 	asked := execs()
-	if len(asked) != 2 {
-		t.Fatalf("the pod was asked to exec %d times, want 2 (one write each)", len(asked))
-	}
-	if asked[0] == "true" {
-		t.Error("a zero-byte write asked for a stdin stream — nothing will ever be written to it, and the pod's side of that exec is what #318 hung on")
-	}
-	if asked[1] != "true" {
-		t.Errorf("a one-byte write asked stdin=%q, want true — its bytes travel on that stream", asked[1])
+	want := []string{"map-write stdin=", "map-discard stdin=", "map-write stdin=true", "map-discard stdin="}
+	if !slices.Equal(asked, want) {
+		t.Errorf("write and cleanup requests: %q, want %q", asked, want)
 	}
 }
 
@@ -3450,7 +3445,7 @@ func TestTheBatchesShedOutlivesTheCallerThatWentAway(t *testing.T) {
 		t.Fatalf("the pod was asked %d times (%q), want the shed to have run on a context the caller already canceled",
 			len(commands), commands)
 	}
-	if !strings.Contains(commands[0], "__map_bulk_discard") {
+	if !strings.Contains(commands[0], "map-bulkshed-begin-") {
 		t.Errorf("the exec ran %q, want the batch's own shed", commands[0])
 	}
 	if !strings.Contains(commands[0], sandbox.TempPrefix) {
