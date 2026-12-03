@@ -567,7 +567,7 @@ func TestALostLeaseWritesNoSkipReport(t *testing.T) {
 	mcpAgent(t, h, `{"type":"mcp_toolset","mcp_server_name":"docs"}`)
 	listing(t, h, "ready", `[{"name":"`+long+`","description":"Long.","input_schema":{"type":"object"}}]`)
 	h.wake(t, "search the docs")
-	h.tracedBrain(t, &onQuery{match: []string{"FROM work_items WHERE id = $1 AND state = 'active' AND lease_expires_at = $2 FOR UPDATE"},
+	h.tracedBrain(t, &onQuery{match: []string{"SELECT 1 FROM work_items WHERE id = $1", "AND lease_expires_at = $2 FOR UPDATE"},
 		hook: func(context.Context) context.Context {
 			if err := h.queue.CancelSession(context.Background(), h.pool, h.sessionID); err != nil {
 				t.Errorf("cancel: %v", err)
