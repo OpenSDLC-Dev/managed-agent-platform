@@ -67,14 +67,14 @@ func directoryEntry(session sessionJSON, creator sessionCreator) any {
 }
 
 func (s *server) consoleSessions(r *http.Request) (any, error) {
-	if err := requireDirectoryWorkspace(r); err != nil {
+	if err := requireConsoleSessionsWorkspace(r); err != nil {
 		return nil, err
 	}
 	return s.readSessions(r, true)
 }
 
 func (s *server) sessionCreators(r *http.Request) (any, error) {
-	if err := requireDirectoryWorkspace(r); err != nil {
+	if err := requireConsoleSessionsWorkspace(r); err != nil {
 		return nil, err
 	}
 	rows, err := s.pool.Query(r.Context(), `SELECT DISTINCT creator_key,creator_kind,creator_name FROM (`+sessionCreatorSQL+`) dir
@@ -92,9 +92,19 @@ func (s *server) sessionCreators(r *http.Request) (any, error) {
 	}{items}, err
 }
 
-func requireDirectoryWorkspace(r *http.Request) error {
-	if _, err := requireCookieSession(r); err != nil {
+// requireConsoleSessionsWorkspace applies the same sessions-family Console
+// authorization as serveConsoleProxy so limited_developer cannot bypass the
+// proxy deny list via cookie-only directory or session-backed overview routes.
+func requireConsoleSessionsWorkspace(r *http.Request) error {
+	session, err := requireCookieSession(r)
+	if err != nil {
 		return err
 	}
-	return consoleWorkspace(r)
+	if err := consoleWorkspace(r); err != nil {
+		return err
+	}
+	if !consoleResourceAllowed(session.WorkspaceRole, r.Method, "/v1/sessions") {
+		return errForbidden("this workspace role cannot use this Console resource")
+	}
+	return nil
 }

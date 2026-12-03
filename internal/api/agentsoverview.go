@@ -14,10 +14,7 @@ const consoleAgentsOverviewPath = consoleWorkspacePath + "/agents/overview"
 var agentsOverviewSQL string
 
 func (s *server) agentsOverview(r *http.Request) (any, error) {
-	if _, err := requireCookieSession(r); err != nil {
-		return nil, err
-	}
-	if err := consoleWorkspace(r); err != nil {
+	if err := requireConsoleSessionsWorkspace(r); err != nil {
 		return nil, err
 	}
 	q, err := managementQuery(r, "agent_id", "sort", "direction")
