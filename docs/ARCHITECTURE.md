@@ -200,7 +200,10 @@ the marked item while it is live, and settlement wakes the reaper again.
 Pending idle work waits for an executor that supports its queue kind. A leased idle
 harvest and a pending archive marker use `outputs_harvest` in the `starting` state
 so deployed tool executors and reapers observe their fences during upgrades.
-Only an idle-capable executor can recover that lease.
+Migration 0078 routes idle work from older producers too. Keep at least one
+idle-capable executor when rolling back the other services. If all executors
+roll back, restoring one upgraded executor drains pending idle harvests and
+resumes grading cycles waiting on those snapshots.
 The brain settlements share
 one gate (`brain.enqueueIdleHarvest`) keyed on each site's own net session-level fold, so
 a thread idling under a busy sibling schedules nothing. For open sessions, the work item's
