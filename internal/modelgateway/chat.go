@@ -3,9 +3,14 @@ package modelgateway
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"strings"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/convert"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/upstream"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 )
 
 // The Chat Completions passthrough (docs/plan/59_model-gateway.md, "Two
@@ -96,4 +101,70 @@ func chatAnswerJSON(b []byte, alias string) ([]byte, json.RawMessage) {
 	}
 	obj["model"] = encodeJSON(alias)
 	return encodeJSON(obj), usage
+}
+
+// chatField names the Messages profile's refusal in the caller's fields.
+func chatField(f string) string {
+	switch f {
+	case "tool_choice.disable_parallel_tool_use":
+		return "parallel_tool_calls"
+	case "tool_choice.type":
+		return "tool_choice"
+	case "stop_sequences":
+		return "stop"
+	case "thinking.type":
+		return "reasoning_effort"
+	}
+	return f
+}
+
+func (c call) chatMeta(r *http.Request) convert.ChatMeta {
+	return convert.ChatMeta{ID: "chatcmpl-" + strings.TrimPrefix(requestID(r), "req_"), Model: c.alias, Created: c.start.Unix()}
+}
+
+// messagesToChatStream reads usage even after a conversion failure, while
+// the caller receives a single terminal error in the OpenAI envelope.
+type messagesToChatStream struct {
+	messagesFraming
+	c      call
+	red    provider.Redactor
+	chat   convert.ChatStream
+	failed bool
+}
+
+func (s *messagesToChatStream) event(e upstream.Event) ([]byte, bool) {
+	last := e.Name == "message_stop" || e.Name == "error"
+	switch e.Name {
+	case "message_start":
+		s.c.out.tokens = usageOf(nil, member(e.Data, "message", "usage"))
+	case "message_delta":
+		s.c.out.tokens = usageOf(s.c.out.tokens, member(e.Data, "usage"))
+	}
+	switch {
+	case s.failed:
+		return nil, last
+	case s.keepAlive(e):
+		return s.idle(), false
+	case e.Name == "error":
+		s.c.out.errType = s.red.String(errorTypeOf(e.Data, 0))
+		return s.failure(s.c.out.errType, s.red.String(errorMessage(e.Data))), true
+	}
+	out, err := s.chat.Event(e.Name, e.Data)
+	if err != nil {
+		s.failed, s.c.out.errType = true, "api_error"
+		return s.failure("api_error", fmt.Sprintf("upstream stream could not be converted: %s", s.red.Error(err))), last
+	}
+	return out, last
+}
+
+func (s *messagesToChatStream) draining() bool { return s.failed }
+func (s *messagesToChatStream) idle() []byte   { return []byte(": ping\n\n") }
+func (s *messagesToChatStream) failure(typ, msg string) []byte {
+	return chatFraming{}.failure(typ, msg)
+}
+func (s *messagesToChatStream) ended() string {
+	if s.failed {
+		return ""
+	}
+	return s.messagesFraming.ended()
 }

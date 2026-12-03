@@ -18,8 +18,9 @@ import (
 // sorted, for the refusal when it keeps none. A Messages request an attempt
 // converts is judged as converted, the Chat Completions request it becomes,
 // and the fields named as the caller wrote them (convertedField); one it
-// converts to Gemini is judged by no hook.
-func honoring(attempts []catalog.Attempt, req, converted map[string]json.RawMessage) ([]catalog.Attempt, []string) {
+// converts to Gemini is judged by no hook. Chat Completions on a Messages
+// credential is judged by the Messages hook, in the caller's field names.
+func honoring(attempts []catalog.Attempt, req, asChat, asMessages map[string]json.RawMessage) ([]catalog.Attempt, []string) {
 	var ignored []string
 	kept := attempts[:0:0]
 	for _, at := range attempts {
@@ -31,13 +32,16 @@ func honoring(attempts []catalog.Attempt, req, converted map[string]json.RawMess
 		case profile.Gemini: // no profile's hooks read a generateContent request
 			ignores = nil
 		}
-		if at.Protocol == profile.OpenAI && converted != nil {
+		if at.Protocol == profile.OpenAI && asChat != nil {
 			// Each vendor takes thinking in its own words (ChatThinking).
-			asked, named = maps.Clone(converted), convertedField
+			asked, named = maps.Clone(asChat), convertedField
 			delete(asked, "thinking")
 			if t := convert.Thinking(req["thinking"], p.ChatThinking); t != nil {
 				asked["thinking"] = t
 			}
+		}
+		if at.Protocol == profile.Anthropic && asMessages != nil {
+			asked, named = asMessages, chatField
 		}
 		if ignores != nil {
 			if field := named(ignores(at.Deployment.UpstreamModel, asked)); field != "" {
