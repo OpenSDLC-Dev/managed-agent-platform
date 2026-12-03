@@ -21,11 +21,16 @@ func TestConsoleSessionDirectory(t *testing.T) {
 	}
 	adminHeaders, devHeaders := headers(admin), headers(dev)
 	viewerHeaders := headers(seedMember(t, s, "viewer", "user", "console"))
+	limited := seedOrganizationMember(t, s, "limited", "developer", "console")
+	grantFixture(t, s.pool, limited, "limited_developer")
+	limitedHeaders := headers(limited)
+	expectManagement(t, s, "GET", "/api/organizations/default/proxy/v1/agents", "", limitedHeaders, 200)
 	s.key, _ = issueOwnedHTTP(t, s, adminHeaders, "directory fixture", nil)
 	const base = "/api/console/organizations/default/workspaces/default"
 	for _, path := range []string{base + "/sessions", base + "/session_creators"} {
 		expectManagement(t, s, "GET", path, "", http.Header{"X-Api-Key": {s.key}}, 401)
 		expectManagement(t, s, "GET", path, "", viewerHeaders, 403)
+		expectManagement(t, s, "GET", path, "", limitedHeaders, 403)
 		expectManagement(t, s, "GET", path, "", nil, 401)
 		expectManagement(t, s, "POST", path, "{}", devHeaders, 405)
 		expectManagement(t, s, "GET", strings.Replace(path, "workspaces/default", "workspaces/missing", 1), "", devHeaders, 404)
