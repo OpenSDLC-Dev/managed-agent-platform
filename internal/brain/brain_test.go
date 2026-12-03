@@ -224,7 +224,7 @@ func (h *harness) harvestChainGrading(t *testing.T) bool {
 	var v *bool
 	if err := h.pool.QueryRow(context.Background(),
 		`SELECT (metadata->>'chain_grading')::bool FROM work_items
-		  WHERE session_id=$1 AND kind='outputs_harvest'
+		  WHERE session_id=$1 AND kind IN ('outputs_harvest','idle_outputs_harvest')
 		    AND state IN ('queued', 'starting', 'active')`,
 		h.sessionID.String()).Scan(&v); err != nil {
 		t.Fatal(err)
@@ -2281,8 +2281,8 @@ func TestWedgedEndpointEndsTheTurnOnTheLog(t *testing.T) {
 	if n := h.liveOf(t, queue.ModelTurn); n != 0 {
 		t.Errorf("%d model_turn items live after the wedged turn, want 0", n)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 1 {
-		t.Errorf("outputs_harvest live = %d, want 1 (the session folded idle)", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 1 {
+		t.Errorf("idle_outputs_harvest live = %d, want 1 (the session folded idle)", n)
 	}
 }
 
@@ -2451,8 +2451,8 @@ func TestRetriesExhaustedIdleEnqueuesOutputsHarvest(t *testing.T) {
 	if got := h.status(t); got != "idle" {
 		t.Fatalf("status = %q, want idle", got)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 1 {
-		t.Fatalf("live outputs_harvest = %d, want 1 (the failed turn still idled the session)", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 1 {
+		t.Fatalf("live idle_outputs_harvest = %d, want 1 (the failed turn still idled the session)", n)
 	}
 	if h.harvestChainGrading(t) {
 		t.Error("chain_grading = true; no outcome is grading this session")
@@ -2477,8 +2477,8 @@ func TestChildRetriesExhaustedUnderRunningSiblingSkipsHarvest(t *testing.T) {
 	if got := h.status(t); got != "running" {
 		t.Fatalf("session = %q, want running (a sibling is still working)", got)
 	}
-	if n := h.liveOf(t, queue.OutputsHarvest); n != 0 {
-		t.Errorf("live outputs_harvest = %d, want 0 (the session has not idled)", n)
+	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 0 {
+		t.Errorf("live idle_outputs_harvest = %d, want 0 (the session has not idled)", n)
 	}
 }
 
@@ -2512,8 +2512,8 @@ func TestPermissionAskIdleEnqueuesOutputsHarvest(t *testing.T) {
 			if got := h.status(t); got != "idle" {
 				t.Fatalf("status = %q, want idle awaiting confirmation", got)
 			}
-			if n := h.liveOf(t, queue.OutputsHarvest); n != tc.want {
-				t.Fatalf("live outputs_harvest = %d, want %d", n, tc.want)
+			if n := h.liveOf(t, queue.IdleOutputsHarvest); n != tc.want {
+				t.Fatalf("live idle_outputs_harvest = %d, want %d", n, tc.want)
 			}
 			if tc.want == 1 && h.harvestChainGrading(t) {
 				t.Error("chain_grading = true; no outcome is grading this session")

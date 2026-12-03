@@ -1,0 +1,1 @@
+- **Idle session outputs during rolling upgrades** — A cloud session that goes idle once keeps its pending output collection until an upgraded executor can publish its files. Operators can upgrade the brain before the executors. [#587](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/587)

@@ -8,6 +8,8 @@ Agents workspace overview for the native Console. See the [private report contra
 
 ## Tasks
 
+The [mixed-version harvest contract](./internal/store/harvest_upgrade_test.go) covers idle queue routing and lease recovery for #587.
+
 Web fetch document results passed the [plan 80 contracts](./docs/HISTORY.md#plan-80--web-fetch-document-results-547).
 
 The [session currency upgrade](./docs/plan/79_session-cost-budget.md#upgrade-from-usd) defines CNY settlement and preservation of historical amounts.

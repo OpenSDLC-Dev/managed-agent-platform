@@ -1,9 +1,8 @@
 // Command executor runs the platform-managed sandbox worker: it claims
 // tool_exec work from the shared Postgres queue, runs the built-in toolset
 // inside per-session Docker containers, and appends the agent.tool_result
-// events the brain resumes on. It also claims the kinds that need no sandbox
-// at all — web_exec, outputs_harvest and mcp_exec — on both environment
-// kinds, since those run in this process rather than in a session's hands.
+// events the brain resumes on. It collects cloud session outputs for idle
+// and grading harvests. Its web and MCP drivers serve both environment kinds.
 // Disposable "hands" — run as many as needed; a container dying is one
 // tool-call error, not a lost session.
 // Configuration is environment-driven:

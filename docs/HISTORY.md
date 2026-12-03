@@ -48,6 +48,13 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 81 — Rolling upgrades of idle output collection (#587)
+
+The PostgreSQL upgrade contract exercises the previous schema and its claim
+predicate, including an expired idle lease and a grading handoff. The executor
+contract publishes the files from a single idle fold after a legacy poll.
+[Plan 81](./plan/81_idle-harvest-rollout.md)
+
 ## Plan 80 — Web fetch document results (#547)
 
 The PostgreSQL executor contract reads the recorded document shape through the
