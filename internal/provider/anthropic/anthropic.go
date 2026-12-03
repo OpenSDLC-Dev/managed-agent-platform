@@ -189,7 +189,7 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 	word := &prefixWord{}
 	events := p.client.Messages.NewStreaming(context.WithValue(gctx, prefixWordKey{}, word), params, call...)
 	if err := events.Err(); err != nil {
-		err = guard.Cause(p.redact.Error(err))
+		err = guard.Cause(p.requestError(err))
 		guard.Stop()
 		return nil, err
 	}
@@ -197,6 +197,28 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 	// mid-stream under HTTP 200, and that error surfaces from Err() after
 	// Next(), never from here.
 	return &stream{events: events, redact: p.redact, guard: guard, word: word}, nil
+}
+
+// A session reports the endpoint's explanation without the SDK's URL and
+// HTTP envelope. Keep the redacted diagnostic and its cause for other callers.
+type responseError struct {
+	error
+	message string
+}
+
+func (e responseError) SessionMessage() string { return e.message }
+func (e responseError) Unwrap() error          { return e.error }
+
+func (p *anthropicProvider) requestError(err error) error {
+	safe := p.redact.Error(err)
+	var apiErr *sdk.Error
+	var body struct {
+		Error struct{ Message string } `json:"error"`
+	}
+	if errors.As(err, &apiErr) && json.Unmarshal([]byte(apiErr.RawJSON()), &body) == nil && body.Error.Message != "" {
+		return responseError{safe, p.redact.String(body.Error.Message)}
+	}
+	return safe
 }
 
 // stream translates the Messages API event stream into provider chunks:

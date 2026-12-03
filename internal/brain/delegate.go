@@ -483,13 +483,13 @@ type childThread struct {
 
 // liveChildren lists the session's unarchived, unterminated child threads in
 // creation order — what list_agents renders and what send_to_agent addresses.
-func (d *delegate) liveChildren(ctx context.Context, tx pgx.Tx) ([]childThread, error) {
+func liveChildren(ctx context.Context, tx pgx.Tx, sid domain.ID) ([]childThread, error) {
 	rows, err := tx.Query(ctx,
 		`SELECT id, agent_name, status, COALESCE(stop_reason->>'type', '')
 		   FROM session_threads
 		  WHERE session_id = $1 AND parent_thread_id IS NOT NULL
 		    AND archived_at IS NULL AND status <> 'terminated'
-		  ORDER BY created_at, id`, d.sid.String())
+		  ORDER BY created_at, id`, sid.String())
 	if err != nil {
 		return nil, err
 	}
@@ -522,7 +522,7 @@ func (d *delegate) sendToAgent(ctx context.Context, tx pgx.Tx, call delegatedCal
 	if message == "" {
 		return "send_to_agent needs a message.", true, nil
 	}
-	children, err := d.liveChildren(ctx, tx)
+	children, err := liveChildren(ctx, tx, d.sid)
 	if err != nil {
 		return "", false, err
 	}
@@ -600,7 +600,7 @@ func agentsPhrase(children []childThread) string {
 // (INFERRED): the id to address, the agent running there, its status, and — on
 // an idle one — why it stopped.
 func (d *delegate) listAgents(ctx context.Context, tx pgx.Tx) (string, bool, error) {
-	children, err := d.liveChildren(ctx, tx)
+	children, err := liveChildren(ctx, tx, d.sid)
 	if err != nil {
 		return "", false, err
 	}

@@ -8695,3 +8695,9 @@ The Compose and Helm defaults used
 Both refused numeric and named image users resolving to 65532. Both admitted
 the same images with a safe numeric override and preserved the effective UID
 of a safe named user across creation, adoption and attachment.
+
+**Plan 83 acceptance (archived).** [The SDK regression](../acceptance/terminal_failure_test.go)
+replayed the recorded 1.35 MB input against a local Messages endpoint, checked
+the seven persisted events, and observed the executor remove the Docker
+sandbox while the session was still unarchived. A subsequent archive and GET
+kept `archived_at` null. #1115 tracks resource mutations on that state.

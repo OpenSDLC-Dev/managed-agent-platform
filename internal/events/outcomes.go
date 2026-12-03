@@ -175,7 +175,7 @@ const InterruptedExplanation = "The outcome was interrupted by a user.interrupt 
 // dangling starts are crash-window residue). Returns the end events and
 // whether any entry needs flipping (the caller composes the matching
 // MutateOutcomes under the same lock).
-func InterruptOutcomes(ctx context.Context, tx pgx.Tx, sessionID domain.ID) ([]NewEvent, bool, error) {
+func InterruptOutcomes(ctx context.Context, tx pgx.Tx, sessionID domain.ID, explanation string) ([]NewEvent, bool, error) {
 	var raw []byte
 	if err := tx.QueryRow(ctx,
 		`SELECT outcome_evaluations FROM sessions WHERE id = $1`, sessionID.String()).Scan(&raw); err != nil {
@@ -207,7 +207,7 @@ func InterruptOutcomes(ctx context.Context, tx pgx.Tx, sessionID domain.ID) ([]N
 			"outcome_evaluation_start_id": startID,
 			"iteration":                   e.Iteration,
 			"result":                      domain.OutcomeResultInterrupted,
-			"explanation":                 InterruptedExplanation,
+			"explanation":                 explanation,
 			"usage":                       domain.ModelUsage{},
 		})
 		if err != nil {
@@ -220,13 +220,13 @@ func InterruptOutcomes(ctx context.Context, tx pgx.Tx, sessionID domain.ID) ([]N
 
 // FlipNonTerminalOutcomes is the MutateOutcomes half of an interrupt: every
 // non-terminal entry goes terminal as interrupted, completed_at stamped now.
-func FlipNonTerminalOutcomes(now time.Time) func([]domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
+func FlipNonTerminalOutcomes(now time.Time, explanation string) func([]domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
 	now = now.UTC() // completed_at is wire-visible; never render a local offset
 	return func(evals []domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
 		for i := range evals {
 			if !domain.OutcomeResultTerminal(evals[i].Result) {
 				evals[i].Result = domain.OutcomeResultInterrupted
-				evals[i].Explanation = InterruptedExplanation
+				evals[i].Explanation = explanation
 				t := now
 				evals[i].CompletedAt = &t
 			}

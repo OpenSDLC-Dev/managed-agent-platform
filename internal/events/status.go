@@ -47,9 +47,8 @@ var primaryStatusEvents = map[domain.EventType]bool{
 }
 
 // threadStatusOf maps a thread status to the thread-status event that
-// announces it. The primary thread never terminates (decision 12 — only
-// _running is asserted for every session, and the webhooks page carves the
-// primary's end out), so terminated is a child's event alone, added below.
+// announces it. A primary failure emits only the
+// session's terminal event. A child has its own termination event, added below.
 var threadStatusOf = map[domain.SessionStatus]domain.EventType{
 	domain.SessionRunning:      domain.EventSessionThreadStatusRunning,
 	domain.SessionIdle:         domain.EventSessionThreadStatusIdle,
@@ -146,6 +145,9 @@ func TransitionThread(ctx context.Context, tx pgx.Tx, sessionID domain.ID, t Thr
 	var current string
 	if err := tx.QueryRow(ctx, `SELECT status FROM sessions WHERE id = $1`, sessionID.String()).Scan(&current); err != nil {
 		return nil, nil, fmt.Errorf("fold session %s: %w", sessionID, err)
+	}
+	if current == string(domain.SessionTerminated) {
+		return nil, nil, ErrSessionTerminated
 	}
 	changed := string(folded) != current
 	var moved *domain.SessionStatus

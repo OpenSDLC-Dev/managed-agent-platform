@@ -214,9 +214,8 @@ func renderSession(r sessionRow) (sessionJSON, error) {
 		r.vaultIDs = []string{}
 	}
 	// The wire status is not always the stored one: the reference reports an
-	// archived session `terminated` (recorded 2026-09-12), and no caller here
-	// transitions a session to that value, so the fold never writes it. The
-	// archive projects it at render time instead, which reproduces everything
+	// archived session `terminated` (recorded 2026-09-12). Archive projects
+	// that status at render time, which reproduces everything
 	// the recording could show — the status turns at the archive, no thread
 	// row moves, and the session's event list gains nothing. Whether the
 	// reference also announces the turn on a live stream without persisting it
@@ -226,9 +225,8 @@ func renderSession(r sessionRow) (sessionJSON, error) {
 	// every session object on the wire, the create response included, and that
 	// one is assembled in Go without reading its row back. The stored column is
 	// untouched, so every reader that decides something — requireNotRunning,
-	// the reaper, the dream arms — still sees what a settlement wrote, and a
-	// producer of a real terminated (#577's failed model request) would reach
-	// them rather than being masked by this.
+	// the reaper, the dream arms — still sees what a settlement wrote, and a failed model request reaches them as
+	// a stored, unarchived termination.
 	status := r.wireStatus()
 	// The running time counts the open interval up to this read, so a session
 	// that runs reports time as it spends it (plan 68 decision 6) — but only
@@ -1750,6 +1748,13 @@ func (s *server) archiveSessionInTx(ctx context.Context, tx pgx.Tx, id string, c
 		`SELECT archived_at IS NOT NULL, status FROM sessions WHERE sessions.workspace_id = $2 AND id = $1`, id, workspace.ID(ctx)).Scan(&alreadyArchived, &priorStatus); err != nil {
 		return sessionRow{}, nil, err
 	}
+	// A failed session has already ended. The recorded archive response and
+	// subsequent GET both preserve its null archived_at (#577).
+	if priorStatus == string(domain.SessionTerminated) {
+		row, err := scanSession(tx.QueryRow(ctx,
+			`SELECT `+sessionColumns+` FROM sessions WHERE sessions.workspace_id = $2 AND id = $1`, id, workspace.ID(ctx)))
+		return row, nil, err
+	}
 	moves, err := terminateLiveChildren(ctx, tx, s.log, id)
 	if err != nil {
 		return sessionRow{}, nil, err
@@ -1789,11 +1794,11 @@ func (s *server) archiveSessionInTx(ctx context.Context, tx pgx.Tx, id string, c
 			// (#539), with no interrupt event between, since none was posted.
 			batch, flip = append(out.settled, out.idled...), out.outcomeFlip
 			moves = append(moves, out.moves...)
-		} else if batch, flip, err = events.InterruptOutcomes(ctx, tx, domain.ID(id)); err != nil {
+		} else if batch, flip, err = events.InterruptOutcomes(ctx, tx, domain.ID(id), events.InterruptedExplanation); err != nil {
 			return sessionRow{}, nil, err
 		}
 		if flip {
-			opts.MutateOutcomes = events.FlipNonTerminalOutcomes(time.Now().UTC())
+			opts.MutateOutcomes = events.FlipNonTerminalOutcomes(time.Now().UTC(), events.InterruptedExplanation)
 		}
 		if len(batch) > 0 || opts.Then != nil {
 			if _, err := s.log.AppendInTx(ctx, tx, domain.ID(id), batch, opts); err != nil {

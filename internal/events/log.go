@@ -87,8 +87,9 @@ func NotifyReapKick(ctx context.Context, db Execer) error {
 
 // Sentinel errors the API layer maps onto wire error envelopes.
 var (
-	ErrSessionNotFound = errors.New("session not found")
-	ErrSessionArchived = errors.New("session is archived")
+	ErrSessionNotFound   = errors.New("session not found")
+	ErrSessionArchived   = errors.New("session is archived")
+	ErrSessionTerminated = errors.New("session is terminated")
 )
 
 // NewEvent is one event to append. Payload holds the normalized type-specific
@@ -239,6 +240,7 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 
 	var (
 		archivedAt  *time.Time
+		status      domain.SessionStatus
 		workspaceID string
 		agentName   *string
 		storedUsage []byte
@@ -246,9 +248,9 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 		cap         *string
 	)
 	err := tx.QueryRow(ctx,
-		`SELECT archived_at, resolved_agent->>'name', usage, active_seconds, running_since, workspace_id,budget_minor
+		`SELECT archived_at, status, resolved_agent->>'name', usage, active_seconds, running_since, workspace_id,budget_minor
 		   FROM sessions WHERE id = $1 FOR UPDATE`,
-		sessionID.String()).Scan(&archivedAt, &agentName, &storedUsage, &stored.active, &stored.since, &workspaceID, &cap)
+		sessionID.String()).Scan(&archivedAt, &status, &agentName, &storedUsage, &stored.active, &stored.since, &workspaceID, &cap)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrSessionNotFound
 	}
@@ -257,6 +259,11 @@ func (l *Log) AppendInTx(ctx context.Context, tx pgx.Tx, sessionID domain.ID, ev
 	}
 	if archivedAt != nil {
 		return nil, ErrSessionArchived
+	}
+	// TransitionThread has already written the column for the closing batch.
+	// A later worker holding stale input may never append past that batch.
+	if status == domain.SessionTerminated && (opts.SetStatus == nil || *opts.SetStatus != domain.SessionTerminated) {
+		return nil, ErrSessionTerminated
 	}
 	if agentName == nil {
 		agentName = new(string)

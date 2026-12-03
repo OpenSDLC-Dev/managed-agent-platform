@@ -174,7 +174,7 @@ func (b *Brain) RunOnce(ctx context.Context) (found bool, err error) {
 			}
 		}
 		return true, b.commitFailure(ctx, item.SessionID, item, nil, head,
-			"session initiator is no longer an active organization member", envKind, opts)
+			errors.New("session initiator is no longer an active organization member"), envKind, opts)
 	}
 	ctx, span := otel.GetTracerProvider().Tracer(tracerName).Start(ctx, "model_turn",
 		trace.WithSpanKind(trace.SpanKindConsumer),
@@ -277,7 +277,7 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 		// Deterministic: the same bytes fail the same way on every retry,
 		// so a lease-expiry loop would grind forever without ever telling
 		// anyone. Fail the turn visibly instead.
-		return b.failTurn(ctx, sid, item, nil, 0, fmt.Sprintf("session agent state is corrupt: %v", err), envKind)
+		return b.failTurn(ctx, sid, item, nil, 0, fmt.Errorf("session agent state is corrupt: %w", err), envKind)
 	}
 
 	// A grading wake: the settlement that scheduled an evaluation cycle
@@ -287,7 +287,7 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 	var evals []domain.OutcomeEvaluation
 	if len(outcomesJSON) > 0 {
 		if err := json.Unmarshal(outcomesJSON, &evals); err != nil {
-			return b.failTurn(ctx, sid, item, nil, 0, fmt.Sprintf("session outcome state is corrupt: %v", err), envKind)
+			return b.failTurn(ctx, sid, item, nil, 0, fmt.Errorf("session outcome state is corrupt: %w", err), envKind)
 		}
 	}
 	// Grading is the primary thread's (plan 35 decision 15): the evaluation
@@ -325,7 +325,7 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 		// Deterministic, exactly as the agent decode above is: this is a spec
 		// this platform stored, and re-reading it fails the same way on every
 		// retry, so a lease-expiry loop would grind forever telling nobody.
-		return b.failTurn(ctx, sid, item, nil, 0, fmt.Sprintf("session mcp server state is corrupt: %v", err), envKind)
+		return b.failTurn(ctx, sid, item, nil, 0, fmt.Errorf("session mcp server state is corrupt: %w", err), envKind)
 	}
 	cat, undiscovered, err := b.loadMCPCatalog(ctx, sid, item.ThreadID, declared)
 	if err != nil {
@@ -397,7 +397,7 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 	}
 	toolDefs, class, notes, unsupported, err := resolveTools(agent, cat, role, b.now())
 	if err != nil {
-		return b.failTurn(ctx, sid, item, nil, 0, fmt.Sprintf("resolve tools: %v", err), envKind)
+		return b.failTurn(ctx, sid, item, nil, 0, fmt.Errorf("resolve tools: %w", err), envKind)
 	}
 	logToolNotes(ctx, sid, notes)
 
@@ -413,7 +413,7 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 		if herr != nil {
 			return fmt.Errorf("no provider: %w", herr)
 		}
-		return b.failTurn(ctx, sid, item, nil, head, fmt.Sprintf("no provider for model %q", agent.Model.ID), envKind)
+		return b.failTurn(ctx, sid, item, nil, head, fmt.Errorf("no provider for model %q", agent.Model.ID), envKind)
 	}
 
 	// The route resolved above, named for telemetry. Provider() just succeeded,
@@ -506,7 +506,7 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 		}
 		// Deterministic: the same log fails the same way on every retry, so
 		// the watermark is zero and nothing chains.
-		return b.failTurn(sctx, sid, item, span, 0, fmt.Sprintf("replay: %v", err), envKind)
+		return b.failTurn(sctx, sid, item, span, 0, fmt.Errorf("replay: %w", err), envKind)
 	}
 	req.Effort = agent.Model.Effort
 	req.BuiltinTools = builtinTools(class)
@@ -571,12 +571,12 @@ func (b *Brain) runTurn(ctx context.Context, item *queue.Item, claimedAt time.Ti
 					"session_id", sid.String(), "error", err)
 			}
 		}
-		return b.failTurn(sctx, sid, item, span, watermark, streamErr.Error(), envKind)
+		return b.failTurn(sctx, sid, item, span, watermark, streamErr, envKind)
 	}
 	if turn.stopReason == "tool_use" && len(turn.toolUses) == 0 {
 		// A tool_use stop with no tool blocks has nothing to wait for and
 		// nothing to chain — settling either way would wedge or spin.
-		return b.failTurn(sctx, sid, item, span, watermark, "model stopped for tool_use without any tool_use block", envKind)
+		return b.failTurn(sctx, sid, item, span, watermark, errors.New("model stopped for tool_use without any tool_use block"), envKind)
 	}
 	if turn.stopReason == "refusal" && len(turn.toolUses) > 0 {
 		// A refusal is terminal, and its tool calls are not ours to run: the
@@ -1155,13 +1155,13 @@ func (b *Brain) commitTurn(ctx context.Context, sid domain.ID, item *queue.Item,
 // would, and the coordinator would wait for a report that never comes.
 // Chaining hands our own item back to the queue (a fresh Enqueue would be
 // suppressed by this very item's live slot) and leaves the session running;
-// idling completes the item.
+// an idle or terminal settlement completes it.
 // Successful tool-less turns settle in settleEndTurn and grading cycles in
 // settleVerdict/settleGraderError (plan 21 slice 3) — same lock, same
 // chain-or-idle contract, restated there because outcomes fork the idle
 // path.
 func (b *Brain) settle(ctx context.Context, sid domain.ID, item *queue.Item, watermark int64, envKind string,
-	opts events.AppendOptions, idleStop *domain.StopReason, build func(chained bool) ([]events.NewEvent, error)) error {
+	opts events.AppendOptions, final events.ThreadTransition, build func(chained bool) ([]events.NewEvent, error)) error {
 
 	tx, err := b.pool.Begin(ctx)
 	if err != nil {
@@ -1201,7 +1201,7 @@ func (b *Brain) settle(ctx context.Context, sid domain.ID, item *queue.Item, wat
 		// running thread is this one never folds idle in between.
 		wakeParent := false
 		var wokeTo *domain.SessionStatus
-		if item.ThreadID != "" && idleStop != nil && idleStop.Type == domain.StopRetriesExhausted {
+		if item.ThreadID != "" && final.Stop != nil && final.Stop.Type == domain.StopRetriesExhausted {
 			notice, err := childEndedNotice(ctx, tx, sid, item.ThreadID, func(agentName string) string {
 				return fmt.Sprintf("[agent %s stopped: its turn exhausted its retries]\n\n"+
 					"Archive it to free the slot, or spawn a replacement.", agentName)
@@ -1224,8 +1224,30 @@ func (b *Brain) settle(ctx context.Context, sid domain.ID, item *queue.Item, wat
 				wakeParent, wokeTo = told.Woke(), told.Moved
 			}
 		}
-		pair, moved, err := events.TransitionThread(ctx, tx, sid, events.ThreadTransition{
-			ThreadID: item.ThreadID, Status: domain.SessionIdle, Stop: idleStop})
+		if final.Status == domain.SessionTerminated {
+			// A coordinator's end also ends any children still holding work.
+			children, err := liveChildren(ctx, tx, sid)
+			if err != nil {
+				return err
+			}
+			const explanation = "The session terminated after a model request failed."
+			endings, interrupted, err := events.InterruptOutcomes(ctx, tx, sid, explanation)
+			if err != nil {
+				return err
+			}
+			if interrupted {
+				opts.MutateOutcomes = events.FlipNonTerminalOutcomes(time.Now(), explanation)
+			}
+			for _, child := range children {
+				closed, _, err := events.TransitionThread(ctx, tx, sid, events.ThreadTransition{ThreadID: child.id, Status: domain.SessionTerminated})
+				if err != nil {
+					return err
+				}
+				endings = append(endings, closed...)
+			}
+			batch = append(endings, batch...)
+		}
+		pair, moved, err := events.TransitionThread(ctx, tx, sid, final)
 		if err != nil {
 			return err
 		}
@@ -1240,6 +1262,12 @@ func (b *Brain) settle(ctx context.Context, sid domain.ID, item *queue.Item, wat
 		opts.Then = func(ctx context.Context, tx pgx.Tx) error {
 			if err := b.queue.Complete(ctx, tx, item); err != nil {
 				return err
+			}
+			if final.Status == domain.SessionTerminated {
+				if err := b.queue.CancelSession(ctx, tx, sid); err != nil {
+					return err
+				}
+				return events.NotifyReapKick(ctx, tx)
 			}
 			if err := b.enqueueIdleHarvest(ctx, tx, item, sid, moved, envKind); err != nil {
 				return err
@@ -1307,40 +1335,22 @@ func (b *Brain) commitUnderLock(ctx context.Context, sid domain.ID,
 // that no real explanation is cut, small enough that none of them is a payload.
 const maxFailureMessage = 8 << 10
 
-// failTurn records a model-side or deterministic failure on the log. If no
-// input is pending past the watermark, the session idles with
-// retries_exhausted (v1 has no automatic retry budget — documented in
-// docs/DIVERGENCES.md); input that arrived mid-turn instead chains a fresh turn, so a
-// failed request cannot strand an accepted message on an idle session. Span
-// end, error, status, and item fate commit atomically under the session
-// lock, with the lease proof, exactly like a successful settle.
-func (b *Brain) failTurn(ctx context.Context, sid domain.ID, item *queue.Item, span *events.ModelRequest, watermark int64, msg, envKind string) error {
-	// The message may quote endpoint bytes (an error body, a stream error),
-	// and a NUL there would fault the session.error append — the failure
-	// path failing, the same wedge one level up (#228).
-	msg = toolset.SanitizeText(msg)
-	// Every string a message is built from belongs to somebody else, and none of
-	// them is capped where it is stored: an endpoint's error body, a server name
-	// off the agent spec, a permission policy type as the spec spelled it. The
-	// event sits on the session stream for as long as the session does and every
-	// client replays it, so a message past this is a payload rather than an
-	// explanation.
-	if len(msg) > maxFailureMessage {
-		msg = toolset.TruncateRunes(msg, maxFailureMessage) + "[truncated]"
-	}
+// failTurn records a failed request or local turn validation under the lease.
+// A real call still reports its usage even when its result cannot be used.
+func (b *Brain) failTurn(ctx context.Context, sid domain.ID, item *queue.Item, span *events.ModelRequest, watermark int64, cause error, envKind string) error {
 	opts := events.AppendOptions{ThreadID: item.ThreadID}
 	if usage, called := span.CallUsage(); called {
 		opts.CostCall = sessioncost.CallID(item.ID.String(), item.InferenceGeneration)
 		opts.ReportedUsage = usage
 	}
-	err := b.commitFailure(ctx, sid, item, span, watermark, msg, envKind, opts)
+	err := b.commitFailure(ctx, sid, item, span, watermark, cause, envKind, opts)
 	if span != nil {
 		span.Finish(ctx, true, err)
 	}
 	return err
 }
 
-func (b *Brain) commitFailure(ctx context.Context, sid domain.ID, item *queue.Item, span *events.ModelRequest, watermark int64, msg, envKind string, opts events.AppendOptions) error {
+func (b *Brain) commitFailure(ctx context.Context, sid domain.ID, item *queue.Item, span *events.ModelRequest, watermark int64, cause error, envKind string, opts events.AppendOptions) error {
 	var head []events.NewEvent
 	if span != nil {
 		endEv, err := span.EndEvent(true, domain.ModelUsage{})
@@ -1358,20 +1368,32 @@ func (b *Brain) commitFailure(ctx context.Context, sid domain.ID, item *queue.It
 	if span == nil {
 		opts.MarkProcessedThrough = watermark
 	}
-	return b.settle(ctx, sid, item, watermark, envKind, opts,
-		&domain.StopReason{Type: domain.StopRetriesExhausted},
+	final := events.ThreadTransition{ThreadID: item.ThreadID, Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted}}
+	var failedRequest modelRequestError
+	if item.ThreadID == "" && errors.As(cause, &failedRequest) {
+		final = events.ThreadTransition{Status: domain.SessionTerminated}
+	}
+	return b.settle(ctx, sid, item, watermark, envKind, opts, final,
 		func(chained bool) ([]events.NewEvent, error) {
-			// retry_status tells the client whether the platform will make
-			// another attempt. A chained turn is one: the session stays
-			// running and the pending input gets its answer, so calling it
-			// "exhausted" — the terminal variant — would tell a client the
-			// session is dead while it is still producing events.
-			retry := "exhausted"
-			if chained {
+			errorType, retry := "model_request_failed_error", "exhausted"
+			msg := cause.Error()
+			switch {
+			case chained:
 				retry = "retrying"
+			case final.Status == domain.SessionTerminated:
+				errorType, retry = "unknown_error", "terminal"
+				var diagnostic interface{ SessionMessage() string }
+				if errors.As(cause, &diagnostic) {
+					msg = diagnostic.SessionMessage()
+				}
+			}
+			// Endpoint text is public and replayable. Sanitize before storing it.
+			msg = toolset.SanitizeText(msg)
+			if len(msg) > maxFailureMessage {
+				msg = toolset.TruncateRunes(msg, maxFailureMessage) + "[truncated]"
 			}
 			errPayload, err := json.Marshal(map[string]any{"error": map[string]any{
-				"type": "model_request_failed_error", "message": msg,
+				"type": errorType, "message": msg,
 				"retry_status": map[string]any{"type": retry},
 			}})
 			if err != nil {

@@ -2116,13 +2116,13 @@ func TestProviderErrorFailsTurnVisibly(t *testing.T) {
 	types := h.types(t)
 	want := []string{
 		"session.status_running", "user.message", "span.model_request_start",
-		"span.model_request_end", "session.error", "session.status_idle",
+		"span.model_request_end", "session.error", "session.status_terminated",
 	}
 	if !typesEqual(types, want) {
 		t.Errorf("event log:\n got %v\nwant %v", types, want)
 	}
-	if got := h.status(t); got != "idle" {
-		t.Errorf("status = %q, want idle", got)
+	if got := h.status(t); got != "terminated" {
+		t.Errorf("status = %q, want terminated", got)
 	}
 
 	evs, _ := h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"session.error"}})
@@ -2139,12 +2139,8 @@ func TestProviderErrorFailsTurnVisibly(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Nothing pending: this failure really is the end of the turn.
-	if errPayload.Error.Type != "model_request_failed_error" || errPayload.Error.RetryStatus.Type != "exhausted" {
+	if errPayload.Error.Type != "unknown_error" || errPayload.Error.RetryStatus.Type != "terminal" {
 		t.Errorf("session.error payload = %s", evs[0].Body)
-	}
-	evs, _ = h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"session.status_idle"}})
-	if stop := stopReasonType(t, evs[0].Body); stop != "retries_exhausted" {
-		t.Errorf("idle stop_reason = %q, payload %s", stop, evs[0].Body)
 	}
 	// The span closed as an error before the failure was recorded.
 	evs, _ = h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"span.model_request_end"}})
@@ -2181,8 +2177,8 @@ func TestStalledEndpointFailsTurnVisibly(t *testing.T) {
 	h.wake(t, "hi")
 	h.runOnce(t)
 
-	if got := h.status(t); got != "idle" {
-		t.Errorf("status = %q, want idle", got)
+	if got := h.status(t); got != "terminated" {
+		t.Errorf("status = %q, want terminated", got)
 	}
 	evs, _ := h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"session.error"}})
 	if len(evs) != 1 {
@@ -2197,8 +2193,8 @@ func TestStalledEndpointFailsTurnVisibly(t *testing.T) {
 	if err := json.Unmarshal(evs[0].Body, &errPayload); err != nil {
 		t.Fatal(err)
 	}
-	if errPayload.Error.Type != "model_request_failed_error" {
-		t.Errorf("error type = %q, want model_request_failed_error", errPayload.Error.Type)
+	if errPayload.Error.Type != "unknown_error" {
+		t.Errorf("error type = %q, want unknown_error", errPayload.Error.Type)
 	}
 	// The message is what an operator reads to tell a wedged endpoint from any
 	// other failed turn — including the budget that ran out.
@@ -2265,8 +2261,8 @@ func TestWedgedEndpointEndsTheTurnOnTheLog(t *testing.T) {
 		t.Fatal("the turn had not ended after 20s — the wedged endpoint still holds the brain (#121)")
 	}
 
-	if got := h.status(t); got != "idle" {
-		t.Errorf("status = %q, want idle", got)
+	if got := h.status(t); got != "terminated" {
+		t.Errorf("status = %q, want terminated", got)
 	}
 	evs, _ := h.log.List(context.Background(), sid, events.ListQuery{Types: []string{"session.error"}})
 	if len(evs) != 1 {
@@ -2275,14 +2271,8 @@ func TestWedgedEndpointEndsTheTurnOnTheLog(t *testing.T) {
 	if !strings.Contains(string(evs[0].Body), provider.ErrStalled.Error()) {
 		t.Errorf("session.error body = %s, want it to name the stall", evs[0].Body)
 	}
-	// No turn is left: the wedge ended the work rather than looping it. The one
-	// item this cloud session does leave is the idle harvest its fold now
-	// schedules (docs/plan/38) — finished work, not a retry.
-	if n := h.liveOf(t, queue.ModelTurn); n != 0 {
-		t.Errorf("%d model_turn items live after the wedged turn, want 0", n)
-	}
-	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 1 {
-		t.Errorf("idle_outputs_harvest live = %d, want 1 (the session folded idle)", n)
+	if n := h.liveWork(t); n != 0 {
+		t.Errorf("%d items live after termination, want no retry or idle harvest", n)
 	}
 }
 
@@ -2442,9 +2432,8 @@ func TestRunDrainsAndStops(t *testing.T) {
 // that ran out of retries leaves deliverables an earlier turn wrote, and the
 // docs' "after the session goes idle" language names no stop reason.
 func TestRetriesExhaustedIdleEnqueuesOutputsHarvest(t *testing.T) {
-	h := newHarnessEnv(t, "cloud", [][]provider.Chunk{
-		{textChunk(0, "partial")},
-	}, []error{errors.New("upstream 529")})
+	// A locally malformed tool stop still settles idle and harvests outputs.
+	h := newHarnessEnv(t, "cloud", [][]provider.Chunk{{done("tool_use", 1)}}, nil)
 	h.wake(t, "hi")
 	h.runOnce(t)
 

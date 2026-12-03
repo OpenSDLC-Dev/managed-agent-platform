@@ -485,7 +485,7 @@ func TestOutcomeInterruptDuringGrading(t *testing.T) {
 		// this item's lease; racing past it exercises the settlement's own
 		// stale check).
 		_, err := h.log.AppendWith(context.Background(), h.sessionID, nil, events.AppendOptions{
-			MutateOutcomes: events.FlipNonTerminalOutcomes(time.Now().UTC()),
+			MutateOutcomes: events.FlipNonTerminalOutcomes(time.Now().UTC(), events.InterruptedExplanation),
 		})
 		if err != nil {
 			t.Errorf("mid-grade flip: %v", err)

@@ -384,7 +384,7 @@ func TestModelErrorNULIsStripped(t *testing.T) {
 	if !strings.Contains(p.Error.Message, "boom") {
 		t.Errorf("session.error message = %q, want the endpoint's text kept", p.Error.Message)
 	}
-	if got := h.status(t); got != "idle" {
-		t.Errorf("status = %q, want idle after the failed turn settled", got)
+	if got := h.status(t); got != "terminated" {
+		t.Errorf("status = %q, want terminated after the failed request", got)
 	}
 }
