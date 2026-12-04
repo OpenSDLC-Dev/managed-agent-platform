@@ -4,6 +4,9 @@ What is being worked on right now, and how far along it is — nothing else. **S
 
 ## Active work
 
+[Plan 85](./docs/plan/85_python-project-harness.md) is migrating the project
+doctor and hooks to Python before enabling verification evidence.
+
 Agents workspace overview for the native Console. See the [private report contract](./docs/DIVERGENCES.md#private-agents-workspace-report).
 
 ## Tasks

@@ -29,7 +29,7 @@ Run the script guards for workflow, documentation, or harness changes.
 make identifiers-test pins-test pipes-test
 ```
 
-For changes to `AGENTS.md`, `harness/`, any host adapter (`.claude/`, `.codex/`, `.agents/`), `tools/harnessdoctor/`, or `tools/harnesshook/`, run `make harness-doctor-test`. It checks the generated files and tests the doctor and hook policies.
+For changes to `AGENTS.md`, `.harness/`, any host adapter (`.claude/`, `.codex/`, `.agents/`), `tools/harnessdoctor/`, or `tools/harnesshook/`, run `make harness-doctor-test`. It checks the generated files and tests the doctor and hook policies.
 
 ## 2. Targeted contract suites
 
@@ -101,7 +101,7 @@ Use when changing public `/v1/*` wire shapes, headers, SSE streams, or worker en
 
 ## 4. Full merge gate and commit stamping
 
-When `make test-fast`, `make test-race`, or `make verify` passes, it writes a fingerprinted stamp for the current worktree. Run `harness/hooks/verify-stamp.sh --stamp-path` to locate it. Claude Code, Codex and Antigravity send `git commit` through their `PreToolUse` adapters to `harness/hooks/verify-commit-gate.sh`. The gate accepts a fresh matching stamp or a `Verified-By: <method|none>` trailer. `VERIFY_GATE_MODE` defaults to `observe`. Use `enforce` to block unverified commits with the existing two-block escape valve, or `off` to disable the gate.
+When `make test-fast`, `make test-race`, or `make verify` passes, it writes a fingerprinted stamp for the current worktree. Run `.harness/launch legacy-stamp --stamp-path` to locate it. Claude Code, Codex and Antigravity send `git commit` through their `PreToolUse` adapters to `.harness/hook.py`. The gate accepts a fresh matching stamp or a `Verified-By: <method|none>` trailer. `VERIFY_GATE_MODE` defaults to `observe`. Use `enforce` to block unverified commits with the existing two-block escape valve, or `off` to disable the gate.
 
 Before opening or updating a PR, run the full gate (`make verify`) or verify the exact CI run covers every required job (`ci`, `coverage`, `race`, `helm`, `terraform`, `compose`, `native-console`).
 

@@ -1,0 +1,1 @@
+- Contributors can use the [Python project harness](./.harness/README.md) to check and sync Claude Code, Codex and Antigravity adapters. Python 3.11 or later and Git are required at session startup.

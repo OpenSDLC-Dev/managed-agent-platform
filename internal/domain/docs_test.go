@@ -313,7 +313,7 @@ func TestSteeringDocsDoNotPinTheSDKVersion(t *testing.T) {
 		dated bool
 	}{
 		{
-			path:   "harness/agents/verifier.md",
+			path:   ".harness/agents/verifier.md",
 			anchor: "Judge against the SDK version `go.mod` pins — read it there",
 		},
 		{

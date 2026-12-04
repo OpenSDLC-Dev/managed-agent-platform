@@ -3,19 +3,20 @@
 import json
 import os
 import stat
+import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-GUARD = ROOT / "harness/hooks/issue-triage-bash-guard.sh"
-READER = ROOT / "harness/hooks/issue-triage-read.sh"
+LAUNCH = ROOT / ".harness/launch"
 
 
 def run_guard(payload, *, env=None, cwd=ROOT):
     return subprocess.run(
-        ["/bin/sh", str(GUARD)],
+        [str(LAUNCH), "hook", "triage-guard", "claude"],
         input=payload,
         text=True,
         capture_output=True,
@@ -29,44 +30,37 @@ def payload_for(cmd):
 
 
 class IssueTriageGuardTests(unittest.TestCase):
-    def _no_python_env(self, tmpdir):
-        # Provide a minimal PATH containing standard POSIX utilities (cat, awk,
-        # sed, dirname, pwd, sh) without python/python3 so the POSIX fallback
-        # path (#295) is exercised directly.
-        bindir = Path(tmpdir) / "bin"
+    def _alternate_python_env(self, tmpdir):
+        # The first launcher can be a Windows Store alias with a successful empty exit.
+        bindir = Path(tmpdir, "bin")
         bindir.mkdir()
-        for tool in ["sh", "cat", "awk", "sed", "dirname", "pwd"]:
-            found = None
-            for base in ["/bin", "/usr/bin"]:
-                candidate = Path(base) / tool
-                if candidate.exists():
-                    found = candidate
-                    break
-            if found is None:
-                raise AssertionError(f"required POSIX utility missing: {tool}")
-            (bindir / tool).symlink_to(found)
-        env = {"PATH": str(bindir)}
-        return env
+        stub = bindir / "python3"
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+        (bindir / "python").symlink_to(sys.executable)
+        for name in ("dirname", "git", "sh"):
+            (bindir / name).symlink_to(shutil.which(name))
+        return {**os.environ, "PATH": str(bindir)}
 
     def test_allowed_structured_commands(self):
         allowed = [
-            "harness/hooks/issue-triage-read.sh issue-view 1052",
-            "harness/hooks/issue-triage-read.sh issue-view 1052 --comments",
-            "harness/hooks/issue-triage-read.sh issue-list",
-            "harness/hooks/issue-triage-read.sh issue-list --state open --limit 25 --label security --label area/vault",
-            "harness/hooks/issue-triage-read.sh pr-view 1054",
-            "harness/hooks/issue-triage-read.sh pr-view 1054 --comments",
-            "harness/hooks/issue-triage-read.sh git-log",
-            "harness/hooks/issue-triage-read.sh git-log -n 10 --oneline",
-            "harness/hooks/issue-triage-read.sh git-log -n 5 --stat HEAD~5..HEAD -- internal/gate docs/plan",
-            "harness/hooks/issue-triage-read.sh git-show HEAD",
-            "harness/hooks/issue-triage-read.sh git-show --stat --no-patch HEAD~1 -- internal/api/server.go",
-            "harness/hooks/issue-triage-read.sh git-show HEAD:README.md",
+            ".harness/launch hook triage-read issue-view 1052",
+            ".harness/launch hook triage-read issue-view 1052 --comments",
+            ".harness/launch hook triage-read issue-list",
+            ".harness/launch hook triage-read issue-list --state open --limit 25 --label security --label area/vault",
+            ".harness/launch hook triage-read pr-view 1054",
+            ".harness/launch hook triage-read pr-view 1054 --comments",
+            ".harness/launch hook triage-read git-log",
+            ".harness/launch hook triage-read git-log -n 10 --oneline",
+            ".harness/launch hook triage-read git-log -n 5 --stat HEAD~5..HEAD -- internal/gate docs/plan",
+            ".harness/launch hook triage-read git-show HEAD",
+            ".harness/launch hook triage-read git-show --stat --no-patch HEAD~1 -- internal/api/server.go",
+            ".harness/launch hook triage-read git-show HEAD:README.md",
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
-            no_py_env = self._no_python_env(tmpdir)
+            alternate_env = self._alternate_python_env(tmpdir)
             utf8_env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
-            for label, env in [("python", utf8_env), ("posix-fallback", no_py_env)]:
+            for label, env in [("python", utf8_env), ("alternate-interpreter", alternate_env)]:
                 for cmd in allowed:
                     with self.subTest(mode=label, cmd=cmd):
                         res = run_guard(payload_for(cmd), env=env)
@@ -84,67 +78,67 @@ class IssueTriageGuardTests(unittest.TestCase):
             "cat /etc/passwd",
             # Empty / missing subcommand / leading whitespace
             "",
-            "harness/hooks/issue-triage-read.sh",
-            " harness/hooks/issue-triage-read.sh git-log",
+            ".harness/launch hook triage-read",
+            " .harness/launch hook triage-read git-log",
             # Shell quoting / backslash / metacharacter bypasses
-            'harness/hooks/issue-triage-read.sh git-log --out""put=/tmp/pwn',
-            r"harness/hooks/issue-triage-read.sh git-log --out\put=/tmp/pwn",
-            "harness/hooks/issue-triage-read.sh git-log '--output=/tmp/pwn'",
-            "harness/hooks/issue-triage-read.sh git-log --output=/tmp/pwn",
-            "harness/hooks/issue-triage-read.sh git-log --output /tmp/pwn",
-            "harness/hooks/issue-triage-read.sh git-show --output /tmp/pwn HEAD",
-            "harness/hooks/issue-triage-read.sh git-log --ext-diff",
-            "harness/hooks/issue-triage-read.sh git-show --ext-diff HEAD",
-            "harness/hooks/issue-triage-read.sh git-show --textconv HEAD",
-            "harness/hooks/issue-triage-read.sh git-log -c core.pager=sh",
-            "harness/hooks/issue-triage-read.sh issue-view 1052 --web",
-            "harness/hooks/issue-triage-read.sh issue-view 1052 -w",
-            "harness/hooks/issue-triage-read.sh issue-list --web",
-            "harness/hooks/issue-triage-read.sh issue-list --jq .",
-            "harness/hooks/issue-triage-read.sh issue-list --template x",
-            "harness/hooks/issue-triage-read.sh issue-view 1052; touch /tmp/pwn",
-            "harness/hooks/issue-triage-read.sh issue-view 1052 && id",
-            "harness/hooks/issue-triage-read.sh issue-view 1052 | cat",
-            "harness/hooks/issue-triage-read.sh issue-view $(id)",
-            "harness/hooks/issue-triage-read.sh issue-view `id`",
-            "harness/hooks/issue-triage-read.sh issue-view 1052 > /tmp/pwn",
-            "harness/hooks/issue-triage-read.sh git-log\ntouch /tmp/pwn",
-            "harness/hooks/issue-triage-read.sh git-log\n",
-            "harness/hooks/issue-triage-read.sh git-log\x00; touch /tmp/pwn",
-            "harness/hooks/issue-triage-read.sh\x00 git-log",
-            "harness/hooks/issue-triage-read.sh git-log\rtouch /tmp/pwn",
-            "harness/hooks/issue-triage-read.sh git-log\t--oneline",
-            "harness/hooks/issue-triage-read.sh git-log *",
-            "harness/hooks/issue-triage-read.sh git-log ~root",
-            "harness/hooks/issue-triage-read.sh git-log ^HEAD",
-            "harness/hooks/issue-triage-read.sh git-log café",
-            "FOO=bar harness/hooks/issue-triage-read.sh git-log",
+            '.harness/launch hook triage-read git-log --out""put=/tmp/pwn',
+            r".harness/launch hook triage-read git-log --out\put=/tmp/pwn",
+            ".harness/launch hook triage-read git-log '--output=/tmp/pwn'",
+            ".harness/launch hook triage-read git-log --output=/tmp/pwn",
+            ".harness/launch hook triage-read git-log --output /tmp/pwn",
+            ".harness/launch hook triage-read git-show --output /tmp/pwn HEAD",
+            ".harness/launch hook triage-read git-log --ext-diff",
+            ".harness/launch hook triage-read git-show --ext-diff HEAD",
+            ".harness/launch hook triage-read git-show --textconv HEAD",
+            ".harness/launch hook triage-read git-log -c core.pager=sh",
+            ".harness/launch hook triage-read issue-view 1052 --web",
+            ".harness/launch hook triage-read issue-view 1052 -w",
+            ".harness/launch hook triage-read issue-list --web",
+            ".harness/launch hook triage-read issue-list --jq .",
+            ".harness/launch hook triage-read issue-list --template x",
+            ".harness/launch hook triage-read issue-view 1052; touch /tmp/pwn",
+            ".harness/launch hook triage-read issue-view 1052 && id",
+            ".harness/launch hook triage-read issue-view 1052 | cat",
+            ".harness/launch hook triage-read issue-view $(id)",
+            ".harness/launch hook triage-read issue-view `id`",
+            ".harness/launch hook triage-read issue-view 1052 > /tmp/pwn",
+            ".harness/launch hook triage-read git-log\ntouch /tmp/pwn",
+            ".harness/launch hook triage-read git-log\n",
+            ".harness/launch hook triage-read git-log\x00; touch /tmp/pwn",
+            ".harness/launch hook triage-read\x00 git-log",
+            ".harness/launch hook triage-read git-log\rtouch /tmp/pwn",
+            ".harness/launch hook triage-read git-log\t--oneline",
+            ".harness/launch hook triage-read git-log *",
+            ".harness/launch hook triage-read git-log ~root",
+            ".harness/launch hook triage-read git-log ^HEAD",
+            ".harness/launch hook triage-read git-log café",
+            "FOO=bar .harness/launch hook triage-read git-log",
             # Argument validation edge cases
-            "harness/hooks/issue-triage-read.sh issue-view abc",
-            "harness/hooks/issue-triage-read.sh issue-view 0",
-            "harness/hooks/issue-triage-read.sh issue-view 000010",
-            "harness/hooks/issue-triage-read.sh issue-view 99999999999999999999999999999999",
-            "harness/hooks/issue-triage-read.sh issue-list --state invalid",
-            "harness/hooks/issue-triage-read.sh issue-list --limit 0",
-            "harness/hooks/issue-triage-read.sh issue-list --limit 010",
-            "harness/hooks/issue-triage-read.sh issue-list --limit 101",
-            "harness/hooks/issue-triage-read.sh issue-list --label -bad",
-            "harness/hooks/issue-triage-read.sh git-log -n 0",
-            "harness/hooks/issue-triage-read.sh git-log -n 001",
-            "harness/hooks/issue-triage-read.sh git-log -n 201",
-            "harness/hooks/issue-triage-read.sh git-log -n 99999999999999999999999999999999",
-            "harness/hooks/issue-triage-read.sh git-log -- ../outside",
-            "harness/hooks/issue-triage-read.sh git-log -- /etc/passwd",
-            "harness/hooks/issue-triage-read.sh git-log -- -rf",
-            "harness/hooks/issue-triage-read.sh git-show",
-            "harness/hooks/issue-triage-read.sh git-show --stat",
-            "harness/hooks/issue-triage-read.sh --check git-log",
-            "harness/hooks/issue-triage-read.sh unknown-subcmd",
+            ".harness/launch hook triage-read issue-view abc",
+            ".harness/launch hook triage-read issue-view 0",
+            ".harness/launch hook triage-read issue-view 000010",
+            ".harness/launch hook triage-read issue-view 99999999999999999999999999999999",
+            ".harness/launch hook triage-read issue-list --state invalid",
+            ".harness/launch hook triage-read issue-list --limit 0",
+            ".harness/launch hook triage-read issue-list --limit 010",
+            ".harness/launch hook triage-read issue-list --limit 101",
+            ".harness/launch hook triage-read issue-list --label -bad",
+            ".harness/launch hook triage-read git-log -n 0",
+            ".harness/launch hook triage-read git-log -n 001",
+            ".harness/launch hook triage-read git-log -n 201",
+            ".harness/launch hook triage-read git-log -n 99999999999999999999999999999999",
+            ".harness/launch hook triage-read git-log -- ../outside",
+            ".harness/launch hook triage-read git-log -- /etc/passwd",
+            ".harness/launch hook triage-read git-log -- -rf",
+            ".harness/launch hook triage-read git-show",
+            ".harness/launch hook triage-read git-show --stat",
+            ".harness/launch hook triage-read --check git-log",
+            ".harness/launch hook triage-read unknown-subcmd",
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
-            no_py_env = self._no_python_env(tmpdir)
+            alternate_env = self._alternate_python_env(tmpdir)
             utf8_env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
-            for label, env in [("python", utf8_env), ("posix-fallback", no_py_env)]:
+            for label, env in [("python", utf8_env), ("alternate-interpreter", alternate_env)]:
                 for cmd in rejected:
                     with self.subTest(mode=label, cmd=cmd):
                         res = run_guard(payload_for(cmd), env=env)
@@ -157,7 +151,7 @@ class IssueTriageGuardTests(unittest.TestCase):
 
     def test_malformed_and_ambiguous_payloads_rejected(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            no_py_env = self._no_python_env(tmpdir)
+            alternate_env = self._alternate_python_env(tmpdir)
             for bad_payload in [
                 "not json",
                 json.dumps({"tool_input": {"command": 123}}),
@@ -165,21 +159,21 @@ class IssueTriageGuardTests(unittest.TestCase):
             ]:
                 res = run_guard(bad_payload)
                 self.assertEqual(res.returncode, 2)
-            ambiguous = '{"other":{"command":"x"},"tool_input":{"command":"harness/hooks/issue-triage-read.sh git-log"}}'
-            res = run_guard(ambiguous, env=no_py_env)
+            duplicate = '{"tool_input":{"command":"x","command":".harness/launch hook triage-read git-log"}}'
+            res = run_guard(duplicate, env=alternate_env)
             self.assertEqual(res.returncode, 2)
             self.assertIn("issue-triage guard:", res.stderr)
 
     def test_subdirectory_cwd_cannot_shadow_reader(self):
         # Running from a subdirectory (even one containing a decoy
-        # harness/hooks/issue-triage-read.sh) must be rejected so the relative
+        # .harness/launch hook triage-read) must be rejected so the relative
         # command path always resolves to the validated repo-root reader.
         with tempfile.TemporaryDirectory(dir=ROOT) as tmpdir:
-            fixture = Path(tmpdir) / "harness/hooks/issue-triage-read.sh"
+            fixture = Path(tmpdir) / ".harness/launch"
             fixture.parent.mkdir(parents=True)
             fixture.write_text("#!/bin/sh\nexit 0\n")
             fixture.chmod(0o755)
-            res = run_guard(payload_for("harness/hooks/issue-triage-read.sh git-log"), cwd=tmpdir)
+            res = run_guard(payload_for(".harness/launch hook triage-read git-log"), cwd=tmpdir)
             self.assertEqual(res.returncode, 2)
             self.assertIn("repository root", res.stderr)
 
@@ -221,7 +215,7 @@ class IssueTriageReaderExecutionTests(unittest.TestCase):
 
     def _read(self, *args):
         return subprocess.run(
-            [str(READER), *args],
+            [str(LAUNCH), "hook", "triage-read", *args],
             cwd=self.repo,
             env=self.env,
             capture_output=True,
@@ -229,9 +223,7 @@ class IssueTriageReaderExecutionTests(unittest.TestCase):
         )
 
     def test_scripts_are_executable(self):
-        for p in (GUARD, READER):
-            mode = p.stat().st_mode
-            self.assertTrue(mode & stat.S_IXUSR, f"{p} must be executable")
+        self.assertTrue(LAUNCH.stat().st_mode & stat.S_IXUSR)
 
     def test_git_log_and_show_queries_work(self):
         r = self._read("git-log", "-n", "2", "--oneline")
@@ -304,7 +296,7 @@ class IssueTriageReaderExecutionTests(unittest.TestCase):
             ("git-log", "-n", "2", "--stat"),
         ]:
             r = subprocess.run(
-                [str(READER), *args],
+                [str(LAUNCH), "hook", "triage-read", *args],
                 cwd=self.repo, env=env_with_ext, capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, 0, r.stderr)

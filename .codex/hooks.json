@@ -1,24 +1,24 @@
 {
   "hooks": {
-    "PreToolUse": [
+    "SessionStart": [
       {
+        "matcher": "startup|clear|fork",
         "hooks": [
           {
-            "command": "git -c \"alias.map-pretool=!go run ./tools/harnesshook codex\" map-pretool",
-            "type": "command"
+            "type": "command",
+            "command": "git -c \"alias.map-doctor=!sh .harness/launch doctor session-start codex\" map-doctor"
           }
         ]
       }
     ],
-    "SessionStart": [
+    "PreToolUse": [
       {
         "hooks": [
           {
-            "command": "git -c \"alias.map-doctor=!go run ./tools/harnessdoctor session-start codex\" map-doctor",
-            "type": "command"
+            "type": "command",
+            "command": "git -c \"alias.map-pretool=!sh .harness/launch hook pre-tool-use codex\" map-pretool"
           }
-        ],
-        "matcher": "startup|clear|fork"
+        ]
       }
     ]
   }

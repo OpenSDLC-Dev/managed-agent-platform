@@ -1,0 +1,24 @@
+#!/bin/sh
+# Git supplies sh on Windows. Verify the interpreter works before giving it stdin.
+directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P) || exit 2
+probe='import sys; print("project-python-ok" if sys.version_info >= (3, 11) else "too-old")'
+for interpreter in python3 py python; do
+    command -v "$interpreter" >/dev/null 2>&1 || continue
+    if [ "$interpreter" = py ]; then
+        if [ "$("$interpreter" -3 -I -c "$probe" </dev/null 2>/dev/null)" = project-python-ok ]; then
+            exec "$interpreter" -3 -I -B "$directory" "$@"
+        fi
+    elif [ "$("$interpreter" -I -c "$probe" </dev/null 2>/dev/null)" = project-python-ok ]; then
+        exec "$interpreter" -I -B "$directory" "$@"
+    fi
+done
+message='harness-doctor: FAIL - install Python 3.11 or later and restart this project session.'
+case "$1/$2/$3" in
+    doctor/session-start/antigravity) printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s"}}]}\n' "$message" ;;
+    doctor/session-start/*) printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$message" ;;
+    hook/pre-tool-use/antigravity) printf '{"decision":"deny","reason":"%s"}\n' "$message" ;;
+    hook/pre-tool-use/*) printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$message" ;;
+    hook/stop/antigravity) printf '{"decision":"continue","reason":"%s"}\n' "$message" ;;
+    hook/stop/*) printf '{"decision":"block","reason":"%s"}\n' "$message" ;;
+    *) printf '%s\n' "$message" >&2; exit 2 ;;
+esac

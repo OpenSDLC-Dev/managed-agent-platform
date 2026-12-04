@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-doctor=!sh .harness/launch doctor session-start claude\" map-doctor"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-pretool=!sh .harness/launch hook pre-tool-use claude\" map-pretool"
+          }
+        ]
+      }
+    ]
+  }
+}

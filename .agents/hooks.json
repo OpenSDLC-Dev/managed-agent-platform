@@ -2,21 +2,21 @@
   "harness-doctor": {
     "SessionStart": [
       {
-        "command": "git -c \"alias.map-doctor=!go run ./tools/harnessdoctor session-start antigravity\" map-doctor",
-        "type": "command"
+        "type": "command",
+        "command": "git -c \"alias.map-doctor=!sh .harness/launch doctor session-start antigravity\" map-doctor"
       }
     ]
   },
   "verify-before-commit": {
     "PreToolUse": [
       {
+        "matcher": "run_command",
         "hooks": [
           {
-            "command": "git -c \"alias.map-pretool=!go run ./tools/harnesshook antigravity\" map-pretool",
-            "type": "command"
+            "type": "command",
+            "command": "git -c \"alias.map-pretool=!sh .harness/launch hook pre-tool-use antigravity\" map-pretool"
           }
-        ],
-        "matcher": "run_command"
+        ]
       }
     ]
   }

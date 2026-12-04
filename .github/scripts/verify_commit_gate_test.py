@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for harness/hooks/verify-stamp.sh and verify-commit-gate.sh (plan 75 slice 7)."""
+"""Regression tests for the project verification stamp and commit hook (plan 75 slice 7)."""
 import json
 import os
 import stat
@@ -10,17 +10,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-GATE = ROOT / "harness/hooks/verify-commit-gate.sh"
-STAMP = ROOT / "harness/hooks/verify-stamp.sh"
+LAUNCH = ROOT / ".harness/launch"
 SETTINGS = ROOT / ".claude/settings.json"
-
-
-def setUpModule():
-    global hook_binary
-    tmp = tempfile.TemporaryDirectory()
-    unittest.addModuleCleanup(tmp.cleanup)
-    hook_binary = str(Path(tmp.name, "harnesshook"))
-    subprocess.run(["go", "build", "-o", hook_binary, "./tools/harnesshook"], cwd=ROOT, check=True)
 
 
 def payload_for(repo: Path, cmd: str, session_id: str = "test-session") -> str:
@@ -66,7 +57,7 @@ def run_gate(repo: Path, cmd: str, *, mode: str = "observe", extra_env=None, ses
 
 def native_gate(repo, cmd, session_id, env):
     result = subprocess.run(
-        [hook_binary, "claude"], input=payload_for(repo, cmd, session_id),
+        [str(LAUNCH), "hook", "pre-tool-use", "claude"], input=payload_for(repo, cmd, session_id),
         text=True, capture_output=True, cwd=ROOT, env=env, check=True,
     )
     # Decode the native decision. A real hook process exits zero for a JSON deny.
@@ -80,7 +71,7 @@ def native_gate(repo, cmd, session_id, env):
 
 def run_stamp(repo: Path, *args: str):
     return subprocess.run(
-        [str(STAMP), *args],
+        [str(LAUNCH), "legacy-stamp", *args],
         text=True,
         capture_output=True,
         cwd=repo,
@@ -90,10 +81,7 @@ def run_stamp(repo: Path, *args: str):
 
 class VerifyCommitGateTests(unittest.TestCase):
     def test_scripts_executable_and_hook_wired_in_settings(self):
-        for script in (GATE, STAMP):
-            self.assertTrue(script.exists(), f"missing {script}")
-            mode = script.stat().st_mode
-            self.assertTrue(mode & stat.S_IXUSR, f"{script} must be executable")
+        self.assertTrue(LAUNCH.stat().st_mode & stat.S_IXUSR)
         settings = json.loads(SETTINGS.read_text(encoding="utf-8"))
         pre_hooks = settings.get("hooks", {}).get("PreToolUse", [])
         commands = [
@@ -103,7 +91,7 @@ class VerifyCommitGateTests(unittest.TestCase):
             for h in entry.get("hooks", [])
         ]
         self.assertTrue(
-            any("go run ./tools/harnesshook claude" in c for c in commands),
+            any(".harness/launch hook pre-tool-use claude" in c for c in commands),
             f"native commit gate not wired in .claude/settings.json PreToolUse Bash hooks: {commands}",
         )
 
@@ -128,7 +116,7 @@ class VerifyCommitGateTests(unittest.TestCase):
                             payload = {"tool_name": "Bash", "tool_input": {"command": command},
                                        "cwd": str(first), "session_id": "target"}
                         return subprocess.run(
-                            [hook_binary, host], cwd=ROOT, env={**os.environ, "VERIFY_GATE_MODE": "enforce"},
+                            [str(LAUNCH), "hook", "pre-tool-use", host], cwd=ROOT, env={**os.environ, "VERIFY_GATE_MODE": "enforce"},
                             input=json.dumps(payload), text=True, capture_output=True, check=True,
                         ).stdout
                     stamp = Path(run_stamp(second, "--stamp-path").stdout.strip())

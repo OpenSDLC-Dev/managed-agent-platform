@@ -131,7 +131,7 @@ test-fast:
 		| awk '{print $$1}')"; \
 	set -x; \
 	go test -count=1 $$pkgs; \
-	./harness/hooks/verify-stamp.sh --write "make test-fast"
+	python3 .harness legacy-stamp --write "make test-fast"
 
 # Race detector over the high-concurrency core packages (plan 75 slice 4).
 # Requires Docker (for pgtest in events/queue/brain) and no Kubernetes cluster.
@@ -144,7 +144,7 @@ test-race:
 		./internal/modelgateway/upstream ./internal/provider ./internal/cron ./internal/domain \
 		./internal/identity ./internal/oauthrefresh ./internal/skills ./internal/transcript \
 		./internal/webtool/... ./internal/events ./internal/queue ./internal/brain
-	./harness/hooks/verify-stamp.sh --write "make test-race"
+	python3 .harness legacy-stamp --write "make test-race"
 
 # Short fuzzing pass over every Fuzz* target in the repository (plan 75 slice 3).
 # Outside `verify` on purpose: `make test` replays every seed corpus, while
@@ -181,13 +181,13 @@ cover-gate:
 	     }' coverage.out
 
 harness-doctor:
-	go run ./tools/harnessdoctor check
+	python3 .harness doctor check
 
 harness-doctor-test: harness-doctor
-	go test -count=1 ./tools/harnessdoctor ./tools/harnesshook
+	python3 -m unittest discover -s .harness/tests
 
-verify: harness-doctor build crossbuild vet fmt-check test cover-gate
-	./harness/hooks/verify-stamp.sh --write "make verify"
+verify: harness-doctor-test build crossbuild vet fmt-check test cover-gate
+	python3 .harness legacy-stamp --write "make verify"
 
 # The live end-to-end eval suite: whole sessions through the public API against
 # the .env endpoint and real Docker sandboxes. NOT part of `verify` — it spends
@@ -476,7 +476,7 @@ review-checklist-test:
 	python3 .github/scripts/review_checklist_test.py
 
 # Regression suite for the verification stamping helper and PreToolUse commit
-# gate hook (harness/hooks/verify-{stamp,commit-gate}.sh, plan 75 slice 7).
+# gate hook (.harness/legacy_stamp.py, plan 75 slice 7).
 verify-commit-gate-test:
 	python3 .github/scripts/verify_commit_gate_test.py
 
@@ -488,7 +488,7 @@ revieweval-dry-run:
 	go run ./tools/revieweval -dry-run
 
 # The issue-triage subagent's structured read-only wrapper and PreToolUse Bash
-# guard (harness/hooks/issue-triage-{read,bash-guard}.sh, #1052).
+# guard (.harness/triage.py, #1052).
 issue-triage-guard-test:
 	python3 .github/scripts/issue_triage_test.py
 
