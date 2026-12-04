@@ -4,8 +4,6 @@ What is being worked on right now, and how far along it is — nothing else. **S
 
 ## Active work
 
-Preparing [v0.7.5](./CHANGELOG.md#075---2026-12-04) for release.
-
 Agents workspace overview for the native Console. See the [private report contract](./docs/DIVERGENCES.md#private-agents-workspace-report).
 
 ## Tasks
@@ -16,8 +14,6 @@ The [context-overflow regression](./acceptance/terminal_failure_test.go) covers 
 The [gateway contract tests](./internal/modelgateway/chat_messages_test.go) cover Chat Completions over Messages-only credentials (#905).
 
 The [mixed-version harvest contract](./internal/store/harvest_upgrade_test.go) covers idle queue routing and lease recovery for #587.
-
-Tag the release PR's squash commit and archive the v0.7.5 changelog after publication.
 
 Web fetch document results passed the [plan 80 contracts](./docs/HISTORY.md#plan-80--web-fetch-document-results-547).
 
