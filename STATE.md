@@ -8,6 +8,8 @@ Agents workspace overview for the native Console. See the [private report contra
 
 ## Tasks
 
+The [workspace membership contract](./internal/api/workspacemembership_test.go) covers Console dream access before and after demotion to Limited Developer.
+
 The [context-overflow regression](./acceptance/terminal_failure_test.go) covers #577.
 #1115 tracks add/delete resource probes on an unarchived terminal session.
 
