@@ -441,24 +441,20 @@ func TestInterruptFreesASessionStrandedIdleOnAPlainToolUse(t *testing.T) {
 }
 
 func TestInterruptDoesNotReviveATerminatedSession(t *testing.T) {
-	// A terminated session has ended. The interrupt must not become the one
-	// trigger that un-ends it: the sibling user.message trigger resumes only an
-	// idle session, and the redirect inside the interrupt case has to be at
-	// least as strict. Nothing writes this status in v1 — the guard is what
-	// keeps that true if something one day does.
+	// A late redirect cannot reopen a failed session or append past its end.
 	s := newTestServer(t)
 	sessionID := eventsFixture(t, s)
 	appendToolUse(t, s, sessionID, domain.EventAgentToolUse)
 	pgtest.SetSessionStatus(t, s.pool, domain.ID(sessionID), "terminated")
 
-	sendEvents(t, s, sessionID,
-		map[string]any{"type": "user.interrupt"},
-		userMessage("carry on"))
+	status, body := s.do(http.MethodPost, "/v1/sessions/"+sessionID+"/events",
+		map[string]any{"events": []any{map[string]any{"type": "user.interrupt"}, userMessage("carry on")}})
+	wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
 
 	if got := s.sessionStatus(sessionID); got != "terminated" {
 		t.Errorf("status = %q, want terminated", got)
 	}
-	want := []string{"agent.tool_use", "user.interrupt", "user.message"}
+	want := []string{"agent.tool_use"}
 	if got := s.eventTypes(sessionID); !sameStrings(got, want) {
 		t.Errorf("event log = %v, want %v (append only)", got, want)
 	}

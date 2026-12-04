@@ -31,8 +31,8 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
 )
 
-// The September 3 recording accepted this input, then terminated the session
-// after one Messages request. Its sandbox must be reaped before any archive.
+// Replay the September 3 overflow input and the October 18 terminal event tail.
+// Only the stored terminal state can reap the sandbox before archive.
 func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	ctx := t.Context()
 	message := strings.Repeat("the quick brown fox jumps over the lazy dog. ", 30000)
@@ -87,6 +87,10 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	if _, err := sbx.Provision(ctx, sandbox.Spec{SessionID: domain.ID(id), Image: sandboxImage}); err != nil {
 		t.Fatal(err)
 	}
+	owned, err := sbx.Owned(ctx)
+	if err != nil || !slices.Contains(owned, domain.ID(id)) {
+		t.Fatalf("provisioned sandbox missing from Docker inventory: %v", err)
+	}
 	params := anthropic.BetaSessionEventSendParams{Events: []anthropic.BetaManagedAgentsEventParamsUnion{{
 		OfUserMessage: &anthropic.BetaManagedAgentsUserMessageEventParams{
 			Type: anthropic.BetaManagedAgentsUserMessageEventParamsTypeUserMessage,
@@ -111,12 +115,15 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 		types = append(types, ev.Type)
 	}
 	want := []string{"session.status_running", "session.thread_status_running", "user.message", "span.model_request_start",
-		"span.model_request_end", "session.error", "session.status_terminated"}
+		"span.model_request_end", "session.error", "session.thread_status_terminated", "session.status_terminated"}
 	if !slices.Equal(types, want) {
 		t.Fatalf("events = %v, want %v", types, want)
 	}
 	end := page.Data[4].AsSpanModelRequestEnd()
 	u := end.ModelUsage
+	if !u.JSON.InputTokens.Valid() || !u.JSON.OutputTokens.Valid() || !u.JSON.CacheCreationInputTokens.Valid() || !u.JSON.CacheReadInputTokens.Valid() {
+		t.Errorf("missing model usage fields: %s", u.RawJSON())
+	}
 	if !end.IsError || end.ModelRequestStartID != page.Data[3].ID || u.InputTokens != 0 || u.OutputTokens != 0 || u.CacheCreationInputTokens != 0 || u.CacheReadInputTokens != 0 {
 		t.Errorf("errored span = %s", end.RawJSON())
 	}
@@ -124,9 +131,14 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	if failure.Type != "unknown_error" || failure.RetryStatus.Type != "terminal" || failure.Message != diagnostic {
 		t.Errorf("session.error = %s", failure.RawJSON())
 	}
+	thread := page.Data[6].AsSessionThreadStatusTerminated()
+	if thread.SessionThreadID != domain.PrimaryThreadID(domain.ID(id)).String() || thread.AgentName != agent.Name || len(thread.JSON.ExtraFields) != 0 {
+		t.Errorf("primary thread termination = %s", thread.RawJSON())
+	}
+	terminal := page.Data[7]
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(page.Data[6].RawJSON()), &fields); err != nil || len(fields) != 3 || fields["id"] == nil || fields["processed_at"] == nil || fields["type"] == nil {
-		t.Errorf("terminal envelope = %s", page.Data[6].RawJSON())
+	if err := json.Unmarshal([]byte(terminal.RawJSON()), &fields); err != nil || len(fields) != 3 || fields["id"] == nil || fields["processed_at"] == nil || fields["type"] == nil {
+		t.Errorf("terminal envelope = %s", terminal.RawJSON())
 	}
 	if found, err := b.RunOnce(ctx); err != nil || found || calls.Load() != 1 {
 		t.Errorf("retry = %v, %v; upstream calls = %d", found, err, calls.Load())
@@ -144,10 +156,12 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	for {
-		if _, err := sbx.Attach(deadline, domain.ID(id)); errors.Is(err, sandbox.ErrNotFound) {
-			break
-		} else if err != nil {
+		owned, err := sbx.Owned(deadline)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if !slices.Contains(owned, domain.ID(id)) {
+			break
 		}
 		select {
 		case <-deadline.Done():
@@ -175,7 +189,7 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 		t.Fatalf("send after termination = %v, want HTTP 400", err)
 	}
 	after, err := client.Beta.Sessions.Events.List(ctx, id, anthropic.BetaSessionEventListParams{})
-	if err != nil || len(after.Data) != len(types) || after.Data[len(after.Data)-1].ID != page.Data[6].ID {
+	if err != nil || len(after.Data) != len(types) || after.Data[len(after.Data)-1].ID != terminal.ID {
 		t.Fatalf("terminal event log changed after archive or late send: %v", err)
 	}
 }

@@ -128,11 +128,11 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	if sessionArchivedAt != nil {
 		return nil, errArchivedSend(id)
 	}
-	if status == string(domain.SessionTerminated) {
-		return nil, errInvalid("Cannot send events to terminated session: %s", id)
-	}
 	if err := requireNotDreamOwned(ctx, tx, id); err != nil {
 		return nil, err
+	}
+	if status == string(domain.SessionTerminated) {
+		return nil, errInvalid("Cannot send events to terminated session: %s", id)
 	}
 
 	// Credential mismatches answer 403 permission_error: management callers

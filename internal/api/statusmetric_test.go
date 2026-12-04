@@ -140,15 +140,8 @@ func sessionColumn(t *testing.T, s *tserver, sid string) string {
 	return column
 }
 
-// An archive counts each status move its children's endings make, as the log
-// records them, and nothing else (#731). A session archive counts nothing for an
-// idle child under an idle session; one idle move when the last of two retrying
-// children goes; and, for a session stored terminated, an idle move and a
-// terminated one back — which a net of the status before and after would count
-// as nothing. A thread archive counts the move its one ending makes: ending one
-// of two idle children of a session stored terminated folds it idle. Nothing
-// leaves a thread at rescheduling or stores a session terminated today, so the
-// rows are forged.
+// Archive metrics count committed session moves, including a child's wake of
+// its coordinator. An already terminal session emits and counts nothing.
 func TestArchivesCountEachStatusMoveTheirEndingsMake(t *testing.T) {
 	collect := collectMetrics(t)
 	s := newTestServer(t)
@@ -186,20 +179,23 @@ func TestArchivesCountEachStatusMoveTheirEndingsMake(t *testing.T) {
 		archive(t, sid, "/v1/sessions/"+sid+"/archive",
 			map[string]int64{"idle": 1}, map[string]int{"session.status_idle": 1}, "idle")
 	})
-	t.Run("a terminated session's endings move it idle and back, each counted", func(t *testing.T) {
-		sid := newSession(t)
-		insertChild(t, s, sid, "idle")
-		insertChild(t, s, sid, "idle")
-		pgtest.SetSessionStatus(t, s.pool, domain.ID(sid), "terminated")
-		archive(t, sid, "/v1/sessions/"+sid+"/archive", map[string]int64{"idle": 1, "terminated": 1},
-			map[string]int{"session.status_idle": 1, "session.status_terminated": 1}, "terminated")
-	})
-	t.Run("a thread archive counts the move its ending makes", func(t *testing.T) {
+	t.Run("public archive preserves terminal status without another transition", func(t *testing.T) {
 		sid := newSession(t)
 		child := insertChild(t, s, sid, "idle")
-		insertChild(t, s, sid, "idle")
 		pgtest.SetSessionStatus(t, s.pool, domain.ID(sid), "terminated")
+		archive(t, sid, "/v1/sessions/"+sid+"/archive", nil, nil, "terminated")
+		// Even an inconsistent legacy child must not revive its terminal parent.
+		status, reply := s.do(http.MethodPost, "/v1/sessions/"+sid+"/threads/"+child+"/archive", nil)
+		wantErr(t, status, reply, http.StatusBadRequest, "invalid_request_error")
+		if sessionColumn(t, s, sid) != "terminated" {
+			t.Fatal("thread archive revived the session")
+		}
+	})
+	t.Run("archiving the last gated child wakes its coordinator", func(t *testing.T) {
+		sid := newSession(t)
+		setThread(t, s, domain.PrimaryThreadID(domain.ID(sid)).String(), "idle", `{"type":"end_turn"}`)
+		child := gatedChild(t, s, sid)
 		archive(t, sid, "/v1/sessions/"+sid+"/threads/"+child+"/archive",
-			map[string]int64{"idle": 1}, map[string]int{"session.status_idle": 1}, "idle")
+			map[string]int64{"running": 1}, map[string]int{"session.status_running": 1}, "running")
 	})
 }

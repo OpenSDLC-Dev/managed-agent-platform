@@ -47,12 +47,13 @@ var primaryStatusEvents = map[domain.EventType]bool{
 }
 
 // threadStatusOf maps a thread status to the thread-status event that
-// announces it. A primary failure emits only the
-// session's terminal event. A child has its own termination event, added below.
+// announces it. A failed primary request emits the thread ending before the
+// session ending (2026-10-18 terminal.events.tail).
 var threadStatusOf = map[domain.SessionStatus]domain.EventType{
 	domain.SessionRunning:      domain.EventSessionThreadStatusRunning,
 	domain.SessionIdle:         domain.EventSessionThreadStatusIdle,
 	domain.SessionRescheduling: domain.EventSessionThreadStatusRescheduled,
+	domain.SessionTerminated:   domain.EventSessionThreadStatusTerminated,
 }
 
 var sessionStatusOf = map[domain.SessionStatus]domain.EventType{
@@ -123,9 +124,6 @@ func TransitionThread(ctx context.Context, tx pgx.Tx, sessionID domain.ID, t Thr
 
 	var thread, session *NewEvent
 	threadType, emitThread := threadStatusOf[t.Status]
-	if t.Status == domain.SessionTerminated && t.ThreadID != "" {
-		threadType, emitThread = domain.EventSessionThreadStatusTerminated, true
-	}
 	if emitThread {
 		payload := map[string]any{"session_thread_id": tid.String()}
 		if t.ThreadID != "" {

@@ -339,6 +339,8 @@ func withPrimaryThread(types []string) []string {
 			out = append(out, "session.thread_status_idle", "session.usage")
 		case "session.status_rescheduled":
 			out = append(out, "session.thread_status_rescheduled")
+		case "session.status_terminated":
+			out = append(out, "session.thread_status_terminated")
 		}
 		out = append(out, ty)
 	}

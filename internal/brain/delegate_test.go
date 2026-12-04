@@ -1622,8 +1622,8 @@ func TestCoordinatorRequestFailureEndsItsChildrenAndOutcome(t *testing.T) {
 	if h.status(t) != "terminated" || h.threadStatus(t, child) != "terminated" || h.liveWork(t) != 0 {
 		t.Fatal("coordinator failure left the session, child or queued work live")
 	}
-	if got := h.countType(t, "session.thread_status_terminated"); got != 1 {
-		t.Errorf("child termination events = %d, want 1", got)
+	if got := h.countType(t, "session.thread_status_terminated"); got != 2 {
+		t.Errorf("thread termination events = %d, want child and primary", got)
 	}
 	outcomes := h.outcomes(t)
 	if len(outcomes) != 1 || outcomes[0].Result != domain.OutcomeResultInterrupted || !strings.Contains(outcomes[0].Explanation, "model request failed") {
