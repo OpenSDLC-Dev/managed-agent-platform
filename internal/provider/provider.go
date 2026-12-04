@@ -204,6 +204,13 @@ type Stream interface {
 	Close() error
 }
 
+// PreparationError means the adapter rejected the request before sending it.
+// A session can resume on a route that supports its input.
+type PreparationError struct{ Err error }
+
+func (e *PreparationError) Error() string { return e.Err.Error() }
+func (e *PreparationError) Unwrap() error { return e.Err }
+
 // Provider runs single model turns against one configured backend.
 type Provider interface {
 	Generate(ctx context.Context, req Request) (Stream, error)

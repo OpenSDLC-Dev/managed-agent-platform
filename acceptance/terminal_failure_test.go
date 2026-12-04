@@ -178,8 +178,8 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, got := range []*anthropic.BetaManagedAgentsSession{archived, read} {
-		if got.Status != "terminated" || !got.ArchivedAt.IsZero() {
-			t.Errorf("archive/get = status %s, archived_at %v", got.Status, got.ArchivedAt)
+		if got.Status != "terminated" || got.JSON.ArchivedAt.Raw() != "null" {
+			t.Errorf("archive/get = status %s, archived_at %q", got.Status, got.JSON.ArchivedAt.Raw())
 		}
 	}
 	params.Events[0].OfUserMessage.Content[0].OfText.Text = "late input"

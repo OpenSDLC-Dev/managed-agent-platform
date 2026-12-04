@@ -63,14 +63,18 @@ func New(cfg provider.Config) (provider.Provider, error) {
 		// adapter can reach it; the guard rides the request context because
 		// this client is built once and serves whatever turns follow.
 		//
-		// It is also where the call's prefixWord hears each response.
+		// Record transport admission and the endpoint's prefix header per call.
 		option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+			state, _ := req.Context().Value(requestStateKey{}).(*requestState)
+			if state != nil {
+				state.attempted = true
+			}
 			resp, err := next(req)
 			if err != nil || resp == nil {
 				return resp, err
 			}
-			if w, ok := req.Context().Value(prefixWordKey{}).(*prefixWord); ok {
-				w.unchecked = resp.Header.Get(provider.ThinkingPrefixHeader) == "unchecked"
+			if state != nil {
+				state.unchecked = resp.Header.Get(provider.ThinkingPrefixHeader) == "unchecked"
 			}
 			resp.Body = provider.ProgressBody(req.Context(), resp.Body)
 			return resp, nil
@@ -109,15 +113,15 @@ type anthropicProvider struct {
 	redact provider.Redactor
 }
 
-// prefixWord is what one call's endpoint said in provider.ThinkingPrefixHeader,
-// carried from the client's middleware to the call's stream. The client serves
-// every call, so the word rides the call's context; every response the SDK
-// receives overwrites it, a refused attempt it retries included, so the answer
-// that streams decides. The SDK sends the request, retries and all, before
-// NewStreaming returns, so every write precedes the stream's one read.
-type prefixWord struct{ unchecked bool }
+// The SDK runs its HTTP middleware and retries before NewStreaming returns.
+// A local construction error never reaches the middleware. The last response
+// determines whether this call's thinking prefix can be replayed unchecked.
+type requestState struct {
+	attempted bool
+	unchecked bool
+}
 
-type prefixWordKey struct{}
+type requestStateKey struct{}
 
 // defaultMaxTokens applies when neither the request nor the route config sets
 // one; the wire field is required.
@@ -152,7 +156,7 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 	for i, m := range req.Messages {
 		role, err := json.Marshal(m.Role)
 		if err != nil {
-			return nil, err
+			return nil, &provider.PreparationError{Err: err}
 		}
 		content := m.Content
 		if p.flattenSearchResults {
@@ -163,7 +167,7 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 			"content": content,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("messages[%d]: %w", i, err)
+			return nil, &provider.PreparationError{Err: fmt.Errorf("messages[%d]: %w", i, err)}
 		}
 		var mp sdk.MessageParam
 		param.SetJSON(wire, &mp)
@@ -171,7 +175,7 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 	}
 	for i, t := range req.Tools {
 		if !json.Valid(t) {
-			return nil, fmt.Errorf("tools[%d]: invalid JSON", i)
+			return nil, &provider.PreparationError{Err: fmt.Errorf("tools[%d]: invalid JSON", i)}
 		}
 		var tp sdk.ToolUnionParam
 		param.SetJSON(t, &tp)
@@ -186,17 +190,21 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 		call = append(call, option.WithHeader(k, v))
 	}
 	gctx, guard := provider.NewStallGuard(ctx, p.stall)
-	word := &prefixWord{}
-	events := p.client.Messages.NewStreaming(context.WithValue(gctx, prefixWordKey{}, word), params, call...)
+	state := &requestState{}
+	events := p.client.Messages.NewStreaming(context.WithValue(gctx, requestStateKey{}, state), params, call...)
 	if err := events.Err(); err != nil {
-		err = guard.Cause(p.requestError(err))
+		err = p.requestError(err)
+		if !state.attempted {
+			err = &provider.PreparationError{Err: err}
+		}
+		err = guard.Cause(err)
 		guard.Stop()
 		return nil, err
 	}
 	// The stream carries the redactor too: an endpoint can report a failure
 	// mid-stream under HTTP 200, and that error surfaces from Err() after
 	// Next(), never from here.
-	return &stream{events: events, redact: p.redact, guard: guard, word: word}, nil
+	return &stream{events: events, redact: p.redact, guard: guard, state: state}, nil
 }
 
 // A session reports the endpoint's explanation without the SDK's URL and
@@ -230,7 +238,7 @@ type stream struct {
 	events *ssestream.Stream[sdk.MessageStreamEventUnion]
 	redact provider.Redactor
 	guard  *provider.StallGuard
-	word   *prefixWord // reported on the done chunk
+	state  *requestState
 	cur    provider.Chunk
 	err    error
 	// pending holds chunks one wire event produced beyond the first: a thinking
@@ -465,7 +473,7 @@ func (s *stream) Next() bool {
 				usage = &u
 			}
 			done := provider.Chunk{Kind: provider.KindDone, StopReason: s.stopReason, Usage: usage,
-				ThinkingAnyPrefix: s.word.unchecked}
+				ThinkingAnyPrefix: s.state.unchecked}
 			if s.inTool {
 				s.cur, s.pending = s.endTool(), append(s.pending, done)
 				return true

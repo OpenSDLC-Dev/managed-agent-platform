@@ -87,11 +87,11 @@ func (p *openaiProvider) Generate(ctx context.Context, req provider.Request) (pr
 	}
 	messages, err := convert.Messages(req.System, turns)
 	if err != nil {
-		return nil, err
+		return nil, &provider.PreparationError{Err: err}
 	}
 	tools, err := convert.Tools(req.Tools, req.BuiltinTools)
 	if err != nil {
-		return nil, err
+		return nil, &provider.PreparationError{Err: err}
 	}
 	maxTokens := req.MaxTokens
 	if maxTokens == 0 {
@@ -108,7 +108,7 @@ func (p *openaiProvider) Generate(ctx context.Context, req provider.Request) (pr
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return nil, &provider.PreparationError{Err: err}
 	}
 	// The guard bounds the whole call: the wait for response headers, which
 	// nothing else covers, and the body reads below, which no header timeout
@@ -121,7 +121,7 @@ func (p *openaiProvider) Generate(ctx context.Context, req provider.Request) (pr
 		// may carry a credential; net/http strips one only from an error it
 		// builds itself. The redactor finds an unparsable base_url's password
 		// textually for exactly this case.
-		return nil, p.redact.Error(err)
+		return nil, &provider.PreparationError{Err: p.redact.Error(err)}
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")

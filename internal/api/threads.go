@@ -512,11 +512,11 @@ func terminateLiveChildren(ctx context.Context, tx pgx.Tx, log *events.Log, sess
 	return moves, nil
 }
 
-// liveChildThreads locks and returns a session's unarchived child threads in
+// liveChildThreads locks and returns a session's live child threads in
 // creation order. The session row is the caller's to lock first.
 func liveChildThreads(ctx context.Context, tx pgx.Tx, sessionID string) ([]threadRow, error) {
 	rows, err := tx.Query(ctx, `SELECT `+threadColumns+` FROM session_threads t JOIN sessions s ON s.id = t.session_id
-	 WHERE t.session_id = $1 AND s.workspace_id = $2 AND t.parent_thread_id IS NOT NULL AND t.archived_at IS NULL
+	 WHERE t.session_id = $1 AND s.workspace_id = $2 AND t.parent_thread_id IS NOT NULL AND t.archived_at IS NULL AND t.status <> 'terminated'
 	 ORDER BY t.created_at, t.id FOR UPDATE OF t`, sessionID, workspace.ID(ctx))
 	if err != nil {
 		return nil, err

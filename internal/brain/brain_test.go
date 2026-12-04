@@ -24,6 +24,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/telemetry"
 	"github.com/jackc/pgx/v5"
@@ -2105,6 +2106,44 @@ func TestRefusalDropsItsToolBlocks(t *testing.T) {
 	}
 	if n := h.liveWork(t); n != 0 {
 		t.Errorf("%d work items still live, want 0 (a refused call never runs)", n)
+	}
+}
+
+// A document is valid public input but has no Chat Completions message part.
+func TestRequestConversionFailureKeepsSessionRecoverable(t *testing.T) {
+	h := newHarness(t, [][]provider.Chunk{agentReply("recovered")}, nil)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("local conversion made an HTTP request")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer up.Close()
+	reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{
+		Protocol: "openai", Model: "fixture-model", BaseURL: up.URL,
+	}}}, map[string]provider.Factory{"openai": openai.New})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+h.sessionID.String()+"/events", strings.NewReader(
+		`{"events":[{"type":"user.message","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"}}]}]}`))
+	req.Header.Set("x-api-key", apitest.OwnedKey(t, h.pool))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	api.NewHandler(h.pool, nil, nil, nil).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send valid document: %d %s", rec.Code, rec.Body.String())
+	}
+	b := brain.New(h.pool, reg, nil, brain.Config{})
+	if found, err := b.RunOnce(t.Context()); !found || err != nil {
+		t.Fatalf("run conversion: %v %v", found, err)
+	}
+	if h.status(t) != "idle" || h.retryStatus(t) != "exhausted" {
+		t.Fatalf("local rejection = %s/%s", h.status(t), h.retryStatus(t))
+	}
+	// Once the route can represent the history, the same session can answer.
+	h.wake(t, "continue")
+	h.runOnce(t)
+	if len(h.provider.calls) != 1 || h.countType(t, "agent.message") != 1 {
+		t.Fatal("session could not resume on a compatible route")
 	}
 }
 

@@ -881,6 +881,9 @@ func TestSessionDeleteEndsLiveChildren(t *testing.T) {
 	s := newTestServer(t)
 	sid := eventsFixture(t, s)
 	child := insertChild(t, s, sid, "idle")
+	// A model failure can end a child without archiving it. Its terminal event
+	// has already been delivered and must not be broadcast again at deletion.
+	insertChild(t, s, sid, "terminated")
 	done := insertChild(t, s, sid, "idle")
 	if status, res := s.do(http.MethodPost, "/v1/sessions/"+sid+"/threads/"+done+"/archive", nil); status != http.StatusOK {
 		t.Fatalf("archive: %d %v", status, res)

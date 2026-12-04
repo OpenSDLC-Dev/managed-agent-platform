@@ -77,7 +77,12 @@ type redactedBlock struct {
 func (b *Brain) streamTurn(ctx context.Context, sid, threadID domain.ID, p provider.Provider, req provider.Request, desc provider.Descriptor) (*turnResult, error) {
 	stream, err := p.Generate(ctx, req)
 	if err != nil {
-		return nil, modelRequestError{fmt.Errorf("model request: %w", err)}
+		err = fmt.Errorf("model request: %w", err)
+		var local *provider.PreparationError
+		if errors.As(err, &local) {
+			return nil, err
+		}
+		return nil, modelRequestError{err}
 	}
 	defer func() { _ = stream.Close() }()
 
