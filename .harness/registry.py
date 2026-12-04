@@ -94,7 +94,7 @@ def _covers_tools(host: str, matcher: str, extended: bool) -> bool:
         required += ["Write", "Edit"] if host == "claude" else ["write_file", "edit_file"]
     if host == "antigravity":
         # Antigravity's matcher is a pipe-separated list of native tool names.
-        return set(required).issubset(matcher.split("|"))
+        return set(required).issubset(matcher.split("|")) if extended else matcher == "run_command"
     return all(re.fullmatch(matcher, tool) for tool in required)
 
 

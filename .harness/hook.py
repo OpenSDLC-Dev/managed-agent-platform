@@ -9,7 +9,6 @@ import sys
 
 import commands
 import legacy_stamp
-import triage
 from registry import json_object
 
 
@@ -128,8 +127,10 @@ def legacy_pre_tool(host, event, root):
 
 def main(argv):
     if argv[:1] == ["triage-read"]:
+        import triage
         return triage.read_main(argv[1:])
     if argv == ["triage-guard", "claude"]:
+        import triage
         return triage.guard(sys.stdin.buffer, Path.cwd())
     if len(argv) != 2 or argv[0] != "pre-tool-use" or argv[1] not in HOSTS:
         print("usage: hook pre-tool-use HOST | triage-read ARGS | triage-guard claude", file=sys.stderr)

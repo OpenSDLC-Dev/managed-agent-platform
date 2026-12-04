@@ -8,6 +8,10 @@ def main(argv):
         print("The project harness requires Python 3.11 or later.", file=sys.stderr)
         return 2
     sys.dont_write_bytecode = True
+    # Clients and command consumers read UTF-8, including redirected Windows pipes.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     if argv:
         action, args = argv[0], argv[1:]
         if action == "doctor":

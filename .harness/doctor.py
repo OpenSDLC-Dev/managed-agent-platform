@@ -194,7 +194,7 @@ def run(cwd: Path, argv: list[str], out: TextIO) -> int:
             receipt = {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
         else:
             receipt = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message}}
-        print(json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")), file=out)
+        print(json.dumps(receipt, sort_keys=True, separators=(",", ":")), file=out)
         return 0  # A failing hook process can make the client drop its diagnostic.
     print(message, file=out)
     return int(bool(problems))

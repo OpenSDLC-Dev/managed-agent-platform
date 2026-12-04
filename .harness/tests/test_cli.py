@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,16 @@ HOSTS = ("claude", "codex", "antigravity")
 
 
 class EntryPointTests(unittest.TestCase):
+    def test_other_clients_can_use_pretool_without_claude_triage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp, ".harness")
+            shutil.copytree(CLI, copy, ignore=shutil.ignore_patterns("triage.py", "__pycache__"))
+            for host in ("codex", "antigravity"):
+                with self.subTest(host=host):
+                    cmd = [sys.executable, str(copy), "hook", "pre-tool-use", host]
+                    result = subprocess.run(cmd, input="{}", text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_installed_project_reports_each_host_from_subdirectory(self):
         for host in HOSTS:
             with self.subTest(host=host):

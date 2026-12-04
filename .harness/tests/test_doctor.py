@@ -88,6 +88,22 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(doctor.run(cwd or self.root, list(args), out), code, out.getvalue())
         return out.getvalue()
 
+    def test_start_receipt_on_a_windows_code_page(self):
+        import doctor
+        self.call(0, "sync")
+        self.root = self.root.rename(self.root.parent / "é中")
+        raw = io.BytesIO()
+        pipe = io.TextIOWrapper(raw, encoding="cp1252")
+        self.assertEqual(doctor.run(self.root, ["session-start", "claude"], pipe), 0)
+        pipe.flush()
+        receipt = json.loads(raw.getvalue().decode("utf-8"))
+        self.assertIn(str(self.root), receipt["hookSpecificOutput"]["additionalContext"])
+        cli = [sys.executable, str(HARNESS), "doctor", "check"]
+        env = dict(os.environ, PYTHONIOENCODING="cp1252:strict")
+        result = subprocess.run(cli, cwd=self.root, env=env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(self.root), result.stdout.decode("utf-8"))
+
     def test_workflow(self):
         self.assertIn("missing", self.call(1, "check"))
         self.call(0, "sync")
