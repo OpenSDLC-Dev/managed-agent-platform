@@ -24,9 +24,17 @@ Run in order; report each rung separately.
 
 ## Report format
 
-For a delivery proof, identify the exact verified Git tree. Supply the caller with the redacted report, native session ID, effective model and effort so it can attach your verdict to that run's evidence.
+For a delivery proof, start the redacted Markdown attachment with these five plain-text lines. Use your own host session token and observed settings. Leave a blank line before the evidence.
 
-Return exactly this structure:
+```text
+VERDICT: <PASS, FAIL or PASS WITH FINDINGS>
+GIT-TREE: <full verified Git tree ID>
+SESSION: <host:session ID>
+MODEL: <effective model>
+EFFORT: <effective reasoning effort>
+```
+
+Give the caller the attachment and the following review details.
 
 - **Verdict:** PASS | FAIL | PASS WITH FINDINGS
 - **Evidence:** per rung, the commands run and their real (trimmed, not paraphrased) output.

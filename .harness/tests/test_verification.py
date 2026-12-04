@@ -72,6 +72,19 @@ class ProofTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             v.status(self.root,"commit",self.session)
 
+    def test_each_probe_starts_from_the_verified_tree(self):
+        self.plan["e2e"] = [{"id": "a-write", "check": "exercise the writer"},
+                            {"id": "b-read", "check": "read the staged file"}]
+        writer = "from pathlib import Path; Path('a.txt').write_text('changed by probe'); print('written')"
+        probes = {
+            "a-write": {"argv": [sys.executable, "-c", writer], "expect": "written",
+                        "note": "The writer changed its copy."},
+            "b-read": self.probes["happy"],
+        }
+        run = v.run(self.root, "commit", self.session, "Exercise independent flows", probes)
+        self.assertEqual(run["verdict"], "UNSTAMPED")
+        self.assertEqual((self.root / "a.txt").read_text(), "unstaged\n")
+
     def test_done_requires_an_independent_report_and_fresh_attachments(self):
         self.probes["happy"]["expect"] = "unstaged"
         run = v.run(self.root, "done", self.session, "Verify the delivery", self.probes)
@@ -79,10 +92,26 @@ class ProofTests(unittest.TestCase):
         notes = {"review": {"R04": {"note": "Observed the delivered value.", "proof": "test.log"}},
                  "verifier": {"session": self.session, "model": "fixture", "effort": "high",
                               "verdict": "PASS", "tree": run["tree"], "report": "independent.md"}}
-        (location / "independent.md").write_text("Independent process confirmed the delivered value.\n")
+        attachment = location / "independent.md"
+        body = "\n\nIndependent process confirmed the delivered value.\n"
+        fields = ["VERDICT: PASS", "GIT-TREE: " + run["tree"], "SESSION: codex:independent",
+                  "MODEL: fixture", "EFFORT: high"]
+        attachment.write_text("\n".join(fields) + body)
         with self.assertRaisesRegex(ValueError, "independent PASS"):
             v.stamp(self.root, "done", self.session, notes)
         notes["verifier"]["session"] = "codex:independent"
+        for i, wrong in enumerate(("VERDICT: FAIL", "GIT-TREE: " + "a" * 40, "SESSION: codex:other",
+                                   "MODEL: other", "EFFORT: low")):
+            with self.subTest(wrong=wrong):
+                changed = fields.copy()
+                changed[i] = wrong
+                attachment.write_text("\n".join(changed) + body)
+                with self.assertRaisesRegex(ValueError, "independent report"):
+                    v.stamp(self.root, "done", self.session, notes)
+        attachment.write_text("\n".join(fields) + "\n\n")
+        with self.assertRaisesRegex(ValueError, "lacks evidence"):
+            v.stamp(self.root, "done", self.session, notes)
+        attachment.write_text("\n".join(fields) + body)
         with patch.dict(v.os.environ, {"VERIFY_GATE_MODE": "observe"}):
             with self.assertRaisesRegex(ValueError, "enforcing session"):
                 v.stamp(self.root, "done", self.session, notes)

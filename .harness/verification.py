@@ -229,7 +229,8 @@ def run(root, purpose, session, change, probes=None, note=""):
             write_json(root, prefix + "-run.json", pointer)
         with snap.checkout() as checkout:
             results = checks.execute(plan, checkout, artifacts)
-            for key, spec in sorted(probes.items()):
+        for key, spec in sorted(probes.items()):
+            with snap.checkout() as checkout:
                 results.append(_probe(key, spec, checkout, root, directory))
         required_commands = [item["id"] for item in plan["commands"]]
         if [r["id"] for r in results] != required_commands + sorted(probes):
@@ -324,8 +325,15 @@ def _observations(root, record, supplied):
         if attachment.suffix != ".md" or attachment.name in {"evidence.md", "NEEDS-HUMAN.md"}:
             raise ValueError("attach a separate Markdown verifier report")
         content = attachment.read_bytes()
-        if not content.strip() or checks.redact(content.decode("utf-8")) != content.decode("utf-8"):
+        text = content.decode("utf-8")
+        if not text.strip() or checks.redact(text) != text:
             raise ValueError("supply a nonempty, redacted verifier report")
+        expected = [f"{label}: {checked[key]}" for label, key in (
+            ("VERDICT", "verdict"), ("GIT-TREE", "tree"), ("SESSION", "session"),
+            ("MODEL", "model"), ("EFFORT", "effort"))]
+        lines = text.splitlines()
+        if lines[:5] != expected or lines[5:6] != [""] or not any(line.strip() for line in lines[6:]):
+            raise ValueError("the independent report differs from its required header or lacks evidence")
         checked["sha256"] = digest(content)
         notes["verifier"] = checked
     return notes
