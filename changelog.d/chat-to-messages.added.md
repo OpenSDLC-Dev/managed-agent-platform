@@ -1,1 +1,0 @@
-- **Chat Completions on Anthropic Messages endpoints** — OpenAI clients can use a gateway chat alias backed by a Messages-only credential, including for streaming, function calls and usage reporting. A credential that supports both protocols still uses its native OpenAI endpoint. ([#905](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/905))
