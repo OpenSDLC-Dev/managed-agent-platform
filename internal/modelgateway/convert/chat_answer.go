@@ -47,6 +47,17 @@ func chatFinish(stop string) (string, error) {
 	}
 }
 
+// A Messages refusal may end without generating any text. Preserve its
+// explanation in the field Chat clients use to distinguish it from content.
+func chatRefusal(details json.RawMessage) string {
+	var d map[string]json.RawMessage
+	_ = json.Unmarshal(details, &d)
+	if explanation, ok := text(d, "explanation"); ok && explanation != "" {
+		return explanation
+	}
+	return "The model declined the request."
+}
+
 func chatCall(block map[string]json.RawMessage) (ToolCall, error) {
 	id, _ := text(block, "id")
 	name, _ := text(block, "name")
@@ -110,6 +121,9 @@ func ChatAnswer(b []byte, m ChatMeta) ([]byte, error) {
 		out["tool_calls"] = calls
 	}
 	stop, _ := text(msg, "stop_reason")
+	if stop == "refusal" {
+		out["refusal"] = chatRefusal(msg["stop_details"])
+	}
 	finish, err := chatFinish(stop)
 	if err != nil {
 		return nil, err

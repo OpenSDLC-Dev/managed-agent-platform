@@ -104,6 +104,9 @@ func (s *ChatStream) Event(name string, data []byte) ([]byte, error) {
 				return nil, fmt.Errorf("duplicate stop_reason")
 			}
 			s.finish = finish
+			if stop == "refusal" {
+				return s.chunk(map[string]any{"refusal": chatRefusal(delta["stop_details"])}, nil), nil
+			}
 		}
 	case "message_stop":
 		if s.finish == "" || s.block != "" {

@@ -133,6 +133,9 @@ func TestChatMessagesRefusalsAndFallback(t *testing.T) {
 	}
 	cases := []struct{ fields, field string }{
 		{`"n":2`, "n:"},
+		{`"temperature":1.5`, "temperature:"},
+		{`"response_format":{"type":"json_schema","json_schema":{"name":"price","strict":false,"schema":{"type":"object"}}}`, "response_format.json_schema.strict"},
+		{`"response_format":{"type":"json_schema","json_schema":{"name":"price","schema":{"type":"object"}}}`, "response_format.json_schema.strict"},
 		{`"stop":"END"`, "stop:"},
 		{`"tools":[{"type":"function","function":{"name":"get_time"}}],"reasoning_effort":"high"`, "reasoning_effort:"},
 		{`"response_format":{"type":"json_schema","json_schema":{"description":"Report cents","schema":{"type":"object","description":"A price"}}}`, "response_format.json_schema.description"},

@@ -12,7 +12,7 @@ import (
 
 func TestChatRequestToMessages(t *testing.T) {
 	const body = `{"model":"m","max_completion_tokens":73,"stop":"END","temperature":0,"top_p":0.5,
-	"reasoning_effort":"none","response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","description":"inner"}}},
+	"reasoning_effort":"none","response_format":{"type":"json_schema","json_schema":{"strict":true,"schema":{"type":"object","additionalProperties":false,"description":"inner"}}},
 	"stream":true,"stream_options":{"include_usage":true},"n":1,"store":false,"logprobs":false,
 	"tools":[{"type":"function","function":{"name":"get","strict":true,"description":"get it","parameters":{"properties":{}}}}],
 	"tool_choice":{"type":"function","function":{"name":"get"}},"parallel_tool_calls":false,
@@ -30,7 +30,7 @@ func TestChatRequestToMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"model":"m","max_tokens":73,"stop_sequences":["END"],"temperature":0,"top_p":0.5,"thinking":{"type":"disabled"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object","description":"inner"}}},"stream":true,"system":"one\n\ntwo",
+	want := `{"model":"m","max_tokens":73,"stop_sequences":["END"],"temperature":0,"top_p":0.5,"thinking":{"type":"disabled"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object","additionalProperties":false,"description":"inner"}}},"stream":true,"system":"one\n\ntwo",
 	"tools":[{"name":"get","strict":true,"description":"get it","input_schema":{"type":"object","properties":{}}}],
 	"tool_choice":{"type":"tool","name":"get","disable_parallel_tool_use":true},
 	"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}]},
@@ -118,13 +118,19 @@ func TestChatAnswerFinishAndUsage(t *testing.T) {
 	for stop, want := range map[string]string{"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "model_context_window_exceeded": "length", "refusal": "content_filter"} {
 		b, err := convert.ChatAnswer([]byte(`{"content":[{"type":"redacted_thinking","data":"SECRET"},{"type":"thinking","thinking":"why","signature":"SECRET"},{"type":"text","text":"A"},{"type":"text","text":"B"}],"usage":{"input_tokens":3,"output_tokens":5,"cache_read_input_tokens":2,"cache_creation_input_tokens":1},"stop_reason":"`+stop+`"}`), meta)
 		var c openai.ChatCompletion
-		if err != nil || json.Unmarshal(b, &c) != nil || len(c.Choices) != 1 || c.Choices[0].FinishReason != want || string(c.Choices[0].JSON.Logprobs.Raw()) != "null" || string(c.Choices[0].Message.JSON.Refusal.Raw()) != "null" || c.Choices[0].Message.Content != "AB" || c.Usage.TotalTokens != 11 || c.Usage.PromptTokensDetails.CachedTokens != 2 || strings.Contains(string(b), "SECRET") {
+		if err != nil || json.Unmarshal(b, &c) != nil || len(c.Choices) != 1 || c.Choices[0].FinishReason != want || string(c.Choices[0].JSON.Logprobs.Raw()) != "null" || (stop != "refusal" && c.Choices[0].Message.JSON.Refusal.Raw() != "null") || c.Choices[0].Message.Content != "AB" || c.Usage.TotalTokens != 11 || c.Usage.PromptTokensDetails.CachedTokens != 2 || strings.Contains(string(b), "SECRET") {
 			t.Errorf("%s: %s %v", stop, b, err)
 		}
 	}
-	for _, bad := range []string{`{}`, `{"content":null}`, `{"content":[],"stop_reason":"pause_turn"}`, `{"content":[{"type":"server_tool_use"}]}`, `{"content":[{"type":"tool_use","name":"f","id":"x","input":null}]}`} {
-		if _, err := convert.ChatAnswer([]byte(bad), meta); err == nil {
-			t.Fatal(bad)
+	for _, tc := range []struct{ body, err string }{
+		{`{}`, "expected a Messages content array"},
+		{`{"content":null}`, "expected a Messages content array"},
+		{`{"content":[],"stop_reason":"pause_turn"}`, "unsupported Messages stop_reason"},
+		{`{"content":[{"type":"server_tool_use"}],"stop_reason":"end_turn"}`, "unsupported Messages block"},
+		{`{"content":[{"type":"tool_use","name":"f","id":"x","input":null}],"stop_reason":"tool_use"}`, "object input"},
+	} {
+		if _, err := convert.ChatAnswer([]byte(tc.body), meta); err == nil || !strings.Contains(err.Error(), tc.err) {
+			t.Fatalf("%s: %v", tc.body, err)
 		}
 	}
 }
@@ -162,5 +168,41 @@ func TestChatThinkingWithAndWithoutAToolContinuation(t *testing.T) {
 	out, err = convert.ChatRequest(top, 42)
 	if err != nil || string(out["thinking"]) != `{"type":"disabled"}` {
 		t.Fatal(out, err)
+	}
+}
+
+func TestChatRefusalExplanation(t *testing.T) {
+	for _, tc := range []struct{ details, want string }{
+		{`{"type":"refusal","explanation":"Cannot complete this request."}`, "Cannot complete this request."},
+		{`null`, "The model declined the request."},
+	} {
+		stop := `"stop_reason":"refusal","stop_details":` + tc.details
+		b, err := convert.ChatAnswer([]byte(`{"content":[],`+stop+"}"), convert.ChatMeta{})
+		var c openai.ChatCompletion
+		if err != nil || json.Unmarshal(b, &c) != nil || len(c.Choices) != 1 || c.Choices[0].Message.Refusal != tc.want || c.Choices[0].FinishReason != "content_filter" {
+			t.Fatalf("whole refusal: %s, %v", b, err)
+		}
+		s := convert.ChatStream{Meta: convert.ChatMeta{ID: "chatcmpl-test"}, IncludeUsage: true}
+		if _, err = s.Event("message_start", []byte(`{"message":{}}`)); err != nil {
+			t.Fatal(err)
+		}
+		delta, err := s.Event("message_delta", []byte(`{"usage":{"output_tokens":1},"delta":{`+stop+`}}`))
+		var ch openai.ChatCompletionChunk
+		if err != nil || json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(string(delta), "data: "))), &ch) != nil || len(ch.Choices) != 1 || ch.Choices[0].Delta.Refusal != tc.want || ch.Choices[0].FinishReason != "" {
+			t.Fatalf("refusal delta: %s, %v", delta, err)
+		}
+		end, err := s.Event("message_stop", []byte(`{}`))
+		if err != nil || !strings.Contains(string(end), `"finish_reason":"content_filter"`) || !strings.Contains(string(end), `"choices":[]`) || !strings.HasSuffix(string(end), "data: [DONE]\n\n") {
+			t.Fatalf("finish: %s, %v", end, err)
+		}
+	}
+}
+
+func TestChatStrictToolWithoutParameters(t *testing.T) {
+	top := map[string]json.RawMessage{"messages": json.RawMessage(`[{"role":"user","content":"call f"}]`), "tools": json.RawMessage(`[{"type":"function","function":{"name":"f","strict":true}}]`)}
+	out, err := convert.ChatRequest(top, 16)
+	want := `[{"name":"f","strict":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false}}]`
+	if err != nil || !reflect.DeepEqual(decoded(t, string(out["tools"])), decoded(t, want)) {
+		t.Fatal(string(out["tools"]), err)
 	}
 }

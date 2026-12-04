@@ -285,6 +285,9 @@ func functionDefinition(t map[string]json.RawMessage, path string) (map[string]a
 				return nil, fmt.Errorf("%s.strict: must be a boolean", path)
 			}
 			if strict {
+				if null(t["parameters"]) {
+					tool["input_schema"] = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
+				}
 				tool[k] = true
 			}
 		default:

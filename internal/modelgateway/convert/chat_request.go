@@ -31,7 +31,13 @@ func ChatRequest(top map[string]json.RawMessage, defaultLimit int64) (map[string
 			continue
 		}
 		switch k {
-		case "model", "temperature", "top_p", "stream":
+		case "temperature":
+			var temperature float64
+			if json.Unmarshal(v, &temperature) != nil || temperature < 0 || temperature > 1 {
+				return nil, fmt.Errorf("temperature: Messages accepts values from 0 to 1")
+			}
+			out[k] = v
+		case "model", "top_p", "stream":
 			out[k] = v
 		case "messages": // converted below, including when missing
 		case "max_tokens", "max_completion_tokens":
@@ -156,6 +162,9 @@ func ChatRequest(top map[string]json.RawMessage, defaultLimit int64) (map[string
 			}
 			if typ != "json_schema" || null(schema["schema"]) {
 				return nil, fmt.Errorf("response_format: expected text or json_schema with a schema")
+			}
+			if string(schema["strict"]) != "true" {
+				return nil, fmt.Errorf("response_format.json_schema.strict: Messages enforces the schema; only true can be converted")
 			}
 			config["format"] = map[string]any{"type": "json_schema", "schema": schema["schema"]}
 		case "n":
