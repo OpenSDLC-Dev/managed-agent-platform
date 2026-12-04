@@ -37,7 +37,8 @@ type Attempt struct {
 // request to Chat Completions (docs/plan/59_model-gateway.md, "Two request
 // paths") or to generateContent, so a credential usable on the OpenAI or
 // Gemini protocol alone still serves Anthropic callers, and one usable on
-// both passes through. A deployment with no eligible credential is not a
+// both passes through. Chat Completions uses a Messages endpoint when the
+// credential cannot use OpenAI. A deployment with no eligible credential is not a
 // target.
 //
 // The weighted order is the exponential-key form of weighted sampling without
@@ -79,7 +80,7 @@ func (s *Snapshot) Plan(a store.Alias, proto profile.Protocol, session string, d
 			}
 			var creds []store.Credential
 			for _, c := range s.credentials[prov.ID] {
-				if c.Enabled && UpstreamProtocol(prov, c, proto) != "" {
+				if c.Enabled && UpstreamProtocol(prov, c, proto, d.Kind) != "" {
 					creds = append(creds, c)
 				}
 			}
@@ -92,7 +93,7 @@ func (s *Snapshot) Plan(a store.Alias, proto profile.Protocol, session string, d
 		for _, t := range group {
 			weighted(t.creds, session, draw, func(c store.Credential) (string, int) { return c.ID, c.Weight })
 			for _, c := range t.creds {
-				up := UpstreamProtocol(t.prov, c, proto)
+				up := UpstreamProtocol(t.prov, c, proto, t.d.Kind)
 				out = append(out, Attempt{Deployment: t.d, Provider: t.prov, Credential: c, Endpoint: t.prov.Endpoints[up], Protocol: up})
 			}
 		}
@@ -104,12 +105,14 @@ func (s *Snapshot) Plan(a store.Alias, proto profile.Protocol, session string, d
 // on with credential c: proto itself where the provider has an endpoint on it
 // and c is allowed there, else, for a Messages request, OpenAI's, then
 // Gemini's, which the gateway converts to (docs/plan/62_gemini-upstream-protocol.md);
-// "" when c cannot serve the request.
-func UpstreamProtocol(prov store.Provider, c store.Credential, proto profile.Protocol) profile.Protocol {
+// for Chat Completions, Anthropic; "" when c cannot serve the request.
+func UpstreamProtocol(prov store.Provider, c store.Credential, proto profile.Protocol, kind store.Kind) profile.Protocol {
 	on := func(p profile.Protocol) bool { return prov.Endpoints[p] != "" && slices.Contains(c.Protocols, p) }
 	switch {
 	case on(proto):
 		return proto
+	case kind == store.KindChat && proto == profile.OpenAI && on(profile.Anthropic):
+		return profile.Anthropic
 	case proto == profile.Anthropic && on(profile.OpenAI):
 		return profile.OpenAI
 	case proto == profile.Anthropic && on(profile.Gemini):

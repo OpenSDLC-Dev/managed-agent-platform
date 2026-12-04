@@ -10,7 +10,9 @@
 // provider/openai, which sends its Anthropic-native turns the same way and
 // reads the answer into its own chunks. Messages is the pivot: a request is
 // converted to Chat Completions, an answer back to Messages, and nothing
-// converts where the protocols match. Every field is read by its exact key,
+// converts where the protocols match. Chat Completions clients of Messages-only
+// credentials take the reverse direction (chat_request.go, chat_answer.go and
+// chat_stream.go, plan 83). Every field is read by its exact key,
 // as the gateway reads each field it acts on; a struct would take "Type"
 // for "type". The typed references are anthropic-sdk-go and openai-go at
 // the go.mod pins, and google.golang.org/genai, read but not imported

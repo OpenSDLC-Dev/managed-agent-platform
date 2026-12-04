@@ -318,7 +318,7 @@ func TestChatErrors(t *testing.T) {
 	e.alias("refusing", target(e.deployment(onOpenAI(e, "openai-generic", refusing.URL), "up"), 0))
 	e.alias("busy", target(e.deployment(onOpenAI(e, "openai-generic", busy.URL), "up"), 0), target(e.deployment(onOpenAI(e, "openai-generic", ok.URL), "up"), 1))
 	e.alias("locked", target(e.deployment(onOpenAI(e, "openai-generic", locked.URL), "up"), 0))
-	e.alias("anthropic-only", target(e.deployment(onProfile(e, "anthropic-generic", ok.URL), "up"), 0))
+	e.alias("disabled", target(e.deployment(onProfile(e, "anthropic-generic", ok.URL), "up", func(d *store.Deployment) { d.Enabled = false }), 0))
 	e.alias("vectors", target(e.deployment(onOpenAI(e, "openai-generic", ok.URL), "emb", func(d *store.Deployment) { d.Kind = store.KindEmbedding }), 0))
 	key := e.key()
 	e.start()
@@ -337,7 +337,7 @@ func TestChatErrors(t *testing.T) {
 		{"sk-map-api01-nobody", "busy", 401, "authentication_error", "invalid x-api-key"},
 		{key, "nope", 404, "not_found_error", "model: nope"},
 		{key, "vectors", 400, "invalid_request_error", "serves embedding, not chat"},
-		{key, "anthropic-only", 503, "api_error", "no enabled upstream on the OpenAI protocol"},
+		{key, "disabled", 503, "api_error", "no enabled upstream"},
 		{key, "refusing", 400, "invalid_request_error", "bad: "},
 		{key, "locked", 502, "api_error", "upstream refused the gateway's credential (HTTP 401)"},
 	} {

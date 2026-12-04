@@ -85,15 +85,15 @@ func TestPlanSkipsWhatIsNotEligible(t *testing.T) {
 			t.Errorf("%s: plan = %v, want d3 left out", name, got)
 		}
 	}
-	// On OpenAI only p1 has an endpoint.
-	if got := ids(newSnapshot(routing()).Plan(a, profile.OpenAI, "", fixed(0.5))); len(got) != 2 {
+	// p1 serves OpenAI natively; p2 serves it through Messages.
+	if got := ids(newSnapshot(routing()).Plan(a, profile.OpenAI, "", fixed(0.5))); len(got) != 3 {
 		t.Errorf("openai plan = %v", got)
 	}
 }
 
 // A Messages request reaches each credential on the protocol it is allowed
 // on: its own where it can, else OpenAI's, which the gateway converts to. A
-// Chat Completions request is never converted.
+// Chat Completions request likewise converts only on an eligible credential.
 func TestPlanConvertsOnlyWhereItMust(t *testing.T) {
 	cfg := routing()
 	cfg.Credentials[1].Protocols = []profile.Protocol{profile.OpenAI}
@@ -110,8 +110,25 @@ func TestPlanConvertsOnlyWhereItMust(t *testing.T) {
 	cfg.Credentials[2].Protocols = []profile.Protocol{profile.OpenAI}
 	cfg.Providers[0].Endpoints = map[profile.Protocol]string{profile.Anthropic: "https://one/anthropic"}
 	a = store.Alias{Name: "m", Targets: []store.Target{{DeploymentID: "d1", Weight: 1}, {DeploymentID: "d3", Weight: 1}}}
-	if got := newSnapshot(cfg).Plan(a, profile.OpenAI, "", fixed(0.5)); len(got) != 0 {
-		t.Errorf("a Chat Completions request reached %v", ids(got))
+	gotPlan := newSnapshot(cfg).Plan(a, profile.OpenAI, "", fixed(0.5))
+	if fmt.Sprint(ids(gotPlan)) != "[d1/c1a d1/c1b]" || gotPlan[0].Protocol != profile.Anthropic || gotPlan[1].Protocol != profile.Anthropic {
+		t.Errorf("converted attempts = %v", gotPlan)
+	}
+	for _, kind := range []store.Kind{store.KindEmbedding, store.KindRerank} {
+		cfg.Deployments[0].Kind = kind
+		if got := newSnapshot(cfg).Plan(a, profile.OpenAI, "", fixed(0.5)); len(got) != 0 {
+			t.Errorf("%s reached %v", kind, ids(got))
+		}
+	}
+}
+
+func TestChatUsesTheNativeProtocolForEachCredential(t *testing.T) {
+	cfg := routing()
+	cfg.Credentials[1].Protocols = []profile.Protocol{profile.Anthropic}
+	a := store.Alias{Targets: []store.Target{{DeploymentID: "d1", Weight: 1}}}
+	got := newSnapshot(cfg).Plan(a, profile.OpenAI, "", fixed(0.5))
+	if len(got) != 2 || got[0].Credential.ID != "c1a" || got[0].Protocol != profile.OpenAI || got[0].Endpoint != "https://one/v1" || got[1].Credential.ID != "c1b" || got[1].Protocol != profile.Anthropic || got[1].Endpoint != "https://one/anthropic" {
+		t.Fatalf("attempts: %v", got)
 	}
 }
 

@@ -48,6 +48,13 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 83 — Chat Completions over Messages (#905)
+
+The pinned OpenAI client received HTTP 503 on the original Messages-only route.
+The gateway contract exercises that same client against a controlled Messages
+server, checks both reply modes, and correlates each request with its PostgreSQL
+usage row. [Gateway contracts](../internal/modelgateway/chat_messages_test.go)
+
 ## Plan 82 — Rolling upgrades of idle output collection (#587)
 
 The PostgreSQL upgrade contract exercises the previous schema and its claim

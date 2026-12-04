@@ -289,7 +289,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	attempts := snap.Plan(a, proto, r.Header.Get(SessionHeader), h.draw)
 	if len(attempts) == 0 {
 		msg := fmt.Sprintf("model %s has no enabled upstream on the %s protocol", model, protocolNames[proto])
-		if resp != nil { // served on either protocol (catalog.Snapshot.Plan)
+		if resp != nil || path == "/v1/chat/completions" { // more than one eligible protocol
 			msg = fmt.Sprintf("model %s has no enabled upstream", model)
 		}
 		writeError(w, r, &apiError{http.StatusServiceUnavailable, "api_error", msg})
@@ -301,7 +301,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	// is the other attempts', the Chat Completions conversion's refusal, else
 	// Gemini's, answering it when none is left — one refusal, whatever order
 	// the draw put the attempts in.
-	var converted map[string]json.RawMessage
+	var asChat, asMessages map[string]json.RawMessage
 	switch passing := passingThrough(attempts, proto); {
 	case len(passing) == len(attempts):
 	case path == "/v1/messages/count_tokens":
@@ -315,12 +315,15 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		on := func(up profile.Protocol) bool {
 			return slices.ContainsFunc(attempts, func(at catalog.Attempt) bool { return at.Protocol == up })
 		}
-		if on(profile.OpenAI) {
+		if proto == profile.Anthropic && on(profile.OpenAI) {
 			if b, err := convert.Request(top, "", nil); err != nil {
 				refused[profile.OpenAI] = err
 			} else {
-				_ = json.Unmarshal(b, &converted)
+				_ = json.Unmarshal(b, &asChat)
 			}
+		}
+		if proto == profile.OpenAI && on(profile.Anthropic) {
+			asMessages, refused[profile.Anthropic] = convert.ChatRequest(top, defaultMaxTokens(snap, a))
 		}
 		if on(profile.Gemini) {
 			if _, err := convert.GeminiRequest(top); err != nil {
@@ -334,7 +337,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 			}
 		}
 		if len(kept) == 0 {
-			err := refused[profile.OpenAI]
+			err := refused[profile.Anthropic]
+			if err == nil {
+				err = refused[profile.OpenAI]
+			}
 			if err == nil {
 				err = refused[profile.Gemini]
 			}
@@ -350,7 +356,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	// shows in its answer — a vector's length, a result's count.
 	kept, ignored := attempts, []string(nil)
 	if rt.kind == store.KindChat {
-		kept, ignored = honoring(attempts, top, converted)
+		kept, ignored = honoring(attempts, top, asChat, asMessages)
 	}
 	switch {
 	case len(kept) > 0:
@@ -399,6 +405,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	call := call{
 		proto:             proto,
 		top:               top,
+		asMessages:        asMessages,
 		alias:             model,
 		path:              path,
 		stream:            path != "/v1/messages/count_tokens" && streams,
@@ -507,8 +514,9 @@ var protocolNames = map[profile.Protocol]string{profile.Anthropic: "Anthropic", 
 type call struct {
 	proto             profile.Protocol
 	top               map[string]json.RawMessage
-	hist              *history // its messages' thinking, nil when there is none
-	alias             string   // the model name the caller sent, which the answer carries back
+	asMessages        map[string]json.RawMessage // Chat Completions body prepared for Messages attempts
+	hist              *history                   // its messages' thinking, nil when there is none
+	alias             string                     // the model name the caller sent, which the answer carries back
 	path              string
 	stream            bool
 	usage             bool                  // a Chat Completions stream's caller asked for its usage chunk
@@ -537,7 +545,7 @@ func (c call) fail(w http.ResponseWriter, r *http.Request, f *failure) {
 // convertedOpenAIError's, which keeps the OpenAI fields the Messages pivot
 // would lose.
 func (c call) upstreamError(ctx context.Context, red provider.Redactor, b []byte, status int, rid string) []byte {
-	if c.resp != nil {
+	if c.resp != nil || c.proto == profile.OpenAI {
 		return convertedOpenAIError(red, b, status)
 	}
 	return convertedError(ctx, red, b, status, rid)
@@ -729,6 +737,8 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 		if body, err = geminiBody(c, at.Deployment, strip); err != nil {
 			return &failure{status: http.StatusBadRequest, typ: "invalid_request_error", err: err}, false
 		}
+	case conv && up == profile.Anthropic:
+		body, path = upstreamBody(call{top: c.asMessages}, at.Deployment, prof, false), "/v1/messages"
 	case conv:
 		wrap, path = newWrapping(at.Deployment.ID, strip), routes["/v1/chat/completions"].upstream
 		if body, err = convertedBody(c, at.Deployment, prof, strip); err != nil {
@@ -744,6 +754,9 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, at.Endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return &failure{status: http.StatusBadGateway, typ: "api_error", err: red.Error(err)}, true
+	}
+	if conv && up == profile.Anthropic {
+		req.Header.Set("anthropic-version", defaultAnthropicVersion)
 	}
 	if !conv { // an Anthropic SDK's headers name an Anthropic account
 		for k, vs := range c.header {
@@ -813,6 +826,8 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 		case up == profile.Gemini:
 			p = &convStream{c: c, s: convert.NewGeminiStream(c.alias, requestID(r), wrap.wrap, geminiToolNames(c.top)), ctx: ctx, red: red, rid: requestID(r),
 				usage: func(o map[string]json.RawMessage) *store.Tokens { return geminiUsageOf(o["usageMetadata"]) }, status: geminiStatus}
+		case conv && up == profile.Anthropic:
+			p = &messagesToChatStream{c: c, red: red, chat: convert.ChatStream{Meta: c.chatMeta(r), IncludeUsage: c.usage}}
 		case conv:
 			p = &convStream{c: c, s: convert.NewStream(c.alias, requestID(r), signer(wrap), toolNames(c.top)), ctx: ctx, red: red, rid: requestID(r),
 				usage: func(o map[string]json.RawMessage) *store.Tokens { return chatUsageOf(o["usage"]) }, status: statedStatus}
@@ -846,7 +861,11 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 			case p.keepAlive(e) && len(held)+len(e.Raw) <= maxHeld:
 				held = append(held, e.Raw...)
 			case e.Name == "error" && up == profile.Anthropic:
-				return streamError(ctx, at, e.Data, resp.Header, requestID(r), red)
+				f, retry := streamError(ctx, at, e.Data, resp.Header, requestID(r), red)
+				if conv && f.body != nil {
+					f.body = c.upstreamError(ctx, red, e.Data, f.status, requestID(r))
+				}
+				return f, retry
 			case up != profile.Anthropic && chatError(e):
 				// What chatStream or convStream would end the stream on: an
 				// error that parses is answered as a Messages stream's is,
@@ -899,6 +918,14 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 		if answer, err = convert.GeminiAnswer(b, c.alias, requestID(r), callerUsage(c.out.tokens), wrap.wrap, geminiToolNames(c.top)); err != nil {
 			return &failure{status: http.StatusBadGateway, typ: "api_error",
 				err: fmt.Errorf("upstream answer could not be converted: %w", red.Error(err))}, false // a finishMessage is the vendor's text
+		}
+	case conv && up == profile.Anthropic:
+		c.out.tokens = usageOf(nil, member(b, "usage"))
+		if c.stream {
+			return &failure{status: http.StatusBadGateway, typ: "api_error", err: errors.New("Messages upstream did not return an event stream")}, false
+		}
+		if answer, err = convert.ChatAnswer(b, c.chatMeta(r)); err != nil {
+			return &failure{status: http.StatusBadGateway, typ: "api_error", err: fmt.Errorf("upstream answer could not be converted: %w", red.Error(err))}, false
 		}
 	case conv:
 		c.out.tokens = chatUsageOf(member(b, "usage"))
@@ -1220,6 +1247,7 @@ type streamProto interface {
 // the usage message_start and message_delta report goes to c.out. It has
 // said all it will at message_stop or its own error event.
 type messagesStream struct {
+	messagesFraming
 	c    call
 	wrap *wrapping
 	ctx  context.Context
@@ -1227,9 +1255,11 @@ type messagesStream struct {
 	rid  string
 }
 
+type messagesFraming struct{}
+
 // keepAlive: a comment or a ping, which the Messages API sends to hold a
 // stream open, or an unnamed event with no data in it.
-func (s *messagesStream) keepAlive(e upstream.Event) bool {
+func (messagesFraming) keepAlive(e upstream.Event) bool {
 	return e.Name == "ping" || e.Name == "" && len(e.Data) == 0
 }
 
@@ -1260,15 +1290,15 @@ func (s *messagesStream) event(e upstream.Event) ([]byte, bool) {
 	return out, e.Name == "message_stop" || e.Name == "error"
 }
 
-func (s *messagesStream) ended() string { return "the stream ended before message_stop" }
+func (messagesFraming) ended() string { return "the stream ended before message_stop" }
 
-func (s *messagesStream) closing() []byte { return nil }
+func (messagesFraming) closing() []byte { return nil }
 
 func (s *messagesStream) idle() []byte { return nil }
 
 func (s *messagesStream) draining() bool { return false }
 
-func (s *messagesStream) complete(data []byte) bool { return json.Valid(data) }
+func (messagesFraming) complete(data []byte) bool { return json.Valid(data) }
 
 func (s *messagesStream) failure(typ, msg string) []byte { return messagesError(s.rid, typ, msg) }
 
@@ -1419,7 +1449,7 @@ func (s *chatStream) draining() bool { return false }
 // ping that carries data is data to such a client, read as any chunk is.
 func (chatFraming) keepAlive(e upstream.Event) bool { return e.Data == nil && e.Name != "error" }
 
-func (s *chatStream) failure(typ, msg string) []byte {
+func (chatFraming) failure(typ, msg string) []byte {
 	b := encodeJSON(map[string]any{"error": map[string]any{"message": msg, "type": typ, "param": nil, "code": nil}})
 	return []byte("data: " + string(b) + "\n\n")
 }

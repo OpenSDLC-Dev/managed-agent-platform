@@ -35,6 +35,8 @@ What runs today, end to end:
 
 Public `/v1` does not admit IdP JWTs or proxy assertions. Browser sessions reach resources through the private proxy, not raw `/v1` requests. Worker-facing public routes still admit valid environment keys, including grandfathered JWT-shaped values, without IdP sign-in. Reissue weak values or keys without expiry; enabling SSO alone does not require reissuance. See [the security guide](./docs/self-hosted-security.md) §6.
 
+OpenAI Chat Completions clients can use chat aliases backed by Anthropic Messages endpoints. [Gateway conversion contract](./docs/plan/83_chat-to-messages.md)
+
 The Console Playground sends prompts to configured chat models through the model gateway. An administrator enables access in Members for accounts with the `user` role. See [Playground access](./docs/self-hosted-security.md#playground).
 
 Use `ant auth login` with the platform's Console origin for interactive CLI access. Select a workspace during browser consent. The CLI saves its scoped credentials in the selected profile. Automation can use a principal-owned API key. Native login requires `CONSOLE_PUBLIC_ORIGIN`, and private routes accept only browser sessions. See [CLI OAuth and browser login](./docs/self-hosted-security.md#cli-oauth) and the [archived key audit procedure](./docs/self-hosted-security.md#audit-archived-api-keys).
