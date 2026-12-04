@@ -202,6 +202,14 @@ func ResponsesRequest(top map[string]json.RawMessage) (Responses, error) {
 		out["system"] = encode(strings.Join(system, "\n\n"))
 	}
 	out["messages"] = encode(msgs)
+	setToolChoice(out, choice, parallel)
+	if len(config) > 0 {
+		out["output_config"] = encode(config)
+	}
+	return Responses{Messages: out, Echo: echo}, nil
+}
+
+func setToolChoice(out map[string]json.RawMessage, choice map[string]any, parallel bool) {
 	// A request offering no tools asks nothing of none or auto, nor of
 	// parallel calls; a call it requires stays, for the upstream to refuse.
 	_, offered := out["tools"]
@@ -219,10 +227,6 @@ func ResponsesRequest(top map[string]json.RawMessage) (Responses, error) {
 	if choice != nil {
 		out["tool_choice"] = encode(choice)
 	}
-	if len(config) > 0 {
-		out["output_config"] = encode(config)
-	}
-	return Responses{Messages: out, Echo: echo}, nil
 }
 
 // responsesTools is tools as Messages tools: each a function tool, flat as
@@ -241,44 +245,56 @@ func responsesTools(raw json.RawMessage) ([]map[string]any, error) {
 		if typ, _ := text(t, "type"); typ != "function" {
 			return nil, fmt.Errorf("tools[%d]: a %q tool is not supported by the gateway's Responses API; only function tools are", i, typ)
 		}
-		name, ok := text(t, "name")
-		if !ok || name == "" {
-			return nil, fmt.Errorf("tools[%d].name: required", i)
-		}
-		tool := map[string]any{"name": name, "input_schema": json.RawMessage(`{"type":"object","properties":{}}`)}
-		for _, k := range slices.Sorted(maps.Keys(t)) {
-			v := t[k]
-			switch {
-			case k == "type", k == "name", null(v):
-			case k == "description":
-				d, ok := text(t, k)
-				if !ok {
-					return nil, fmt.Errorf("tools[%d].description: must be a string", i)
-				}
-				tool[k] = d
-			case k == "parameters":
-				// Messages requires an object schema to say so; OpenAI does not.
-				var schema map[string]json.RawMessage
-				if json.Unmarshal(v, &schema) == nil && schema != nil && schema["type"] == nil {
-					schema["type"] = json.RawMessage(`"object"`)
-					v = encode(schema)
-				}
-				tool["input_schema"] = v
-			case k == "strict":
-				var strict bool
-				if json.Unmarshal(v, &strict) != nil {
-					return nil, fmt.Errorf("tools[%d].strict: must be a boolean", i)
-				}
-				if strict {
-					tool[k] = true
-				}
-			default:
-				return nil, fmt.Errorf("tools[%d].%s: not supported by the gateway's Responses API", i, k)
-			}
+		delete(t, "type")
+		tool, err := functionDefinition(t, fmt.Sprintf("tools[%d]", i))
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, tool)
 	}
 	return out, nil
+}
+
+func functionDefinition(t map[string]json.RawMessage, path string) (map[string]any, error) {
+	name, ok := text(t, "name")
+	if !ok || name == "" {
+		return nil, fmt.Errorf("%s.name: required", path)
+	}
+	tool := map[string]any{"name": name, "input_schema": json.RawMessage(`{"type":"object","properties":{}}`)}
+	for _, k := range slices.Sorted(maps.Keys(t)) {
+		v := t[k]
+		switch {
+		case k == "name", null(v):
+		case k == "description":
+			d, ok := text(t, k)
+			if !ok {
+				return nil, fmt.Errorf("%s.description: must be a string", path)
+			}
+			tool[k] = d
+		case k == "parameters":
+			// Messages requires an object schema to say so; OpenAI does not.
+			var schema map[string]json.RawMessage
+			if json.Unmarshal(v, &schema) == nil && schema != nil && schema["type"] == nil {
+				schema["type"] = json.RawMessage(`"object"`)
+				v = encode(schema)
+			}
+			tool["input_schema"] = v
+		case k == "strict":
+			var strict bool
+			if json.Unmarshal(v, &strict) != nil {
+				return nil, fmt.Errorf("%s.strict: must be a boolean", path)
+			}
+			if strict {
+				if null(t["parameters"]) {
+					tool["input_schema"] = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
+				}
+				tool[k] = true
+			}
+		default:
+			return nil, fmt.Errorf("%s.%s: unsupported function field", path, k)
+		}
+	}
+	return tool, nil
 }
 
 // responsesToolChoice is tool_choice as Messages' tool_choice: none, auto,

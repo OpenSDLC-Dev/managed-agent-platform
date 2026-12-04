@@ -48,6 +48,20 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 84 — Terminal model request failures (#577)
+
+The SDK regression replayed the recorded 1.35 MB input against a local Messages
+endpoint, checked the October 18 terminal event order and observed the executor
+remove the Docker sandbox before archiving. Archive and GET both returned a null
+`archived_at`. #1115 tracks resource mutations in that state. [SDK regression](../acceptance/terminal_failure_test.go)
+
+## Plan 83 — Chat Completions over Messages (#905)
+
+The pinned OpenAI client received HTTP 503 on the original Messages-only route.
+The gateway contract exercises that same client against a controlled Messages
+server, checks both reply modes, and correlates each request with its PostgreSQL
+usage row. [Gateway contracts](../internal/modelgateway/chat_messages_test.go)
+
 ## Plan 82 — Rolling upgrades of idle output collection (#587)
 
 The PostgreSQL upgrade contract exercises the previous schema and its claim
@@ -8695,10 +8709,3 @@ The Compose and Helm defaults used
 Both refused numeric and named image users resolving to 65532. Both admitted
 the same images with a safe numeric override and preserved the effective UID
 of a safe named user across creation, adoption and attachment.
-
-**Plan 83 acceptance (archived).** [The SDK regression](../acceptance/terminal_failure_test.go)
-replayed the recorded 1.35 MB input against a local Messages endpoint, checked
-the failed request and the October 18 terminal event order, and observed
-the executor remove the Docker
-sandbox while the session was still unarchived. A subsequent archive and GET
-kept `archived_at` null. #1115 tracks resource mutations on that state.

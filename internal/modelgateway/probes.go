@@ -209,7 +209,7 @@ func (p prober) test(ctx context.Context, d store.Deployment, prov store.Provide
 	res := admin.DeploymentTest{CredentialID: c.ID}
 	path, top := testRequest(d)
 	in := routes[path].proto
-	up := catalog.UpstreamProtocol(prov, c, in)
+	up := catalog.UpstreamProtocol(prov, c, in, d.Kind)
 	if up == "" {
 		res.Error = &admin.ProbeError{Type: "invalid_request_error", Message: fmt.Sprintf(
 			"credential %s is allowed on none of the protocols that %s requests reach provider %s on", c.ID, protocolNames[in], prov.ID)}

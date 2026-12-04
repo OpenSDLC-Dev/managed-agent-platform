@@ -11,6 +11,8 @@ Agents workspace overview for the native Console. See the [private report contra
 The [context-overflow regression](./acceptance/terminal_failure_test.go) covers #577.
 #1115 tracks add/delete resource probes on an unarchived terminal session.
 
+The [gateway contract tests](./internal/modelgateway/chat_messages_test.go) cover Chat Completions over Messages-only credentials (#905).
+
 The [mixed-version harvest contract](./internal/store/harvest_upgrade_test.go) covers idle queue routing and lease recovery for #587.
 
 The next release includes updated [Docker sandbox image requirements](./docs/self-hosted-security.md#1-sandbox-image-hardening) for #863 and #209.
