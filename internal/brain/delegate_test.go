@@ -1611,6 +1611,34 @@ func TestWaitDoesNotParkOnAnUnreadReport(t *testing.T) {
 	}
 }
 
+func TestCoordinatorRequestFailureEndsItsChildrenAndOutcome(t *testing.T) {
+	h := newHarness(t, [][]provider.Chunk{{}}, []error{errors.New("request refused")})
+	h.wakeOutcome(t, "finish the task", 2)
+	child := h.runningChild(t)
+	if _, err := h.queue.EnqueueThread(t.Context(), h.pool, h.envID, h.sessionID, child, queue.ModelTurn); err != nil {
+		t.Fatal(err)
+	}
+	h.runOnce(t)
+	if h.status(t) != "terminated" || h.threadStatus(t, child) != "terminated" || h.liveWork(t) != 0 {
+		t.Fatal("coordinator failure left the session, child or queued work live")
+	}
+	if got := h.countType(t, "session.thread_status_terminated"); got != 2 {
+		t.Errorf("thread termination events = %d, want child and primary", got)
+	}
+	outcomes := h.outcomes(t)
+	if len(outcomes) != 1 || outcomes[0].Result != domain.OutcomeResultInterrupted || !strings.Contains(outcomes[0].Explanation, "model request failed") {
+		t.Errorf("terminal outcomes = %+v", outcomes)
+	}
+	if got := h.countType(t, "span.outcome_evaluation_end"); got != 1 {
+		t.Errorf("outcome end events = %d, want 1", got)
+	}
+	_, err := h.log.AppendTransition(t.Context(), h.sessionID, nil,
+		[]events.ThreadTransition{{ThreadID: child, Status: domain.SessionRunning}}, events.AppendOptions{})
+	if !errors.Is(err, events.ErrSessionTerminated) || h.threadStatus(t, child) != "terminated" {
+		t.Errorf("late transition = %v, child = %s", err, h.threadStatus(t, child))
+	}
+}
+
 // A child that runs out of retries stops for good, and only a message on the
 // primary's log says so — with the primary woken to read it.
 func TestChildTerminalFailureTellsTheCoordinator(t *testing.T) {

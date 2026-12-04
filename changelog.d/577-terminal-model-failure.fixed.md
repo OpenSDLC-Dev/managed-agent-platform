@@ -1,0 +1,1 @@
+- **Terminal model failures** — A failed primary model request with no pending input now emits `unknown_error` with terminal retry status and ends the session. Its cloud sandbox is reaped, and archiving the ended session preserves its null archive timestamp (#577).

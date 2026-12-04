@@ -24,6 +24,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/telemetry"
 	"github.com/jackc/pgx/v5"
@@ -339,6 +340,8 @@ func withPrimaryThread(types []string) []string {
 			out = append(out, "session.thread_status_idle", "session.usage")
 		case "session.status_rescheduled":
 			out = append(out, "session.thread_status_rescheduled")
+		case "session.status_terminated":
+			out = append(out, "session.thread_status_terminated")
 		}
 		out = append(out, ty)
 	}
@@ -2106,6 +2109,44 @@ func TestRefusalDropsItsToolBlocks(t *testing.T) {
 	}
 }
 
+// A document is valid public input but has no Chat Completions message part.
+func TestRequestConversionFailureKeepsSessionRecoverable(t *testing.T) {
+	h := newHarness(t, [][]provider.Chunk{agentReply("recovered")}, nil)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("local conversion made an HTTP request")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer up.Close()
+	reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{
+		Protocol: "openai", Model: "fixture-model", BaseURL: up.URL,
+	}}}, map[string]provider.Factory{"openai": openai.New})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/sessions/"+h.sessionID.String()+"/events", strings.NewReader(
+		`{"events":[{"type":"user.message","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"}}]}]}`))
+	req.Header.Set("x-api-key", apitest.OwnedKey(t, h.pool))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	api.NewHandler(h.pool, nil, nil, nil).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send valid document: %d %s", rec.Code, rec.Body.String())
+	}
+	b := brain.New(h.pool, reg, nil, brain.Config{})
+	if found, err := b.RunOnce(t.Context()); !found || err != nil {
+		t.Fatalf("run conversion: %v %v", found, err)
+	}
+	if h.status(t) != "idle" || h.retryStatus(t) != "exhausted" {
+		t.Fatalf("local rejection = %s/%s", h.status(t), h.retryStatus(t))
+	}
+	// Once the route can represent the history, the same session can answer.
+	h.wake(t, "continue")
+	h.runOnce(t)
+	if len(h.provider.calls) != 1 || h.countType(t, "agent.message") != 1 {
+		t.Fatal("session could not resume on a compatible route")
+	}
+}
+
 func TestProviderErrorFailsTurnVisibly(t *testing.T) {
 	h := newHarness(t, [][]provider.Chunk{
 		{textChunk(0, "partial")},
@@ -2116,13 +2157,13 @@ func TestProviderErrorFailsTurnVisibly(t *testing.T) {
 	types := h.types(t)
 	want := []string{
 		"session.status_running", "user.message", "span.model_request_start",
-		"span.model_request_end", "session.error", "session.status_idle",
+		"span.model_request_end", "session.error", "session.status_terminated",
 	}
 	if !typesEqual(types, want) {
 		t.Errorf("event log:\n got %v\nwant %v", types, want)
 	}
-	if got := h.status(t); got != "idle" {
-		t.Errorf("status = %q, want idle", got)
+	if got := h.status(t); got != "terminated" {
+		t.Errorf("status = %q, want terminated", got)
 	}
 
 	evs, _ := h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"session.error"}})
@@ -2139,12 +2180,8 @@ func TestProviderErrorFailsTurnVisibly(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Nothing pending: this failure really is the end of the turn.
-	if errPayload.Error.Type != "model_request_failed_error" || errPayload.Error.RetryStatus.Type != "exhausted" {
+	if errPayload.Error.Type != "unknown_error" || errPayload.Error.RetryStatus.Type != "terminal" {
 		t.Errorf("session.error payload = %s", evs[0].Body)
-	}
-	evs, _ = h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"session.status_idle"}})
-	if stop := stopReasonType(t, evs[0].Body); stop != "retries_exhausted" {
-		t.Errorf("idle stop_reason = %q, payload %s", stop, evs[0].Body)
 	}
 	// The span closed as an error before the failure was recorded.
 	evs, _ = h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"span.model_request_end"}})
@@ -2181,8 +2218,8 @@ func TestStalledEndpointFailsTurnVisibly(t *testing.T) {
 	h.wake(t, "hi")
 	h.runOnce(t)
 
-	if got := h.status(t); got != "idle" {
-		t.Errorf("status = %q, want idle", got)
+	if got := h.status(t); got != "terminated" {
+		t.Errorf("status = %q, want terminated", got)
 	}
 	evs, _ := h.log.List(context.Background(), h.sessionID, events.ListQuery{Types: []string{"session.error"}})
 	if len(evs) != 1 {
@@ -2197,8 +2234,8 @@ func TestStalledEndpointFailsTurnVisibly(t *testing.T) {
 	if err := json.Unmarshal(evs[0].Body, &errPayload); err != nil {
 		t.Fatal(err)
 	}
-	if errPayload.Error.Type != "model_request_failed_error" {
-		t.Errorf("error type = %q, want model_request_failed_error", errPayload.Error.Type)
+	if errPayload.Error.Type != "unknown_error" {
+		t.Errorf("error type = %q, want unknown_error", errPayload.Error.Type)
 	}
 	// The message is what an operator reads to tell a wedged endpoint from any
 	// other failed turn — including the budget that ran out.
@@ -2265,8 +2302,8 @@ func TestWedgedEndpointEndsTheTurnOnTheLog(t *testing.T) {
 		t.Fatal("the turn had not ended after 20s — the wedged endpoint still holds the brain (#121)")
 	}
 
-	if got := h.status(t); got != "idle" {
-		t.Errorf("status = %q, want idle", got)
+	if got := h.status(t); got != "terminated" {
+		t.Errorf("status = %q, want terminated", got)
 	}
 	evs, _ := h.log.List(context.Background(), sid, events.ListQuery{Types: []string{"session.error"}})
 	if len(evs) != 1 {
@@ -2275,14 +2312,8 @@ func TestWedgedEndpointEndsTheTurnOnTheLog(t *testing.T) {
 	if !strings.Contains(string(evs[0].Body), provider.ErrStalled.Error()) {
 		t.Errorf("session.error body = %s, want it to name the stall", evs[0].Body)
 	}
-	// No turn is left: the wedge ended the work rather than looping it. The one
-	// item this cloud session does leave is the idle harvest its fold now
-	// schedules (docs/plan/38) — finished work, not a retry.
-	if n := h.liveOf(t, queue.ModelTurn); n != 0 {
-		t.Errorf("%d model_turn items live after the wedged turn, want 0", n)
-	}
-	if n := h.liveOf(t, queue.IdleOutputsHarvest); n != 1 {
-		t.Errorf("idle_outputs_harvest live = %d, want 1 (the session folded idle)", n)
+	if n := h.liveWork(t); n != 0 {
+		t.Errorf("%d items live after termination, want no retry or idle harvest", n)
 	}
 }
 
@@ -2442,9 +2473,8 @@ func TestRunDrainsAndStops(t *testing.T) {
 // that ran out of retries leaves deliverables an earlier turn wrote, and the
 // docs' "after the session goes idle" language names no stop reason.
 func TestRetriesExhaustedIdleEnqueuesOutputsHarvest(t *testing.T) {
-	h := newHarnessEnv(t, "cloud", [][]provider.Chunk{
-		{textChunk(0, "partial")},
-	}, []error{errors.New("upstream 529")})
+	// A locally malformed tool stop still settles idle and harvests outputs.
+	h := newHarnessEnv(t, "cloud", [][]provider.Chunk{{done("tool_use", 1)}}, nil)
 	h.wake(t, "hi")
 	h.runOnce(t)
 

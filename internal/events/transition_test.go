@@ -182,11 +182,11 @@ func TestTransitionThreadSingleThreadIsThePair(t *testing.T) {
 		t.Errorf("reclaim pair = %v, session %s", types(appended), sessionStatus(t, pool, sid))
 	}
 
-	// The primary never terminates on the thread surface: the session's end
-	// is its own event only.
+	// On a failed primary request the thread's ending precedes the session's
+	// (2026-10-18 terminal.events.tail).
 	got, _ = transition(t, pool, log, sid, events.ThreadTransition{Status: domain.SessionTerminated})
-	if !sameTypes(got, domain.EventSessionStatusTerminated) || sessionStatus(t, pool, sid) != "terminated" {
-		t.Errorf("terminated = %v session %s, want the session event alone", types(got), sessionStatus(t, pool, sid))
+	if !sameTypes(got, domain.EventSessionThreadStatusTerminated, domain.EventSessionStatusTerminated) || sessionStatus(t, pool, sid) != "terminated" {
+		t.Errorf("terminated = %v session %s, want thread then session", types(got), sessionStatus(t, pool, sid))
 	}
 	if _, _, err := events.TransitionThread(ctx, nil, sid, events.ThreadTransition{Status: "bogus"}); err == nil {
 		t.Error("an unknown status was accepted")

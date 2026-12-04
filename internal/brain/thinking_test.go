@@ -451,6 +451,13 @@ func TestAFailedRequestForgetsTheSessionsThinking(t *testing.T) {
 	h.lookupAgent(t, "fixture-model", "s")
 	h.wake(t, "go")
 	h.runOnce(t)
+	h.provider.onGenerate = func(call int) {
+		if call == 1 {
+			if _, err := h.log.Append(t.Context(), h.sessionID, []events.NewEvent{{Type: domain.EventUserMessage, Payload: json.RawMessage(`{"content":"try again"}`)}}); err != nil {
+				t.Errorf("queue retry input: %v", err)
+			}
+		}
+	}
 	h.answerLookup(t, "ok")
 	h.runOnce(t)
 	if n := h.countType(t, "session.error"); n != 1 {
@@ -459,7 +466,6 @@ func TestAFailedRequestForgetsTheSessionsThinking(t *testing.T) {
 	if n := h.thinkingRows(t); n != 0 {
 		t.Fatalf("kept %d thinking blocks after the refusal, want none", n)
 	}
-	h.wake(t, "try again")
 	h.runOnce(t)
 	if got := blockTypes(h.assistantBlocks(t, 2)[0]); !slices.Equal(got, []string{"tool_use"}) {
 		t.Errorf("assistant blocks after the refusal = %v, want the tool call alone", got)
@@ -470,7 +476,7 @@ func TestAFailedRequestForgetsTheSessionsThinking(t *testing.T) {
 // refusal of a kept block from any other failure, and a block an endpoint
 // refuses would fail every turn after, while dropping one costs DeepSeek at
 // most the request that resumes the loop without a user message — the session
-// idles on a failure, and DeepSeek checks no loop a user message has closed
+// can chain pending input, and DeepSeek checks no loop a user message has closed
 // (#883).
 func TestAFailedRequestForgetsUncheckedThinking(t *testing.T) {
 	h := newHarness(t, [][]provider.Chunk{
@@ -486,6 +492,13 @@ func TestAFailedRequestForgetsUncheckedThinking(t *testing.T) {
 	h.lookupAgent(t, "fixture-model", "s")
 	h.wake(t, "go")
 	h.runOnce(t)
+	h.provider.onGenerate = func(call int) {
+		if call == 1 {
+			if _, err := h.log.Append(t.Context(), h.sessionID, []events.NewEvent{{Type: domain.EventUserMessage, Payload: json.RawMessage(`{"content":"try again"}`)}}); err != nil {
+				t.Errorf("queue retry input: %v", err)
+			}
+		}
+	}
 	h.answerLookup(t, "ok")
 	h.runOnce(t)
 	if n := h.countType(t, "session.error"); n != 1 {
@@ -494,7 +507,6 @@ func TestAFailedRequestForgetsUncheckedThinking(t *testing.T) {
 	if n := h.thinkingRows(t); n != 0 {
 		t.Fatalf("kept %d thinking blocks after the failure, want none", n)
 	}
-	h.wake(t, "try again")
 	h.runOnce(t)
 	if got := blockTypes(h.assistantBlocks(t, 2)[0]); !slices.Equal(got, []string{"tool_use"}) {
 		t.Errorf("assistant blocks after the failure = %v, want the tool call alone", got)

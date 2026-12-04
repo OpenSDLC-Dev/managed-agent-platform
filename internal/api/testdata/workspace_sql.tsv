@@ -100,7 +100,7 @@ internal/clioauth/oauth.go.lockGrant	6d82223d481a2bbb	Lock the grant identified 
 internal/clioauth/oauth.go.mintTokens	1d15c2f8587679d6 77d07df20912f0ea f9a0a0a185780c8c	Lock the workspace named by the grant before checking current consent and issuing credentials.
 internal/events/approvalmetric.go.ClearedApprovalWait	60706cf89ac4f74a	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/approvalmetric.go.PendingApprovalThreads	71b0e9865867eac2	Internal event-log operation for the authorized session or its locked worker claim.
-internal/events/log.go.AppendInTx	02299fa309774871 0fa56dd1038d987a 21617878e7381faf 431476b3b009dc61 86a6bf4313f3cf8f dc45cd587bd0901a 9f24709b7900c5db a1ffeb0caf579942 d9a0eeea25f86373 f1bf134ce097e4dc f68b73080c91e31f	Internal event-log operation for the authorized session or its locked worker claim.
+internal/events/log.go.AppendInTx	02299fa309774871 0fa56dd1038d987a 170432c24258d266 21617878e7381faf 431476b3b009dc61 86a6bf4313f3cf8f 9f24709b7900c5db a1ffeb0caf579942 d9a0eeea25f86373 f1bf134ce097e4dc f68b73080c91e31f	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/log.go.List	7cb2f5317c3c4244 a91ccf37b6c677ed	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/orderedtools.go.AdvanceThreadTools	1e5a24d4f53d51df	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/orderedtools.go.SettleTransition	51755d2b39369b26 9f82e6b0b59726eb	Internal event-log operation for the authorized session or its locked worker claim.

@@ -580,6 +580,26 @@ func TestDreamClosingArm(t *testing.T) {
 	}
 }
 
+// Public archive is a no-op on a failed session. The private runner still
+// archives its pipeline so the session's resources stay closed after cleanup.
+func TestDreamClosesATerminatedPipeline(t *testing.T) {
+	s := newTestServer(t)
+	_, body := seededDreamBody(t, s)
+	dreamID, sid := startedDream(t, s, body)
+	setSessionStatus(t, s, sid, "terminated")
+	tick(t, s)
+	tick(t, s)
+	if _, _, closed := dreamInternals(t, s, dreamID); closed == nil {
+		t.Fatal("failed pipeline was not closed")
+	}
+	resource := s.uploadFile(t, "after.txt", nil, "late")["id"]
+	status, reply := s.do(http.MethodPost, "/v1/sessions/"+sid+"/resources", map[string]any{"type": "file", "file_id": resource})
+	wantErr(t, status, reply, http.StatusBadRequest, "invalid_request_error")
+	if msg := reply["error"].(map[string]any)["message"].(string); !strings.Contains(msg, "archived") {
+		t.Fatalf("closed pipeline resource add = %q", msg)
+	}
+}
+
 // The closing arm's archive counts the session moves it commits, as the
 // handler's does: a pipeline session left at rescheduling by a retrying child
 // folds idle when the archive ends that child (#731). The rows are forged —

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -551,6 +552,10 @@ func TestGenerateUpstreamErrorNeverQuotesTheCredential(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "rejected credential") {
 		t.Errorf("redaction destroyed the diagnostic: %q", err)
+	}
+	var public interface{ SessionMessage() string }
+	if !errors.As(err, &public) || public.SessionMessage() != "rejected credential [redacted]" {
+		t.Error("session error did not retain the endpoint's redacted explanation")
 	}
 }
 

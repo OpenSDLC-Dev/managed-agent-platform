@@ -267,7 +267,9 @@ wake each thread as its own calls are answered, outcome grading runs at
 the session's quiescence, and the session's status is a fold over its threads' (running ≻
 rescheduling ≻ idle; `requires_action ≻ retries_exhausted ≻ end_turn`, `event_ids` unioned) —
 which an archived session's wire status overrides, reading `terminated` projected from
-`archived_at` at render time rather than stored.
+`archived_at` at render time. A failed primary model request with no pending input
+stores `terminated` under the session lock. Its terminal event closes the running
+clock, its remaining work is cancelled, and the executor reaps the sandbox.
 Delegation is the settlement's own work rather than any driver's: a coordinator's primary
 thread is offered `create_agent` / `send_to_agent` / `list_agents` / `wait_for_agents` and
 every child `submit_result` / `send_to_parent`, and the transaction that commits the turn

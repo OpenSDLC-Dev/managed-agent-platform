@@ -131,6 +131,9 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	if err := requireNotDreamOwned(ctx, tx, id); err != nil {
 		return nil, err
 	}
+	if status == string(domain.SessionTerminated) {
+		return nil, errInvalid("Cannot send events to terminated session: %s", id)
+	}
 
 	// Credential mismatches answer 403 permission_error: management callers
 	// cannot post user.tool_result (#662), and worker credentials cannot post
@@ -769,7 +772,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	// same lock: an interrupt flips every non-terminal entry to interrupted;
 	// an accepted define_outcome appends its entry, born pending.
 	if outcomeFlip || hasDefineOutcome {
-		flip := events.FlipNonTerminalOutcomes(time.Now().UTC())
+		flip := events.FlipNonTerminalOutcomes(time.Now().UTC(), events.InterruptedExplanation)
 		opts.MutateOutcomes = func(evals []domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
 			if outcomeFlip {
 				var err error
@@ -1039,8 +1042,8 @@ func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, in interrup
 		return out, err
 	}
 	// Only the two statuses a live thread rests at can be interrupted: nothing
-	// leaves one at rescheduling across a commit, and terminated today is only
-	// an archived child's. Neither should be settled from here if that changes:
+	// leaves one at rescheduling across a commit. Neither a terminated thread
+	// nor a rescheduling thread should be settled from here:
 	// terminated has ended and reviving it on the redirect below would make
 	// this the one trigger that un-ends a session — the user.message case
 	// guards against exactly that by requiring idle — while rescheduling would
@@ -1133,7 +1136,7 @@ func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, in interrup
 	// (the documented chaining pattern). The ends are settled by the
 	// interrupt, so they are written before it, with its results.
 	if interruptible {
-		ends, flip, err := events.InterruptOutcomes(ctx, tx, in.sessionID)
+		ends, flip, err := events.InterruptOutcomes(ctx, tx, in.sessionID, events.InterruptedExplanation)
 		if err != nil {
 			return out, err
 		}
@@ -1435,7 +1438,7 @@ func (s *server) interruptSessionInTx(ctx context.Context, tx pgx.Tx, sessionID 
 	if err != nil {
 		return nil, err
 	}
-	if archivedAt != nil {
+	if archivedAt != nil || status == string(domain.SessionTerminated) {
 		return nil, nil
 	}
 	// The interrupt goes on the log as a client's would, so a reader sees why
@@ -1479,7 +1482,7 @@ func (s *server) interruptSessionInTx(ctx context.Context, tx pgx.Tx, sessionID 
 		}
 	}
 	if outcomeFlip {
-		flip := events.FlipNonTerminalOutcomes(time.Now().UTC())
+		flip := events.FlipNonTerminalOutcomes(time.Now().UTC(), events.InterruptedExplanation)
 		opts.MutateOutcomes = func(evals []domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
 			return flip(evals)
 		}

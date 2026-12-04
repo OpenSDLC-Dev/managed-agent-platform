@@ -158,7 +158,7 @@ func TestAgentsWorkspaceOverview(t *testing.T) {
 		}
 	}
 	exec("UPDATE sessions SET created_at=now()-interval '32 days' WHERE id=$1", outsideWindow)
-	event(outsideWindow, 50, "retries_exhausted")
+	exec("INSERT INTO events(id,session_id,seq,type,payload) VALUES ('overview-terminal',$1,50,'session.status_terminated','{}')", outsideWindow)
 	// Three previous sessions for id, only one failure. Its current 50%
 	// is a 50% relative increase over the previous one-third.
 	changed := read("?agent_id=" + id)

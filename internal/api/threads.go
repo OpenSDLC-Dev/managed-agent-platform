@@ -275,7 +275,8 @@ func (s *server) archiveThread(r *http.Request) (any, error) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	// Session row first, thread row second — the order the session's own
 	// archive takes, so the two cannot deadlock.
-	if err := s.lockSession(ctx, tx, sessionID); err != nil {
+	sessionStatus, err := s.lockSession(ctx, tx, sessionID)
+	if err != nil {
 		return nil, err
 	}
 	if err := requireNotDreamOwned(ctx, tx, sessionID); err != nil {
@@ -290,6 +291,9 @@ func (s *server) archiveThread(r *http.Request) (any, error) {
 	}
 	var woke, ended *domain.SessionStatus
 	if row.archivedAt == nil {
+		if sessionStatus == domain.SessionTerminated {
+			return nil, errInvalid("Cannot archive a thread of terminated session: %s", sessionID)
+		}
 		if row.status != string(domain.SessionIdle) {
 			return nil, errInvalid("thread %s is %s; only an idle thread can be archived", threadID, row.status)
 		}
@@ -358,13 +362,13 @@ func (s *server) notifyThreadArchived(ctx context.Context, tx pgx.Tx, row thread
 }
 
 // lockSession takes the session row lock (404 when the session is gone).
-func (s *server) lockSession(ctx context.Context, tx pgx.Tx, id string) error {
-	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM sessions WHERE sessions.workspace_id = $2 AND id = $1 FOR UPDATE`, id, workspace.ID(ctx)).Scan(&one)
+func (s *server) lockSession(ctx context.Context, tx pgx.Tx, id string) (domain.SessionStatus, error) {
+	var status domain.SessionStatus
+	err := tx.QueryRow(ctx, `SELECT status FROM sessions WHERE sessions.workspace_id = $2 AND id = $1 FOR UPDATE`, id, workspace.ID(ctx)).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return errNotFound("session %s not found", id)
+		return "", errNotFound("session %s not found", id)
 	}
-	return err
+	return status, err
 }
 
 // terminateThread ends a live child thread: its unanswered tool calls — an idle
@@ -508,11 +512,11 @@ func terminateLiveChildren(ctx context.Context, tx pgx.Tx, log *events.Log, sess
 	return moves, nil
 }
 
-// liveChildThreads locks and returns a session's unarchived child threads in
+// liveChildThreads locks and returns a session's live child threads in
 // creation order. The session row is the caller's to lock first.
 func liveChildThreads(ctx context.Context, tx pgx.Tx, sessionID string) ([]threadRow, error) {
 	rows, err := tx.Query(ctx, `SELECT `+threadColumns+` FROM session_threads t JOIN sessions s ON s.id = t.session_id
-	 WHERE t.session_id = $1 AND s.workspace_id = $2 AND t.parent_thread_id IS NOT NULL AND t.archived_at IS NULL
+	 WHERE t.session_id = $1 AND s.workspace_id = $2 AND t.parent_thread_id IS NOT NULL AND t.archived_at IS NULL AND t.status <> 'terminated'
 	 ORDER BY t.created_at, t.id FOR UPDATE OF t`, sessionID, workspace.ID(ctx))
 	if err != nil {
 		return nil, err

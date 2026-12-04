@@ -17,6 +17,12 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 )
 
+// modelRequestError marks a failed provider call. Local replay and tool-output
+// validation failures have their own settlement, even after a span opened.
+type modelRequestError struct{ error }
+
+func (e modelRequestError) Unwrap() error { return e.error }
+
 // turnResult is one model response translated into event material.
 type turnResult struct {
 	// text holds the response's text blocks in arrival order; the wire
@@ -71,7 +77,12 @@ type redactedBlock struct {
 func (b *Brain) streamTurn(ctx context.Context, sid, threadID domain.ID, p provider.Provider, req provider.Request, desc provider.Descriptor) (*turnResult, error) {
 	stream, err := p.Generate(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("model request: %w", err)
+		err = fmt.Errorf("model request: %w", err)
+		var local *provider.PreparationError
+		if errors.As(err, &local) {
+			return nil, err
+		}
+		return nil, modelRequestError{err}
 	}
 	defer func() { _ = stream.Close() }()
 
@@ -331,12 +342,12 @@ func (b *Brain) streamTurn(ctx context.Context, sid, threadID domain.ID, p provi
 			note += "; the response went on past it"
 		}
 		if err := stream.Err(); err != nil {
-			return turn, fmt.Errorf("%w (%s; model stream: %w)", unfinished, note, err)
+			return turn, modelRequestError{fmt.Errorf("%w (%s; model stream: %w)", unfinished, note, err)}
 		}
 		return turn, fmt.Errorf("%w (%s)", unfinished, note)
 	}
 	if err := stream.Err(); err != nil {
-		return nil, fmt.Errorf("model stream: %w", err)
+		return turn, modelRequestError{fmt.Errorf("model stream: %w", err)}
 	}
 	if turn.stopReason == "" {
 		return nil, fmt.Errorf("model stream ended without a stop reason")

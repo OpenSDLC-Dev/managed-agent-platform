@@ -48,6 +48,13 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ---
 
+## Plan 84 — Terminal model request failures (#577)
+
+The SDK regression replayed the recorded 1.35 MB input against a local Messages
+endpoint, checked the October 18 terminal event order and observed the executor
+remove the Docker sandbox before archiving. Archive and GET both returned a null
+`archived_at`. #1115 tracks resource mutations in that state. [SDK regression](../acceptance/terminal_failure_test.go)
+
 ## Plan 83 — Chat Completions over Messages (#905)
 
 The pinned OpenAI client received HTTP 503 on the original Messages-only route.

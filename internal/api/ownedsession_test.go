@@ -70,6 +70,10 @@ func TestDreamHoldAnswersBeforeTheStatusRefusals(t *testing.T) {
 		status, body := s.do(http.MethodPost, "/v1/sessions/"+sid,
 			map[string]any{"agent": map[string]any{"tools": []any{}}})
 		wantDreamHold(t, status, body, dreamID)
+		if set == "status = 'terminated'" {
+			status, body = s.do(http.MethodPost, "/v1/sessions/"+sid+"/events", map[string]any{"events": []any{userMessage("late input")}})
+			wantDreamHold(t, status, body, dreamID)
+		}
 	}
 }
 

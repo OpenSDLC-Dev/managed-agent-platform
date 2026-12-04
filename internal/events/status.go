@@ -47,13 +47,13 @@ var primaryStatusEvents = map[domain.EventType]bool{
 }
 
 // threadStatusOf maps a thread status to the thread-status event that
-// announces it. The primary thread never terminates (decision 12 — only
-// _running is asserted for every session, and the webhooks page carves the
-// primary's end out), so terminated is a child's event alone, added below.
+// announces it. A failed primary request emits the thread ending before the
+// session ending (2026-10-18 terminal.events.tail).
 var threadStatusOf = map[domain.SessionStatus]domain.EventType{
 	domain.SessionRunning:      domain.EventSessionThreadStatusRunning,
 	domain.SessionIdle:         domain.EventSessionThreadStatusIdle,
 	domain.SessionRescheduling: domain.EventSessionThreadStatusRescheduled,
+	domain.SessionTerminated:   domain.EventSessionThreadStatusTerminated,
 }
 
 var sessionStatusOf = map[domain.SessionStatus]domain.EventType{
@@ -124,9 +124,6 @@ func TransitionThread(ctx context.Context, tx pgx.Tx, sessionID domain.ID, t Thr
 
 	var thread, session *NewEvent
 	threadType, emitThread := threadStatusOf[t.Status]
-	if t.Status == domain.SessionTerminated && t.ThreadID != "" {
-		threadType, emitThread = domain.EventSessionThreadStatusTerminated, true
-	}
 	if emitThread {
 		payload := map[string]any{"session_thread_id": tid.String()}
 		if t.ThreadID != "" {
@@ -146,6 +143,9 @@ func TransitionThread(ctx context.Context, tx pgx.Tx, sessionID domain.ID, t Thr
 	var current string
 	if err := tx.QueryRow(ctx, `SELECT status FROM sessions WHERE id = $1`, sessionID.String()).Scan(&current); err != nil {
 		return nil, nil, fmt.Errorf("fold session %s: %w", sessionID, err)
+	}
+	if current == string(domain.SessionTerminated) {
+		return nil, nil, ErrSessionTerminated
 	}
 	changed := string(folded) != current
 	var moved *domain.SessionStatus

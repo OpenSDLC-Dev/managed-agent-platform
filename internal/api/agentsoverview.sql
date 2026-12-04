@@ -11,8 +11,8 @@ WITH bounds AS (
         COALESCE((
             -- Reconciliation can restate idle after retiring a child. Only a new
             -- working interval starts a new outcome; cleanup does not run a turn.
-            SELECT e.payload #>> '{stop_reason,type}' = 'retries_exhausted'
-            FROM events e WHERE e.session_id = s.id AND e.type = 'session.status_idle'
+            SELECT e.type = 'session.status_terminated' OR e.payload #>> '{stop_reason,type}' = 'retries_exhausted'
+            FROM events e WHERE e.session_id = s.id AND e.type IN ('session.status_idle','session.status_terminated')
                 AND e.seq > coalesce((SELECT t.seq FROM events t WHERE t.session_id = s.id
                     AND t.type IN ('session.status_running','session.status_rescheduled')
                     ORDER BY t.seq DESC LIMIT 1), 0)
