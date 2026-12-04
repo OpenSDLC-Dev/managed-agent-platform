@@ -30,7 +30,30 @@ tools to file evidence. The verifier can run verification commands. Validate
 loader or permission changes against the actual clients in temporary profiles
 using a loopback provider.
 
-The existing commit gate reads a per-worktree verification stamp or the
-`Verified-By` trailer in the proposed commit message. The verify skill documents
-its operating modes and expiry. When a normalized Codex shell event omits
-its working directory, use an absolute `git -C` to identify the target tree.
+## Project capabilities
+
+| Kind | Project entries | How the harness manages them |
+| --- | --- | --- |
+| Hooks | SessionStart, PreToolUse, PostToolUse, Stop | Native declarations in `hooks/` call the shared doctor and gate. Pre/post events attribute edits to the session. Stop checks its delivery. |
+| Role hook | Claude issue-triage PreToolUse for Bash | The manifest enables the structured read-only command guard on this role. Doctor renders it into the Claude agent file. |
+| Rules | wire, migrations, harness | The manifest maps each rule to paths. Doctor produces native rules and provides the same lookup to Codex. |
+| Agents | issue-triage, reviewer, verifier | Doctor renders role bodies and tool permissions to Claude/Antigravity Markdown and Codex TOML. |
+| Skills | verify, run-reviews | Doctor copies each registered directory and its attachments to the hosts' discovery paths. |
+
+## Verification
+
+Use `python3 .harness verify triggers|run|stamp|status --for commit|done`.
+The [verify skill](skills/verify/SKILL.md) gives the evidence format and workflow.
+Versioned checks and gate defaults live in `verify/`. Local reports, stamps,
+per-session records and proof attachments live alongside the harness under
+`.verify/` at the worktree root. Commit messages carry the signed report's final line.
+
+The startup receipt identifies the host session and captures its baseline.
+A client already running during an upgrade captures its baseline on its first
+native tool call. The gate records which event supplied the baseline and checks
+that first tool under the same policy. A fresh session supplies the installation receipt.
+A verified commit requires its staged tree and exact trailer. Finishing a change
+requires delivery evidence. A read-only question can end with existing dirty files.
+The default gate mode is `enforce`. Maintainers can set `VERIFY_GATE_MODE=observe`
+or `off` before launching a client. The startup record holds that choice for the
+session. Diagnostic decisions do not issue verification stamps.

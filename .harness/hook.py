@@ -4,11 +4,9 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import re
 import sys
 
 import commands
-import legacy_stamp
 from registry import json_object
 
 
@@ -86,45 +84,6 @@ def deny(host, reason):
                                    "permissionDecisionReason": reason}}
 
 
-def legacy_pre_tool(host, event, root):
-    restriction = role_denial(host, event, root)
-    if restriction or event.tool not in SHELL_TOOLS:
-        return restriction
-    mode = os.environ.get("VERIFY_GATE_MODE") or "observe"
-    if mode == "off":
-        return None
-    targets = commands.commits(event.command, event.cwd)
-    if not targets:
-        return None
-    if mode not in ("observe", "enforce"):
-        print(f"verify-commit-gate: unknown VERIFY_GATE_MODE={mode}; falling back to observe", file=sys.stderr)
-        mode = "observe"
-    session = re.sub(r"[^A-Za-z0-9_.-]+", "_", event.session)[:64] or "default"
-    prior = set()
-    unknown_predecessor = False
-    resets = set()
-    for target in targets:
-        directory = target.cwd
-        identity = legacy_stamp.git_dir(directory) if directory and directory.is_dir() else None
-        if identity is None:
-            directory = root
-            known = "unknown"
-            unknown_predecessor = True
-        elif identity in prior or unknown_predecessor:
-            known = "changed"
-        else:
-            known = "known"
-        prior.add(identity)
-        reason, counter = legacy_stamp.check(directory, session, target.legacy_trailer, known, mode)
-        if reason:
-            return reason
-        if counter is not None:
-            resets.add(counter)
-    for counter in resets:
-        counter.unlink(missing_ok=True)
-    return None
-
-
 def main(argv):
     if argv[:1] == ["triage-read"]:
         import triage
@@ -132,15 +91,12 @@ def main(argv):
     if argv == ["triage-guard", "claude"]:
         import triage
         return triage.guard(sys.stdin.buffer, Path.cwd())
-    if len(argv) != 2 or argv[0] != "pre-tool-use" or argv[1] not in HOSTS:
-        print("usage: hook pre-tool-use HOST | triage-read ARGS | triage-guard claude", file=sys.stderr)
+    if len(argv) != 2 or argv[0] not in {"pre-tool-use", "post-tool-use", "stop"} or argv[1] not in HOSTS:
+        print("usage: hook {pre-tool-use,post-tool-use,stop} HOST | triage-read ARGS | triage-guard claude", file=sys.stderr)
         return 2
-    host = argv[1]
+    import gates
     try:
-        event = native_event(host, json_object(sys.stdin.buffer.read()))
-        reason = legacy_pre_tool(host, event, ROOT)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        reason = f"Could not check platform tool policy: {exc}"
-    if reason:
-        print(json.dumps(deny(host, reason), separators=(",", ":")))
-    return 0
+        payload = json_object(sys.stdin.buffer.read())
+    except (ValueError, OSError) as error:
+        return gates.respond(argv[0], argv[1], f"Invalid native event: {error}")
+    return gates.main(argv[0], argv[1], payload, ROOT)

@@ -4,12 +4,11 @@ What is being worked on right now, and how far along it is — nothing else. **S
 
 ## Active work
 
-[Plan 85](./docs/plan/85_python-project-harness.md) is migrating the project
-doctor and hooks to Python before enabling verification evidence.
-
 Agents workspace overview for the native Console. See the [private report contract](./docs/DIVERGENCES.md#private-agents-workspace-report).
 
 ## Tasks
+
+The [plan 85 acceptance record](./docs/HISTORY.md#plan-85--project-verification) covers the Python harness and three native clients.
 
 The [context-overflow regression](./acceptance/terminal_failure_test.go) covers #577.
 #1115 tracks add/delete resource probes on an unarchived terminal session.

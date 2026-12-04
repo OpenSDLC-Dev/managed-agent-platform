@@ -36,7 +36,7 @@ class EntryPointTests(unittest.TestCase):
         for host in HOSTS:
             with self.subTest(host=host):
                 command = [sys.executable, str(CLI), "doctor", "session-start", host]
-                result = subprocess.run(command, cwd=ROOT, input="{}", text=True, capture_output=True)
+                result = subprocess.run(command, cwd=ROOT, input="", text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 receipt = json.loads(result.stdout)
                 if host == "antigravity":

@@ -148,7 +148,8 @@ def validate(host: str, doc: dict, *, canonical: bool, proof: bool) -> None:
                 if not isinstance(matcher, str):
                     raise ValueError(f"invalid {event} matcher")
                 if canonical and event == "SessionStart" and matcher not in ("*", ""):
-                    if not all(re.search(matcher, value) for value in ("startup", "clear", "fork")):
+                    sources = ("startup", "resume", "clear", "compact", "fork") if proof else ("startup", "clear", "fork")
+                    if not all(re.search(matcher, value) for value in sources):
                         raise ValueError(f"SessionStart matcher {matcher!r} excludes new sessions")
                 check_handlers(event, matcher, group.get("hooks"))
     if host == "antigravity":

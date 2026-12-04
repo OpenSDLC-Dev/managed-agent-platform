@@ -119,7 +119,7 @@ test: ripgrep
 	@set -euo pipefail; \
 	coverpkg="$$(go list ./internal/... | grep -vE '/(pgtest|dockertest|sandboxtest|hookedtest|modeltest|blobtest|gcstest|providertest|secretstest|gcpkmstest|webtooltest|identitytest|mcptest|apitest)$$' | paste -sd, -)"; \
 	set -x; \
-	go test -count=1 -timeout 30m -coverpkg="$$coverpkg" -coverprofile=coverage.out ./...
+	go test $(HARNESS_GO_TEST_FLAGS) -count=1 -timeout 30m -coverpkg="$$coverpkg" -coverprofile=coverage.out ./...
 
 # Fast local feedback loop (plan 75 slice 1): runs every package that does not
 # require Docker, Postgres, or a Kubernetes cluster. Not a substitute for
@@ -130,21 +130,19 @@ test-fast:
 		| grep -vE 'pgtest|dockertest|sandboxtest|sandbox/docker|sandbox/k8s|blobtest|secretstest|gcstest|cmd/gate|acceptance|evals|internal/toolset' \
 		| awk '{print $$1}')"; \
 	set -x; \
-	go test -count=1 $$pkgs; \
-	python3 .harness legacy-stamp --write "make test-fast"
+	go test $(HARNESS_GO_TEST_FLAGS) -count=1 $$pkgs
 
 # Race detector over the high-concurrency core packages (plan 75 slice 4).
 # Requires Docker (for pgtest in events/queue/brain) and no Kubernetes cluster.
 # Runs as its own CI job (`race`) so PRs catch data races without tripling the
 # coverage job's wall time.
 test-race:
-	go test -race -count=1 -timeout 15m \
+	go test $(HARNESS_GO_TEST_FLAGS) -race -count=1 -timeout 15m \
 		./internal/gate ./internal/gaterun/... ./internal/egress ./internal/dialguard \
 		./internal/mcp ./internal/modelgateway/convert ./internal/modelgateway/profile \
 		./internal/modelgateway/upstream ./internal/provider ./internal/cron ./internal/domain \
 		./internal/identity ./internal/oauthrefresh ./internal/skills ./internal/transcript \
 		./internal/webtool/... ./internal/events ./internal/queue ./internal/brain
-	python3 .harness legacy-stamp --write "make test-race"
 
 # Short fuzzing pass over every Fuzz* target in the repository (plan 75 slice 3).
 # Outside `verify` on purpose: `make test` replays every seed corpus, while
@@ -184,10 +182,9 @@ harness-doctor:
 	python3 .harness doctor check
 
 harness-doctor-test: harness-doctor
-	python3 -m unittest discover -s .harness/tests
+	python3 -m unittest discover -v -s .harness/tests
 
-verify: harness-doctor-test build crossbuild vet fmt-check test cover-gate
-	python3 .harness legacy-stamp --write "make verify"
+verify: harness-doctor-test verify-commit-gate-test issue-triage-guard-test build crossbuild vet fmt-check test cover-gate
 
 # The live end-to-end eval suite: whole sessions through the public API against
 # the .env endpoint and real Docker sandboxes. NOT part of `verify` — it spends
@@ -475,8 +472,7 @@ test-hygiene-test:
 review-checklist-test:
 	python3 .github/scripts/review_checklist_test.py
 
-# Regression suite for the verification stamping helper and PreToolUse commit
-# gate hook (.harness/legacy_stamp.py, plan 75 slice 7).
+# Native commit decisions against the current staged tree and sealed proof.
 verify-commit-gate-test:
 	python3 .github/scripts/verify_commit_gate_test.py
 

@@ -1,17 +1,11 @@
-import contextlib
-import io
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hook
-import legacy_stamp
 
 
 class HostContracts(unittest.TestCase):
@@ -46,34 +40,3 @@ class HostContracts(unittest.TestCase):
             for role in ("independent", "verifier"):
                 event = hook.native_event("codex", {"tool_name": "Bash", "agent_type": role})
                 self.assertIsNone(hook.role_denial("codex", event, root))
-
-    def test_stamp_and_compound_gate(self):
-        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"VERIFY_GATE_MODE": "enforce"}):
-            root = Path(temp)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            stamp = legacy_stamp.write(root, "unit")
-            self.assertIn(legacy_stamp.fingerprint(root), stamp.read_text())
-            (root / "test").write_text("unverified")
-            base = {"tool_name": "Bash", "cwd": str(root), "session_id": "test"}
-            def decision(command):
-                return hook.legacy_pre_tool("claude", hook.native_event("claude", {
-                    **base, "tool_input": {"command": command}}), root)
-            call = "git commit -m first --trailer 'Verified-By: test'; git commit -m second"
-            self.assertIn("block 1/2", decision(call))
-            self.assertIn("block 2/2", decision(call))
-            with contextlib.redirect_stderr(io.StringIO()) as diagnostic:
-                self.assertIsNone(decision(call))
-                self.assertIn("escape valve", diagnostic.getvalue())
-            self.assertIn("block 1/2", decision(call))
-
-    def test_relative_counter_uses_commit_worktree_root(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            sub = root / "sub"
-            sub.mkdir()
-            with mock.patch.dict(os.environ, {"VERIFY_GATE_STATE_FILE": ".fixture-counter"}):
-                reason, _ = legacy_stamp.check(sub, "fixture", False, "known", "enforce")
-            self.assertIn("block 1/2", reason)
-            self.assertEqual((root / ".fixture-counter").read_text(), "1\n")
-            self.assertFalse((sub / ".fixture-counter").exists())

@@ -26,15 +26,22 @@ Merged migrations are immutable. New DDL belongs in a new numbered migration. Re
 - For issue work, follow an existing applicable plan. Otherwise dispatch `issue-triage` with the issue and comments. Start easy work directly. Plan medium work first. Record the human decision before implementing hard work.
 - Keep one numbered plan in `docs/plan/`. Change its frontmatter status in the PR that changes the work. Keep progress in `STATE.md`, including plan-less issue work. Archive a finished plan and record its acceptance or rejected decisions in `docs/HISTORY.md`.
 - State the success criteria. For behavior changes, start with a failing contract test. Reproduce bugs with the real inputs when available. Ask the owner for unresolved product choices, decisions outside scope and destructive actions. Treat a request for assessment as a request for findings.
-- After three consecutive failed repair rounds on the same check, stop and escalate with the command, output and hypotheses tried. Keep assertions, timeouts and fixture isolation meaningful.
-- Run live or paid tiers only with explicit opt-in. The local ignored configuration supplies credentials. Snapshot existing processes and containers before verification, and remove only fixtures that this run created.
+
+## Verify
+
+Use the project `verify` skill before **every commit** and before reporting a change complete, including small edits. Stage the intended files, then run `python3 .harness verify run --for commit`. Run the triggered checks and real probes against the staged tree. Sign with `verify stamp --for commit` and end the commit message with its exact `Verified-by:` line.
+
+**Done** means `.verify/evidence.md` records `VERDICT: PASS` for the delivery, and `python3 .harness verify status --for done` validates the tree, pinned baseline, report and attachments. Final verification runs the full `make verify` and an independent verifier on the same tree. Use the session token in the startup receipt when the CLI cannot infer it.
+
+Record the normal flow and two relevant failure or boundary cases for runtime changes. Exercise the affected commands or host clients for tooling and documentation. Record each required skip as a failure. List predeclared platform and paid-tier exclusions with their reasons. Run paid tiers only with explicit opt-in, record existing resources, and clean up fixtures created by this run.
+
+Fix the cause of a failure. Preserve tests, evidence and gate integrity. After three actual repair rounds fail the same required check, report `.verify/NEEDS-HUMAN.md` with the commands, output and hypotheses. A blocked handoff still requires a passing verification before a commit.
 
 ## Review and delivery
 
 1. Work on a branch off fresh `main`. Each notable change gets a [changelog fragment](./changelog.d/README.md) in the same PR. Keep `README.md`, active plans and `STATE.md` current. Only the release workflow assembles or archives changelog sections.
-2. Use the `verify` skill while developing. Before claiming a nontrivial result, dispatch the independent `verifier` with the change and success criteria. Its evidence includes `make verify`, real behavior, wire checks and documentation consistency.
-3. Use the `run-reviews` skill on the committed diff. Load `REVIEW.md` from `origin/main` and apply its diff-triggered checklist. Run two independent `reviewer` sessions. A change consisting exclusively of ordinary documentation may use one. Changes to agent instructions, review rules, build or CI gates, harness sources or their adapters always need both reviews. Keep the verifier in every tier.
-4. Verification and review use the development model with equal or higher observable reasoning effort. Record effective settings from the host for the parent and each child. Follow the skill when a host override lowers them or inheritance cannot be confirmed.
-5. Reproduce findings, fix confirmed defects and respond to others with evidence. Reverify behavioral changes. Include verdicts and evidence in the PR. Squash merge only after all required checks pass and all review threads are settled, then sync local `main`. See [RELEASING.md](./docs/RELEASING.md) for releases.
+2. Use the `run-reviews` skill on the committed diff. Load `REVIEW.md` from `origin/main` and apply its diff-triggered checklist. Run two independent `reviewer` sessions. A change consisting exclusively of ordinary documentation may use one. Changes to agent instructions, review rules, build or CI gates, harness sources or their adapters always need both reviews. Keep the verifier in every tier.
+3. Verification and review use the development model with equal or higher observable reasoning effort. Record effective settings from the host for the parent and each child. Follow the skill when a host override lowers them or inheritance cannot be confirmed.
+4. Reproduce findings, fix confirmed defects and respond to others with evidence. Reverify behavioral changes. Include verdicts and evidence in the PR. Squash merge only after all required checks pass and all review threads are settled, then sync local `main`. See [RELEASING.md](./docs/RELEASING.md) for releases.
 
 Report what this run demonstrated. Identify blocked decisions, missing evidence and residual failures. Keep repository prose short and put each enduring fact in one place.

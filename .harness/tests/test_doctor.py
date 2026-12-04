@@ -33,7 +33,7 @@ def command(host, alias, subcommand):
     return f'git -c "alias.{alias}=!sh .harness/launch {subcommand} {host}" {alias}'
 
 
-def registrations(host):
+def old_registrations(host):
     session = {"type": "command", "command": command(host, "map-doctor", "doctor session-start")}
     pre = {"type": "command", "command": command(host, "map-pretool", "hook pre-tool-use")}
     if host == "antigravity":
@@ -44,6 +44,10 @@ def registrations(host):
         group["matcher"] = "Bash|PowerShell"
     return {"hooks": {"SessionStart": [{"matcher": "startup|clear|fork", "hooks": [session]}],
                       "PreToolUse": [group]}}
+
+
+def registrations(host):
+    return json.loads((HARNESS / "hooks" / (host + ".json")).read_text())
 
 
 class DoctorTest(unittest.TestCase):
@@ -74,7 +78,10 @@ class DoctorTest(unittest.TestCase):
         self.put(".harness/skills/example/assets/binary", bytes(range(256)))
         for host in ("claude", "codex", "antigravity"):
             self.put(f".harness/hooks/{host}.json", json.dumps(registrations(host)))
-        for file in ("__main__.py", "hook.py", "commands.py", "triage.py", "legacy_stamp.py"):
+        self.put(".harness/verify/checks.json", '{"version": 1, "checks": []}')
+        self.put(".harness/verify/gate.json", '{"mode": "enforce"}')
+        from doctor import COMMON_MODULES
+        for file in (*COMMON_MODULES, "triage.py"):
             self.put(".harness/" + file, "")
         self.put(".harness/launch", "#!/bin/sh\n").chmod(0o755)
         git(self.root, "add", "--chmod=+x", "--", ".harness/launch")
@@ -151,7 +158,7 @@ class DoctorTest(unittest.TestCase):
     def test_upgrade_exact_old_registrations_and_preserve_json_numbers(self):
         for host, out in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
                           ("antigravity", ".agents/hooks.json")):
-            old = json.dumps(registrations(host)).replace("sh .harness/launch doctor session-start",
+            old = json.dumps(old_registrations(host)).replace("sh .harness/launch doctor session-start",
                         "go run ./tools/harnessdoctor session-start").replace(
                         "sh .harness/launch hook pre-tool-use", "go run ./tools/harnesshook")
             if host == "claude":
@@ -230,7 +237,7 @@ class DoctorTest(unittest.TestCase):
                     file.unlink()
                 else:
                     file.write_bytes(before)
-        for name in ("__main__.py", "hook.py", "commands.py", "legacy_stamp.py", "launch"):
+        for name in ("__main__.py", "hook.py", "commands.py", "gates.py", "verify/gate.json", "verify/checks.json", "launch"):
             file = self.root / ".harness" / name
             moved = file.with_suffix(".saved")
             file.rename(moved)
@@ -370,10 +377,10 @@ class DoctorTest(unittest.TestCase):
                     handlers.append({"type": "command", "command": "echo optional", field: value})
                     for canonical in (False, True):
                         if field == "statusMessage" and value is None:
-                            validate("codex", doc, canonical=canonical, proof=False)
+                            validate("codex", doc, canonical=canonical, proof=True)
                         else:
                             with self.assertRaisesRegex(ValueError, field):
-                                validate("codex", doc, canonical=canonical, proof=False)
+                                validate("codex", doc, canonical=canonical, proof=True)
         codex_fields("SessionEnd", {"timeout": 2**64 - 1})
         codex_fields("Stop", {"additionalContextLimit": 2 * sys.maxsize + 1})
         for event in ("SessionStart", "PreToolUse"):
@@ -384,15 +391,15 @@ class DoctorTest(unittest.TestCase):
                         handler = doc["hooks"][event][0]["hooks"][0]
                         handler[key] = True
                         with self.assertRaisesRegex(ValueError, key):
-                            validate(host, doc, canonical=True, proof=False)
+                            validate(host, doc, canonical=True, proof=True)
             for key in ("command_windows", "commandWindows"):
                 doc = registrations("codex")
                 handler = doc["hooks"][event][0]["hooks"][0]
                 handler[key] = handler["command"]
-                validate("codex", doc, canonical=True, proof=False)
+                validate("codex", doc, canonical=True, proof=True)
                 handler[key] = "another program"
                 with self.assertRaisesRegex(ValueError, key):
-                    validate("codex", doc, canonical=True, proof=False)
+                    validate("codex", doc, canonical=True, proof=True)
             with self.assertRaisesRegex(ValueError, "command_windows"):
                 codex_fields(event, {"commandWindows": None, "command_windows": None})
 
@@ -437,17 +444,17 @@ class DoctorTest(unittest.TestCase):
                     handler = group["PreToolUse"][0]["hooks"][0]
                     handler["command"] = handler["command"].replace("map-pretool", "status")
                 with self.subTest(host=host, issue=kind), self.assertRaises(ValueError):
-                    validate(host, doc, canonical=True, proof=False)
+                    validate(host, doc, canonical=True, proof=True)
         for matcher in ("resume", "startup"):
             doc = registrations("codex")
             doc["hooks"]["SessionStart"][0]["matcher"] = matcher
             with self.assertRaisesRegex(ValueError, "excludes new sessions"):
-                validate("codex", doc, canonical=True, proof=False)
+                validate("codex", doc, canonical=True, proof=True)
         for disabled in (False, "true", "false", None):
             doc = registrations("antigravity")
             doc["harness-doctor"]["enabled"] = disabled
             with self.assertRaisesRegex(ValueError, "canonical hook"):
-                validate("antigravity", doc, canonical=True, proof=False)
+                validate("antigravity", doc, canonical=True, proof=True)
 
     def test_registry_matching_assigns_each_existing_handler_once(self):
         from registry import registered_shape

@@ -24,6 +24,8 @@ Run in order; report each rung separately.
 
 ## Report format
 
+For a delivery proof, identify the exact verified Git tree. Supply the caller with the redacted report, native session ID, effective model and effort so it can attach your verdict to that run's evidence.
+
 Return exactly this structure:
 
 - **Verdict:** PASS | FAIL | PASS WITH FINDINGS

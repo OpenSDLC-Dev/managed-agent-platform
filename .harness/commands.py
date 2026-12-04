@@ -15,8 +15,6 @@ LOCATION_ENV = {
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([A-Za-z_][\w.-]*)'|"([A-Za-z_][\w.-]*)"|([A-Za-z_][\w.-]*))[ \t]*\r?\n""", re.ASCII)
 _SHORT_VALUE = re.compile(r"^-([aiposeqnzvb]*)([mFCct])(.*)$", re.S)
-_TRAILER = re.compile(r"^Verified-By:[ \t]*\S", re.I | re.M)
-_OPTION_TRAILER = re.compile(r"^Verified-By[:=][ \t]*\S", re.I)
 _VALUE_OPTIONS = {
     "-m", "--message", "-F", "--file", "--trailer", "-c", "-C", "-t", "--reuse-message",
     "--reedit-message", "--template", "--author", "--date", "--fixup", "--squash",
@@ -214,18 +212,6 @@ class Commit:
     argv: tuple[str, ...]
     stdin: str | None = None
     uncertainty: str = ""
-
-    @property
-    def legacy_trailer(self) -> bool:
-        from_stdin = False
-        for flag, value in _options(self.argv):
-            if flag in ("-m", "--message") and _TRAILER.search(value):
-                return True
-            if flag == "--trailer" and _OPTION_TRAILER.match(value):
-                return True
-            if flag in ("-F", "--file"):
-                from_stdin = value == "-"
-        return bool(from_stdin and self.stdin and _TRAILER.search(self.stdin))
 
     def proof_message(self) -> str:
         """Return a determinate message for a commit of the already verified index."""

@@ -1,51 +1,28 @@
 ---
 name: verify
-description: Local end-to-end verification skill for this repo. Use before committing or declaring behavior complete to run fast checks, targeted contract tests, and a repeatable live runtime smoke against real binaries, Postgres, and Docker/Compose, then verify zero leaked processes or containers.
+description: Prove the staged Git tree before each commit and the whole change before reporting completion. Run project checks and real probes, then seal their evidence.
 ---
 
-# Local verification skill (`verify`)
+# Verify a platform change
 
-Run the change against the real system rather than relying on unit tests alone. Record every command and its actual output as evidence.
+Run at the worktree root. Use the native session token printed by the doctor receipt with `--session` on every command when running inside a client. Keep the same token through a commit and delivery.
 
-## 0. Record pre-existing machine state
+1. Stage the intended changes, including partial hunks when appropriate. Inspect the required commands, review items and real probes with `python3 .harness verify triggers --for commit`. The harness resolves the actual index and pins the Git object at `origin/main` for the trusted review rules. Delivery uses the working tree, including untracked files.
+2. Save explicit probe definitions outside the tracked tree, for example in `.verify/probes.json`. Each probe runs inside a separate checkout of the exact snapshot. Supply an argument array, expected output and a one-line observation for each E2E ID. Example for a change to a project command:
 
-Before starting any service or container, snapshot what already exists so teardown never touches a parallel session's resources:
+   ```json
+   {"project-entry":{"argv":["python3",".harness","doctor","rules","Makefile"],"expect":".harness/rules/harness.md","note":"The Makefile resolves to the harness rule."}}
+   ```
 
-```bash
-docker ps -a --format '{{.ID}} {{.Names}} {{.Image}} {{.Status}}'
-```
+   For a runtime change exercise `runtime-happy`, `runtime-edge-1` and `runtime-edge-2` through the actual SDK, API, CLI or Compose stack. Harness changes exercise each installed host in an isolated profile using a local model endpoint. Capture startup, tool decisions and termination. Save only redacted output. Snapshot existing processes, containers and relevant cluster resources before starting services. Give each fixture its own name and clean up its resources.
+3. Run `python3 .harness verify run --for commit --change "Describe the change" --probes .verify/probes.json`. The fast build, cross-build, vet, format, uncached tests and triggered commands write their real output under `.verify/proof/`. Inspect counts, individual skips, and every log for a failed command. Use `--note "what was repaired"` for a subsequent repair round.
+4. Open the run's printed directory and fill its generated `observations.json`. Each triggered review ID needs a specific observation and the basename of an actual captured log, using `{"note":"…","proof":"…"}`. List applicable boundaries and reasons under `not_checked`. Required failures, skips and missing evidence prevent signing. Three real failed repair rounds on the same check produce `NEEDS-HUMAN.md`.
+5. Run `python3 .harness verify stamp --for commit`, then `python3 .harness verify status --for commit`. End the message with the **exact final line** from the resulting report, preferably in a separate `git commit -m "subject" -m "Verified-by: …"` command. A literal message file is supported. Use the absolute target in `git -C` when the native client omits its tool working directory.
+6. For final delivery repeat the steps with `--for done` after the last commit or edit. This runs full `make verify`. Dispatch the independent verifier for the exact Git tree from the run. Save its redacted report in the run directory and fill the generated `verifier` fields with its session ID, effective model and effort, verdict, tree and report filename. Run `stamp` and `status` for done. Include the verdict, triggered checks, boundaries and key evidence in the PR.
 
-## 1. Fast inner-loop gate (container-free)
+The report, stamp, machine output and session records live under the ignored `.verify/`. Regenerate the proof after a change to its subject, baseline or attachments. Host receipts and the diagnostic modes alone do not issue proof.
 
-Catch compilation, cross-platform, vet, formatting, and unit regressions before spending container or CI time:
-
-```bash
-make build crossbuild vet fmt-check test-fast
-```
-
-Run the script guards for workflow, documentation, or harness changes.
-
-```bash
-make identifiers-test pins-test pipes-test
-```
-
-For changes to `AGENTS.md`, `.harness/`, any host adapter (`.claude/`, `.codex/`, `.agents/`), `tools/harnessdoctor/`, or `tools/harnesshook/`, run `make harness-doctor-test`. It checks the generated files and tests the doctor and hook policies.
-
-## 2. Targeted contract suites
-
-Run the real-infrastructure suites for the packages touched by the diff (`-count=1` disables cached passes):
-
-```bash
-go test -count=1 ./internal/<changed-pkg>...
-```
-
-If a change touches `changelog.d/`, `docs/DIVERGENCES.md`, or SDK citations, also run:
-
-```bash
-go test -count=1 ./tools/changelog ./tools/registrycheck ./tools/sdkref
-```
-
-## 3. Live end-to-end runtime smoke
+## Runtime probes
 
 Pick the runtime path matching the changed surface (run at least one whenever runtime behavior changes):
 
@@ -98,17 +75,3 @@ Use when changing public `/v1/*` wire shapes, headers, SSE streams, or worker en
   ANTHROPIC_API_KEY="$KEY" "$SCRATCH/ant" --base-url "${CONTROLPLANE_URL:-http://localhost:8080}" beta:environments list
 )
 ```
-
-## 4. Full merge gate and commit stamping
-
-When `make test-fast`, `make test-race`, or `make verify` passes, it writes a fingerprinted stamp for the current worktree. Run `.harness/launch legacy-stamp --stamp-path` to locate it. Claude Code, Codex and Antigravity send `git commit` through their `PreToolUse` adapters to `.harness/hook.py`. The gate accepts a fresh matching stamp or a `Verified-By: <method|none>` trailer. `VERIFY_GATE_MODE` defaults to `observe`. Use `enforce` to block unverified commits with the existing two-block escape valve, or `off` to disable the gate.
-
-Before opening or updating a PR, run the full gate (`make verify`) or verify the exact CI run covers every required job (`ci`, `coverage`, `race`, `helm`, `terraform`, `compose`, `native-console`).
-
-## 5. Escalation cap (three rounds)
-
-If the same failing check still fails after **three consecutive diagnose-and-fix rounds**, stop. Do not retry blindly, add `time.Sleep`, skip tests, or weaken assertions. Report the failing command, exact error output, and the three hypotheses tested so a human engineer can step in.
-
-## 6. Confirm clean teardown
-
-Compare `docker ps -a` against the step 0 snapshot and remove only containers spawned by this verify run. Confirm no stray processes or fixture containers remain.

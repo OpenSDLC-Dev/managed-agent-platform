@@ -20,10 +20,10 @@ def main(argv):
         if action == "hook":
             import hook
             return hook.main(args)
-        if action == "legacy-stamp":
-            import legacy_stamp
-            return legacy_stamp.main(args)
-    print("usage: python3 .harness {doctor,hook} ...", file=sys.stderr)
+        if action == "verify":
+            import verification
+            return verification.main(args)
+    print("usage: python3 .harness {doctor,verify,hook} ...", file=sys.stderr)
     return 2
 
 

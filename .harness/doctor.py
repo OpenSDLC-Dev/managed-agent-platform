@@ -19,7 +19,8 @@ from registry import REGISTRIES, merge
 
 
 COMMAND = "python3 .harness doctor"
-COMMON_MODULES = ("__main__.py", "launch", "hook.py", "commands.py")
+COMMON_MODULES = ("__main__.py", "launch", "hook.py", "commands.py", "gates.py", "checks.py",
+                  "verification.py", "snapshots.py", "proof_store.py")
 COMPETING = (
     "CLAUDE.md", "GEMINI.md", "AGENTS.override.md", ".claude/CLAUDE.md", ".claude/AGENTS.md",
     ".agents/AGENTS.md", ".agents/GEMINI.md", ".agent/AGENTS.md", ".agent/GEMINI.md",
@@ -92,8 +93,13 @@ def managed_trees(host: str | None) -> list[str]:
 def compare(root: Path, host: str | None, data: dict) -> tuple[list[Change], list[str], list[str]]:
     outputs = render(root, host, data)
     modes = Modes(root)
-    proof = safe_path(root, ".harness/verify/gate.json").exists()
-    modules = [*COMMON_MODULES, "verification.py" if proof else "legacy_stamp.py"]
+    modules = list(COMMON_MODULES)
+    import checks
+    checks.validate_policy(read(root, ".harness/verify/checks.json"))
+    from registry import json_object
+    gate = json_object(read(root, ".harness/verify/gate.json"))
+    if set(gate) != {"mode"} or gate["mode"] not in ("enforce", "observe", "off"):
+        raise ValueError(".harness/verify/gate.json: expected enforce, observe or off")
     if host in (None, "claude") and any(role.get("claudeBashGuard") for role in data["agents"]):
         modules.append("triage.py")
     for name in modules:
@@ -115,7 +121,7 @@ def compare(root: Path, host: str | None, data: dict) -> tuple[list[Change], lis
             registry_before[path] = old
             if old is None and client == "claude":
                 old = recorded_settings(root, path)
-            outputs[path] = Output(merge(client, src, old, proof))
+            outputs[path] = Output(merge(client, src, old, True))
         except (ValueError, OSError, re.error) as error:
             problems.append(f"{path} ({source}): {error}")
     changes = []
@@ -148,7 +154,7 @@ def compare(root: Path, host: str | None, data: dict) -> tuple[list[Change], lis
     return changes, sorted(problems), index_fixes
 
 
-def run(cwd: Path, argv: list[str], out: TextIO) -> int:
+def run(cwd: Path, argv: list[str], out: TextIO, native_payload=None) -> int:
     args = argv or ["check"]
     action, *rest = args
     host = None
@@ -183,11 +189,20 @@ def run(cwd: Path, argv: list[str], out: TextIO) -> int:
         problems.extend(index_fixes)
     except (ValueError, OSError, re.error, RuntimeError) as error:
         problems.append(str(error))
+    token = None
+    if action == "session-start" and native_payload is not None and not problems:
+        try:
+            from gates import start
+            token = start(host, native_payload, root)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            problems.append(f"verification session registration failed: {error}")
     status = "FAIL" if problems else "OK"
     message = f"harness-doctor: {status} ({root})"
     if problems:
         message += "\n" + "\n".join(problems) + f"\nCorrect the reported source or conflict, then run {COMMAND} sync and {COMMAND} check."
     if action == "session-start":
+        if token:
+            message += f"\nVerification session: {token}. Use this token with verify --session."
         if host == "claude":
             message += "\nIf this worktree's AGENTS.md did not load, read it before working."
         if host == "antigravity":
@@ -201,4 +216,12 @@ def run(cwd: Path, argv: list[str], out: TextIO) -> int:
 
 
 def main(argv: list[str]) -> int:
-    return run(Path.cwd(), argv, sys.stdout)
+    payload = None
+    if len(argv) == 2 and argv[0] == "session-start" and not sys.stdin.isatty():
+        from registry import json_object
+        try:
+            raw = sys.stdin.buffer.read()
+            payload = json_object(raw) if raw.strip() else None
+        except (OSError, ValueError):
+            payload = {}  # Preserve the native diagnostic for a malformed startup event.
+    return run(Path.cwd(), argv, sys.stdout, payload)

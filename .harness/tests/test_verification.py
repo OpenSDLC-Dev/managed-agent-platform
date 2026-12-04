@@ -1,0 +1,102 @@
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from test_snapshots import repository, git
+import verification as v
+
+
+class ProofTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = repository(Path(tmp.name, "repo"))
+        (self.root / "a.txt").write_text("index\n")
+        git(self.root, "add", "a.txt")
+        (self.root / "a.txt").write_text("unstaged\n")
+        self.session = "codex:example"
+        self.plan = {"scope": "runtime", "commands": [{"id":"test", "argv":["make","test"]}],
+                     "review":[{"id":"R04","check":"compare the wire shape","hits":["a.txt"]}],
+                     "e2e":[{"id":"happy","check":"read the staged file"}]}
+        self.patch = patch.object(v.checks, "plan", return_value=self.plan)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        def execute(plan, checkout, artifacts):
+            contents = (checkout / "a.txt").read_bytes()
+            (artifacts / "test.log").write_bytes(contents)
+            return [{"id":"test","log":"test.log","passed":True,"counts":{"passed":1,"failed":0,"skipped":0},
+                     "excluded":[],"reason":""}]
+        self.runner = patch.object(v.checks, "execute", side_effect=execute)
+        self.runner.start()
+        self.addCleanup(self.runner.stop)
+        self.probes = {"happy":{"argv":[sys.executable,"-c","print(open('a.txt').read())"],
+                                "expect":"index","note":"The staged value is visible in the checkout."}}
+
+    def test_stamped_index_checks_review_artifacts_and_live_tree(self):
+        receipt = v.run(self.root, "commit", self.session, "Change the initial value", self.probes)
+        with self.assertRaisesRegex(ValueError, "R04"):
+            v.stamp(self.root, "commit", self.session)
+        draft = {"review":{"R04":{"note":"The output retains the expected value.", "proof":"test.log"}},
+                 "not_checked":[]}
+        proof = v.stamp(self.root, "commit", self.session, draft)
+        self.assertEqual(v.status(self.root,"commit",self.session)["trailer"], proof["trailer"])
+        with self.assertRaises(ValueError):
+            v.status(self.root,"commit","codex:other")
+        raw = self.root / ".verify" / receipt["directory"] / "test.log"
+        raw.write_text("changed report")
+        with self.assertRaisesRegex(ValueError, "artifact"):
+            v.status(self.root,"commit",self.session)
+        raw.write_text("index\n")
+        (self.root/"a.txt").write_text("new index\n")
+        git(self.root,"add","a.txt")
+        with self.assertRaisesRegex(ValueError, "changed|stale"):
+            v.status(self.root,"commit",self.session)
+
+    def test_real_failed_probes_count_only_once_per_run(self):
+        self.probes["happy"]["expect"] = "absent outcome"
+        for n in range(3):
+            outcome = v.run(self.root,"done",self.session,"Failure exercise",self.probes, note=f"repair {n}")
+            for _ in range(2):
+                if n < 2:
+                    with self.assertRaises(ValueError):
+                        v.status(self.root,"done",self.session)
+            self.assertEqual(outcome["verdict"], "BLOCKED" if n == 2 else "FAIL")
+        self.assertEqual(v.status(self.root,"done",self.session)["verdict"], "BLOCKED")
+        diagnostic = (self.root/".verify/NEEDS-HUMAN.md").read_text()
+        self.assertIn("repair 0", diagnostic)
+        self.assertIn("repair 2", diagnostic)
+        with self.assertRaises(ValueError):
+            v.status(self.root,"commit",self.session)
+
+    def test_done_requires_an_independent_report_and_fresh_attachments(self):
+        self.probes["happy"]["expect"] = "unstaged"
+        run = v.run(self.root, "done", self.session, "Verify the delivery", self.probes)
+        location = self.root / ".verify" / run["directory"]
+        notes = {"review": {"R04": {"note": "Observed the delivered value.", "proof": "test.log"}},
+                 "verifier": {"session": self.session, "model": "fixture", "effort": "high",
+                              "verdict": "PASS", "tree": run["tree"], "report": "independent.md"}}
+        (location / "independent.md").write_text("Independent process confirmed the delivered value.\n")
+        with self.assertRaisesRegex(ValueError, "independent PASS"):
+            v.stamp(self.root, "done", self.session, notes)
+        notes["verifier"]["session"] = "codex:independent"
+        with patch.dict(v.os.environ, {"VERIFY_GATE_MODE": "observe"}):
+            with self.assertRaisesRegex(ValueError, "enforcing session"):
+                v.stamp(self.root, "done", self.session, notes)
+        receipt = v.stamp(self.root, "done", self.session, notes)
+        peer = v.run(self.root, "commit", "claude:peer", "Check the staged version", self.probes)
+        self.assertEqual(peer["verdict"], "FAIL")
+        self.assertEqual(v.status(self.root, "done", self.session), receipt)
+        shared = self.root / ".verify"
+        self.assertEqual(json.loads((shared / ".verify-stamp.json").read_bytes()), receipt)
+        self.assertEqual((shared / "evidence.md").read_bytes(), (location / "evidence.md").read_bytes())
+        self.assertIn("VERDICT: FAIL", (shared / peer["directory"] / "evidence.md").read_text())
+        with patch.object(time, "time", return_value=receipt["time"] + 4000):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                v.status(self.root, "done", self.session)
+        (location / "independent.md").write_text("Edited after signing.")
+        with self.assertRaisesRegex(ValueError, "differs|changed"):
+            v.status(self.root, "done", self.session)
