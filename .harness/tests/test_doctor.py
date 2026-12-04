@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 HARNESS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HARNESS))
+import doctor
 
 
 def git(root, *args):
@@ -80,8 +81,7 @@ class DoctorTest(unittest.TestCase):
             self.put(f".harness/hooks/{host}.json", json.dumps(registrations(host)))
         self.put(".harness/verify/checks.json", '{"version": 1, "checks": []}')
         self.put(".harness/verify/gate.json", '{"mode": "enforce"}')
-        from doctor import COMMON_MODULES
-        for file in (*COMMON_MODULES, "triage.py"):
+        for file in (*doctor.COMMON_MODULES, "triage.py"):
             self.put(".harness/" + file, "")
         self.put(".harness/launch", "#!/bin/sh\n").chmod(0o755)
         git(self.root, "add", "--chmod=+x", "--", ".harness/launch")
@@ -90,13 +90,11 @@ class DoctorTest(unittest.TestCase):
         return write(self.root, name, content)
 
     def call(self, code, *args, cwd=None):
-        import doctor
         out = io.StringIO()
         self.assertEqual(doctor.run(cwd or self.root, list(args), out), code, out.getvalue())
         return out.getvalue()
 
     def test_start_receipt_on_a_windows_code_page(self):
-        import doctor
         self.call(0, "sync")
         self.root = self.root.rename(self.root.parent / "é中")
         raw = io.BytesIO()
@@ -193,7 +191,6 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual((self.root / file).read_bytes(), original)
 
     def test_leaf_and_directory_links_and_concurrent_changes(self):
-        from doctor import compare
         from catalog import manifest
         if os.name != "nt":
             target = Path(self.tmp.name) / "outside.txt"
@@ -208,7 +205,7 @@ class DoctorTest(unittest.TestCase):
         changed = json.loads(src.read_text())
         changed["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 35
         src.write_text(json.dumps(changed))
-        changes, conflicts, _ = compare(self.root, "claude", manifest(self.root))
+        changes, conflicts, _ = doctor.compare(self.root, "claude", manifest(self.root))
         self.assertFalse(conflicts)
         self.assertEqual([c.name for c in changes], [".claude/settings.json"])
         extra = self.put(".claude/settings.json", '{"local":"edited after preflight"}')

@@ -7,15 +7,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unittest
-from unittest import mock
+from unittest import TestCase, mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gates
+import proof_store
 from snapshots import capture
 
 
-class NativeGatesTests(unittest.TestCase):
+class NativeGatesTests(TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -150,6 +150,44 @@ class NativeGatesTests(unittest.TestCase):
         self.assertEqual(self.call("stop"), {})
         self.assertEqual(self.call("stop", sid="b")["decision"], "block")
 
+    def test_unmerged_index_allows_resolution_tools_and_blocks_proof(self):
+        branch = self.git("branch", "--show-current")
+        self.git("switch", "-qc", "incoming")
+        (self.root / "before").write_text("incoming\n")
+        self.git("commit", "-qam", "theirs")
+        self.git("switch", "-q", branch)
+        (self.root / "before").write_text("current\n")
+        self.git("commit", "-qam", "ours")
+        self.call("session-start")
+        merge = {"tool_name": "Bash", "tool_input": {"command": "git merge --no-ff --no-commit incoming"}}
+        self.assertEqual(self.call("pre-tool-use", **merge), {})
+        with self.assertRaises(subprocess.CalledProcessError) as conflict:
+            self.git("merge", "--no-ff", "--no-commit", "incoming")
+        self.assertEqual(conflict.exception.returncode, 1)
+        stages = self.git("ls-files", "--unmerged")
+        self.assertEqual(len(stages.splitlines()), 3)
+        for purpose in ("commit", "done"):
+            with self.assertRaisesRegex(ValueError, "resolve unmerged"):
+                with capture(self.root, purpose, "claude:a"):
+                    pass
+        # Missing PostToolUse for the conflicting merge; a new responder can start too.
+        self.assertIn("resolve unmerged", self.call("stop")["reason"])
+        self.call("session-start", sid="recovery")
+        self.edit("other", sid="recovery")
+        self.edit("before", sid="recovery")
+        self.assertEqual(self.git("ls-files", "--unmerged"), stages)
+        denied = self.call("pre-tool-use", sid="recovery", tool_name="Bash", tool_input={"command": "git commit -m merge"})
+        self.assertIn("resolve unmerged", denied["hookSpecificOutput"]["permissionDecisionReason"])
+        stage = {"tool_name": "Bash", "tool_input": {"command": "git add before"}}
+        self.assertEqual(self.call("pre-tool-use", sid="recovery", **stage), {})
+        self.git("add", "before")
+        self.assertEqual(self.call("post-tool-use", sid="recovery", **stage), {})
+        self.assertEqual(self.git("ls-files", "--unmerged"), "")
+        with capture(self.root, "commit", "claude:recovery") as snap:
+            self.assertEqual(snap.read(snap.tree, "before"), b"authored\n")
+        with capture(self.root, "done", "claude:recovery") as snap:
+            self.assertEqual(set(snap.changed), {"before", "other"})
+
     def test_delivery_tree_excludes_unrelated_staged_untracked_and_peer_work(self):
         (self.root / "preexisting.go").write_text("unrelated\n")
         (self.root / "staged.go").write_text("already staged\n")
@@ -206,6 +244,109 @@ class NativeGatesTests(unittest.TestCase):
         self.certify("done")
         self.call("post-tool-use", **verify)
         self.assertEqual(self.call("stop"), {})
+
+    def test_codex_async_original_bash_waits_for_terminal_post(self):
+        self.call("session-start", "codex")
+        self.call("session-start", "codex", "peer")
+        script = self.root / "delayed.py"
+        script.write_text("import pathlib, sys\nprint('ready', flush=True)\nsys.stdin.readline()\n"
+                          "pathlib.Path('late').write_text('finished')\nprint('Process running with session ID 44')\n")
+        # The CLI reports only the original Bash Pre and its terminal Bash Post.
+        # While a native exec is running, write_stdin polls do not emit hooks.
+        bash = {"tool_name": "Bash", "tool_use_id": "original", "tool_input": {"command": "python3 delayed.py"}}
+        self.assertEqual(self.call("pre-tool-use", "codex", **bash), {})
+        with subprocess.Popen([sys.executable, script], cwd=self.root, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as process:
+            try:
+                self.assertEqual(process.stdout.readline(), "ready\n")
+                self.assertEqual(self.call("stop", "codex", "peer"), {})
+                for continuation in (False, True, True):
+                    self.assertIn("write_stdin", self.call("stop", "codex", stop_hook_active=continuation)["reason"])
+                    self.assertIsNone(process.poll())
+                output, _ = process.communicate("\n", timeout=5)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            self.assertEqual(process.returncode, 0)
+        self.call("post-tool-use", "codex", tool_response=output, **bash)
+        self.assertIn("missing done proof", self.call("stop", "codex")["reason"])
+        with capture(self.root, "done", "codex:a") as snap:
+            self.assertEqual(snap.changed, ("late",))
+        self.certify("done", host="codex")
+        self.assertEqual(self.call("stop", "codex"), {})
+
+    def test_codex_pre_only_session_keeps_observing_after_stop(self):
+        tool = {"tool_name": "Bash", "tool_use_id": "old-shell", "tool_input": {"command": "python3 delayed.py"}}
+        self.assertEqual(self.call("pre-tool-use", "codex", **tool), {})
+        self.assertEqual(self.call("stop", "codex"), {})
+        (self.root / "late").write_text("changed after first stop")
+        self.call("pre-tool-use", "codex", tool_name="Bash", tool_use_id="verify",
+                  tool_input={"command": "python3 .harness verify run --for done"})
+        self.assertIn("missing done proof", self.call("stop", "codex")["reason"])
+        self.certify("done", host="codex")
+        self.assertEqual(self.call("stop", "codex"), {})
+
+    def test_codex_receiptless_historical_observers_are_preserved(self):
+        self.call("session-start", "codex")
+        tool = {"tool_name": "Bash", "tool_use_id": "before-upgrade", "tool_input": {"command": "python3 old.py"}}
+        self.call("pre-tool-use", "codex", **tool)
+        prefix = "sessions/" + proof_store.session_key("codex:a") + "/gate.json"
+        previous = proof_store.read_json(self.root, prefix)
+        previous.pop("baseline_event")
+        previous.pop("shells")
+        proof_store.write_json(self.root, prefix, previous)
+        self.assertEqual(self.call("stop", "codex"), {})
+        (self.root / "historical").write_text("late change made by old tool")
+        self.assertIn("missing done proof", self.call("stop", "codex")["reason"])
+        self.certify("done", host="codex")
+        self.assertEqual(self.call("stop", "codex"), {})
+
+    def test_codex_missing_approval_callback_stays_with_its_own_session(self):
+        self.call("session-start", "codex")
+        tool = {"tool_name": "Bash", "tool_use_id": "rejected", "tool_input": {"command": "python3 task.py"}}
+        self.call("pre-tool-use", "codex", **tool)
+        self.assertIn("write_stdin", self.call("stop", "codex", stop_hook_active=False)["reason"])
+        self.assertIn("restart the project session", self.call("stop", "codex", stop_hook_active=True)["reason"])
+        self.call("session-start", "codex", "restarted")
+        self.assertEqual(self.call("stop", "codex", "restarted"), {})
+
+    def test_codex_nonzero_shell_exit_and_readonly_process_do_not_fence_stop(self):
+        self.call("session-start", "codex")
+        readonly = {"tool_name": "Bash", "tool_use_id": "timer", "tool_input": {"command": "sleep 10"}}
+        self.call("pre-tool-use", "codex", **readonly)
+        command = {"tool_name": "Bash", "tool_use_id": "nonzero", "tool_input": {"command": "exit 7"}}
+        self.call("pre-tool-use", "codex", **command)
+        rc = subprocess.run([sys.executable, "-c", "import sys; sys.exit(7)"], cwd=self.root).returncode
+        self.assertEqual(rc, 7)
+        self.call("post-tool-use", "codex", tool_response="", **command)
+        self.assertEqual(self.call("stop", "codex"), {})
+
+    def test_codex_structured_processes_keep_their_original_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            linked = (Path(tmp) / "linked").resolve()
+            self.git("worktree", "add", "-q", "--detach", str(linked), "HEAD")
+            self.call("session-start", "codex")
+            self.call("session-start", "codex", "peer")
+            for call, process, target in (("alpha", 41, self.root), ("beta", 42, linked)):
+                tool = {"tool_name": "exec_command", "tool_use_id": call,
+                        "tool_input": {"cmd": "python3 delayed.py", "workdir": str(target)}}
+                self.call("pre-tool-use", "codex", **tool)
+                self.call("post-tool-use", "codex", tool_response={"session_id": process, "output": "ready"}, **tool)
+            poll = {"tool_name": "write_stdin", "tool_use_id": "distinct-poll", "tool_input": {"session_id": 42, "chars": ""}}
+            self.call("post-tool-use", "codex", "peer", tool_response={"exit_code": 0, "output": ""}, **poll)
+            self.assertEqual(self.call("stop", "codex", "peer"), {})
+            self.call("post-tool-use", "codex", tool_response={"session_id": 42, "output": ""}, **poll)
+            (linked / "second").write_text("original target")
+            self.call("post-tool-use", "codex", tool_response={"exit_code": 0, "output": ""}, **poll)
+            self.assertIn("write_stdin", self.call("stop", "codex")["reason"])
+            (self.root / "first").write_text("first result")
+            poll["tool_input"]["session_id"] = 41
+            self.call("post-tool-use", "codex", tool_response={"exit_code": 0, "output": ""}, **poll)
+            self.assertIn("missing done proof", self.call("stop", "codex")["reason"])
+            self.certify("done", host="codex")
+            self.assertIn("missing done proof", self.call("stop", "codex")["reason"])
+            self.certify("done", host="codex", root=linked)
+            self.assertEqual(self.call("stop", "codex"), {})
 
     def test_actual_commit_message_rechecked_when_post_is_absent(self):
         self.call("session-start")

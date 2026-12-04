@@ -47,8 +47,8 @@ class Selection(unittest.TestCase):
         review = {item["id"]: item for item in selection["review"]}
         self.assertEqual(review["R04"]["hits"], ["internal/api/removed.go"])
         self.assertEqual(selection["scope"], "runtime")
-        self.assertTrue(
-            {"runtime-happy", "runtime-edge-1", "runtime-edge-2"} <= {i["id"] for i in selection["e2e"]}
+        self.assertLessEqual(
+            {"runtime-happy", "runtime-edge-1", "runtime-edge-2"}, {i["id"] for i in selection["e2e"]}
         )
 
     def test_proposed_policy_cannot_remove_trusted_command_or_add_exemptions(self):
@@ -216,11 +216,11 @@ class Execution(unittest.TestCase):
         exclusions = json.loads(policy.read_bytes())["exclusions"]
         package = checks.GO_MODULE + "internal/memsync"
         case = {"Package": package, "Test": "TestRemoveCommandsUnderBash"}
-        lines = ["    shell_test.go:283: an `rmdir -p --ignore-fail-on-non-empty` that prunes "
-                 "is unavailable (exit status 1: rmdir: illegal option -- -\n",
-                 "        usage: rmdir [-pv] directory ...); these commands need GNU coreutils "
-                 "and findutils, or an implementation carrying the same flags\n",
-                 "--- SKIP: TestRemoveCommandsUnderBash (0.01s)\n"]
+        lines = [
+            "    shell_test.go:283: an `rmdir -p --ignore-fail-on-non-empty` that prunes is unavailable (exit status 1: rmdir: illegal option -- -\n",
+            "        usage: rmdir [-pv] directory ...); these commands need GNU coreutils and findutils, or an implementation carrying the same flags\n",
+            "--- SKIP: TestRemoveCommandsUnderBash (0.01s)\n",
+        ]
         for platform, required_skips in (("darwin", 0), ("linux", 1)):
             counts = checks._Counts({}, exclusions)
             with self.subTest(platform=platform), patch.object(sys, "platform", platform):

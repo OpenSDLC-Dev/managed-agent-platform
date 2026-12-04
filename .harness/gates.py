@@ -69,23 +69,8 @@ def session_mode(root, token):
     return delivery["mode"] if delivery is not None else _mode(root)
 
 
-def _diff_entries(root, *revisions, env=None):
-    raw = snapshots.git(root, "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
-                        "--no-ext-diff", *revisions, "--", env=env)
-    fields = iter(raw.rstrip(b"\0").split(b"\0"))
-    return {os.fsdecode(name): header.decode("ascii") for header, name in zip(fields, fields)}
-
-
-def _view(root):
-    with snapshots.capture(root, "done") as snap:
-        index = _diff_entries(root, "--cached", snap.head)
-        working = _diff_entries(root, snap.head, snap.tree, env=snap.env)
-        entries = {name: [index.get(name), working.get(name)] for name in index.keys() | working.keys()}
-        return {"head": snap.head, "tree": snap.tree, "entries": entries}
-
-
 def _new_root(root):
-    return {"baseline": _view(root), "touched": {}, "changed": False, "unproven": {}, "owned": {}}
+    return {"baseline": snapshots.observe(root), "touched": {}, "changed": False, "unproven": {}, "owned": {}}
 
 
 def _publish_delivery(root, token, mode, work):
@@ -193,6 +178,8 @@ def _readonly_shell(command):
         name, *args = seg.argv
         if name in ("pwd", "Get-Location", "ls", "cat"):
             continue
+        if name == "sleep" and args and all(re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)[smhd]?", a) for a in args):
+            continue
         if ((name == ".harness/launch" and args[:1] == ["verify"])
                 or (name == "python3" and args[:2] == [".harness", "verify"])):
             continue  # Checks run in isolated snapshots and only publish ignored output here.
@@ -297,14 +284,16 @@ def _before(target, token, state, note):
         state["roots"][location] = _new_root(target)
         _publish_delivery(target, token, state["mode"], state["roots"][location])
     note["generation"] = _activity(target)["generation"]
-    note["before"] = _view(target)
+    note["before"] = snapshots.observe(target)
     return note
 
 
 def _pre(host, payload, root, token, state):
     event = _tool(host, payload)
     if state["mode"] == "off":
-        return
+        return None
+    if host == "codex":
+        _refresh_shells(state)
     name = event.tool.rsplit(".", 1)[-1]
     args = _tool_args(host, payload)
     role = (args.get("agent_type") or args.get("subagent_type")) if isinstance(args, dict) else None
@@ -316,12 +305,12 @@ def _pre(host, payload, root, token, state):
         _settle(state, "delegation")
         state["pending"]["delegation"] = {str(root): _before(root, token, state, {})}
     if delegation:
-        return
+        return None
     is_shell = name in SHELL_TOOLS
     if name.lower() not in _WRITES and not is_shell:
-        return
+        return None
     if is_shell and _readonly_shell(event.command):
-        return
+        return None
     notes = {}
     observation = None
     if is_shell:
@@ -339,11 +328,11 @@ def _pre(host, payload, root, token, state):
         if not notes:
             notes = {location: {} for location in _shell_roots(event, root)}
             if not notes:
-                return
+                return None
     else:
         by_root, specified = _declared_paths(host, event, payload, root)
         if specified and not by_root:
-            return
+            return None
         notes = {location: {"paths": sorted(names)} for location, names in by_root.items()} or {str(root): {}}
     for location, note in notes.items():
         _before(Path(location), token, state, note)
@@ -363,6 +352,12 @@ def _pre(host, payload, root, token, state):
                 proof_store.write_json(target, _COMMIT_ACTIVITY, book)
             note["admission"] = admission
     state["pending"][key] = notes
+    if host == "codex" and name in {"Bash", "exec_command"}:
+        # Current Codex does not emit a Bash PostToolUse until this original
+        # invocation exits. A client upgraded after startup may only emit Pre.
+        required = bool(payload.get("tool_use_id") or payload.get("tool_call_id")) and (
+            state.get("baseline_event") == "SessionStart" or state.get("codex_post_seen", False))
+        state.setdefault("shells", {})[key] = {"required": required}
     return observation
 
 
@@ -376,11 +371,11 @@ def _matches(expected, previous, tree, parents, trailer):
             and trailer == expected["trailer"])
 
 
-def _reconcile_commits(root, token, work, note, after):
+def _reconcile_commits(root, token, work, note, after, *, final):
     before = note["before"]["head"]
     admission = note.get("admission")
     moved = before != after and "paths" not in note
-    if not moved and not admission:
+    if not moved and not (admission and final):
         return set()
     commits = _new_commits(root, before, after, explicit=bool(note.get("expected"))) if moved else []
     peer_paths = set()
@@ -415,7 +410,7 @@ def _reconcile_commits(root, token, work, note, after):
             else:
                 paths = snapshots.git(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", previous, oid, "--")
                 peer_paths.update(map(os.fsdecode, filter(None, paths.split(b"\0"))))
-        if admission:
+        if admission and final:
             # A failed or canceled tool must not leave a reusable permission.
             book["pending"].pop(admission, None)
         proof_store.write_json(root, _COMMIT_ACTIVITY, book)
@@ -424,15 +419,20 @@ def _reconcile_commits(root, token, work, note, after):
     return peer_paths
 
 
-def _settle(state, key):
+def _settle(state, key, *, final=True, views=None):
     notes = state["pending"].get(key, {})
     for location, note in notes.items():
         root = Path(location)
         work = state["roots"][location]
         before = note["before"]
-        after = _view(root)
+        if views is None:
+            after = snapshots.observe(root)
+        else:
+            if location not in views:
+                views[location] = snapshots.observe(root)
+            after = views[location]
         token = state["session"]
-        peer_paths = _reconcile_commits(root, token, work, note, after["head"])
+        peer_paths = _reconcile_commits(root, token, work, note, after["head"], final=final)
         if before == after:
             continue
         for name in _attributed(root, token, note, after["entries"], peer_paths):
@@ -444,7 +444,65 @@ def _settle(state, key):
             if after["head"] != before["head"] and value is None:
                 work["owned"].pop(name, None)  # Already in HEAD, hence included in every delivery.
         _publish_delivery(root, token, state["mode"], work)
-    state["pending"].pop(key, None)
+        if not final:
+            note["before"] = after
+            note["generation"] = _activity(root)["generation"]
+    if final:
+        state["pending"].pop(key, None)
+        state.get("shells", {}).pop(key, None)
+
+
+def _refresh_shells(state, views=None):
+    if views is None:
+        views = {}
+    for key in list(state.get("shells", {})):
+        _settle(state, key, final=False, views=views)
+
+
+def _process_id(value):
+    if type(value) is int and value >= 0:
+        return str(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        return value
+    return None
+
+
+def _post(host, payload, state):
+    event = native_event(host, payload)
+    key = _call_key(host, event, payload)
+    if host == "codex":
+        state["codex_post_seen"] = True
+        name = event.tool.rsplit(".", 1)[-1]
+        response = payload.get("tool_response")
+        shells = state.get("shells", {})
+        # Raw unified-exec results expose structured process handles. Never
+        # interpret the plain Bash stdout sent by the CLI as a handle.
+        if name == "write_stdin":
+            process = _process_id(_tool_args(host, payload).get("session_id"))
+            key = "process:" + process if process is not None else ""
+            if key not in shells:
+                return
+            if (not isinstance(response, dict) or type(response.get("exit_code")) is not int
+                    or _process_id(response.get("session_id")) not in {None, process}):
+                # Only a terminal status for this handle closes its original call.
+                _settle(state, key, final=False)
+                return
+        if name == "exec_command" and key in shells and isinstance(response, dict):
+            process = _process_id(response.get("session_id"))
+            if process is not None and response.get("exit_code") is None:
+                handle = "process:" + process
+                if handle in shells:
+                    raise ValueError("Codex reported a duplicate running process handle.")
+                state["pending"][handle] = state["pending"].pop(key)
+                shells[handle] = {**shells.pop(key), "required": True, "process": process, "call": key}
+                _settle(state, handle, final=False)
+                return
+        if name in {"Bash", "exec_command"} and key not in shells:
+            # A terminal Bash callback may instead identify the original call.
+            matches = [handle for handle, shell in shells.items() if shell.get("call") == key]
+            if len(matches) == 1:
+                key = matches[0]
+    _settle(state, key)
 
 
 def _new_commits(root, before, after, *, explicit):
@@ -489,7 +547,7 @@ def _require_done(root, token, work):
             del work["unproven"][oid]
     if not work["changed"] and not work["touched"] and not work["unproven"]:
         return True
-    view = _view(root)
+    view = snapshots.observe(root)
     if view == work["baseline"]:
         return True
     if not work["changed"] and not work["unproven"] and all(view["entries"].get(n) == old for n, old in work["touched"].items()):
@@ -515,12 +573,43 @@ def _require_done(root, token, work):
     return True
 
 
+def _carry_legacy_shells(state, views, locations):
+    """One continuing observer per worktree for clients which never issued Post."""
+    shells = state.get("shells", {})
+    for key, shell in list(shells.items()):
+        notes = state["pending"][key]
+        if shell.get("required") or any(note.get("expected") for note in notes.values()):
+            continue
+        locations.update(notes)
+        del state["pending"][key]
+        del shells[key]
+    if locations:
+        # Old records have no native process or tool IDs to await. Keep watching
+        # after Stop without multiplying full worktree snapshots on every turn.
+        key = "legacy-shells"
+        state["pending"][key] = {p: {"before": views[p], "generation": _activity(Path(p))["generation"]}
+                                 for p in locations}
+        state.setdefault("shells", {})[key] = {"required": False}
+
+
 def _stop(root, token, state):
     if state["mode"] == "off":
         return
-    # A host may omit PostToolUse on cancellation, failed tools or reconnect.
+    # Reconciliation records current edits without closing an outstanding
+    # process. The matching terminal event still owns its original worktrees.
+    views = {}
+    _refresh_shells(state, views)
+    shells = state.get("shells", {})
+    legacy = set()
     for key in list(state["pending"]):
-        _settle(state, key)
+        if key not in shells:
+            if token.startswith("codex:") and not state.get("baseline_event") and key != "delegation":
+                legacy.update(p for p, note in state["pending"][key].items() if "paths" not in note)
+            _settle(state, key, views=views)
+    _carry_legacy_shells(state, views, legacy)
+    if any(shell.get("required") for shell in shells.values()):
+        raise ValueError("Codex has not reported shell completion. Poll its process with write_stdin. "
+                         "If approval was canceled before launch and there is no process, restart the project session.")
     cleared = [location for location, work in state["roots"].items() if _require_done(Path(location), token, work)]
     # A new question in this session now starts from a discharged delivery.
     for location in cleared:
@@ -584,8 +673,7 @@ def main(event_name, host, payload, root):
                 if event_name == "pre-tool-use":
                     reason = _pre(host, payload, root, token, state)
                 elif event_name == "post-tool-use":
-                    key = _call_key(host, native_event(host, payload), payload)
-                    _settle(state, key)
+                    _post(host, payload, state)
                 else:
                     _stop(root, token, state)
             except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:

@@ -54,6 +54,9 @@ native tool call. The gate records which event supplied the baseline and checks
 that first tool under the same policy. A fresh session supplies the installation receipt.
 A verified commit requires its staged tree and exact trailer. Finishing a change
 requires delivery evidence. A read-only question can end with existing dirty files.
+During a merge, edit and stage conflicted files normally. Verification requires
+all index conflicts to be resolved. In Codex, wait for a background shell command
+that can change the worktree to finish before ending the session.
 The default gate mode is `enforce`. Maintainers can set `VERIFY_GATE_MODE=observe`
 or `off` before launching a client. The startup record holds that choice for the
 session. Diagnostic decisions do not issue verification stamps.

@@ -108,18 +108,7 @@ class Snapshot:
 
 
 @contextmanager
-def capture(directory: Path, purpose: str, session: str | None = None):
-    if purpose not in {"commit", "done"}:
-        raise ValueError(f"unknown verification purpose: {purpose}")
-    root = find_root(Path(directory)).resolve()
-    try:
-        base = _text(git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"))
-    except ValueError as exc:
-        raise ValueError("origin/main is unavailable; fetch the trusted project baseline") from exc
-    head = _text(git(root, "rev-parse", "--verify", "HEAD^{commit}"))
-    merge_base = _text(git(root, "merge-base", head, base))
-    object_format = _text(git(root, "rev-parse", "--show-object-format"))
-    git_dir = Path(_text(git(root, "rev-parse", "--absolute-git-dir"))).resolve()
+def _private_index(root):
     with tempfile.TemporaryDirectory(prefix="platform-verify-index-") as tmp:
         work = Path(tmp)
         index = work / "index"
@@ -134,10 +123,64 @@ def capture(directory: Path, purpose: str, session: str | None = None):
         alternate = json.dumps(original_objects, ensure_ascii=False) if os.pathsep in original_objects else original_objects
         env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(objects),
                "GIT_ALTERNATE_OBJECT_DIRECTORIES": alternate}
-        if git(root, "ls-files", "-z", "--unmerged", env=env):
-            raise ValueError("resolve unmerged index entries before verifying")
         if git(root, "ls-files", "-z", "--", ".verify", env=env):
             raise ValueError("verification evidence must be local, outside the tracked tree")
+        yield env
+
+
+def _stage_worktree(root, env, owned=None):
+    dirty = _paths(git(root, "diff-files", "--no-renames", "--name-only", "-z", "--", env=env))
+    dirty.update(_paths(git(root, "ls-files", "--others", "--exclude-standard", "-z", env=env)))
+    selected = {p for p in dirty if p != ".verify" and not p.startswith(".verify/")}
+    if owned is not None:
+        selected &= owned
+    if selected:
+        git(root, "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
+            "--pathspec-file-nul", env=env, data=_pathspec(selected))
+
+
+def _diff_entries(root, *revisions, env):
+    raw = git(root, "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
+              "--no-ext-diff", *revisions, "--", env=env)
+    fields = iter(raw.rstrip(b"\0").split(b"\0"))
+    return {os.fsdecode(name): header.decode("ascii") for header, name in zip(fields, fields)}
+
+
+def observe(root):
+    """Attribute edits during a merge while preserving every real index stage."""
+    head = _text(git(root, "rev-parse", "--verify", "HEAD^{commit}"))
+    with _private_index(root) as env:
+        index = _diff_entries(root, "--cached", head, env=env)
+        # The raw diff reports 'U' for an unmerged entry. Preserve the actual
+        # stage numbers, modes and object IDs so changing stages is observable.
+        for entry in git(root, "ls-files", "--unmerged", "-z", env=env).split(b"\0"):
+            if entry:
+                stage, raw_name = entry.split(b"\t", 1)
+                name = os.fsdecode(raw_name)
+                index[name] = index.get(name, "") + " " + stage.decode("ascii")
+        _stage_worktree(root, env)
+        tree = _text(git(root, "write-tree", env=env))
+        working = _diff_entries(root, head, tree, env=env)
+        entries = {name: [index.get(name), working.get(name)] for name in index.keys() | working.keys()}
+        return {"head": head, "tree": tree, "entries": entries}
+
+
+@contextmanager
+def capture(directory: Path, purpose: str, session: str | None = None):
+    if purpose not in {"commit", "done"}:
+        raise ValueError(f"unknown verification purpose: {purpose}")
+    root = find_root(Path(directory)).resolve()
+    try:
+        base = _text(git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"))
+    except ValueError as exc:
+        raise ValueError("origin/main is unavailable; fetch the trusted project baseline") from exc
+    head = _text(git(root, "rev-parse", "--verify", "HEAD^{commit}"))
+    merge_base = _text(git(root, "merge-base", head, base))
+    object_format = _text(git(root, "rev-parse", "--show-object-format"))
+    git_dir = Path(_text(git(root, "rev-parse", "--absolute-git-dir"))).resolve()
+    with _private_index(root) as env:
+        if git(root, "ls-files", "-z", "--unmerged", env=env):
+            raise ValueError("resolve unmerged index entries before verifying")
         if purpose == "done":
             attribution = delivery(root, session)
             owned = set(attribution["paths"]) if attribution is not None else None
@@ -146,14 +189,7 @@ def capture(directory: Path, purpose: str, session: str | None = None):
                 if unrelated := staged - owned:
                     git(root, "--literal-pathspecs", "restore", "--staged", "--source=" + head,
                         "--pathspec-from-file=-", "--pathspec-file-nul", env=env, data=_pathspec(unrelated))
-            dirty = _paths(git(root, "diff-files", "--no-renames", "--name-only", "-z", "--", env=env))
-            dirty.update(_paths(git(root, "ls-files", "--others", "--exclude-standard", "-z", env=env)))
-            selected = {p for p in dirty if p != ".verify" and not p.startswith(".verify/")}
-            if owned is not None:
-                selected &= owned
-            if selected:
-                git(root, "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
-                    "--pathspec-file-nul", env=env, data=_pathspec(selected))
+            _stage_worktree(root, env, owned)
         tree = _text(git(root, "write-tree", env=env))
         changed = set()
         for revision in {merge_base, head}:

@@ -77,7 +77,7 @@ func consoleResourceAllowed(role workspace.Role, method, resourcePath string) bo
 	}
 	family, rest, _ := strings.Cut(strings.TrimPrefix(resourcePath, "/v1/"), "/")
 	switch family {
-	case "sessions", "memory_stores", "deployments", "deployment_runs":
+	case "sessions", "memory_stores", "dreams", "deployments", "deployment_runs":
 		return false
 	case "files":
 		return method != http.MethodDelete && !strings.HasSuffix(rest, "/content")
