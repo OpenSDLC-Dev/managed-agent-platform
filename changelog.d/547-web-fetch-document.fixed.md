@@ -1,1 +1,0 @@
-- **Web fetch results** — Successful `web_fetch` calls return a document with the reader's page text and available title. Clients can render the document from session events, and models reached through OpenAI Chat Completions or Gemini receive its text on the next turn. [#547](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/547)
