@@ -17,9 +17,16 @@ import checks
 from doctor_fs import find_root
 from proof_store import digest, encoded, ensure_dir, locked, read_json, safe, session_key, write_bytes, write_json
 from snapshots import capture
+import reviews
 
 
 VERSION = 1
+
+
+def _verifier_header(fields):
+    labels = (("VERDICT", "verdict"), ("GIT-TREE", "tree"), ("SESSION", "session"),
+              ("MODEL", "model"), ("EFFORT", "effort"))
+    return [f"{label}: {fields[key]}" for label, key in labels]
 
 
 def _session(explicit):
@@ -133,6 +140,8 @@ def _report(record, verdict, observations=None, trailer=""):
         verifier = observations["verifier"]
         fields.append(f"VERIFIER: {verifier['session']} {verifier['model']} {verifier['effort']} "
                       f"{verifier['verdict']} [.verify/{record['directory']}/{verifier['report']}]")
+        peers = observations["peer_reviews"]
+        fields.append(f"REVIEWERS: {', '.join(peers['sessions'])} [.verify/{record['directory']}/{peers['report']}]")
     fields.append("NOT CHECKED:")
     excluded = [item for r in results for item in r.get("excluded", [])]
     for item in excluded:
@@ -239,6 +248,8 @@ def run(root, purpose, session, change, probes=None, note=""):
                   "scope": plan["scope"], "change": change, "results": results,
                   "plan_hash": digest(encoded(plan)), "required_e2e": [x["id"] for x in plan["e2e"]],
                   "required_review": [x["id"] for x in plan["review"]], "probes": sorted(probes)}
+        if purpose == "done":
+            record["required_reviewers"] = reviews.reviewer_count(snap.changed)
         record["artifacts"] = {r["log"]: digest(_proof_file(root, directory, r["log"]).read_bytes())
                                for r in results}
     with capture(root, purpose, session) as current:
@@ -256,6 +267,14 @@ def run(root, purpose, session, change, probes=None, note=""):
         if purpose == "done":
             template["verifier"] = {"session": "", "model": "", "effort": "", "verdict": "",
                                     "tree": record["tree"], "report": "verifier.md"}
+            template["peer_reviews"] = {"report": "reviews.json"}
+            target = {k: record[k] for k in ("base", "head", "tree")}
+            child = dict(target, session="", model="", effort="", verdict="")
+            draft = {"parent": {"session": session, "model": "", "effort": ""},
+                     "verifier": child, "reviewers": [child] * record["required_reviewers"]}
+            write_json(root, directory + "/reviews-template.json", draft)
+            header = "\n".join(_verifier_header(template["verifier"])) + "\n\n"
+            write_bytes(root, directory + "/verifier-template.md", header.encode())
         write_json(root, directory + "/observations.json", template)
         report = _report(record, verdict)
         receipt = {**subject, "run": run_id, "directory": directory, "verdict": verdict, "trailer": "",
@@ -289,7 +308,7 @@ def _load_run(root, snap, session):
 def _observations(root, record, supplied):
     if supplied is None:
         supplied = read_json(root, record["directory"] + "/observations.json")
-    if not isinstance(supplied, dict) or set(supplied) - {"review", "not_checked", "verifier"}:
+    if not isinstance(supplied, dict) or set(supplied) - {"review", "not_checked", "verifier", "peer_reviews"}:
         raise ValueError("observations must contain review and not_checked")
     review = supplied.get("review", {})
     if not isinstance(review, dict):
@@ -328,14 +347,27 @@ def _observations(root, record, supplied):
         text = content.decode("utf-8")
         if not text.strip() or checks.redact(text) != text:
             raise ValueError("supply a nonempty, redacted verifier report")
-        expected = [f"{label}: {checked[key]}" for label, key in (
-            ("VERDICT", "verdict"), ("GIT-TREE", "tree"), ("SESSION", "session"),
-            ("MODEL", "model"), ("EFFORT", "effort"))]
+        expected = _verifier_header(checked)
         lines = text.splitlines()
         if lines[:5] != expected or lines[5:6] != [""] or not any(line.strip() for line in lines[6:]):
             raise ValueError("the independent report differs from its required header or lacks evidence")
         checked["sha256"] = digest(content)
         notes["verifier"] = checked
+        peers = supplied.get("peer_reviews")
+        if not isinstance(peers, dict) or not peers.get("report"):
+            raise ValueError("attach independent reviewer evidence for this delivery")
+        peer_path = _proof_file(root, record["directory"], peers["report"])
+        if peer_path.suffix != ".json" or not peer_path.is_file():
+            raise ValueError("attach a JSON report from the independent reviews")
+        data = peer_path.read_bytes()
+        proof = json.loads(data)
+        expected = {k: record[k] for k in ("base", "head", "tree")}
+        reviews.validate(dict(expected, reviewers=record["required_reviewers"]), proof)
+        if (proof["parent"]["session"] != record["session"]
+                or any(proof["verifier"][k] != checked[k] for k in ("session", "model", "effort", "verdict", "tree"))):
+            raise ValueError("review evidence does not belong to this development and verification session")
+        notes["peer_reviews"] = {"report": peer_path.name, "sha256": digest(data),
+                                "sessions": [r["session"] for r in proof["reviewers"]]}
     return notes
 
 
@@ -432,13 +464,17 @@ def _input(path):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="python3 .harness verify")
+    parser = argparse.ArgumentParser(
+        prog="python3 .harness verify", formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Example probe file for the project-entry check:\n" + json.dumps({"project-entry": {
+            "argv": ["python3", ".harness", "doctor", "check"], "expect": "harness-doctor: OK",
+            "note": "The registered adapters match their sources."}}, indent=2))
     parser.add_argument("action", choices=("triggers","run","stamp","status"))
     parser.add_argument("--for", dest="purpose", choices=("commit","done"), default="done")
     parser.add_argument("--session", help="session token from the native startup receipt")
     parser.add_argument("--change", default="Verify the current project changes")
     parser.add_argument("--note", default="", help="repair hypothesis for this verification run")
-    parser.add_argument("--probes", help="JSON of explicit probe argv, expected output and observation, keyed by check ID")
+    parser.add_argument("--probes", metavar="PATH", help="JSON file keyed by triggered probe IDs")
     parser.add_argument("--observations", help="review observations and verification boundaries for stamp")
     args = parser.parse_args(argv)
     try:

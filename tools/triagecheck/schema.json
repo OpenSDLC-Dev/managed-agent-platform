@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["issue", "needs_plan", "complexity", "reasoning", "dependencies", "open_questions"],
+  "properties": {
+    "issue": {"type": "integer", "minimum": 1},
+    "needs_plan": {"type": "boolean"},
+    "complexity": {"enum": ["low", "medium", "high", "unknown"]},
+    "reasoning": {"type": "string", "minLength": 1},
+    "plan_scope_suggestion": {"type": "string"},
+    "direct_tasks": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "dependencies": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "open_questions": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  },
+  "if": {"properties": {"needs_plan": {"const": true}}},
+  "then": {
+    "required": ["plan_scope_suggestion"],
+    "properties": {"plan_scope_suggestion": {"minLength": 1}, "direct_tasks": {"maxItems": 0}}
+  },
+  "else": {
+    "required": ["direct_tasks"],
+    "properties": {"direct_tasks": {"minItems": 1}, "plan_scope_suggestion": {"maxLength": 0}}
+  }
+}

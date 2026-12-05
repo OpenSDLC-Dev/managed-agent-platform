@@ -12,7 +12,33 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
+
+func TestCodeRabbitReviewInstructions(t *testing.T) {
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, ".coderabbit.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Reviews struct {
+			Paths []struct{ Path, Instructions string } `yaml:"path_instructions"`
+		}
+	}
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range config.Reviews.Paths {
+		if strings.TrimSpace(rule.Instructions) != "" {
+			t.Errorf("%s: keep path-specific review criteria in REVIEW.md", rule.Path)
+		}
+	}
+}
 
 func TestEmbeddedDatasetValidAndMatchesReviewMD(t *testing.T) {
 	root, err := findRepoRoot()

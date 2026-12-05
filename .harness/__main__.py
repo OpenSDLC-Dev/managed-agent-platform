@@ -23,7 +23,10 @@ def main(argv):
         if action == "verify":
             import verification
             return verification.main(args)
-    print("usage: python3 .harness {doctor,verify,hook} ...", file=sys.stderr)
+        if action == "review":
+            import reviews
+            return reviews.main(args)
+    print("usage: python3 .harness {doctor,verify,review,hook} ...", file=sys.stderr)
     return 2
 
 

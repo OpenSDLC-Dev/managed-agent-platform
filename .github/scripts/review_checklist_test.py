@@ -7,8 +7,7 @@ Modes:
      Incident fields, and non-empty gate-audit patterns).
   2. `--diff <base_ref>`: prints the exact checklist items triggered by files
      changed relative to `<base_ref>` plus an explicit audit warning whenever a
-     PR modifies its own verification gates (.claude/, REVIEW.md, Makefile,
-     ci.yml, or test_hygiene_baseline.json).
+     PR touches the gate paths declared by R16. CI uses --gate-files for its summary.
 
 Run: make review-checklist-test
 """
@@ -25,19 +24,6 @@ REVIEW_MD = ROOT / "REVIEW.md"
 ITEM_HEADER_RE = re.compile(r"^### (R\d{2}) — (.+)$")
 FIELD_RE = re.compile(r"^- \*\*(Trigger|Check|Incident):\*\* (.+)$")
 BACKTICK_RE = re.compile(r"`([^`]+)`")
-
-GATE_PATHS = (
-    ".claude/",
-    ".codex/",
-    ".agents/",
-    ".harness/",
-    "harness/",
-    "AGENTS.md",
-    "REVIEW.md",
-    "Makefile",
-    ".github/workflows/ci.yml",
-    ".github/scripts/test_hygiene_baseline.json",
-)
 
 
 def parse_checklist(text: str) -> list[dict]:
@@ -91,6 +77,8 @@ def validate_items(items: list[dict]) -> list[str]:
             errs.append(f"{it['id']} (line {it['line']}) is missing Check")
         if not it["incident"]:
             errs.append(f"{it['id']} (line {it['line']}) is missing Incident")
+    if "R16" not in seen:
+        errs.append("missing self-modification rule R16")
     return errs
 
 
@@ -117,8 +105,9 @@ def match_items(items: list[dict], changed_files: list[str]) -> list[dict]:
     return matched
 
 
-def gate_modifications(changed_files: list[str]) -> list[str]:
-    return [f for f in changed_files if any(path_matches(f, g) for g in GATE_PATHS)]
+def gate_modifications(changed_files: list[str], items: list[dict]) -> list[str]:
+    rule = next(item for item in items if item["id"] == "R16")
+    return [f for f in changed_files if any(path_matches(f, trigger) for trigger in rule["triggers"])]
 
 
 def self_test() -> None:
@@ -145,7 +134,8 @@ def self_test() -> None:
     hits2 = match_items(items, ["internal/api/foo_test.go"])
     assert [h["id"] for h in hits2] == ["R02"], hits2
     assert match_items(items, ["README.md"]) == []
-    assert gate_modifications(["Makefile", "internal/api/page.go", ".claude/agents/verifier.md"]) == [
+    project_items = parse_checklist(REVIEW_MD.read_text(encoding="utf-8"))
+    assert gate_modifications(["Makefile", "internal/api/page.go", ".claude/agents/verifier.md"], project_items) == [
         "Makefile",
         ".claude/agents/verifier.md",
     ]
@@ -154,7 +144,10 @@ def self_test() -> None:
         ".harness/skills/verify/SKILL.md", ".harness/skills/review/SKILL.md",
         ".harness/launch", ".harness/registry.py",
     ]
-    assert gate_modifications(harness_files) == harness_files
+    assert gate_modifications(harness_files, project_items) == harness_files
+    for path in ("tools/testimports/main.go", "tools/testimports/packages.txt"):
+        assert "R16" in {item["id"] for item in match_items(project_items, [path])}, path
+        assert gate_modifications([path], project_items) == [path], path
     print("detector self-test: ok")
 
 
@@ -210,9 +203,12 @@ def main() -> int:
         default=None,
         help="Explicit path to REVIEW.md (overrides base-ref loading in --diff mode)",
     )
+    parser.add_argument("--gate-files", action="store_true", help="With --diff, print only the paths covered by R16")
     args = parser.parse_args()
-
-    self_test()
+    if args.gate_files and not args.diff:
+        parser.error("--gate-files requires --diff")
+    if not args.gate_files:
+        self_test()
     if args.file is not None:
         if not args.file.exists():
             print(f"missing {args.file}", file=sys.stderr)
@@ -242,7 +238,11 @@ def main() -> int:
     if args.diff:
         files = diff_files(args.diff)
         matched = match_items(items, files)
-        gate_hits = gate_modifications(files)
+        gate_hits = gate_modifications(files, items)
+        if args.gate_files:
+            if gate_hits:
+                print("\n".join(gate_hits))
+            return 0
         print(
             f"Triggered reliability checklist items against {args.diff} "
             f"(rules from {source_label}; {len(files)} changed file(s)):"

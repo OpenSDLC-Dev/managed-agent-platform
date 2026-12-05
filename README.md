@@ -2,47 +2,21 @@
 
 An open-source, self-hostable platform for **long-horizon AI agents**, written in Go.
 
-Run the whole thing on-prem or in your own VPC — **your data and your compute never leave your boundary**.
+The platform ships one Apache-2.0 feature set. Run it on-premises or in your VPC and choose the compute, storage and model endpoints that handle your data.
 
 > **Status: v0.7.5.** A `v*` tag publishes container images and the Helm chart to GHCR. The GitHub Release includes worker binaries and release notes. See [the release process](./docs/RELEASING.md).
 
-The control plane and model gateway require native login configuration. Public
-management APIs authorize an issued key using its owner's current grant in the bound workspace. Private
-APIs and gateway administration require browser sessions.
-Gateway inference accepts workspace developer credentials or delegated tokens for an eligible initiator.
-Organization budgets share each public model alias across keys and protocols.
-Organization administrators manage workspaces in Console Settings. Workspace administrators assign members and service accounts in their workspace.
-Existing installations need a short maintenance window for the [Default workspace upgrade](./docs/ARCHITECTURE.md#default-workspace-upgrade).
+Deploy locally with [Compose](./deploy/compose) or on Kubernetes with the [Helm chart](./deploy/helm). Compose defaults to development password login. Its `console` profile adds the Console and a same-origin edge. Helm enables both by default and requires the public origin and a native login mode. Existing installations should check the [Default workspace upgrade](./docs/ARCHITECTURE.md#default-workspace-upgrade) and the [upgrade from unowned keys](./docs/UPGRADING_PLAN69.md).
 
-The [workspace Sessions directory](./docs/DIVERGENCES.md#private-sessions-directory) supports filtering by creator. New session budgets are set in whole Chinese fen and limit model calls across all threads. Sessions report the total list cost and threads report their own costs. [Self-hosted pricing contract](./docs/plan/79_session-cost-budget.md)
+Use `ant auth login` with the Console origin, then select a workspace during browser consent. Automation can use a principal-owned API key. The control plane and model gateway require native login configuration. [CLI OAuth, first administrator and recovery](./docs/self-hosted-security.md#cli-oauth)
 
-What runs today, end to end:
-
-- **The core loop** — the wire-compatible control-plane API over an append-only session event log with SSE streaming, config-driven model providers (Anthropic-protocol and OpenAI-compatible), and the brain orchestration loop.
-- **Tools in sandboxes** — the complete `agent_toolset_20260401`, executing in per-session Docker or Kubernetes sandboxes under permission policies with human-in-the-loop approval. Files are written as the configured sandbox user. `web_search` and `web_fetch` are the deliberate exception: they run in the platform executor behind config-driven backends, on both deployment modes, with no sandbox involved. A cloud environment's `config.packages` is installed into the sandbox — the six managers the reference names, in its alphabetical order — before the session's first tool runs.
-- **Your own compute** — BYOC workers run a self-hosted session's tools, with dead-worker recovery and a single OTel trace across the process boundary.
-- **Sandbox lifecycle** — an executor-resident reaper destroys the sandboxes of deleted, archived and terminated **cloud** sessions, and checkpoints an idle one's workspace to object storage, restoring it intact when the next message arrives. A `self_hosted` session's sandbox belongs to its BYOC worker and is never touched.
-- **Session resources** — **skills**, **files** and **GitHub repositories** mount into a session; each mounted file is the session's own copy, with its own `file_id` and the upload's bytes, so deleting the upload leaves the session's mount in place; repositories are cloned platform-side into a **cloud** session, so the token never enters the container the agent controls, and a `self_hosted` session or deployment refuses one, as the reference does.
-- **Memory stores** — a workspace-scoped, versioned collection of text documents attaches through `resources[]`, mounts at `/mnt/memory/<slug>`, and is read and written with the ordinary file tools; every write becomes an attributed, immutable version, and the store stays in sync across the sessions that share it, `cloud` and BYOC alike — the BYOC worker reconciling over the wire with the per-item sessions token its work items carry.
-- **Dreams** — a dream consolidates one memory store over 1–100 past session transcripts. The control plane renders each transcript with secrets redacted and its size capped, mounts them beside a clone of the store, and runs a pipeline session under the model the request names — so what the job rewrites is the clone, which you review and keep or discard, and the store you fed it is untouched. The five `/v1/dreams` routes are the reference's, `ant beta:dreams` drives them, and the pipeline behind them runs four stages — orient over the transcripts, digest them through one delegated thread per batch, merge the digests into the store, then rewrite its index and report. Asking for `update_existing` instead consolidates the store you named in place, at most one such job per store at a time; that session runs with no shell, so it can create and change memories but never delete one, and a memory it retires is left as a tombstone naming its successor for you to remove.
-- **Outcomes** — a text or file rubric is graded each work cycle, and revision feedback runs up to `max_iterations`.
-- A failed primary model request with no pending input emits `session.error` and ends the session as `terminated`. Its cloud sandbox is eligible for immediate cleanup.
-- **Session deliverables** — whatever the agent writes under `/mnt/session/outputs/` in a **cloud** session is harvested into the Files API, with or without an outcome, and lists and downloads through `GET /v1/files?scope_id=<session>` — the unfiltered list leaves a session's files out. A plain `end_turn`, a local failure that idles with `retries_exhausted`, a confirmation gate, a delegated park, or a spent delegation budget can trigger a harvest. A session-wide `user.interrupt` also triggers one when the session newly becomes idle outside an active outcome. An interrupted grading cycle discards its unfinished harvest. Archiving also collects deliverables when ending the last rescheduling child makes the session idle outside an active outcome. [#586](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/586) A `self_hosted` session never harvests, because the platform cannot reach a BYOC sandbox. Deleting the session takes what it harvested with it, rows and bytes both; archiving keeps them, and a file you uploaded through the Files API is untouched by either.
-- **Vaults and egress** — `/v1/vaults` holds cipher-sealed, write-only credentials that a session attaches at create time; a `limited` environment's traffic leaves through a per-session egress gate that enforces `allowed_hosts` — widened only by the two flags beside it, which open the agent's declared MCP endpoints and a curated thirty-host set of package-registry, source-forge and container-registry hosts (host reach is what the recording establishes; whole clones and image pulls are not) — and substitutes those credentials on the way out, so the sandbox only ever holds an opaque placeholder.
-- **MCP servers** — declared per agent, discovered, offered to the model and answered under human confirmation by default, with vault credentials matched and expiring OAuth tokens refreshed at the dial.
-- **Multi-agent teams** — a coordinator agent's `multiagent` roster runs as concurrent **session threads** on one shared sandbox, each thread with its own agent, event log, status and stream, matching the reference's `sthr_` thread resource and its `/threads` routes. The coordinator spawns its agents, messages them, lists them and waits on them; they report back, and the session's status is a fold over its threads'. Cloud and BYOC alike — the customer-run worker stays thread-unaware, because the session view it already reads carries the child calls it must run.
-- **Scheduled deployments** — a deployment binds an agent to an environment, credentials, resources and initial events; `POST /run` fires it by hand, and an optional 5-field POSIX cron schedule fires it on the clock — at most one run per occurrence across every control-plane replica, a bounded catch-up after downtime, and a classified fire failure recording an error-bearing run that auto-pauses the schedule (an unclassified one rolls back whole and retries — [docs/DIVERGENCES.md](./docs/DIVERGENCES.md) registers the trade). `/v1/deployment_runs` reads the history back.
-- **Human authentication** — the control plane's private login routes issue revocable browser sessions through OIDC code flow, signed-proxy login or development-only passwords. OIDC uses no vendor SDK, with optional bundled [Casdoor](https://casdoor.org). The control plane and gateway administration share stored `user`, `developer` and `admin` roles. Mapping is optional; a first unmatched sign-in gets `user`, which reads nothing. Resource reads require `developer`; there is no read-only role. [The security guide](./docs/self-hosted-security.md#9-single-sign-on-and-the-bundled-identity-provider) covers native login, first-admin setup and recovery. Private key-management surfaces require the browser session.
-
-Public `/v1` does not admit IdP JWTs or proxy assertions. Browser sessions reach resources through the private proxy, not raw `/v1` requests. Worker-facing public routes still admit valid environment keys, including grandfathered JWT-shaped values, without IdP sign-in. Reissue weak values or keys without expiry; enabling SSO alone does not require reissuance. See [the security guide](./docs/self-hosted-security.md) §6.
-
-OpenAI Chat Completions clients can use chat aliases backed by Anthropic Messages endpoints. [Gateway conversion contract](./docs/plan/83_chat-to-messages.md)
-
-The Console Playground sends prompts to configured chat models through the model gateway. An administrator enables access in Members for accounts with the `user` role. See [Playground access](./docs/self-hosted-security.md#playground).
-
-Use `ant auth login` with the platform's Console origin for interactive CLI access. Select a workspace during browser consent. The CLI saves its scoped credentials in the selected profile. Automation can use a principal-owned API key. Native login requires `CONSOLE_PUBLIC_ORIGIN`, and private routes accept only browser sessions. See [CLI OAuth and browser login](./docs/self-hosted-security.md#cli-oauth) and the [archived key audit procedure](./docs/self-hosted-security.md#audit-archived-api-keys).
-
-Deploy locally with [docker-compose](./deploy/compose) or to Kubernetes with the [Helm chart](./deploy/helm). Compose defaults to development password login; its `console` profile adds the published Console and one-origin edge. Helm enables both by default and requires a native login mode and public origin. Follow the [Plan 69 upgrade procedure](./docs/UPGRADING_PLAN69.md) before replacing a deployment that uses unowned keys. [CHANGELOG.md](./CHANGELOG.md) is what landed when; the [issue tracker](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues) is what's next.
+| Capability | What you can do |
+| --- | --- |
+| Agents and sessions | Stream events, ask for tool approval, coordinate multiple agent threads, grade an outcome against a rubric, or start a session on a schedule. [Execution flow](./docs/ARCHITECTURE.md#execution-flow) |
+| Tools and compute | Run sandbox tools on Docker, Kubernetes or a customer-hosted worker. The executor handles web and MCP calls. [Deployment topology](./docs/ARCHITECTURE.md#process-topology) |
+| Files and memory | Attach skills, files and versioned memory stores. Cloud sessions can mount repositories and publish files from `/mnt/session/outputs/`. Dreams consolidate session transcripts into memories. [Session resources](./internal/api/sessionresources_test.go) · [dreams](./docs/plan/41_dreams.md) |
+| Models and cost | Route configured models through the gateway, set session budgets in Chinese fen, and inspect costs by session and thread. [Model gateway](./docs/plan/83_chat-to-messages.md) · [pricing and budgets](./docs/plan/79_session-cost-budget.md) |
+| Access and secrets | Manage workspaces and service accounts, enable Console Playground access, and bind vault credentials to approved egress destinations. [Operator security guide](./docs/self-hosted-security.md) |
 
 ## Why
 
@@ -64,24 +38,9 @@ This is a deliberate compatibility and design choice, not an attempt to reproduc
 
 ## Architecture
 
-An agent is three independently-swappable pieces:
+Sessions persist in PostgreSQL so a replacement brain can resume work. Executors and customer-hosted workers pull tool work from the queue. Configure the model route and the sandbox backend independently. [Architecture and executable contracts](./docs/ARCHITECTURE.md)
 
-| Piece | What it is | Property |
-|---|---|---|
-| **Session** | An append-only **event log** (Postgres) | The single source of truth. All durable state lives here. |
-| **Brain** (harness) | The loop that calls the model and routes tool calls | **Stateless, horizontally scalable.** If it crashes, any fresh brain replays the log and continues. |
-| **Sandbox** (hands) | A disposable per-session container that runs tools | *Cattle, not pets.* A dying container is one tool-call error, not a lost session. |
-
-Execution is **fully asynchronous through the event log and a work queue.** The brain runs no agent tool in-process: it emits `agent.tool_use`, an executor pulls that work, runs it inside a sandbox, and posts the result back; the brain wakes and continues. (Multi-agent delegation is the one exception — those tools touch no sandbox and are answered where the turn commits.) Platform-managed sandboxes and customer-run (BYOC) workers are the **same pull protocol at two deployment points**.
-
-Two security invariants, adopted from the reference design:
-
-1. **Credentials never reach the sandbox.** Repos are cloned with a token the sandbox never sees; tool credentials are injected at egress.
-2. **A session is not a context window.** The harness may replay, slice, or rewind the event log before feeding the model, so context strategy is never baked into an irreversible compaction.
-
-Self-hosting means you own the infrastructure these run on. The **[self-hosted shared-responsibility model](./docs/self-hosted-security.md)** draws the line: what the platform enforces in code (credential isolation, scoped auth, fail-closed egress, and the sandbox's own cgroup limits and capability drops — on by default) versus what you configure (the sandbox image, egress policy for non-`limited` environments, a hardened container runtime, environment-key rotation).
-
-For Google Cloud specifically, **[docs/deploy-gcp.md](./docs/deploy-gcp.md)** is the deployment guide — GKE with Cloud SQL, Cloud Storage and Cloud KMS, the settings that are required rather than recommended (`podPidsLimit`, TLS in front of the control plane), sandbox-pool sizing from measured numbers, the gVisor boundary, and the teardown step `terraform destroy` does not do. The Terraform it describes is [deploy/gcp/](./deploy/gcp/). Both deployment shapes have been stood up and accepted on real GKE — the bundled-services one and the Google-managed one, the latter with the platform's database role held outside `cloudsqlsuperuser` and every backing service reached with the deployment's own credential rather than the operator's; the acceptance records are in [docs/HISTORY.md](./docs/HISTORY.md). Production *shape*, not a readiness verdict: the guide names what it does not establish.
+For production, consult the [self-hosted security guide](./docs/self-hosted-security.md) and the [Google Cloud deployment guide](./docs/deploy-gcp.md). The latter covers GKE sizing, workload isolation, required settings and resource cleanup. [Terraform configuration](./deploy/gcp/)
 
 ## Roadmap
 
@@ -152,7 +111,7 @@ itself when its credentials rot is not a safety net.
 | Live Cloud KMS | `RUN_LIVE_KMS_TESTS=1` | the shared credential-cipher contract suite against a real Cloud KMS key (`GCPKMS_KEY_NAME`), authenticating with Application Default Credentials — the tier that proves the envelope-encryption path against the service rather than a fake |
 | Live Cloud Storage | `RUN_LIVE_GCS_TESTS=1` | the shared object-storage contract suite against a real GCS bucket (`GCS_BUCKET`) through the GCS-native backend, authenticating with Application Default Credentials — the only tier that exercises that client's production read transport, which the hermetic `fake-gcs-server` cannot serve |
 | Live acceptance | `RUN_LIVE_ACCEPTANCE_TESTS=1` | the reference doc's [define-outcomes example](https://platform.claude.com/docs/en/managed-agents/define-outcomes) end-to-end against an externally running stack through the typed Go SDK — configured by `ACCEPTANCE_BASE_URL` / `ACCEPTANCE_API_KEY` / `ACCEPTANCE_MODEL` from the environment only, never `.env` (its deterministic scripted-model rehearsal runs in the default tier) |
-| Live-system evals | `RUN_EVALS=1` (`make eval`) | whole sessions: API → brain → real model → sandbox → SSE, deterministically graded. [Nineteen regression tasks](./docs/plan/02_evals-system.md) spanning the built-in toolset, permission allow/deny, single- and multi-turn, skill injection, file, repository and MCP-server mounting, outcome grading, coordinator delegation across two worker threads, and memory stores in both directions; results land in `evals/artifacts/`. CI also runs this tier daily on a schedule ([`evals.yml`](./.github/workflows/evals.yml)), reading the same four model variables plus `EVAL_GITHUB_REPO_URL` / `EVAL_GITHUB_REPO_TOKEN` from the `evals` deployment environment's secrets — and failing rather than skipping while they are unset |
+| Live-system evals | `RUN_EVALS=1` (`make eval`) | whole sessions: API → brain → real model → sandbox → SSE, deterministically graded. [Registered tasks](./evals/tasks_test.go) (list offline with `make eval-list`) spanning the built-in toolset, permission allow/deny, single- and multi-turn, skill injection, file, repository and MCP-server mounting, outcome grading, coordinator delegation across two worker threads, and memory stores in both directions; results land in `evals/artifacts/`. CI also runs this tier daily on a schedule ([`evals.yml`](./.github/workflows/evals.yml)), reading the same four model variables plus `EVAL_GITHUB_REPO_URL` / `EVAL_GITHUB_REPO_TOKEN` from the `evals` deployment environment's secrets — and failing rather than skipping while they are unset |
 
 Configure the dotenv-loading tiers once in a gitignored repo-root `.env`: the endpoint
 itself — `MODEL_PROTOCOL` (`anthropic`|`openai`), `MODEL_BASE_URL`, `MODEL_API_KEY`,
@@ -188,7 +147,7 @@ Then drive it with the real CLI: `ANTHROPIC_API_KEY=<key> ant --base-url http://
 
 The [project harness](./.harness/README.md) checks client configuration offline with Git and Python 3.11 or later. Its verify command tests the staged tree before a commit and the session's delivery before completion.
 
-Contributions are welcome. Please read [AGENTS.md](./AGENTS.md) first — it documents the non-negotiable design principles and the working conventions (notably: **never guess at the wire schema**; verify against the real `ant` CLI) — and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for how the platform is built.
+The [architecture](./docs/ARCHITECTURE.md) describes the platform's execution model.
 
 ## License
 

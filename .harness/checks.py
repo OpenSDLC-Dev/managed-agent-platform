@@ -34,6 +34,7 @@ TARGETS = {
     "ci-pins": ["pins-test"],
     "ci-pipes": ["pipes-test"],
     "test-hygiene": ["test-hygiene-test"],
+    "project-policy": ["project-policy-test"],
     "gcp-local": [
         "gcp-bootstrap-test",
         "gcp-dbinit-test",
