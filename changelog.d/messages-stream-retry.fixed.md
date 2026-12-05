@@ -1,0 +1,1 @@
+- **Messages stream recovery** — The Anthropic provider can retry once when an endpoint opens a stream with an internal or overload error. The retry uses the same turn deadline and honors the endpoint's retry delay. A stream that has started a content block still reports the failure to the caller (#1119).

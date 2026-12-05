@@ -8,6 +8,8 @@ Agents workspace overview for the native Console. See the [private report contra
 
 ## Tasks
 
+The [Messages stream regression](./internal/provider/anthropic/stream_retry_test.go) replays the upstream error from #1119.
+
 The [plan 85 acceptance record](./docs/HISTORY.md#plan-85--project-verification) covers the Python harness and three native clients.
 
 The [workspace membership contract](./internal/api/workspacemembership_test.go) covers Console dream access before and after demotion to Limited Developer.

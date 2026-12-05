@@ -33,6 +33,13 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ## Delivery slices
 
+### Plan 86 — opening Messages stream errors
+
+Replaying the [nightly failure](https://github.com/OpenSDLC-Dev/managed-agent-platform/actions/runs/47272040684)
+against the original adapter produced one upstream request and a failed turn.
+The [provider contract](../internal/provider/anthropic/stream_retry_test.go) exercises
+recovery, exhaustion and an error after a tool block starts.
+
 ### Plan 85 — project verification
 
 The Go-to-Python migration compared 15 doctor invocations, 20 generated outputs and 60 native tool decisions against the previous implementation. The migration verification run measured 90.92% Go statement coverage. A separate regression exercised Unicode worktree names through a Windows code-page pipe.

@@ -67,7 +67,7 @@ func New(cfg provider.Config) (provider.Provider, error) {
 		option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
 			state, _ := req.Context().Value(requestStateKey{}).(*requestState)
 			if state != nil {
-				state.attempted = true
+				state.attempts++
 			}
 			resp, err := next(req)
 			if err != nil || resp == nil {
@@ -117,7 +117,7 @@ type anthropicProvider struct {
 // A local construction error never reaches the middleware. The last response
 // determines whether this call's thinking prefix can be replayed unchecked.
 type requestState struct {
-	attempted bool
+	attempts  int
 	unchecked bool
 }
 
@@ -191,10 +191,11 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 	}
 	gctx, guard := provider.NewStallGuard(ctx, p.stall)
 	state := &requestState{}
-	events := p.client.Messages.NewStreaming(context.WithValue(gctx, requestStateKey{}, state), params, call...)
+	gctx = context.WithValue(gctx, requestStateKey{}, state)
+	events := p.client.Messages.NewStreaming(gctx, params, call...)
 	if err := events.Err(); err != nil {
 		err = p.requestError(err)
-		if !state.attempted {
+		if state.attempts == 0 {
 			err = &provider.PreparationError{Err: err}
 		}
 		err = guard.Cause(err)
@@ -204,7 +205,25 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 	// The stream carries the redactor too: an endpoint can report a failure
 	// mid-stream under HTTP 200, and that error surfaces from Err() after
 	// Next(), never from here.
-	return &stream{events: events, redact: p.redact, guard: guard, state: state}, nil
+	s := &stream{events: events, redact: p.redact, guard: guard, state: state}
+	if state.attempts == 1 {
+		// An SSE error arrives after the SDK's HTTP retry loop has finished.
+		// Share the original guard, and give the replay no HTTP retries of its own.
+		s.reopen = func(delay time.Duration) *ssestream.Stream[sdk.MessageStreamEventUnion] {
+			select {
+			case <-gctx.Done():
+				return ssestream.NewStream[sdk.MessageStreamEventUnion](nil, gctx.Err())
+			case <-time.After(delay):
+				retry := p.client.Messages.NewStreaming(gctx, params, append(call, option.WithMaxRetries(0))...)
+				if err := retry.Err(); err != nil {
+					_ = retry.Close()
+					return ssestream.NewStream[sdk.MessageStreamEventUnion](nil, p.requestError(err))
+				}
+				return retry
+			}
+		}
+	}
+	return s, nil
 }
 
 // A session reports the endpoint's explanation without the SDK's URL and
@@ -236,6 +255,7 @@ func (p *anthropicProvider) requestError(err error) error {
 // output usage, emitted as the final done chunk.
 type stream struct {
 	events *ssestream.Stream[sdk.MessageStreamEventUnion]
+	reopen func(time.Duration) *ssestream.Stream[sdk.MessageStreamEventUnion]
 	redact provider.Redactor
 	guard  *provider.StallGuard
 	state  *requestState
@@ -324,8 +344,11 @@ func (s *stream) Next() bool {
 	if s.err != nil || s.done {
 		return false
 	}
-	for s.events.Next() {
+	for s.nextEvent() {
 		ev := s.events.Current()
+		if ev.Type != "message_start" || len(ev.Message.Content) > 0 {
+			s.reopen = nil
+		}
 		switch ev.Type {
 		case "message_start":
 			if reportedUsage(ev.Message.JSON.Usage) {
