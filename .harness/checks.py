@@ -25,9 +25,6 @@ HARNESS_PATHS = (
     ".agents/",
     ".claude/",
     ".codex/",
-    "tools/harnessdoctor/",
-    "tools/harnesshook/",
-    "tools/internal/harnesslaunch/",
 )
 HOST_GUIDES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 TARGETS = {

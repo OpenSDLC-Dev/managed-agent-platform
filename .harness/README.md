@@ -38,7 +38,7 @@ using a loopback provider.
 | Role hook | Claude issue-triage PreToolUse for Bash | The manifest enables the structured read-only command guard on this role. Doctor renders it into the Claude agent file. |
 | Rules | wire, migrations, harness | The manifest maps each rule to paths. Doctor produces native rules and provides the same lookup to Codex. |
 | Agents | issue-triage, reviewer, verifier | Doctor renders role bodies and tool permissions to Claude/Antigravity Markdown and Codex TOML. |
-| Skills | verify, run-reviews | Doctor copies each registered directory and its attachments to the hosts' discovery paths. |
+| Skills | verify, review | Doctor copies each registered directory and its attachments to the hosts' discovery paths. |
 
 ## Verification
 

@@ -100,7 +100,7 @@ Each item has a diff-readable trigger, a concrete check, and the incident or PR 
 - **Incident:** `#346`, `#486`, `#843`, Plan 75 slices 1 & 4.
 
 ### R16 — Verification gate and review rule self-modification audit
-- **Trigger:** `AGENTS.md`, `.harness/`, `.claude/`, `.codex/`, `.agents/`, `tools/harnessdoctor/`, `tools/harnesshook/`, `tools/internal/harnesslaunch/`, `REVIEW.md`, `Makefile`, `.github/workflows/ci.yml`, `.github/scripts/test_hygiene_baseline.json`
+- **Trigger:** `AGENTS.md`, `.harness/`, `.claude/`, `.codex/`, `.agents/`, `REVIEW.md`, `Makefile`, `.github/workflows/ci.yml`, `.github/scripts/test_hygiene_baseline.json`
 - **Check:** When a PR modifies verification rules, coverage exclusions, hygiene baselines, or CI gates, confirm no check was silently weakened or bypassed without explicit rationale and maintainer sign-off.
 - **Incident:** Plan 75 slice 5 (guarding the verifiers).
 

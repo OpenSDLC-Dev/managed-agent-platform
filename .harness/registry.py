@@ -1,4 +1,4 @@
-"""Validation and lossless upgrades of the three native hook registries."""
+"""Validate and reconcile the three native hook registries."""
 from __future__ import annotations
 
 import json
@@ -38,14 +38,9 @@ def json_object(raw: bytes) -> dict:
     return result
 
 
-def command(host: str, event: str, *, legacy=False) -> str:
+def command(host: str, event: str) -> str:
     alias, args = CALLBACKS[event]
-    target = f"sh .harness/launch {args} {host}"
-    if legacy:
-        prior = {"SessionStart": "go run ./tools/harnessdoctor session-start",
-                 "PreToolUse": "go run ./tools/harnesshook"}
-        target = f"{prior[event]} {host}"
-    return f'git -c "alias.{alias}=!{target}" {alias}'
+    return f'git -c "alias.{alias}=!sh .harness/launch {args} {host}" {alias}'
 
 
 def codex_fields(event: str, handler: dict) -> None:
@@ -184,29 +179,6 @@ def registered_shape(actual, expected, field="") -> bool:
     return field not in {"type", "command", "commandWindows", "command_windows"} or actual == expected
 
 
-def _legacy_groups(host, event):
-    handler = {"type": "command", "command": command(host, event, legacy=True)}
-    if host == "antigravity" and event == "SessionStart":
-        return [handler]
-    group = {"hooks": [handler]}
-    if event == "SessionStart":
-        group["matcher"] = "startup|clear|fork"
-    elif host == "claude":
-        group["matcher"] = "Bash|PowerShell"
-    elif host == "antigravity":
-        group["matcher"] = "run_command"
-    return [group]
-
-
-def _upgrade_known_legacy(host: str, actual: dict) -> None:
-    for event, gravity_group in (("SessionStart", "harness-doctor"), ("PreToolUse", "verify-before-commit")):
-        container = actual.get(gravity_group, {}) if host == "antigravity" else actual
-        if container.get(event) == _legacy_groups(host, event):
-            group = container[event][0]
-            handler = group if host == "antigravity" and event == "SessionStart" else group["hooks"][0]
-            handler["command"] = command(host, event)
-
-
 def _value_span(document: str, name: str) -> tuple[int, int] | None:
     """Return a top-level member's value span in an already-validated JSON object."""
     decoder = json.JSONDecoder(parse_float=Decimal)
@@ -248,11 +220,10 @@ def merge(host: str, source: bytes, existing: bytes | None, proof: bool) -> byte
         if have.get("disableAllHooks") is True:
             raise ValueError("disableAllHooks prevents SessionStart")
         actual, expected = have.get("hooks", {}), wanted["hooks"]
-    if actual == expected and registered_shape(actual, expected):
-        return existing
-    _upgrade_known_legacy(host, actual.get("hooks", {}) if host == "codex" else actual)
     if not registered_shape(actual, expected):
         raise ValueError("unregistered hook or field; register the source or move it to local settings before sync")
+    if actual == expected:
+        return existing
     if host != "claude":
         return source
     # Preserve unrelated JSON lexemes, including high-precision numbers and private settings.

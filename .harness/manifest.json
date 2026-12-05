@@ -1,7 +1,7 @@
 {
   "skills": [
     "verify",
-    "run-reviews"
+    "review"
   ],
   "rules": [
     {
@@ -28,9 +28,6 @@
         ".claude/**",
         ".codex/**",
         ".agents/**",
-        "tools/harnessdoctor/**",
-        "tools/harnesshook/**",
-        "tools/internal/harnesslaunch/**",
         ".github/workflows/ci.yml",
         ".github/scripts/review_checklist_test.py",
         ".github/scripts/verify_commit_gate_test.py",
