@@ -17,6 +17,7 @@ const nightlyStreamError = `{"type":"error","error":{"type":"api_error","message
 
 func TestOpeningStreamError(t *testing.T) {
 	const transient = nightlyStreamError
+	const overloaded = `{"type":"error","error":{"type":"overloaded_error","message":"try again later"}}`
 	const invalid = `{"type":"error","error":{"type":"invalid_request_error","message":"bad input"}}`
 	for _, tc := range []struct {
 		name      string
@@ -27,6 +28,7 @@ func TestOpeningStreamError(t *testing.T) {
 		wantError string
 	}{
 		{name: "nightly error", first: []string{transient}, wantCalls: 2},
+		{name: "overloaded endpoint", first: []string{overloaded}, wantCalls: 2},
 		{name: "after message start", first: []string{endTurn[0], transient}, wantCalls: 2},
 		{name: "persistent", first: []string{transient}, repeat: true, wantCalls: 2, wantError: "Internal server error"},
 		{name: "invalid request", first: []string{invalid}, wantCalls: 1, wantError: "bad input"},
