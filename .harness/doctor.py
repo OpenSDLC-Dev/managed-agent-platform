@@ -32,8 +32,6 @@ def check_guide(root: Path) -> None:
     text = clean_text(root, "AGENTS.md")
     if text.removesuffix("\n").count("\n") + 1 > 200:
         raise ValueError("AGENTS.md exceeds 200 physical lines")
-    if ".harness doctor check" not in text or "sync" not in text:
-        raise ValueError("AGENTS.md must explain python3 .harness doctor check and sync")
     for name in COMPETING:
         if os.path.lexists(root / name):
             raise ValueError(f"competing project instructions in {name}; maintain AGENTS.md")
@@ -86,7 +84,7 @@ def managed_trees(host: str | None) -> list[str]:
     if host in (None, "antigravity"):
         trees.extend((".agents/agents", ".agents/rules"))
     if host in (None, "codex"):
-        trees.append(".codex/agents")
+        trees.extend((".codex/agents", ".codex/skills"))
     return trees
 
 

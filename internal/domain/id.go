@@ -1,7 +1,4 @@
-// Package domain holds the Anthropic-native core types that are the single
-// source of truth for the platform. Nothing in this package may depend on
-// adk-go, genai, or any provider SDK — the wire schema of Anthropic Managed
-// Agents is authoritative here.
+// Package domain defines the platform's Anthropic-native core types.
 package domain
 
 import (

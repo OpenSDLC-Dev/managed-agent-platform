@@ -117,7 +117,7 @@ third-party-licenses:
 # the growth, and reaping a fixture whose owner died, are #499.
 test: ripgrep
 	@set -euo pipefail; \
-	coverpkg="$$(go list ./internal/... | grep -vE '/(pgtest|dockertest|sandboxtest|hookedtest|modeltest|blobtest|gcstest|providertest|secretstest|gcpkmstest|webtooltest|identitytest|mcptest|apitest)$$' | paste -sd, -)"; \
+	coverpkg="$$(go run ./tools/testimports -cover)"; \
 	set -x; \
 	go test $(HARNESS_GO_TEST_FLAGS) -count=1 -timeout 30m -coverpkg="$$coverpkg" -coverprofile=coverage.out ./...
 
@@ -184,7 +184,26 @@ harness-doctor:
 harness-doctor-test: harness-doctor
 	python3 -m unittest discover -v -s .harness/tests
 
-verify: harness-doctor-test verify-commit-gate-test issue-triage-guard-test build crossbuild vet fmt-check test cover-gate
+POLICY_BASE ?= origin/main
+.PHONY: project-policy-test
+project-policy-test:
+	python3 .github/scripts/project_policy_test.py
+	python3 .github/scripts/project_policy.py --base "$(POLICY_BASE)"
+	go run ./tools/testimports
+	go run ./tools/changelog check
+	go test -run '^TestCodeRabbitReviewInstructions$$' ./tools/revieweval
+
+.PHONY: smoke-sdk smoke-compose smoke-ant
+smoke-sdk:
+	go test -count=1 -v -run TestRehearsalDefineOutcomes ./acceptance/...
+
+smoke-compose:
+	bash tools/verify-compose
+
+smoke-ant:
+	bash tools/verify-compose --ant
+
+verify: harness-doctor-test project-policy-test verify-commit-gate-test issue-triage-guard-test build crossbuild vet fmt-check test cover-gate
 
 # The live end-to-end eval suite: whole sessions through the public API against
 # the .env endpoint and real Docker sandboxes. NOT part of `verify` — it spends
@@ -205,6 +224,10 @@ verify: harness-doctor-test verify-commit-gate-test issue-triage-guard-test buil
 #
 # Artifacts land in evals/artifacts/ (gitignored): report.json, summary.md, and
 # one transcript per failed attempt (a retried-then-failed task leaves two).
+.PHONY: eval-list
+eval-list:
+	go test -count=1 -v -run '^TestTaskSetIsPinned$$' ./evals
+
 eval: ripgrep
 	RUN_EVALS=1 go test -count=1 -v -timeout 120m ./evals/...
 

@@ -89,6 +89,9 @@ class ProofTests(unittest.TestCase):
         self.probes["happy"]["expect"] = "unstaged"
         run = v.run(self.root, "done", self.session, "Verify the delivery", self.probes)
         location = self.root / ".verify" / run["directory"]
+        template = (location / "verifier-template.md").read_text().splitlines()
+        self.assertEqual(template, ["VERDICT: ", "GIT-TREE: " + run["tree"], "SESSION: ", "MODEL: ", "EFFORT: ", ""])
+        self.assertFalse((location / "verifier.md").exists())
         notes = {"review": {"R04": {"note": "Observed the delivered value.", "proof": "test.log"}},
                  "verifier": {"session": self.session, "model": "fixture", "effort": "high",
                               "verdict": "PASS", "tree": run["tree"], "report": "independent.md"}}
@@ -115,7 +118,26 @@ class ProofTests(unittest.TestCase):
         with patch.dict(v.os.environ, {"VERIFY_GATE_MODE": "observe"}):
             with self.assertRaisesRegex(ValueError, "enforcing session"):
                 v.stamp(self.root, "done", self.session, notes)
+        with self.assertRaisesRegex(ValueError, "review"):
+            v.stamp(self.root, "done", self.session, notes)
+        notes["peer_reviews"] = {"report": "reviews.json"}
+        subject = {k: run[k] for k in ("base", "head", "tree")}
+        parent = {"session": self.session, "model": "fixture", "effort": "high"}
+        verifier = {**parent, **subject, "verdict": "PASS", "session": "codex:independent"}
+        peers = [dict(verifier, session="codex:one"), dict(verifier, session="codex:two")]
+        proof = {"parent": parent, "verifier": verifier, "reviewers": peers}
+        peer_file = location / "reviews.json"
+        for change in ({"reviewers": peers[:1]}, {"reviewers": [peers[0], dict(peers[1], head="stale")]},
+                       {"verifier": dict(verifier, session="codex:unrelated")}, {"parent": dict(parent, session="another")}):
+            peer_file.write_text(json.dumps({**proof, **change}))
+            with self.assertRaises(ValueError):
+                v.stamp(self.root, "done", self.session, notes)
+        peer_file.write_text(json.dumps(proof))
         receipt = v.stamp(self.root, "done", self.session, notes)
+        peer_file.write_text(json.dumps(dict(proof, reviewers=peers[::-1])))
+        with self.assertRaises(ValueError):
+            v.status(self.root, "done", self.session)
+        peer_file.write_text(json.dumps(proof))
         peer = v.run(self.root, "commit", "claude:peer", "Check the staged version", self.probes)
         self.assertEqual(peer["verdict"], "FAIL")
         self.assertEqual(v.status(self.root, "done", self.session), receipt)

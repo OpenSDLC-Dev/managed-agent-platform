@@ -28,6 +28,30 @@ def repository(root):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_checkout_preserves_reachable_release_tags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(Path(directory, "repo"))
+            git(root, "tag", "-a", "v1.2.3", "-m", "release")
+            git(root, "tag", "unrelated")
+            with capture(root, "commit") as snap, snap.checkout() as checkout:
+                self.assertEqual(git(checkout, "tag", "--list"), "v1.2.3")
+                self.assertEqual(git(checkout, "rev-parse", "v1.2.3"), git(root, "rev-parse", "v1.2.3"))
+
+    def test_release_tags_are_frozen_for_all_checkouts_and_the_stamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(Path(directory, "repo"))
+            git(root, "tag", "v1.0.0")
+            with capture(root, "done") as original:
+                with original.checkout() as first:
+                    self.assertEqual(git(first, "tag", "--list"), "v1.0.0")
+                git(root, "tag", "v2.0.0")
+                with original.checkout() as second:
+                    self.assertEqual(git(second, "tag", "--list"), "v1.0.0")
+                with capture(root, "done") as updated, updated.checkout() as latest:
+                    self.assertEqual(updated.tree, original.tree)
+                    self.assertNotEqual(updated.fingerprint, original.fingerprint)
+                    self.assertEqual(git(latest, "tag", "--list"), "v1.0.0\nv2.0.0")
+
     def test_private_index_preserves_git_racy_timestamp_check(self):
         with tempfile.TemporaryDirectory() as directory:
             root = repository(Path(directory, "repo"))

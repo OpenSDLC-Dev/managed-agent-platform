@@ -7,7 +7,7 @@ real managed-agents recording. The verifier's wire-compat rung resolves intentio
 mismatches against this file; an intentional mismatch missing here is a defect. New
 divergences land here in the same PR that introduces them.
 
-Format: **surface** — behavior. *Evidence.* `*Tracked: #N*` names the **open** issue that will settle the entry; a closed issue may appear only as provenance — `(delivered)`, or a trailing `landed for #N` clause (the oldest entries spell it as a standalone *Landed for #N.*) — never as the live tracker. Where that issue is the live tracker of more than one entry — #78, the recording tracker, above all — it carries a parenthetical naming what *this* entry leaves open, because the issue alone cannot. `tools/registrycheck` holds the file to all of this: its shape rules run in `make verify` as that package's own test, and `make registry-check` adds the issue-state rules a credential-free gate cannot. Three sections: architecture/compatibility notes (not mismatches), CONFIRMED deliberate divergences, and INFERRED assumptions (each cross-linked to the issue tracking its confirmation).
+The registry checker validates entry structure and tracker references. [Checks](../tools/registrycheck/registrycheck.go) · [Accepted and rejected examples](../tools/registrycheck/registrycheck_test.go)
 
 ## Architecture & compatibility notes (not divergences)
 

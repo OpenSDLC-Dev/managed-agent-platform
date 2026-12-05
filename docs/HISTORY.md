@@ -1,10 +1,8 @@
 # HISTORY.md — acceptance and decision records
 
-What a changelog structurally cannot hold: acceptance-run records, review-hardening
-records with their evidence, decisions evaluated and rejected, and archived plans'
-progress summaries. A change's **narrative** is written once, in
-[CHANGELOG.md](../CHANGELOG.md) — never duplicated here (the one-writer rule; [contributor guide](../AGENTS.md#review-and-delivery)). The as-built system description is
-[ARCHITECTURE.md](./ARCHITECTURE.md).
+This archive records acceptance runs, review evidence, decisions and archived plans.
+Release narratives appear in [CHANGELOG.md](../CHANGELOG.md). The current system is
+described in [ARCHITECTURE.md](./ARCHITECTURE.md).
 
 Provenance: this file began 2026-07-16 as the verbatim completed-work archive moved out
 of [STATE.md](../STATE.md), and documents — [DIVERGENCES.md](./DIVERGENCES.md) above
@@ -32,6 +30,10 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 ---
 
 ## Delivery slices
+
+### Plan 86 — contributor context
+
+The root guide reserves product and destructive decisions for the owner. CI enforces migration history, domain imports and plan metadata. The harness binds verification and independent reviews to the delivered tree. [Plan 86](./plan/86_agent-context.md)
 
 ### Plan 85 — project verification
 
