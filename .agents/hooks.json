@@ -2,21 +2,38 @@
   "harness-doctor": {
     "SessionStart": [
       {
-        "command": "git -c \"alias.map-doctor=!go run ./tools/harnessdoctor session-start antigravity\" map-doctor",
-        "type": "command"
+        "type": "command",
+        "command": "git -c \"alias.map-doctor=!sh .harness/launch doctor session-start antigravity\" map-doctor"
       }
     ]
   },
   "verify-before-commit": {
     "PreToolUse": [
       {
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file",
         "hooks": [
           {
-            "command": "git -c \"alias.map-pretool=!go run ./tools/harnesshook antigravity\" map-pretool",
-            "type": "command"
+            "type": "command",
+            "command": "git -c \"alias.map-pretool=!sh .harness/launch hook pre-tool-use antigravity\" map-pretool"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-posttool=!sh .harness/launch hook post-tool-use antigravity\" map-posttool"
           }
         ],
-        "matcher": "run_command"
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "git -c \"alias.map-stop=!sh .harness/launch hook stop antigravity\" map-stop"
       }
     ]
   }

@@ -13,6 +13,7 @@
 !/internal/ripgrep/assets/manifest.json
 
 # Go test / coverage artifacts
+/.verify/
 *.test
 *.out
 coverage.*

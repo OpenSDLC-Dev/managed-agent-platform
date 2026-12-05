@@ -1,0 +1,45 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-doctor=!sh .harness/launch doctor session-start codex\" map-doctor"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-pretool=!sh .harness/launch hook pre-tool-use codex\" map-pretool"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-posttool=!sh .harness/launch hook post-tool-use codex\" map-posttool"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-stop=!sh .harness/launch hook stop codex\" map-stop"
+          }
+        ]
+      }
+    ]
+  }
+}

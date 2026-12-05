@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "checks": [
+    {"id": "harness", "when": [".harness/*", "harness/*", ".agents/*", ".claude/*", ".codex/*", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "tools/harnessdoctor/*", "tools/harnesshook/*", "tools/internal/harnesslaunch/*"]},
+    {"id": "review-grammar", "when": ["REVIEW.md", ".github/scripts/*", ".harness/*"]},
+    {"id": "ci-identifiers", "when": [".github/*", "docs/*", "*.md", ".harness/*"]},
+    {"id": "ci-pins", "when": [".github/*", "docs/*", "*.md", ".harness/*"]},
+    {"id": "ci-pipes", "when": [".github/*", "docs/*", "*.md", ".harness/*"]},
+    {"id": "test-hygiene", "when": ["*_test.go", ".github/scripts/test_hygiene*"]},
+    {"id": "citations", "when": ["changelog.d/*", "docs/DIVERGENCES.md", "docs/REFERENCE_PROJECTS.md", "tools/sdkref/*"]},
+    {"id": "gcp-local", "when": ["deploy/gcp/*", "tools/kmsrole/*", "tools/tfcorpus/*"]}
+  ],
+  "exclusions": [
+    {"condition": "offline", "package": "evals", "tests": ["TestDreamPipeline", "TestDreamPipelineHundred", "TestDreamPipelineInPlace", "TestEvals"], "reason": "RUN_EVALS is not set: skipping the live tier (no model is called)", "variable": "RUN_EVALS"},
+    {"condition": "offline", "package": "internal/brain", "tests": ["TestLiveThinkingReplay"], "reason": "RUN_LIVE_MODEL_TESTS is not set: skipping the live tier (no model is called)", "variable": "RUN_LIVE_MODEL_TESTS"},
+    {"condition": "offline", "package": "internal/provider/anthropic", "tests": ["TestIntegrationRealEndpoint"], "reason": "RUN_LIVE_MODEL_TESTS is not set: skipping the live tier (no model is called)", "variable": "RUN_LIVE_MODEL_TESTS"},
+    {"condition": "offline", "package": "internal/provider/openai", "tests": ["TestIntegrationRealEndpoint"], "reason": "RUN_LIVE_MODEL_TESTS is not set: skipping the live tier (no model is called)", "variable": "RUN_LIVE_MODEL_TESTS"},
+    {"condition": "offline", "package": "internal/modelgateway", "tests": ["TestLiveGeminiCountsTheConvertedRequest", "TestLiveGeminiRefusesANamePast128", "TestLiveResponses", "TestLiveBrainThinkingThroughTheGateway", "TestLiveGiteeEmbeddingsAndRerank", "TestLiveZhipuEmbeddings", "TestLiveVendorBehavior", "TestLiveProbes", "TestLiveChatCompletions", "TestLiveConversion", "TestLiveThinkingRoundTrip"], "reason": "RUN_LIVE_MODELGATEWAY is not set: skipping the gateway's live tier (no vendor is called)", "variable": "RUN_LIVE_MODELGATEWAY"},
+    {"condition": "offline", "package": "acceptance", "tests": ["TestLiveDefineOutcomesAcceptance"], "reason": "RUN_LIVE_ACCEPTANCE_TESTS is not set: skipping the live acceptance leg (no model is called)", "variable": "RUN_LIVE_ACCEPTANCE_TESTS"},
+    {"condition": "offline", "package": "internal/executor", "tests": ["TestLivePackageInstallRealApt"], "reason": "RUN_LIVE_PACKAGE_TESTS is not set: skipping the real apt-get install (no package mirror is reached)", "variable": "RUN_LIVE_PACKAGE_TESTS"},
+    {"condition": "offline", "package": "internal/mcp", "tests": ["TestLiveServerListsItsTools"], "reason": "RUN_LIVE_MCP_TESTS is not set: skipping the live MCP tier (no third-party server is dialled)", "variable": "RUN_LIVE_MCP_TESTS"},
+    {"condition": "offline", "package": "internal/blob/gcs", "tests": ["TestLiveMissingBucketIsAnErrorNotAbsence", "TestLiveContract"], "reason": "RUN_LIVE_GCS_TESTS is not set: skipping the live GCS tier (Cloud Storage is not called)", "variable": "RUN_LIVE_GCS_TESTS"},
+    {"condition": "offline", "package": "internal/secrets/gcpkms", "tests": ["TestLiveContract", "TestLiveCeiling"], "reason": "RUN_LIVE_KMS_TESTS is not set: skipping the live KMS tier (Cloud KMS is not called)", "variable": "RUN_LIVE_KMS_TESTS"},
+    {"condition": "offline", "package": "internal/webtool/tavily", "tests": ["TestLiveSearch"], "reason": "RUN_LIVE_WEB_TESTS is not set: skipping the live web tier (no backend is called)", "variable": "RUN_LIVE_WEB_TESTS"},
+    {"condition": "offline", "package": "internal/webtool/jina", "tests": ["TestLiveFetch"], "reason": "RUN_LIVE_WEB_TESTS is not set: skipping the live web tier (no backend is called)", "variable": "RUN_LIVE_WEB_TESTS"},
+    {"condition": "root", "package": "internal/sandbox", "tests": ["TestBulkPrepareShellClassifiesAnUnwritableDirectory", "TestBulkRefusedShell"], "reason": "root ignores the write bit, so this proves nothing"},
+    {"condition": "root", "package": "internal/sandbox/k8s", "tests": ["TestWriteScriptVerifiesDeliveredLength/UnwritableDirectoryIsNotShort"], "reason": "root ignores the write bit, so this proves nothing"},
+    {"condition": "root", "package": "internal/sandbox/k8s", "tests": ["TestWriteScriptVerifiesDeliveredLength/WriteOnlyFile", "TestReadScriptFramesWhatItSent/UnreadableFileSendsNothing"], "reason": "root ignores the read bit, so this proves nothing"},
+    {"condition": "root", "package": "internal/sandbox/k8s", "tests": ["TestProbesReadTheirAnswersThroughAStartupFile/write_refusal_reason"], "reason": "root ignores the write bit, so the create is not refused"},
+    {"condition": "root", "package": "tools/changelog", "tests": ["TestAssembleStagingFailureLeavesEverythingUntouched", "TestRunArchiveFailedArchiveWriteLeavesChangelog"], "reason": "this runner writes through a 0o555 directory, so this proves nothing"},
+    {"condition": "non-linux", "package": "internal/dockertest", "tests": ["TestSweepStraysReapsDeadOwnerAndSparesLiveOwner"], "reason": "dead-owner identity labels are Linux-only"},
+    {"condition": "non-linux", "package": "internal/sandbox", "tests": ["TestUnreplaceableShell"], "reason": "no /proc/self/mountinfo on this host"},
+    {"condition": "non-linux", "package": "internal/sandbox/k8s", "tests": ["TestWriteScriptVerifiesDeliveredLength/ADefaultACLDoesNotDecideAFreshFilesMode"], "reason": "no setfacl on this host, so a default POSIX ACL cannot be staged"},
+    {"condition": "non-linux-gnu", "package": "internal/memsync", "tests": ["TestHashTreeCommandUnderBash", "TestRemoveCommandsUnderBash"], "reason": "GNU extension unavailable on a non-Linux host"},
+    {"condition": "windows", "package": "test_cli.EntryPointTests", "tests": ["test_launcher_probes_the_interpreter_without_consuming_hook_input"], "reason": "POSIX fixture for a Windows Store-style empty alias"}
+  ]
+}

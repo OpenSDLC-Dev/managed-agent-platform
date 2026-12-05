@@ -7,26 +7,47 @@
     "gopls-lsp@claude-plugins-official": true
   },
   "hooks": {
-    "PreToolUse": [
-      {
-        "hooks": [
-          {
-            "command": "git -c \"alias.map-pretool=!go run ./tools/harnesshook claude\" map-pretool",
-            "type": "command"
-          }
-        ],
-        "matcher": "Bash|PowerShell"
-      }
-    ],
     "SessionStart": [
       {
+        "matcher": "startup|resume|clear|compact|fork",
         "hooks": [
           {
-            "command": "git -c \"alias.map-doctor=!go run ./tools/harnessdoctor session-start claude\" map-doctor",
-            "type": "command"
+            "type": "command",
+            "command": "git -c \"alias.map-doctor=!sh .harness/launch doctor session-start claude\" map-doctor"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-pretool=!sh .harness/launch hook pre-tool-use claude\" map-pretool"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-posttool=!sh .harness/launch hook post-tool-use claude\" map-posttool"
           }
         ],
-        "matcher": "startup|clear|fork"
+        "matcher": ".*"
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.map-stop=!sh .harness/launch hook stop claude\" map-stop"
+          }
+        ]
       }
     ]
   },

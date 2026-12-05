@@ -33,6 +33,12 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ## Delivery slices
 
+### Plan 85 — project verification
+
+The Go-to-Python migration compared 15 doctor invocations, 20 generated outputs and 60 native tool decisions against the previous implementation. The migration verification run measured 90.92% Go statement coverage. A separate regression exercised Unicode worktree names through a Windows code-page pipe.
+
+Claude Code, Codex and Antigravity each used a temporary Git checkout and a loopback model on macOS. Each session received the doctor receipt, rejected a commit without evidence and continued after a blocked Stop. After verification, the client created a commit with the expected tree and trailer, then stopped with a delivery proof. No paid model was involved.
+
 | # | Slice | Status |
 |---|---|---|
 | 0 | `internal/domain` (Anthropic-native types) + `internal/telemetry` (OTel/OTLP, context propagation) | ✅ Done |
