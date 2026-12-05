@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,22 @@ from project_policy import check_migrations, check_plans, check_references
 
 
 class ProjectPolicyTest(unittest.TestCase):
+    def test_compatibility_evidence_must_resolve_to_a_current_source(self):
+        guide = "docs/DIVERGENCES.md"
+        register = self.root / guide
+        register.parent.mkdir()
+        contract = self.root / "contract.go"
+        contract.touch()
+        register.write_text("Reads the user's AGENTS.md. [Source](../contract.go)\n")
+        self.assertEqual(check_references(self.root, [guide]), [])
+        for citation in ("AGENTS.md principle #4", "design principle 5",
+                         'docs/ARCHITECTURE.md § "Outcome grading"'):
+            with self.subTest(citation=citation):
+                register.write_text("Evidence\n" + citation)
+                self.assertTrue(any(guide + ":2" in e for e in check_references(self.root, [guide])))
+        register.write_text("[Source](../missing_contract.go)\n")
+        self.assertIn("missing_contract.go", check_references(self.root, [guide])[0])
+
     def test_source_links_follow_renames_and_accept_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -39,6 +56,25 @@ class ProjectPolicyTest(unittest.TestCase):
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
 
+    def test_hygiene_command_rejects_empty_tests_including_baseline_updates(self):
+        script = Path(".github/scripts/test_hygiene_test.py")
+        (self.root / script).parent.mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().with_name(script.name), self.root / script)
+        baseline = (self.root / script).with_name("test_hygiene_baseline.json")
+        baseline.write_text("{}\n")
+        test = self.root / "internal/example_test.go"
+        header = 'package example\nimport "testing"\nfunc TestSize(t *testing.T) {'
+        test.write_text(header + ' /* TODO */ }\n')
+        env = {**os.environ, "TEST_HYGIENE_MODE": "enforce"}
+        command = [sys.executable, str(script)]
+        for flags in ([], ["--write-baseline"]):
+            result = subprocess.run(command + flags, cwd=self.root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("TestSize has no executable statements", result.stderr)
+            self.assertEqual(baseline.read_text(), "{}\n")
+        test.write_text(header + ' if len("abc") != 3 { t.Fatal("size") } }\n')
+        subprocess.run(command, cwd=self.root, env=env, capture_output=True, check=True)
+
     def test_ci_and_review_match_governance_changes(self):
         source = Path(__file__).resolve().parents[2]
         script = Path(".github/scripts/review_checklist_test.py")
@@ -52,6 +88,9 @@ class ProjectPolicyTest(unittest.TestCase):
         self.git("commit", "-qm", "trusted checklist")
         for name, expected in (("tools/testimports/main.go", True), ("tools/testimports/packages.txt", True),
                                (".github/scripts/project_policy.py", True), (".github/scripts/project_policy_test.py", True),
+                               (".github/scripts/test_hygiene_test.py", True), (".github/scripts/verify_commit_gate_test.py", True),
+                               ("internal/domain/dependencies_test.go", True), ("tools/changelog/changelog.go", True),
+                               ("tools/changelog/main.go", True),
                                ("tools/revieweval/eval_test.go", True), (".coderabbit.yaml", True),
                                ("tools/example.go", False)):
             with self.subTest(name=name):

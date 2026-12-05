@@ -94,7 +94,7 @@ Follow up with the verifier’s evidence, prior findings and fix commits.
 - **Incident:** `#346`, `#486`, `#843`, Plan 75 slices 1 & 4.
 
 ### R16 — Verification gate and review rule self-modification audit
-- **Trigger:** `AGENTS.md`, `.harness/`, `harness/`, `.claude/`, `.codex/`, `.agents/`, `REVIEW.md`, `.coderabbit.yaml`, `Makefile`, `tools/testimports/`, `tools/triagecheck/`, `tools/revieweval/eval_test.go`, `.github/workflows/ci.yml`, `.github/scripts/project_policy*.py`, `.github/scripts/review_checklist_test.py`, `.github/scripts/test_hygiene_baseline.json`
+- **Trigger:** `AGENTS.md`, `.harness/`, `harness/`, `.claude/`, `.codex/`, `.agents/`, `REVIEW.md`, `.coderabbit.yaml`, `Makefile`, `internal/domain/dependencies_test.go`, `tools/changelog/`, `tools/testimports/`, `tools/triagecheck/`, `tools/revieweval/eval_test.go`, `.github/workflows/ci.yml`, `.github/scripts/project_policy*.py`, `.github/scripts/review_checklist_test.py`, `.github/scripts/test_hygiene*`, `.github/scripts/verify_commit_gate_test.py`
 - **Check:** When a PR modifies verification rules, coverage exclusions, hygiene baselines, or CI gates, confirm no check was silently weakened or bypassed without explicit rationale and maintainer sign-off.
 - **Incident:** Plan 75 slice 5 (guarding the verifiers).
 

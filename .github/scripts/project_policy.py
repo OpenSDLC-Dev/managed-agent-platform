@@ -14,14 +14,23 @@ MIGRATIONS = "internal/store/migrations"
 VERSION = re.compile(r"([0-9]{4})_[a-z0-9_]+\.sql")
 PLAN = re.compile(r"([0-9]{2,})_[a-z0-9][a-z0-9.-]*\.md")
 STATUSES = {"draft", "approved", "in-progress", "archived"}
-GUIDES = ("README.md", "REVIEW.md", ".harness/README.md", "docs/ARCHITECTURE.md", "docs/REFERENCE_PROJECTS.md")
+REGISTER = "docs/DIVERGENCES.md"
+GUIDES = ("README.md", "REVIEW.md", ".harness/README.md", "docs/ARCHITECTURE.md", "docs/REFERENCE_PROJECTS.md", REGISTER)
+UNLINKED_PRODUCT_CITATION = re.compile(
+    r"""\bAGENTS\.md(?:['’]s|\s+(?:['"“‘]|principle\b|standing product decisions\b))"""
+    r"|\bper AGENTS\.md\b|\bdesign principle\s*#?\d+\b|\bARCHITECTURE\.md\s*§", re.I)
 
 
 def check_references(root, guides=GUIDES):
     errors = []
     for guide in guides:
         try:
-            check_links(root, guide, (root / guide).read_text(encoding="utf-8"))
+            text = (root / guide).read_text(encoding="utf-8")
+            check_links(root, guide, text)
+            if guide == REGISTER:
+                for number, line in enumerate(text.splitlines(), 1):
+                    if UNLINKED_PRODUCT_CITATION.search(line):
+                        errors.append(f"{guide}:{number}: link the current contract as evidence")
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
     return errors

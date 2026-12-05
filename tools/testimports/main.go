@@ -32,13 +32,14 @@ func violations(root, module string, support map[string]bool) ([]string, error) 
 			}
 			rel = filepath.ToSlash(rel)
 			name := entry.Name()
+			ignored := strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
 			if entry.IsDir() {
-				if name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				if ignored || name == "testdata" || name == "vendor" {
 					return fs.SkipDir
 				}
 				return nil
 			}
-			if support[path.Dir(rel)] || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			if ignored || support[path.Dir(rel)] || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 				return nil
 			}
 			parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
@@ -66,7 +67,10 @@ func violations(root, module string, support map[string]bool) ([]string, error) 
 func run() error {
 	cover := flag.Bool("cover", false, "print production internal packages for go test -coverpkg")
 	flag.Parse()
-	module, err := exec.Command("go", "list", "-m").Output()
+	listModule := exec.Command("go", "list", "-m")
+	// Only the module identity is local. Package resolution below still uses go.work.
+	listModule.Env = append(listModule.Environ(), "GOWORK=off")
+	module, err := listModule.Output()
 	if err != nil {
 		return err
 	}

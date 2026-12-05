@@ -13,6 +13,11 @@ import (
 	"testing"
 )
 
+func productionSource(file string) bool {
+	name := filepath.Base(file)
+	return !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") && !strings.HasSuffix(name, "_test.go")
+}
+
 // Inspect imports in inactive OS and build-tag variants as well as today's build.
 func standardDomainImport(name, dir string) bool {
 	parts := strings.Split(name, "/")
@@ -25,7 +30,7 @@ func standardDomainImport(name, dir string) bool {
 	}
 	files, _ := filepath.Glob(filepath.Join(pkg.Dir, "*.go"))
 	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
+		if !productionSource(file) {
 			continue
 		}
 		header, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.PackageClauseOnly)
@@ -44,7 +49,7 @@ func domainImportViolations(dir string) ([]string, error) {
 	standard := make(map[string]bool)
 	var violations []string
 	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
+		if !productionSource(file) {
 			continue
 		}
 		f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
@@ -93,6 +98,8 @@ func TestDomainImportBoundaryAcrossBuilds(t *testing.T) {
 		"within.go":        "package domain\nimport _ \"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mimetab\"",
 		"valid_tagged.go":  "//go:build future\n\npackage domain\nimport _ \"unicode/utf8\"",
 		"wasm_only.go":     "//go:build wasm\n\npackage domain\nimport _ \"syscall/js\"",
+		"_scratch.go":      "package domain\nimport _ \"example.net/ignored\"",
+		".scratch.go":      "package domain\nimport _ \"example.net/ignored\"",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(source), 0600); err != nil {
 			t.Fatal(err)

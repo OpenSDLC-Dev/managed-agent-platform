@@ -464,13 +464,17 @@ def _input(path):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="python3 .harness verify")
+    parser = argparse.ArgumentParser(
+        prog="python3 .harness verify", formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Example probe file for the project-entry check:\n" + json.dumps({"project-entry": {
+            "argv": ["python3", ".harness", "doctor", "check"], "expect": "harness-doctor: OK",
+            "note": "The registered adapters match their sources."}}, indent=2))
     parser.add_argument("action", choices=("triggers","run","stamp","status"))
     parser.add_argument("--for", dest="purpose", choices=("commit","done"), default="done")
     parser.add_argument("--session", help="session token from the native startup receipt")
     parser.add_argument("--change", default="Verify the current project changes")
     parser.add_argument("--note", default="", help="repair hypothesis for this verification run")
-    parser.add_argument("--probes", help="JSON of explicit probe argv, expected output and observation, keyed by check ID")
+    parser.add_argument("--probes", metavar="PATH", help="JSON file keyed by triggered probe IDs")
     parser.add_argument("--observations", help="review observations and verification boundaries for stamp")
     args = parser.parse_args(argv)
     try:
