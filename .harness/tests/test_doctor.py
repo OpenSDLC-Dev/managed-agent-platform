@@ -30,23 +30,6 @@ def write(root, name, content):
     return dest
 
 
-def command(host, alias, subcommand):
-    return f'git -c "alias.{alias}=!sh .harness/launch {subcommand} {host}" {alias}'
-
-
-def old_registrations(host):
-    session = {"type": "command", "command": command(host, "map-doctor", "doctor session-start")}
-    pre = {"type": "command", "command": command(host, "map-pretool", "hook pre-tool-use")}
-    if host == "antigravity":
-        return {"harness-doctor": {"SessionStart": [session]},
-                "verify-before-commit": {"PreToolUse": [{"matcher": "run_command", "hooks": [pre]}]}}
-    group = {"hooks": [pre]}
-    if host == "claude":
-        group["matcher"] = "Bash|PowerShell"
-    return {"hooks": {"SessionStart": [{"matcher": "startup|clear|fork", "hooks": [session]}],
-                      "PreToolUse": [group]}}
-
-
 def registrations(host):
     return json.loads((HARNESS / "hooks" / (host + ".json")).read_text())
 
@@ -153,22 +136,21 @@ class DoctorTest(unittest.TestCase):
             self.assertIn("harness-doctor: OK", self.call(0, "session-start", host))
         self.call(2, "check", "--host", "unknown")
 
-    def test_upgrade_exact_old_registrations_and_preserve_json_numbers(self):
+    def test_sync_restores_missing_callbacks_and_preserves_json_numbers(self):
         for host, out in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
                           ("antigravity", ".agents/hooks.json")):
-            old = json.dumps(old_registrations(host)).replace("sh .harness/launch doctor session-start",
-                        "go run ./tools/harnessdoctor session-start").replace(
-                        "sh .harness/launch hook pre-tool-use", "go run ./tools/harnesshook")
+            doc = registrations(host)
+            events = doc["verify-before-commit" if host == "antigravity" else "hooks"]
+            del events["PostToolUse"], events["Stop"]
+            partial = json.dumps(doc)
             if host == "claude":
-                old = old.replace('{', '{"precision":0.12345678901234567890123,"empty":[],', 1)
-            self.put(out, old)
+                partial = partial.replace('{', '{"precision":0.12345678901234567890123,"empty":[],', 1)
+            self.put(out, partial)
         self.assertIn(".codex/hooks.json", self.call(1, "check"))
         self.call(0, "sync")
         self.call(0, "check")
         self.assertIn("0.12345678901234567890123", (self.root / ".claude/settings.json").read_text())
         self.assertEqual(json.loads((self.root / ".claude/settings.json").read_text())["empty"], [])
-        for path in (".claude/settings.json", ".agents/hooks.json", ".codex/hooks.json"):
-            self.assertNotIn("go run", (self.root / path).read_text())
         unknown = json.dumps(registrations("codex")).replace("sh .harness/launch hook pre-tool-use", "go run ./tools/custom")
         old = self.put(".codex/hooks.json", unknown)
         original = old.read_bytes()

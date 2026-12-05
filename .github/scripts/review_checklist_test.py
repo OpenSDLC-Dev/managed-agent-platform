@@ -32,9 +32,6 @@ GATE_PATHS = (
     ".agents/",
     ".harness/",
     "harness/",
-    "tools/harnessdoctor/",
-    "tools/harnesshook/",
-    "tools/internal/harnesslaunch/",
     "AGENTS.md",
     "REVIEW.md",
     "Makefile",
@@ -154,8 +151,8 @@ def self_test() -> None:
     ]
     harness_files = [
         "AGENTS.md", ".codex/hooks.json", ".agents/rules/wire.md",
-        ".harness/skills/verify/SKILL.md", "tools/harnessdoctor/main.go", "tools/harnesshook/main.go",
-        "tools/internal/harnesslaunch/launch.go",
+        ".harness/skills/verify/SKILL.md", ".harness/skills/review/SKILL.md",
+        ".harness/launch", ".harness/registry.py",
     ]
     assert gate_modifications(harness_files) == harness_files
     print("detector self-test: ok")

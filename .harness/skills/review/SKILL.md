@@ -1,5 +1,5 @@
 ---
-name: run-reviews
+name: review
 description: Dispatch the independent platform verifier and the reviewers required for the committed branch diff before opening or updating a PR.
 ---
 

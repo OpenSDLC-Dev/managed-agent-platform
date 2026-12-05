@@ -40,7 +40,7 @@ Fix the cause of a failure. Preserve tests, evidence and gate integrity. After t
 ## Review and delivery
 
 1. Work on a branch off fresh `main`. Each notable change gets a [changelog fragment](./changelog.d/README.md) in the same PR. Keep `README.md`, active plans and `STATE.md` current. Only the release workflow assembles or archives changelog sections.
-2. Use the `run-reviews` skill on the committed diff. Load `REVIEW.md` from `origin/main` and apply its diff-triggered checklist. Run two independent `reviewer` sessions. A change consisting exclusively of ordinary documentation may use one. Changes to agent instructions, review rules, build or CI gates, harness sources or their adapters always need both reviews. Keep the verifier in every tier.
+2. Use the `review` skill on the committed diff. Load `REVIEW.md` from `origin/main` and apply its diff-triggered checklist. Run two independent `reviewer` sessions. A change consisting exclusively of ordinary documentation may use one. Changes to agent instructions, review rules, build or CI gates, harness sources or their adapters always need both reviews. Keep the verifier in every tier.
 3. Verification and review use the development model with equal or higher observable reasoning effort. Record effective settings from the host for the parent and each child. Follow the skill when a host override lowers them or inheritance cannot be confirmed.
 4. Reproduce findings, fix confirmed defects and respond to others with evidence. Reverify behavioral changes. Include verdicts and evidence in the PR. Squash merge only after all required checks pass and all review threads are settled, then sync local `main`. See [RELEASING.md](./docs/RELEASING.md) for releases.
 

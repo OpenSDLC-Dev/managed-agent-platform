@@ -1,7 +1,7 @@
 {
   "version": 1,
   "checks": [
-    {"id": "harness", "when": [".harness/*", "harness/*", ".agents/*", ".claude/*", ".codex/*", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "tools/harnessdoctor/*", "tools/harnesshook/*", "tools/internal/harnesslaunch/*"]},
+    {"id": "harness", "when": [".harness/*", "harness/*", ".agents/*", ".claude/*", ".codex/*", "AGENTS.md", "CLAUDE.md", "GEMINI.md"]},
     {"id": "review-grammar", "when": ["REVIEW.md", ".github/scripts/*", ".harness/*"]},
     {"id": "ci-identifiers", "when": [".github/*", "docs/*", "*.md", ".harness/*"]},
     {"id": "ci-pins", "when": [".github/*", "docs/*", "*.md", ".harness/*"]},
