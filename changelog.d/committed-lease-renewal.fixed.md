@@ -1,0 +1,1 @@
+- Model turns and executor tasks can finish after a lease renewal commits but its response times out. A reclaimed task stays with its new holder (#400).

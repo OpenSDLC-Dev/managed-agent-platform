@@ -31,6 +31,16 @@ new directory and in-repo citations re-pointed in the moving PR (plan
 
 ## Delivery slices
 
+### Plan 88 — committed lease renewal
+
+On the original keeper, a second connection observed the committed renewal
+while the claimant's response was withheld. The client then timed out and
+discarded the turn. With the claim generation in place the holder can renew
+again and settle. A rival reclaim during the same window cancels the first
+holder and lets the replacement settle. The rollout test also presents the
+replacement's exact expiry to the stale holder after a legacy reclaim.
+[Regression tests](../internal/queue/keeper_recovery_test.go) · [Plan 88](./plan/88_claim-generation.md)
+
 ### Plan 87 — contributor context
 
 The root guide reserves product and destructive decisions for the owner. CI enforces migration history, domain imports and plan metadata. The harness binds verification and independent reviews to the delivered tree. [Plan 87](./plan/87_agent-context.md)
@@ -4332,6 +4342,7 @@ live-lease guard does not save it, a rival's fresh lease being live by definitio
 What #400 inherits is therefore a real fencing token — an owner or generation identity
 threaded through `Claim`/`Extend`/`Complete`/`Requeue` — which is why it is triaged as
 needing a plan, and why it stays unbuilt while the race remains unobserved.
+[Plan 88](#plan-88--committed-lease-renewal) records the subsequent reproduction and fix.
 
 ---
 

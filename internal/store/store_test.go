@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 78
+const wantMigrations = 79
 
 func TestSessionBudgetUpgradePreservesExistingSessions(t *testing.T) {
 	ctx := t.Context()
