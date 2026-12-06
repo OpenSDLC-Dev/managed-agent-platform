@@ -26,10 +26,11 @@ class CommitProofContract(unittest.TestCase):
         self.call(["git", "config", "user.email", "fixture@example.invalid"])
         shutil.copytree(ROOT / ".harness", self.root / ".harness",
                         ignore=shutil.ignore_patterns("__pycache__", "tests"))
-        parser = Path(".github/scripts/review_checklist_test.py")
-        (self.root / parser.parent).mkdir(parents=True)
-        shutil.copy2(ROOT / parser, self.root / parser)
-        shutil.copy2(ROOT / "REVIEW.md", self.root / "REVIEW.md")
+        for name in (".github/scripts/review_checklist_test.py", "REVIEW.md",
+                     "tools/triagecheck/schema.json", "docs/REFERENCE_PROJECTS.md"):
+            target = self.root / name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy2(ROOT / name, target)
         self.put("AGENTS.md", "Maintain via python3 .harness doctor check and sync.\n")
         self.put(".gitignore", "/.verify/\n__pycache__/\n")
         self.put("go.mod", "module fixture.example/test\n\ngo 1.23\n")

@@ -7,6 +7,7 @@
     {"id": "ci-pins", "when": [".github/*", "docs/*", "*.md", ".harness/*"]},
     {"id": "ci-pipes", "when": [".github/*", "docs/*", "*.md", ".harness/*"]},
     {"id": "test-hygiene", "when": ["*_test.go", ".github/scripts/test_hygiene*"]},
+    {"id": "project-policy", "when": ["AGENTS.md", "README.md", "REVIEW.md", ".coderabbit.yaml", ".harness/README.md", ".harness/manifest.json", "cmd/*", "internal/*", "docs/ARCHITECTURE.md", "docs/DIVERGENCES.md", "docs/REFERENCE_PROJECTS.md", "docs/plan/*", "tools/revieweval/eval_test.go", "tools/testimports/*", ".github/scripts/project_policy*.py", "Makefile", ".github/workflows/ci.yml"]},
     {"id": "citations", "when": ["changelog.d/*", "docs/DIVERGENCES.md", "docs/REFERENCE_PROJECTS.md", "tools/sdkref/*"]},
     {"id": "gcp-local", "when": ["deploy/gcp/*", "tools/kmsrole/*", "tools/tfcorpus/*"]}
   ],

@@ -36,8 +36,8 @@ def _schema(table, required: set[str], optional=()):
         raise ValueError(f"missing field {sorted(missing)[0]!r}")
 
 
-def _names(items, pattern, what):
-    if (not isinstance(items, list) or not items or
+def _names(items, pattern, what, *, optional=False):
+    if (not isinstance(items, list) or (not items and not optional) or
             any(not isinstance(x, str) or not pattern.fullmatch(x) for x in items)):
         raise ValueError(f"invalid {what} list {items!r}")
     if len(set(items)) != len(items):
@@ -86,14 +86,15 @@ def manifest(root: Path) -> dict:
             _role(role)
         for key, values in data.items():
             names = values if key == "skills" else [entry["name"] for entry in values]
-            _names(names, SLUG, key)
+            _names(names, SLUG, key, optional=key in ("skills", "rules"))
             if key == "agents":
                 missing = {"issue-triage", "reviewer", "verifier"} - set(names)
                 if missing:
                     raise ValueError(f"register required role {sorted(missing)[0]}")
             folder = safe_path(root, f".harness/{key}")
             expected = sorted(names if key == "skills" else (name + ".md" for name in names))
-            if sorted(item.name for item in folder.iterdir()) != expected:
+            actual = sorted(item.name for item in folder.iterdir()) if folder.exists() else []
+            if actual != expected:
                 raise ValueError(f"{folder}: entries differ from registered {key} {expected}")
     except ValueError as error:
         raise ValueError(f"{MANIFEST}: {error}") from error

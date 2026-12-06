@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -193,6 +195,19 @@ func TestWellFormedID(t *testing.T) {
 	} {
 		if WellFormedID(id, PrefixAgent) {
 			t.Errorf("%s: %q should be malformed", name, id)
+		}
+	}
+}
+
+// Guard the public spellings independently of the constants used to mint IDs.
+func TestWireIDPrefixSet(t *testing.T) {
+	want := strings.Fields("agent depl drm drun env file mem memstore memver outc sesn sesrsc session sevt skill skillver skver sthr vcrd vlt work")
+	if got := slices.Sorted(maps.Keys(knownPrefixes)); !slices.Equal(got, want) {
+		t.Fatalf("accepted wire prefixes %v, want %v", got, want)
+	}
+	for _, prefix := range want {
+		if id := ID(prefix + "_12345"); !id.Valid() {
+			t.Errorf("public ID %q rejected", id)
 		}
 	}
 }

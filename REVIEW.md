@@ -1,8 +1,6 @@
 # REVIEW.md — Diff-Triggered Review & Reliability Guide
 
-Reviewers and the independent verifier MUST read this file from the base branch (`git show origin/main:REVIEW.md`) so a pull request cannot weaken the rules judging itself. If `REVIEW.md` does not yet exist on `origin/main`, read the repository root copy.
-
-To list only the items triggered by the current diff, run:
+Use the base branch's checklist. List the changed paths it covers with
 
 ```bash
 python3 .github/scripts/review_checklist_test.py --diff origin/main
@@ -10,24 +8,20 @@ python3 .github/scripts/review_checklist_test.py --diff origin/main
 
 ## Severity rubric
 
-Tag every review finding with one severity so authors and maintainers can prioritize cleanly:
-
-- **Important** — must fix before merge (correctness, security, wire compatibility, data integrity, concurrency/race bug, migration hazard, or weakened verification gate).
-- **Nit** — optional polish (naming, phrasing, minor readability). Never blocks merge on its own.
-- **Pre-existing** — issue already present on `origin/main` outside this PR's diff. Do not hold the PR author responsible; file or reference a GitHub issue instead.
+- **Important** findings block merge. They affect correctness, security, compatibility, data integrity, concurrency, migrations or verification.
+- **Nit** covers optional improvements.
+- **Pre-existing** identifies an issue already present on the base. Link its backlog item.
 
 ## Iterative review context
 
-Review and verification rounds build on each other rather than restarting blind. Pass the verifier's evidence, prior review findings, and any fix commits into follow-up passes so reviewers verify fixes and hunt deeper regressions instead of repeating settled checks.
+Follow up with the verifier’s evidence, prior findings and fix commits.
 
 ## Diff-triggered reliability checklist
 
-Each item has a diff-readable trigger, a concrete check, and the incident or PR behind it. Only check the items whose trigger matches the diff (typically 2 to 6 items per PR).
-
 ### R01 — Migration immutability and rollback safety
 - **Trigger:** `internal/store/migrations/`
-- **Check:** Confirm no previously merged migration file was edited or renamed; new DDL lives in a new higher-numbered file; no statement forbidden inside a single transaction (`CREATE INDEX CONCURRENTLY`) is present; verify older binaries still run cleanly or document the deploy ordering.
-- **Incident:** Plan 69 slice 7b (`docs/HISTORY.md`), `AGENTS.md` migration invariant.
+- **Check:** Check that the DDL works inside the migrator’s transaction and that older binaries remain compatible. Where rollout order matters, check the upgrade procedure.
+- **Incident:** Plan 69 slice 7b (`docs/HISTORY.md`). Migration history is enforced by `.github/scripts/project_policy.py`.
 
 ### R02 — Lock-vs-timestamp semantics (`now()` vs `clock_timestamp()`)
 - **Trigger:** `internal/store/`, `internal/api/`, `internal/events/`, `internal/queue/`
@@ -36,7 +30,7 @@ Each item has a diff-readable trigger, a concrete check, and the incident or PR 
 
 ### R03 — Object-delete transaction isolation
 - **Trigger:** `internal/store/`, `internal/api/`, `internal/executor/`
-- **Check:** Any code path that enqueues pending object deletions must begin its transaction with `store.BeginObjectDelete` (`READ COMMITTED`) and write through `store.EnqueueObjectDeletes`, never raw `INSERT INTO pending_object_deletes`.
+- **Check:** Look for writes that bypass the typed object-delete transaction or the live-reference check in `store.EnqueueObjectDeletes`.
 - **Incident:** `#578`, `#703`, migration `0046_files_object_key.sql`.
 
 ### R04 — Wire schema compatibility and `docs/DIVERGENCES.md`
@@ -51,8 +45,8 @@ Each item has a diff-readable trigger, a concrete check, and the incident or PR 
 
 ### R06 — `internal/domain` stdlib-only containment
 - **Trigger:** `internal/domain/`
-- **Check:** Confirm `internal/domain` imports only the Go standard library — no `adk-go`, `genai`, MCP SDK, `go-jose`, or provider SDK types.
-- **Incident:** `AGENTS.md` non-negotiable design principles 1 & 2.
+- **Check:** Check that provider-specific representations and lossy conversions stay at protocol boundaries, including when expressed using standard-library types.
+- **Incident:** The domain import contract is exercised by `internal/domain/dependencies_test.go`.
 
 ### R07 — Egress policy withdrawal, destination binding, and host validation
 - **Trigger:** `internal/egress/`, `internal/gate/`, `internal/gaterun/`, `internal/vaultresolve/`, `internal/dialguard/`
@@ -86,21 +80,21 @@ Each item has a diff-readable trigger, a concrete check, and the incident or PR 
 
 ### R13 — GCP foundation/environment split, KMS IAM roles, and bash 3.2 portability
 - **Trigger:** `deploy/gcp/`, `tools/kmsrole/`, `tools/tfcorpus/`
-- **Check:** Confirm `environment/` owns no unrecoverable resource kind, each GCP identity's KMS role matches `Encrypt`/`Decrypt` callers (`make gcp-kms-role-check`), and operator shell scripts avoid bash-4 constructs (`make gcp-lint`).
+- **Check:** Check whether the split, KMS caller and shell portability checks cover new resource types, callers and scripts. Assess recoverability of new environment resources.
 - **Incident:** `#748`/`#750`, `#754`, `#758`/`#761`/`#762`.
 
 ### R14 — GitHub Actions pin hygiene and `pipefail` safety
 - **Trigger:** `.github/workflows/`, `.github/scripts/`
-- **Check:** Every `uses:` is pinned to a commit SHA, every `actions/checkout` sets `persist-credentials: false`, setup-go uses `go-version-file: go.mod`, and no pipeline stage exits early before EOF (`grep -q`, `head`) under `pipefail` (`make pins-test pipes-test`).
+- **Check:** Check whether new workflow syntax and actions are covered by `make pins-test pipes-test`. Examine any paths the parsers cannot evaluate.
 - **Incident:** `#472`/`#518`, `#558`, `#763`.
 
 ### R15 — Test honesty and hygiene
 - **Trigger:** `_test.go`
-- **Check:** Confirm tests fail when the behavior under test is broken (never mirror the implementation or mock away the invariant), add no unannotated `time.Sleep` or silent `t.Skip` (`make test-hygiene-test`), and leave no leaked processes or Docker containers.
+- **Check:** Break the claimed behavior and check that the test detects it through a real caller. Compare processes and containers before and after the run for leaks.
 - **Incident:** `#346`, `#486`, `#843`, Plan 75 slices 1 & 4.
 
 ### R16 — Verification gate and review rule self-modification audit
-- **Trigger:** `AGENTS.md`, `.harness/`, `.claude/`, `.codex/`, `.agents/`, `REVIEW.md`, `Makefile`, `.github/workflows/ci.yml`, `.github/scripts/test_hygiene_baseline.json`
+- **Trigger:** `AGENTS.md`, `.harness/`, `harness/`, `.claude/`, `.codex/`, `.agents/`, `REVIEW.md`, `.coderabbit.yaml`, `Makefile`, `internal/domain/dependencies_test.go`, `tools/changelog/`, `tools/testimports/`, `tools/triagecheck/`, `tools/revieweval/eval_test.go`, `.github/workflows/ci.yml`, `.github/scripts/project_policy*.py`, `.github/scripts/review_checklist_test.py`, `.github/scripts/test_hygiene*`, `.github/scripts/verify_commit_gate_test.py`
 - **Check:** When a PR modifies verification rules, coverage exclusions, hygiene baselines, or CI gates, confirm no check was silently weakened or bypassed without explicit rationale and maintainer sign-off.
 - **Incident:** Plan 75 slice 5 (guarding the verifiers).
 

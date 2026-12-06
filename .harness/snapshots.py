@@ -79,6 +79,7 @@ class Snapshot:
     changed: tuple[str, ...]
     object_format: str
     env: dict[str, str]
+    release_tags: bytes
 
     def read(self, revision, path):
         return git(self.root, "show", f"{revision}:{path}", env=self.env)
@@ -96,6 +97,8 @@ class Snapshot:
             alternates.write_bytes(b"".join(os.fsencode(path) + b"\n" for path in alternate_paths))
             git(dest, "update-ref", "HEAD", self.head)
             git(dest, "update-ref", "refs/remotes/origin/main", self.base)
+            if self.release_tags:
+                git(dest, "update-ref", "--stdin", data=self.release_tags)
             git(dest, "read-tree", "--reset", "-u", self.tree)
             # make ripgrep validates these pinned, ignored downloads against the tracked manifest.
             assets = Path("internal/ripgrep/assets")
@@ -195,6 +198,9 @@ def capture(directory: Path, purpose: str, session: str | None = None):
         for revision in {merge_base, head}:
             changed.update(_paths(git(root, "diff", "--no-ext-diff", "--no-renames",
                                       "--name-only", "-z", revision, tree, "--", env=env)))
-        identity = json.dumps([str(git_dir), purpose, base, head, tree], separators=(",", ":"))
+        release_tags = git(root, "for-each-ref", "--merged=" + head, "--sort=refname",
+                           "--format=create %(refname) %(objectname)", "refs/tags/v[0-9]*")
+        identity = json.dumps([str(git_dir), purpose, base, head, tree, hashlib.sha256(release_tags).hexdigest()],
+                              separators=(",", ":"))
         fingerprint = hashlib.sha256(identity.encode()).hexdigest()
-        yield Snapshot(root, purpose, base, head, tree, fingerprint, tuple(sorted(changed)), object_format, env)
+        yield Snapshot(root, purpose, base, head, tree, fingerprint, tuple(sorted(changed)), object_format, env, release_tags)

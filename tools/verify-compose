@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Start an isolated development stack and exercise its public SDK/CLI entry points.
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root/deploy/compose"
+case "$#:${1:-}" in
+    0:|1:--ant) ;;
+    *) echo "usage: tools/verify-compose [--ant]" >&2; exit 2 ;;
+esac
+scratch=$(mktemp -d)
+COMPOSE_PROJECT_NAME="verify-$(basename "$scratch" | tr '[:upper:].' '[:lower:]-')"
+export COMPOSE_PROJECT_NAME
+export COMPOSE_ENV_FILES="$PWD/.env.example"
+export CONTROLPLANE_PORT=0 MODELGATEWAY_PORT=0
+cleanup() {
+    status=$?
+    ./compose down -v || status=1
+    if [[ $(docker image inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' \
+        "$COMPOSE_PROJECT_NAME:local" 2>/dev/null) == "$COMPOSE_PROJECT_NAME" ]]; then
+        docker image rm "$COMPOSE_PROJECT_NAME:local" || status=1
+    fi
+    rm -rf -- "$scratch"
+    exit "$status"
+}
+trap cleanup EXIT
+
+./compose up -d --build postgres minio controlplane brain modelgateway
+controlplane=$(./compose port controlplane 8080)
+gateway=$(./compose port modelgateway 8090)
+python3 -I smoke_login.py --controlplane-port "${controlplane##*:}" \
+    --gateway-port "${gateway##*:}" --key-file "$scratch/key"
+server="http://localhost:${controlplane##*:}"
+for resource in agents environments; do
+    curl --fail --silent --show-error --header @- "$server/v1/$resource" \
+        <<< "x-api-key: $(cat "$scratch/key")" | python3 -c 'import json,sys; sys.exit(not isinstance(json.load(sys.stdin)["data"],list))'
+done
+
+if [[ ${1:-} == --ant ]]; then
+    (cd "${ANT_CLI_SOURCE:-$root/../../anthropic-cli}" && go build -o "$scratch/ant" ./cmd/ant)
+    export ANTHROPIC_API_KEY
+    ANTHROPIC_API_KEY=$(cat "$scratch/key")
+    "$scratch/ant" --base-url "$server" beta:agents list
+    "$scratch/ant" --base-url "$server" beta:environments list
+fi

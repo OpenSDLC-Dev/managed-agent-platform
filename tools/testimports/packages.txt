@@ -1,0 +1,14 @@
+internal/api/apitest
+internal/blob/blobtest
+internal/blob/gcs/gcstest
+internal/dockertest
+internal/identity/identitytest
+internal/mcp/mcptest
+internal/modeltest
+internal/pgtest
+internal/provider/providertest
+internal/sandbox/hookedtest
+internal/sandbox/sandboxtest
+internal/secrets/gcpkms/gcpkmstest
+internal/secrets/secretstest
+internal/webtool/webtooltest

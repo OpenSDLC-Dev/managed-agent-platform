@@ -28,7 +28,7 @@ SKIP_RE = re.compile(r"\.(?:Skip|Skipf|SkipNow)\s*\(")
 ALLOW_RE = re.compile(r"//\s*hygiene:allow\b")
 
 
-def strip_go_comments_and_strings(source: str) -> list[str]:
+def strip_go_comments_and_strings(source: str, allow_annotated: bool = True) -> list[str]:
     """Return per-line Go code with comments and string/rune literals blanked.
 
     Lines carrying `// hygiene:allow` are cleared completely so justified uses
@@ -39,7 +39,7 @@ def strip_go_comments_and_strings(source: str) -> list[str]:
     in_block = False
     in_raw = False
     for raw_line in source.splitlines():
-        if not in_block and not in_raw and ALLOW_RE.search(raw_line):
+        if allow_annotated and not in_block and not in_raw and ALLOW_RE.search(raw_line):
             out_lines.append("")
             continue
         buf: list[str] = []
@@ -114,6 +114,12 @@ def count_source(source: str) -> tuple[int, int]:
     return sleep_n, skip_n
 
 
+def empty_tests(source: str) -> list[str]:
+    code = "\n".join(strip_go_comments_and_strings(source, allow_annotated=False))
+    names = re.findall(r"(?m)^\s*func\s+(Test\w*)\s*\([^)]*\)\s*\{\s*\}", code)
+    return [name for name in names if not name[4:5].islower()]
+
+
 def tracked_test_files() -> list[pathlib.Path]:
     out = subprocess.check_output(
         ["git", "ls-files", "*_test.go"], cwd=ROOT, text=True
@@ -134,15 +140,18 @@ def tracked_test_files() -> list[pathlib.Path]:
     return sorted(paths, key=lambda p: p.relative_to(ROOT).as_posix())
 
 
-def scan_repo() -> dict[str, dict[str, int]]:
+def scan_repo() -> tuple[dict[str, dict[str, int]], list[str]]:
     counts: dict[str, dict[str, int]] = {}
+    empty = []
     for p in tracked_test_files():
         if not p.exists():
             continue
-        s, k = count_source(p.read_text(encoding="utf-8"))
+        source = p.read_text(encoding="utf-8")
+        empty.extend(f"{p.relative_to(ROOT)}: {name} has no executable statements" for name in empty_tests(source))
+        s, k = count_source(source)
         if s or k:
             counts[p.relative_to(ROOT).as_posix()] = {"sleep": s, "skip": k}
-    return counts
+    return counts, empty
 
 
 def self_test() -> None:
@@ -163,13 +172,28 @@ t.Skip("raw")`
 '''
     s, k = count_source(sample)
     assert (s, k) == (1, 2), f"self-test failed: got {(s, k)}, want (1, 2)"
+    bodies = '''func TestEmpty(t *testing.T) { /* planned assertion */ }
+func TestMulti(
+    t *testing.T,
+) { // TODO
+}
+func TestReal(t *testing.T) { runContract(t) }
+func TestPaid(t *testing.T) {
+    t.Skip("consent") // hygiene:allow paid tier
+}
+const sample = `func TestQuoted(t *testing.T) {}`
+'''
+    assert empty_tests(bodies) == ["TestEmpty", "TestMulti"]
     print("detector self-test: ok")
 
 
 def main() -> int:
     self_test()
-    counts = scan_repo()
+    counts, empty = scan_repo()
     if "--write-baseline" in sys.argv:
+        if empty:
+            print("\n".join(empty), file=sys.stderr)
+            return 1
         BASELINE_PATH.write_text(
             json.dumps(counts, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
@@ -188,7 +212,7 @@ def main() -> int:
         print(f"invalid TEST_HYGIENE_MODE={mode!r} (want enforce or observe)", file=sys.stderr)
         return 1
 
-    regressions: list[str] = []
+    regressions: list[str] = list(empty)
     improvements: list[str] = []
     for path in sorted(set(counts) | set(baseline)):
         cur = counts.get(path, {"sleep": 0, "skip": 0})

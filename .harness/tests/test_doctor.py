@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -200,9 +201,10 @@ class DoctorTest(unittest.TestCase):
         original = (self.root / "AGENTS.md").read_bytes()
         for path, text, diagnostic in (
             ("AGENTS.md", "line\n" * 201, "200"),
-            ("AGENTS.md", "doctor check\n", "sync"),
+            ("AGENTS.md", "\n", "non-empty"),
             ("AGENTS.md", original.decode() + "[missing](./absent.md)", "absent.md"),
             (".agents/skills/local/SKILL.md", "local workflow\n", "unregistered adapter"),
+            (".codex/skills/local/SKILL.md", "shadow workflow\n", "unregistered adapter"),
             (".claude/CLAUDE.md", "shadowing\n", "competing project instructions"),
             (".harness/agents/extra.md", "new role\n", "entries differ"),
             (".harness/rules/storage.md", "[missing](../absent.md)", "absent.md"),
@@ -227,6 +229,23 @@ class DoctorTest(unittest.TestCase):
         else:
             (self.root / ".harness/launch").chmod(0o644)
         self.assertIn("executable permission", self.call(1, "check"))
+
+    def test_optional_context_and_actionable_recovery(self):
+        catalog = self.root / ".harness/manifest.json"
+        data = json.loads(catalog.read_text())
+        data.update(skills=[], rules=[])
+        catalog.write_text(json.dumps(data))
+        self.put("AGENTS.md", "Ask the owner about unresolved product choices.\n")
+        self.assertIn("entries differ", self.call(1, "sync"))
+        for kind in ("skills", "rules"):
+            shutil.rmtree(self.root / ".harness" / kind)
+        self.call(0, "sync")
+        self.assertEqual(self.call(0, "rules", "Makefile"), "")
+        self.call(0, "check")
+        (self.root / ".codex/agents/reviewer.toml").unlink()
+        failure = self.call(1, "check")
+        for detail in (".codex/agents/reviewer.toml", ".harness doctor sync", ".harness doctor check"):
+            self.assertIn(detail, failure)
 
     def test_role_schema_and_native_toml(self):
         catalog = self.root / ".harness/manifest.json"

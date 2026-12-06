@@ -9,6 +9,7 @@ import (
 )
 
 const usage = `usage:
+  changelog check    [-dir changelog.d]
   changelog assemble -version X.Y.Z [-date YYYY-MM-DD] [-changelog CHANGELOG.md] [-dir changelog.d]
   changelog notes    -version X.Y.Z [-out FILE] [-cap BYTES] [-changelog CHANGELOG.md]
   changelog latest   [-changelog CHANGELOG.md]
@@ -20,6 +21,22 @@ func main() {
 		log.Fatal(usage)
 	}
 	switch os.Args[1] {
+	case "check":
+		fs := flag.NewFlagSet("check", flag.ExitOnError)
+		dir := fs.String("dir", "changelog.d", "fragment directory")
+		fs.Usage = func() {
+			fmt.Fprintf(fs.Output(), "Validate fragment names matching %s and bodies up to %d bytes.\n", fragNameRe, maxFragmentBytes)
+			fs.PrintDefaults()
+		}
+		_ = fs.Parse(os.Args[2:])
+		if fs.NArg() != 0 {
+			log.Fatal("check accepts a directory via -dir")
+		}
+		fragments, err := loadFragments(*dir)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("%d valid fragments, %d bytes maximum per fragment\n", len(fragments), maxFragmentBytes)
 	case "assemble":
 		fs := flag.NewFlagSet("assemble", flag.ExitOnError)
 		version := fs.String("version", "", "release version (X.Y.Z, required)")

@@ -20,6 +20,7 @@ jobs:
           # step — checkout v6+ would otherwise leave it in a credentials file
           # wired into the job's git config.
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -27,6 +28,10 @@ jobs:
       # (the verifier runs the same targets via `make verify`).
       - name: Check project agent adapters and native hook contracts
         run: make harness-doctor-test
+      - name: Check migration history, contributor references and project policies
+        env:
+          POLICY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: make project-policy-test
       - run: make build
       - run: make crossbuild
       - run: make vet
@@ -38,9 +43,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
-          gate_hits="$(printf '%s\n' "$changed" | grep -E '^(\.(claude|codex|agents|harness)/|harness/|AGENTS\.md$|REVIEW\.md$|Makefile$|\.github/workflows/ci\.yml$|\.github/scripts/test_hygiene_baseline\.json$)' || true)"
+          gate_hits="$(python3 .github/scripts/review_checklist_test.py --diff "$BASE_SHA" --gate-files)"
           if [ -n "$gate_hits" ]; then
             {
               echo "### Gate-modification audit"
