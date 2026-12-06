@@ -1,0 +1,1 @@
+- The deploy notifier retries when GitHub omits job steps. A parked run now closes a notifier wiring alert and leaves deploy failures open until a deployment succeeds (#1118).

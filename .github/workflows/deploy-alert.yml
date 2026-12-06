@@ -127,11 +127,9 @@ jobs:
           fi
           echo "woken by $WOKE_BY; scanning $count completed run(s), newest finished first"
 
-          # Walk back to the newest run that carries NEWS. A parked, superseded
-          # or declined run says nothing in either direction, and stopping at
-          # one would strand an earlier failure whose own notifier died — the
-          # issue would then never be opened at all, which is the bug this
-          # workflow exists to prevent, one level up.
+          # A parked run confirms the step name. Keep walking after it so an
+          # earlier deployment or failure can still reconcile the outage issue.
+          wiring_recovery=""
           outcome=""
           for i in $(seq 0 $((count - 1))); do
             read -r RUN_ID RUN_ATTEMPT RUN_CONCLUSION HEAD_SHA ACTOR <<<"$(printf '%s' "$runs" \
@@ -153,37 +151,61 @@ jobs:
             # endpoint answers for the LATEST attempt, so an in-flight re-run
             # could otherwise pair one attempt's conclusion with another
             # attempt's steps.
-            jobs_json="$(retry gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs")"
-            step="$(printf '%s' "$jobs_json" | jq -r \
-              '[.jobs[].steps[]? | select(.name == env.STEP_NAME) | .conclusion] | first // "absent"')"
-            # Did anything actually EXECUTE? A step that reached `success` or
-            # `failure` did; one left `cancelled` or `skipped` did not. This is
-            # the only evidence separating a run cancelled mid-upgrade from one
-            # cancelled while still queued behind a newer merge.
-            ran="$(printf '%s' "$jobs_json" | jq -r \
-              '[.jobs[].steps[]? | select(.conclusion == "success" or .conclusion == "failure")] | length > 0')"
-
-            outcome="$(bash .github/scripts/cd-outcome.sh "$RUN_CONCLUSION" "$step" "$ran")"
+            RUN_URL="https://github.com/$REPO/actions/runs/$RUN_ID"
+            for delay in 0 5 10; do
+              if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+              jobs_json="$(retry gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs")"
+              step="$(jq -r '[.jobs[].steps[]? | select(.name == env.STEP_NAME) | .conclusion]
+                             | first // "absent"' <<<"$jobs_json")"
+              # A successful or failed step distinguishes a mid-flight cancellation from a queued one.
+              ran="$(jq 'any(.jobs[].steps[]?; .conclusion == "success" or .conclusion == "failure")' <<<"$jobs_json")"
+              outcome="$(bash .github/scripts/cd-outcome.sh "$RUN_CONCLUSION" "$step" "$ran")"
+              # A completed job can appear in a 200 response before its steps.
+              if [ "$outcome" != incomplete ] && ! jq -e \
+                '(.jobs | length > 0) and all(.jobs[]; (.steps | length) == 0)' <<<"$jobs_json" >/dev/null; then
+                break
+              fi
+            done
             echo "  run $RUN_ID attempt $RUN_ATTEMPT: $RUN_CONCLUSION / $STEP_NAME=$step / ran=$ran -> $outcome"
             case "$outcome" in
-              broken|deployed|miswired) break ;;
+              incomplete)
+                echo "::notice::run $RUN_ID attempt $RUN_ATTEMPT still lacks step data after three reads — skipping" ;;
+              parked|deployed)
+                if [ -z "$wiring_recovery" ]; then
+                  wiring_recovery="Observed **$STEP_NAME** as \`$step\` on \`${HEAD_SHA:0:7}\`. $RUN_URL"
+                fi
+                if [ "$outcome" = deployed ]; then break; fi ;;
+              miswired)
+                # A newer parked run already confirmed the step name.
+                if [ -z "$wiring_recovery" ]; then break; fi ;;
+              broken) break ;;
             esac
             outcome=""
           done
 
+          source .github/scripts/notifier-issues.sh
+
+          close_issues() {
+            local kind="$1" title="$2" comment="$3" numbers n
+            numbers="$(retry open_notifier_issues "$kind" "$title")"
+            for n in $numbers; do
+              gh issue close "$n" --repo "$REPO" --comment "$comment"
+              echo "closed #$n"
+            done
+          }
+          if [ -n "$wiring_recovery" ]; then
+            close_issues deploy-notifier "$MISWIRED_TITLE" "$wiring_recovery"
+          fi
           if [ -z "$outcome" ]; then
-            echo "::notice::the newest $count completed run(s) carry no news — tracking issue left as it is"
+            echo "::notice::no deployment or failure to report in the newest $count completed run(s)"
             exit 0
           fi
 
-          RUN_URL="https://github.com/$REPO/actions/runs/$RUN_ID"
           # Keyed on the ATTEMPT as well as the run, because two attempts of one
           # run produce different step data and so a different report; a marker
           # that ignored the attempt would suppress the second one silently.
           MARK="<!-- deploy-alert run:$RUN_ID attempt:$RUN_ATTEMPT -->"
           export MARK
-
-          source .github/scripts/notifier-issues.sh
 
           open_or_comment() {
             local kind="$1" title="$2" body="$3"$'\n\n'"$MARK" numbers num
@@ -248,19 +270,7 @@ jobs:
                 "This issue closes automatically on the next run that actually deploys — a run skipped because staging is parked does not count and will not close it.")"
               ;;
             deployed)
-              # Closes BOTH identities, and the second is not belt-and-braces:
-              # `deployed` requires the step this notifier keys on to have
-              # concluded `success`, which is proof the miswiring is over too.
-              outages="$(retry open_notifier_issues deploy-failure "$TITLE")"
-              notifier="$(retry open_notifier_issues deploy-notifier "$MISWIRED_TITLE")"
-              closed=0
-              for n in $outages $notifier; do
-                gh issue close "$n" --repo "$REPO" --comment \
-                  "Deployed successfully on \`${HEAD_SHA:0:7}\`: $RUN_URL"
-                echo "closed #$n"
-                closed=$((closed + 1))
-              done
-              [ "$closed" -gt 0 ] || echo "nothing to close"
+              close_issues deploy-failure "$TITLE" "Deployed successfully on \`${HEAD_SHA:0:7}\`: $RUN_URL"
               ;;
             miswired)
               open_or_comment deploy-notifier "$MISWIRED_TITLE" "$(printf '%s\n' \

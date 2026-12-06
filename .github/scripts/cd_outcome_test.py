@@ -9,9 +9,8 @@ the do-nothing arm and stops the notifier working without failing anything.
 
 The `steps-ran` column is measured, not assumed. Every run that reaches a runner
 has `Set up job` at `success`, so a parked run — the case this whole PR turns on —
-reports ran=true even though it deployed nothing. Only a run that never started
-reports false. Getting that column wrong once already made the parked row
-describe a shape GitHub does not produce.
+reports ran=true even though it deployed nothing. The jobs API can temporarily
+omit those steps, in which case even a successful run reports ran=false.
 """
 
 import pathlib
@@ -52,6 +51,7 @@ CASES = [
     # The job's own `if` declined; no news either way. Defensive — today's
     # deploy.yml cannot produce it.
     ("skipped", "absent", "false", "noop", "dispatched where the job does not run"),
+    ("success", "absent", "false", "incomplete", "the jobs API has not returned the steps yet"),
     # The step this classifier keys on is gone. Must be loud, never quiet.
     ("success", "absent", "true", "miswired", "the step was renamed or removed"),
     ("success", "failure", "true", "miswired", "a shape the caller should not produce"),

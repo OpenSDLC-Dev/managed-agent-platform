@@ -9,7 +9,7 @@
 # Usage: cd-outcome.sh <run-conclusion> <deploy-step-conclusion> <steps-ran>
 #   run-conclusion         the run's own conclusion, verbatim from the API
 #   deploy-step-conclusion the "Deploy the chart" step's conclusion, or `absent`
-#   steps-ran              `true` if ANY step in the run reached a conclusion
+#   steps-ran              `true` if any reported step succeeded or failed
 #
 # Prints exactly one word on stdout.
 set -euo pipefail
@@ -32,10 +32,11 @@ case "$run" in
 			# nothing was deployed. deploy.yml does this deliberately so that a
 			# money-saving weekend does not read as an outage.
 			skipped) outcome=parked ;;
-			# The step this classifier keys on is not in the run — renamed,
-			# removed, or split. This must be LOUD: as the quiet arm it would
-			# turn every healthy deploy into "parked" and no successful run
-			# would ever close an issue again.
+			# Even a parked run executes "Set up job". GitHub can report
+			# success before the jobs endpoint includes the steps (#1118).
+			absent)
+				if [ "$ran" = "false" ]; then outcome=incomplete; else outcome=miswired; fi ;;
+			# An unexpected deploy step conclusion also needs a wiring alert.
 			*) outcome=miswired ;;
 		esac ;;
 	# Defensive, not descriptive: today's deploy.yml cannot produce this — its

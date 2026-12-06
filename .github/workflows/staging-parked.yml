@@ -4,7 +4,7 @@ name: staging-parked
 # the Actions list (#504, the half of #479 that #503 deliberately left).
 #
 # deploy.yml skips its deploying steps while staging is parked and finishes
-# GREEN, and deploy-alert.yml stays silent on such a run in both directions.
+# GREEN, and deploy-alert.yml leaves deploy-failure issues open on such a run.
 # Both are right: parking is a deliberate cost saving and a bot that nags about
 # a decision someone made on purpose is a bot people mute. What neither can do
 # is get LOUDER as the weeks pass, and forgetting differs from deciding only by

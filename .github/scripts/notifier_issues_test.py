@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the notifier open branches and the paginated lookup used for recovery closes."""
+"""Exercise notifier issue creation, deploy recovery and paginated issue lookup."""
 
 import datetime
 import json
@@ -52,7 +52,7 @@ open_notifier_issues "$1" "$2"
 """
 
 
-# Exercise the reconcilers' actual open branches without contacting GitHub or GCP.
+# Exercise the reconcilers without contacting GitHub or GCP.
 # Other reads return the shape gh prints after applying the workflow's --jq.
 CREATE_FIXTURE = r"""
 sleep() { :; }
@@ -63,10 +63,15 @@ gh() {
       printf '%s\0' "$@" >> "$REQUEST"
       printf '%s\n' "$CREATED"
       ;;
-    "api --paginate") echo '[]' ;;
-    "api "*/jobs) printf '%s\n' "$JOBS" ;;
+    "api --paginate") printf '%s\n' "$ISSUES" ;;
+    "api "*/jobs)
+      echo "$2" >> "$READS"
+      jq -ce --argjson n "$(wc -l < "$READS")" '.[$n - 1]' <<<"$JOBS"
+      ;;
     "api "*/workflows/*) printf '%s\n' "$RUNS" ;;
     "issue edit") [[ "$3" == 42 ]] ;;
+    "issue view") echo 0 ;;
+    "issue close"|"issue comment") echo "$2 $3" >> "$REQUEST" ;;
     *) echo "unexpected gh call: $*" >&2; return 1 ;;
   esac
 }
@@ -85,7 +90,9 @@ def check_creation(kind, title, tmp):
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     run = {"id": 21, "attempt": 1, "conclusion": status, "sha": "abc1234", "actor": "actor",
            "run_number": 2, "run_attempt": 1, "updated_at": now}
-    steps = [] if kind == "deploy-notifier" else [{"name": "Deploy the chart", "conclusion": "failure"}]
+    steps = [{"name": "Set up job", "conclusion": "success"}]
+    if kind != "deploy-notifier":
+        steps.append({"name": "Deploy the chart", "conclusion": "failure"})
     issue_type, labels = ("Task", ["p2", "hard"]) if kind == "staging-parked" else ("Bug", ["p1", "medium"])
     url = "https://example.invalid/issues/42"
     created = {"html_url": url, "type": {"name": issue_type},
@@ -99,10 +106,12 @@ def check_creation(kind, title, tmp):
            "GITHUB_SERVER_URL": "https://example.invalid", "GITHUB_EVENT_NAME": "schedule",
            "GITHUB_RUN_ID": "4", "OPEN_ISSUE": "", "GCP_PROJECT_ID": "example",
            "GCP_ZONE": "example", "GKE_CLUSTER": "example", "RUNNER_TEMP": str(tmp),
-           "RUNS": json.dumps([run]), "JOBS": json.dumps({"jobs": [{"steps": steps}]}),
+           "RUNS": json.dumps([run]), "JOBS": json.dumps([{"jobs": [{"steps": steps}]}]),
+           "ISSUES": "[]", "READS": str(tmp / "job-reads"),
            "REQUEST": str(request), "CREATED": json.dumps(created)}
     command = ["bash", "-c", CREATE_FIXTURE + "\n" + "\n".join(reconcile)]
     request.write_bytes(b"")
+    pathlib.Path(env["READS"]).write_text("")
     result = subprocess.run(command, env=env, cwd=ROOT, text=True, capture_output=True, check=True)
     assert f"opened {url}" in result.stdout, result.stdout
     args = request.read_bytes().decode().split("\0")[:-1]
@@ -111,6 +120,9 @@ def check_creation(kind, title, tmp):
     fields = args[5::2]
     assert fields[0] == "title=" + title and fields[1].startswith(f"body=<!-- platform-notifier:{kind} -->\n\n"), fields
     assert fields[2:] == ["type=" + issue_type, *["labels[]=" + label for label in labels]], fields
+
+    if kind == "deploy-notifier":
+        check_deploy_recovery(command, env, run)
 
     # GitHub may create the issue while silently dropping type or labels.
     if kind == "evals":
@@ -124,6 +136,42 @@ def check_creation(kind, title, tmp):
 
 def issue(number, title, body, author=BOT, **extra):
     return {"number": number, "user": {"login": author}, "title": title, "body": body, **extra}
+
+
+def check_deploy_recovery(command, env, run):
+    issues = [issue(41, *CASES["deploy-notifier"]), issue(42, *CASES["deploy-failure"])]
+    setup = {"name": "Set up job", "conclusion": "success"}
+    parked = {"steps": [setup, {"name": "Deploy the chart", "conclusion": "skipped"}]}
+    deployed = {"steps": [setup, {"name": "Deploy the chart", "conclusion": "success"}]}
+    renamed = {"steps": [setup]}
+    failed = {"steps": [setup, {"name": "Deploy the chart", "conclusion": "failure"}]}
+    # Each run supplies one job per expected read of its attempt-pinned endpoint.
+    for history, writes in [
+        ([("success", [{}, {"steps": []}, {}])], []),
+        ([("success", [{"steps": []}, parked])], ["close 41"]),
+        ([("success", [parked]), ("success", [renamed]), ("failure", [failed])], ["close 41", "comment 42"]),
+        ([("cancelled", [{}, {"steps": [setup]}])], ["comment 42"]),
+        ([("success", [deployed])], ["close 41", "close 42"]),
+    ]:
+        runs, jobs, paths = [], [], []
+        for i, (conclusion, responses) in enumerate(history):
+            run_id = run["id"] - i
+            runs.append({**run, "id": run_id, "conclusion": conclusion})
+            for job in responses:
+                jobs.append({"jobs": [job]})
+                paths.append(f"repos/{env['REPO']}/actions/runs/{run_id}/attempts/{run['attempt']}/jobs")
+        reads = pathlib.Path(env["READS"])
+        request = pathlib.Path(env["REQUEST"])
+        reads.write_text("")
+        request.write_text("")
+        result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True,
+                                env={**env, "RUNS": json.dumps(runs), "JOBS": json.dumps(jobs),
+                                     "ISSUES": json.dumps(issues)})
+        assert reads.read_text().splitlines() == paths, result.stdout
+        assert request.read_text().splitlines() == writes, result.stdout
+        if not writes:
+            assert "::notice::run 21 attempt 1 still lacks step data" in result.stdout, result.stdout
+    print("ok: deploy-alert retries hollow jobs and reconciles wiring and outage issues")
 
 
 def main():
