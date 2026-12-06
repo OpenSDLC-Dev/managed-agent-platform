@@ -97,13 +97,10 @@ type Item struct {
 	// thread and for every session-keyed exec kind.
 	ThreadID domain.ID
 	Kind     Kind
-	// Lease is the claim's expiry as recorded by the database. It is the
-	// claimant's proof of ownership: Extend and Complete match it against
-	// the row (the same optimistic-concurrency shape as the reference work
-	// API's expected_last_heartbeat), so a claimant that lost its lease to
-	// a reclaim gets ErrLeaseLost instead of silently finishing someone
-	// else's item.
-	Lease time.Time
+	// Lease is the expiry last acknowledged by this holder. The generation
+	// identifies its hand-out even when a renewal's response is lost.
+	Lease           time.Time
+	claimGeneration int64
 	// Reclaimed marks an item whose previous claimant let the lease expire —
 	// the session was mid-turn when its brain died, so the new claimant
 	// should surface recovery (session.status_rescheduled) before replaying.
@@ -357,13 +354,13 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) 
 		 FROM picked p
 		 WHERE w.id = p.id
 		 RETURNING w.id, w.environment_id, w.session_id, COALESCE(w.thread_id, ''),
-		           w.lease_expires_at, p.reclaimed, w.trace_context,
+		           w.lease_expires_at, w.claim_generation, p.reclaimed, w.trace_context,
 		           CASE WHEN jsonb_typeof(w.metadata->'settlement_chain') = 'number'
 		                THEN (w.metadata->>'settlement_chain')::int ELSE 0 END,
 		           COALESCE((w.metadata->>'chain_grading')::bool, false),
 		           COALESCE(w.metadata @> '{"archive_harvest":true}', false), w.inference_generation, w.workspace_id`,
 		kind, ttl.Seconds()).Scan(&it.ID, &it.EnvironmentID, &it.SessionID, &it.ThreadID, &it.Lease,
-		&it.Reclaimed, &it.TraceContext, &it.Chain, &it.ChainGrading, &it.ArchiveHarvest, &generation, &it.WorkspaceID)
+		&it.claimGeneration, &it.Reclaimed, &it.TraceContext, &it.Chain, &it.ChainGrading, &it.ArchiveHarvest, &generation, &it.WorkspaceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -617,39 +614,29 @@ func (item *Item) leaseState() string {
 }
 
 // Extend renews the claimant's lease mid-work (long provider streams) and
-// returns the new lease proof.
+// records the new expiry upon acknowledgment.
 func (q *Queue) Extend(ctx context.Context, item *Item, ttl time.Duration) error {
+	return q.extend(ctx, item, ttl, false)
+}
+
+// A holder proving ownership before a billed call also requires a live lease.
+// The periodic keeper can re-extend an overdue lease nobody reclaimed.
+func (q *Queue) extend(ctx context.Context, item *Item, ttl time.Duration, requireLive bool) error {
+	var lease time.Time
 	err := q.pool.QueryRow(ctx,
 		`UPDATE work_items
-		 SET lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
-		 WHERE id = $1 AND state = $4 AND lease_expires_at = $2
+		 SET lease_expires_at = now() + make_interval(secs => $5), updated_at = now()
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2
+		   AND (NOT $6::boolean OR lease_expires_at > now())
 		 RETURNING lease_expires_at`,
-		item.ID, item.Lease, ttl.Seconds(), item.leaseState()).Scan(&item.Lease)
+		item.ID, item.Lease, item.claimGeneration, item.leaseState(), ttl.Seconds(), requireLive).Scan(&lease)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("queue: extend %s: %w", item.ID, ErrLeaseLost)
+		err = ErrLeaseLost
 	}
 	if err != nil {
 		return fmt.Errorf("queue: extend %s: %w", item.ID, err)
 	}
-	return nil
-}
-
-// renewLive is Extend for a holder proving ownership rather than keeping it
-// (LeaseKeeper.Renew): it also requires the lease unexpired, where Extend
-// re-extends an overdue lease nobody reclaimed.
-func (q *Queue) renewLive(ctx context.Context, item *Item, ttl time.Duration) error {
-	err := q.pool.QueryRow(ctx,
-		`UPDATE work_items
-		 SET lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
-		 WHERE id = $1 AND state = $4 AND lease_expires_at = $2 AND lease_expires_at > now()
-		 RETURNING lease_expires_at`,
-		item.ID, item.Lease, ttl.Seconds(), item.leaseState()).Scan(&item.Lease)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("queue: renew %s: %w", item.ID, ErrLeaseLost)
-	}
-	if err != nil {
-		return fmt.Errorf("queue: renew %s: %w", item.ID, err)
-	}
+	item.Lease = lease
 	return nil
 }
 
@@ -700,8 +687,8 @@ func (q *Queue) RequeueAsGrading(ctx context.Context, db DB, item *Item) error {
 		`UPDATE work_items
 		 SET state = 'queued', lease_expires_at = NULL, updated_at = now(),
 		     metadata = jsonb_set(metadata, '{chain_grading}', 'true'::jsonb, true)
-		 WHERE id = $1 AND state = $3 AND lease_expires_at = $2`,
-		item.ID, item.Lease, item.leaseState())
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2`,
+		item.ID, item.Lease, item.claimGeneration, item.leaseState())
 	if err != nil {
 		return fmt.Errorf("queue: requeue as grading %s: %w", item.ID, err)
 	}
@@ -727,13 +714,13 @@ func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay
 	tag, err := db.Exec(ctx,
 		`UPDATE work_items
 		 SET state = 'queued', updated_at = now(),
-		     lease_expires_at = CASE WHEN $4::double precision > 0
-		                            THEN now() + make_interval(secs => $4) ELSE NULL END,
-		     metadata = CASE WHEN $3::int > 0
-		                     THEN jsonb_set(metadata, '{settlement_chain}', to_jsonb($3::int), true)
+		     lease_expires_at = CASE WHEN $6::double precision > 0
+		                            THEN now() + make_interval(secs => $6) ELSE NULL END,
+		     metadata = CASE WHEN $5::int > 0
+		                     THEN jsonb_set(metadata, '{settlement_chain}', to_jsonb($5::int), true)
 		                     ELSE metadata - 'settlement_chain' END
-		 WHERE id = $1 AND state = $5 AND lease_expires_at = $2`,
-		item.ID, item.Lease, chain, delay.Seconds(), item.leaseState())
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2`,
+		item.ID, item.Lease, item.claimGeneration, item.leaseState(), chain, delay.Seconds())
 	if err != nil {
 		return fmt.Errorf("queue: requeue %s: %w", item.ID, err)
 	}
@@ -764,8 +751,8 @@ func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay
 func (q *Queue) Assert(ctx context.Context, db DB, item *Item) error {
 	var one int
 	err := db.QueryRow(ctx,
-		`SELECT 1 FROM work_items WHERE id = $1 AND state = $3 AND lease_expires_at = $2 FOR UPDATE`,
-		item.ID, item.Lease, item.leaseState()).Scan(&one)
+		`SELECT 1 FROM work_items WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2 FOR UPDATE`,
+		item.ID, item.Lease, item.claimGeneration, item.leaseState()).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("queue: assert %s: %w", item.ID, ErrLeaseLost)
 	}
@@ -842,8 +829,8 @@ func (q *Queue) Complete(ctx context.Context, db DB, item *Item) error {
 	tag, err := db.Exec(ctx,
 		`UPDATE work_items
 		 SET state = 'stopped', lease_expires_at = NULL, updated_at = now()
-		 WHERE id = $1 AND state = $3 AND lease_expires_at = $2`,
-		item.ID, item.Lease, item.leaseState())
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2`,
+		item.ID, item.Lease, item.claimGeneration, item.leaseState())
 	if err != nil {
 		return fmt.Errorf("queue: complete %s: %w", item.ID, err)
 	}
