@@ -613,10 +613,6 @@ func (item *Item) leaseState() string {
 	return "active"
 }
 
-// Claimant writes match both the hand-out and its last acknowledged renewal.
-const heldClaim = "id = $1 AND claim_generation = $3 AND state = $4"
-const heldLease = heldClaim + " AND lease_expires_at = $2"
-
 // Extend renews the claimant's lease mid-work (long provider streams) and
 // records the new expiry upon acknowledgment.
 func (q *Queue) Extend(ctx context.Context, item *Item, ttl time.Duration) error {
@@ -626,16 +622,14 @@ func (q *Queue) Extend(ctx context.Context, item *Item, ttl time.Duration) error
 // A holder proving ownership before a billed call also requires a live lease.
 // The periodic keeper can re-extend an overdue lease nobody reclaimed.
 func (q *Queue) extend(ctx context.Context, item *Item, ttl time.Duration, requireLive bool) error {
-	predicate := heldLease
-	if requireLive {
-		predicate += " AND lease_expires_at > now()"
-	}
 	var lease time.Time
 	err := q.pool.QueryRow(ctx,
 		`UPDATE work_items
 		 SET lease_expires_at = now() + make_interval(secs => $5), updated_at = now()
-		 WHERE `+predicate+` RETURNING lease_expires_at`,
-		item.ID, item.Lease, item.claimGeneration, item.leaseState(), ttl.Seconds()).Scan(&lease)
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2
+		   AND (NOT $6::boolean OR lease_expires_at > now())
+		 RETURNING lease_expires_at`,
+		item.ID, item.Lease, item.claimGeneration, item.leaseState(), ttl.Seconds(), requireLive).Scan(&lease)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrLeaseLost
 	}
@@ -693,7 +687,7 @@ func (q *Queue) RequeueAsGrading(ctx context.Context, db DB, item *Item) error {
 		`UPDATE work_items
 		 SET state = 'queued', lease_expires_at = NULL, updated_at = now(),
 		     metadata = jsonb_set(metadata, '{chain_grading}', 'true'::jsonb, true)
-		 WHERE `+heldLease,
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2`,
 		item.ID, item.Lease, item.claimGeneration, item.leaseState())
 	if err != nil {
 		return fmt.Errorf("queue: requeue as grading %s: %w", item.ID, err)
@@ -725,7 +719,7 @@ func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay
 		     metadata = CASE WHEN $5::int > 0
 		                     THEN jsonb_set(metadata, '{settlement_chain}', to_jsonb($5::int), true)
 		                     ELSE metadata - 'settlement_chain' END
-		 WHERE `+heldLease,
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2`,
 		item.ID, item.Lease, item.claimGeneration, item.leaseState(), chain, delay.Seconds())
 	if err != nil {
 		return fmt.Errorf("queue: requeue %s: %w", item.ID, err)
@@ -757,7 +751,7 @@ func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay
 func (q *Queue) Assert(ctx context.Context, db DB, item *Item) error {
 	var one int
 	err := db.QueryRow(ctx,
-		`SELECT 1 FROM work_items WHERE `+heldLease+` FOR UPDATE`,
+		`SELECT 1 FROM work_items WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2 FOR UPDATE`,
 		item.ID, item.Lease, item.claimGeneration, item.leaseState()).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("queue: assert %s: %w", item.ID, ErrLeaseLost)
@@ -835,7 +829,7 @@ func (q *Queue) Complete(ctx context.Context, db DB, item *Item) error {
 	tag, err := db.Exec(ctx,
 		`UPDATE work_items
 		 SET state = 'stopped', lease_expires_at = NULL, updated_at = now()
-		 WHERE `+heldLease,
+		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2`,
 		item.ID, item.Lease, item.claimGeneration, item.leaseState())
 	if err != nil {
 		return fmt.Errorf("queue: complete %s: %w", item.ID, err)

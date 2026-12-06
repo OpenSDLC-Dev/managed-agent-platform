@@ -164,8 +164,8 @@ func (k *LeaseKeeper) recoverExtend(ctx context.Context) error {
 	start := time.Now()
 	err = conn.QueryRow(ctx,
 		`SELECT lease_expires_at, lease_expires_at - statement_timestamp()
-		 FROM work_items WHERE `+heldClaim+` AND lease_expires_at > $2
-		 AND lease_expires_at > clock_timestamp()`,
+		 FROM work_items WHERE id = $1 AND claim_generation = $3 AND state = $4
+		   AND lease_expires_at > $2 AND lease_expires_at > clock_timestamp()`,
 		pgx.QueryExecModeExec, item.ID, item.Lease, item.claimGeneration, item.leaseState()).Scan(&lease, &remaining)
 	// Allow for time spent receiving the proof. Reading the expiry does not
 	// buy a fresh TTL, and the client and database clocks may disagree.
