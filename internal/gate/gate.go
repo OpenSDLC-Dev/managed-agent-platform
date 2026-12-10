@@ -99,12 +99,8 @@ type Config struct {
 	// declares MCP servers at. They widen a `limited` policy that sets
 	// allow_mcp_servers and nothing else — see newPolicy.
 	MCPServerEndpoints []string
-	// IPAllowed is the address floor every dial but an operator-vouched one is
-	// held to, run on the resolved address — the widening flags'
-	// (MCPServerEndpoints, the package registries Networking opens) and
-	// `unrestricted`'s. Nil selects dialguard.IPAllowed, which is what the
-	// platform's own MCP client uses on the same declarations; a test overrides
-	// it to reach a loopback server.
+	// IPAllowed checks every resolved address before the gate connects.
+	// Nil selects dialguard.IPAllowed. Tests can override it for loopback origins.
 	IPAllowed     func(net.IP) error
 	Credentials   []egress.Credential
 	OnUnreachable func(host string, placeholders []string)
@@ -176,13 +172,8 @@ type Gate struct {
 	requests map[*activeRequest]struct{}
 }
 
-// admissionKey carries how the policy admitted a request down to the dialer. It
-// rides the context because both things done with it happen below the handler:
-// the address floor has to run on the *resolved* address — a name that resolves
-// into a refused class, or differently on the second lookup, is exactly what a
-// pre-dial check misses — and the name is rooted at the moment it is dialled,
-// after the Host header and any TLS ServerName are already fixed from the
-// spelling the sandbox sent.
+// admissionKey carries the host admission to the dialer, where the registry
+// class selects an absolute lookup without changing the HTTP Host or TLS name.
 type admissionKey struct{}
 
 // withAdmission marks ctx with how the request was admitted.
@@ -190,10 +181,7 @@ func withAdmission(ctx context.Context, a admission) context.Context {
 	return context.WithValue(ctx, admissionKey{}, a)
 }
 
-// admissionOf reads it back. An unmarked context reads as admitNone, which is
-// floored and unrooted: a dial that reached the dialler without passing admit
-// is the last one to hand an unfloored socket, and it carries no name anyone
-// vouched for to root.
+// admissionOf reads the class back. An unmarked context uses an unrooted lookup.
 func admissionOf(ctx context.Context) admission {
 	a, _ := ctx.Value(admissionKey{}).(admission)
 	return a
@@ -259,21 +247,12 @@ func rootedDial(base func(ctx context.Context, network, addr string) (net.Conn, 
 // admits the RFC 1918 address such a completion may return. Rooting is the only
 // thing here that touches that, and only for the one class it applies to.
 //
-// The floor runs for every class but one: `allowed_hosts` is an operator's list
-// and this proxy is the operator's own egress, so a host listed there is dialled
-// unfloored — listing it is the vouching. `unrestricted` used to be exempt too
-// and is not (plan 45, #570): the reference admits every host under it and still
-// refuses an address underneath — link-local is the case its probe showed, and
-// this floor admits RFC 1918 by design — which is the same split between host
-// and address this type makes. Allow takes a context because the admission
-// marker is what tells the classes apart and only the context carries it.
+// Host admission, including an explicit allowed_hosts entry, never overrides
+// the address floor.
 func newDialer(ipAllowed func(net.IP) error) *dialguard.Dialer {
 	return &dialguard.Dialer{
 		Timeout: dialTimeout,
-		Allow: func(ctx context.Context, ip net.IP) error {
-			if !admissionOf(ctx).floored() {
-				return nil
-			}
+		Allow: func(_ context.Context, ip net.IP) error {
 			err := ipAllowed(ip)
 			if err != nil && ip != nil {
 				return fmt.Errorf("%w: %w", errFloorRefused, err)
@@ -287,10 +266,7 @@ func newDialer(ipAllowed func(net.IP) error) *dialguard.Dialer {
 // which is the only thing the reference's "private/reserved range" wording
 // describes. dialguard.ErrRefused is wider than that: it also wraps an
 // authority the dialler could not split, and a lookup that returned no address
-// of a usable family — the second of which is raised before Allow runs at all,
-// so matching the sentinel would put the floor's wording on a dial for
-// `admitOperator`, the one class this floor never judges. Those stay the 502
-// they have always been.
+// of a usable family. Those failures still produce a 502.
 var errFloorRefused = errors.New("address refused by the platform's floor")
 
 // New builds a Gate from cfg.

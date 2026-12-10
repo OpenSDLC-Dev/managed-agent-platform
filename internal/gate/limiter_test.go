@@ -78,6 +78,7 @@ func TestGateConcurrentRequestAndTunnelLimits(t *testing.T) {
 	}()
 
 	g := gate.New(gate.Config{
+		IPAllowed:             allowLoopback,
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host, "127.0.0.1"}},
 		MaxConcurrentRequests: 2,
 		MaxConcurrentTunnels:  2,
@@ -230,6 +231,7 @@ func TestGateAggregateBodyBufferBudget(t *testing.T) {
 	host := hostOf(t, origin.URL)
 
 	g := gate.New(gate.Config{
+		IPAllowed:             allowLoopback,
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
 		MaxBodyBytes:          1024,
 		MaxTotalBodyBytes:     1500,
@@ -421,6 +423,7 @@ func TestGateBodyReadTimeoutContainsStalledUpload(t *testing.T) {
 	host := hostOf(t, origin.URL)
 
 	g := gate.New(gate.Config{
+		IPAllowed:             allowLoopback,
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
 		MaxBodyBytes:          1024,
 		MaxTotalBodyBytes:     1024,
@@ -504,6 +507,7 @@ func TestGateUploadTimeoutContainsStalledOrigin(t *testing.T) {
 	defer healthy.Close()
 
 	g := gate.New(gate.Config{
+		IPAllowed:             allowLoopback,
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"127.0.0.1"}},
 		MaxBodyBytes:          4 << 20,
 		MaxTotalBodyBytes:     3 << 20,
@@ -551,6 +555,7 @@ func TestGateStalledBodyOnRejectedRequestsDoesNotPinSlots(t *testing.T) {
 	// Long BodyReadTimeout (10s) so any unintentional body drain on an early
 	// rejection (400/403/413) would hang well past the test's 1s deadline.
 	g := gate.New(gate.Config{
+		IPAllowed:             allowLoopback,
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
 		MaxBodyBytes:          64,
 		MaxTotalBodyBytes:     128,

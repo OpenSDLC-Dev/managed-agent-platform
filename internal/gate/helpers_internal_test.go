@@ -182,10 +182,7 @@ func UsePackageRegistries(t *testing.T, hosts ...string) {
 // test can neither resolve nor dial. What the proxy does with the answer is
 // TestGateAdmitsAPackageRegistryOnlyUnderItsFlag's.
 //
-// The whole classification is asserted, never just that the host got out: which
-// set admitted it is what decides the address floor and the rooted lookup below,
-// so a registry admitted as though an operator had listed it would silently lose
-// both, with no status code to show it.
+// Assert the class because only a registry match roots the DNS lookup.
 func TestThePackageRegistrySetOpensOnlyUnderItsFlag(t *testing.T) {
 	limited := func(flag bool) domain.Networking {
 		return domain.Networking{Type: domain.NetLimited, AllowPackageManagers: flag}
@@ -215,17 +212,14 @@ func TestThePackageRegistrySetOpensOnlyUnderItsFlag(t *testing.T) {
 		"a source forge is the registry class too": {limited(true), "github.com", "443", admitRegistry},
 		"and so is a container registry":           {limited(true), "ghcr.io", "443", admitRegistry},
 		// A widening flag cannot make an unrecognized policy recognized, and
-		// `unrestricted` already admits every host without the floor.
+		// `unrestricted` already admits every host.
 		"an unknown policy stays closed": {
 			domain.Networking{Type: "bogus", AllowPackageManagers: true}, "pypi.org", "443", admitNone},
-		"unrestricted admits it unfloored": {
+		"unrestricted admits it": {
 			domain.Networking{Type: domain.NetUnrestricted, AllowPackageManagers: true}, "pypi.org", "443", admitUnrestricted},
-		// The operator's own list is consulted first, so a registry an operator
-		// also listed is dialled as the operator's host — unfloored, because
-		// listing it is the vouching the floor stands in for.
-		"an operator's own entry wins, and is not floored": {
+		"an explicit entry takes precedence over the registry": {
 			domain.Networking{Type: domain.NetLimited, AllowPackageManagers: true,
-				AllowedHosts: []string{"pypi.org"}}, "pypi.org", "443", admitOperator},
+				AllowedHosts: []string{"pypi.org"}}, "pypi.org", "443", admitAllowedHost},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := newPolicy(tc.net, nil).admit(tc.host, tc.port); got != tc.want {
@@ -322,8 +316,8 @@ func (a admission) String() string {
 		return "admitNone"
 	case admitUnrestricted:
 		return "admitUnrestricted"
-	case admitOperator:
-		return "admitOperator"
+	case admitAllowedHost:
+		return "admitAllowedHost"
 	case admitMCP:
 		return "admitMCP"
 	case admitRegistry:
@@ -347,11 +341,8 @@ func TestTheRefusalCarriesTheRecordedWording(t *testing.T) {
 // TestOnlyTheFloorsOwnRefusalGetsTheFloorsAnswer. dialguard.ErrRefused is wider
 // than the floor: it also wraps an authority the dialler could not split and a
 // lookup that returned no address of a usable family. The second is raised
-// before Allow runs at all, so keying the 403 on the sentinel would tell an
-// `admitOperator` dial — the one class this floor never judges — that its
-// destination is in a private range. Only the floor's own refusal of an address
-// it read answers with the floor's wording; everything else stays the 502 it
-// has always been.
+// before Allow runs at all. Only the floor's refusal of a resolved address
+// produces the floor's 403 response.
 func TestOnlyTheFloorsOwnRefusalGetsTheFloorsAnswer(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err        error
@@ -410,70 +401,33 @@ func TestAnAuthorityWithNoHostIsRefusedByThePolicy(t *testing.T) {
 	}
 }
 
-// floored and rooted are the two questions the dialer asks of one admission, and
-// they deliberately do not have the same answer. Every class but the operator's
-// own list is floored — the widening flags admit a name no operator vouched for,
-// and `unrestricted` admits every name there is (#570) — but only the registry
-// class is a list this platform authors rather than reads, so only it is
-// resolved absolutely (#596).
-func TestWhatEachAdmissionClassAsksOfTheDial(t *testing.T) {
-	for _, tc := range []struct {
-		how             admission
-		floored, rooted bool
-	}{
-		// The zero value, which is also what a context no handler marked reads
-		// as. It floors: a dial that never passed admit is not one to hand an
-		// unfloored socket.
-		{admitNone, true, false},
-		{admitUnrestricted, true, false},
-		{admitOperator, false, false},
-		{admitMCP, true, false},
-		{admitRegistry, true, true},
-	} {
-		if got := tc.how.floored(); got != tc.floored {
-			t.Errorf("%v.floored() = %v, want %v", tc.how, got, tc.floored)
-		}
-		if got := tc.how.rooted(); got != tc.rooted {
-			t.Errorf("%v.rooted() = %v, want %v", tc.how, got, tc.rooted)
-		}
-	}
-}
-
-// The floor is wired to the admission marker rather than to the dial itself:
-// the dialler judges every resolved address before any connect, and what it
-// asks of one depends on the class the handler recorded in the context. The two
-// end-to-end tests in gate_test.go exercise that through a real origin; this
-// drives the wiring directly, so a class that quietly stopped being floored is
-// caught by name rather than by whichever origin a test happened to reach.
-func TestTheGatesFloorFollowsTheAdmissionClass(t *testing.T) {
+// Exercise the dialer's address check with literal and resolved inputs, without
+// opening a socket or consulting DNS.
+func TestAllowedHostsAddressFloor(t *testing.T) {
 	d := newDialer(dialguard.IPAllowed)
-	loopback := net.ParseIP("127.0.0.1")
 	for _, tc := range []struct {
-		how     admission
-		refused bool
+		name, entry, host, ip string
+		refused               bool
 	}{
-		{admitNone, true},
-		// `unrestricted` is unrestricted in its hosts, not in its addresses:
-		// the reference admits every name and still refuses an address
-		// underneath it (#570, recorded 2026-09-03 — the case probed is
-		// link-local, and this floor admits RFC 1918 by design).
-		{admitUnrestricted, true},
-		// The one exemption left. A host in allowed_hosts is an operator
-		// naming a destination, and naming a private one there is the vouching.
-		{admitOperator, false},
-		{admitMCP, true},
-		{admitRegistry, true},
+		{"link-local literal", "169.254.169.254", "169.254.169.254", "169.254.169.254", true},
+		{"wildcard resolving to loopback", "*.example.com", "api.example.com", "127.0.0.1", true},
+		{"public host", "example.com", "example.com", "93.184.216.34", false},
 	} {
-		err := d.Allow(withAdmission(context.Background(), tc.how), loopback)
-		if refused := err != nil; refused != tc.refused {
-			t.Errorf("class %d: refused = %v (%v), want %v", tc.how, refused, err, tc.refused)
-		}
-	}
-	// A context no handler marked reads as the zero value, which floors: a dial
-	// that reached the dialler without passing admit is the last one to hand an
-	// unfloored socket.
-	if d.Allow(context.Background(), loopback) == nil {
-		t.Error("an unmarked context must be floored")
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPolicy(domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{tc.entry}}, nil)
+			how := p.admit(tc.host, "443")
+			if how != admitAllowedHost {
+				t.Fatalf("admit(%q) = %v, want allowed_hosts match", tc.host, how)
+			}
+			err := d.Allow(withAdmission(context.Background(), how), net.ParseIP(tc.ip))
+			if tc.refused {
+				if !errors.Is(err, errFloorRefused) {
+					t.Errorf("floor(%s) = %v, want floor refusal", tc.ip, err)
+				}
+			} else if err != nil {
+				t.Errorf("floor(%s) = %v, want public address admitted", tc.ip, err)
+			}
+		})
 	}
 }
 
@@ -541,7 +495,7 @@ func TestOnlyARegistryDialIsRooted(t *testing.T) {
 	}{
 		"a registry dial is rooted":                {marked(admitRegistry), "pypi.org.:443"},
 		"an MCP dial is not":                       {marked(admitMCP), "pypi.org:443"},
-		"nor is an operator's own host":            {marked(admitOperator), "pypi.org:443"},
+		"nor is an operator's own host":            {marked(admitAllowedHost), "pypi.org:443"},
 		"nor is unrestricted":                      {marked(admitUnrestricted), "pypi.org:443"},
 		"and an unmarked context asks for nothing": {context.Background(), "pypi.org:443"},
 	} {
@@ -669,7 +623,7 @@ func TestEachHandlerMarksTheAdmissionItFound(t *testing.T) {
 		host string
 		want admission
 	}{
-		"the operator's own host":    {"listed.example.com", admitOperator},
+		"the operator's own host":    {"listed.example.com", admitAllowedHost},
 		"an agent's MCP endpoint":    {"mcp.example.com", admitMCP},
 		"a curated package registry": {"pypi.org", admitRegistry},
 	} {

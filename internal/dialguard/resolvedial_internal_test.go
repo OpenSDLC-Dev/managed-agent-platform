@@ -433,10 +433,9 @@ func TestALiteralIsNotResolved(t *testing.T) {
 // a socket for a floored class before — the first two errored inside the
 // Control hook before its predicate ran, and the third failed in the resolver
 // without the hook being reached — and all of them went to the standard dialler
-// unchanged for a class the gate exempts from the floor, which had no hook
-// installed. Both halves have to survive, or the change moves what a session
-// can reach. What does change for the floored half is the error's kind: the
-// third used to fail as a lookup and now fails as ErrRefused.
+// unchanged when the caller had no hook installed. A custom Allow callback
+// can still accept these inputs. With the default floor a bracketed non-address
+// now fails as ErrRefused instead of a lookup error.
 func TestAnAddressTheFloorCannotReadKeepsItsOldAnswer(t *testing.T) {
 	t.Parallel()
 	for _, addr := range []string{
@@ -473,8 +472,7 @@ func TestAnAddressTheFloorCannotReadKeepsItsOldAnswer(t *testing.T) {
 				t.Errorf("the floor was asked about %v, want one unreadable address", judged)
 			}
 
-			// The gate's own shape for a class it exempts: Allow answers before
-			// it looks at the address at all.
+			// A custom Allow callback can accept the unreadable address.
 			exempt := &Dialer{
 				Allow:   func(context.Context, net.IP) error { return nil },
 				dialOne: func(_ context.Context, _, a string) (net.Conn, error) { rec.add(a); return stubConn(t), nil },
@@ -495,9 +493,8 @@ func TestAnAddressTheFloorCannotReadKeepsItsOldAnswer(t *testing.T) {
 // judges the addresses and dials them; a raw "ip:proto" address is a bare host
 // and a unix address is a path, so neither has anything for the floor to be
 // asked about. The refusal is the type's own rather than the floor's, which is
-// what this drives: it holds even for a caller that exempts the class from the
-// floor entirely — the gate's `allowed_hosts` shape — where otherwise a socket
-// would open on an address nothing judged. A network that merely looks like one
+// what this drives. Even a permissive Allow callback cannot open a socket
+// on a network with no port to judge. A network that merely looks like one
 // must not cost a real lookup either.
 func TestANetworkWithNoPortIsRefused(t *testing.T) {
 	t.Parallel()
