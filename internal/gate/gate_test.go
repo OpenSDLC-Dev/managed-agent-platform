@@ -25,6 +25,14 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gate"
 )
 
+// allowLoopback restricts proxy forwarding tests to their local origins.
+func allowLoopback(ip net.IP) error {
+	if ip.IsLoopback() {
+		return nil
+	}
+	return errors.New("expected a loopback test origin")
+}
+
 // echoOrigin reflects the request's Authorization header, body, and the
 // Content-Length it received so a test can see what the gate actually forwarded.
 func echoOrigin(t *testing.T) *httptest.Server {
@@ -172,6 +180,7 @@ func TestGatePlainHTTPSubstitutesForAdmittedHost(t *testing.T) {
 	// would reach the origin truncated — making the length reset load-bearing.
 	g := gate.New(gate.Config{
 		Networking:  domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:   allowLoopback,
 		Credentials: []egress.Credential{cred("vltph_tok", "sk-live-super-secret", []string{host})},
 	})
 	gsrv := httptest.NewServer(g)
@@ -213,6 +222,7 @@ func TestGatePlainHTTPRefusesDisallowedHost(t *testing.T) {
 	// limited networking whose allow-list does NOT include the origin's host.
 	g := gate.New(gate.Config{
 		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"allowed.example"}},
+		IPAllowed:  allowLoopback,
 	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
@@ -238,6 +248,7 @@ func TestGatePlainHTTPUnreachableCredentialLeftLiteral(t *testing.T) {
 		// The environment admits the host, but the credential's own allowed_hosts
 		// do not — so the request leaves, but with the placeholder literal.
 		Networking:  domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:   allowLoopback,
 		Credentials: []egress.Credential{cred("vltph_tok", "sk-secret", []string{"other.example"})},
 		OnUnreachable: func(_ string, placeholders []string) {
 			mu.Lock()
@@ -279,6 +290,7 @@ func TestGateConnectTunnelsAdmittedHTTPS(t *testing.T) {
 
 	g := gate.New(gate.Config{
 		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:  allowLoopback,
 	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
@@ -301,6 +313,7 @@ func TestGateConnectTunnelsAdmittedHTTPS(t *testing.T) {
 func TestGateConnectRefusesDisallowedHTTPS(t *testing.T) {
 	g := gate.New(gate.Config{
 		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"allowed.example"}},
+		IPAllowed:  allowLoopback,
 	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
@@ -341,7 +354,10 @@ func TestGatePlainHTTPBadGatewayWhenOriginUnreachable(t *testing.T) {
 	originURL := origin.URL
 	origin.Close() // the host is admitted but nothing is listening
 
-	g := gate.New(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}}})
+	g := gate.New(gate.Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:  allowLoopback,
+	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 
@@ -364,7 +380,10 @@ func TestGateConnectBadGatewayWhenOriginUnreachable(t *testing.T) {
 	target := u.Host
 	origin.Close() // admitted, but the CONNECT dial will fail
 
-	g := gate.New(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{u.Hostname()}}})
+	g := gate.New(gate.Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{u.Hostname()}},
+		IPAllowed:  allowLoopback,
+	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 
@@ -479,10 +498,6 @@ func TestGateAdmitsADeclaredMCPEndpointOnlyUnderItsFlag(t *testing.T) {
 // platform's MCP client applies to the same declarations. Without it an agent
 // author could name the cloud metadata endpoint, or any name that resolves to
 // it, and have the sandbox reach what no operator listed.
-//
-// The floor is not applied to allowed_hosts: that is an operator's list on the
-// operator's own egress, and narrowing it is a plan 12 decision rather than
-// this one.
 func TestAnMCPOnlyDialIsHeldToTheAddressFloor(t *testing.T) {
 	origin := echoOrigin(t)
 	defer origin.Close()
@@ -500,13 +515,13 @@ func TestAnMCPOnlyDialIsHeldToTheAddressFloor(t *testing.T) {
 			domain.Networking{Type: domain.NetLimited, AllowMCPServers: true},
 			http.StatusForbidden, "private/reserved range",
 		},
-		// The same address, admitted by the operator's own list, is dialled.
-		"and leaves an operator's own host alone": {
+		// An explicit allowlist match must enforce the same floor.
+		"and refuses the same host when explicitly listed": {
 			domain.Networking{
 				Type: domain.NetLimited, AllowMCPServers: true,
 				AllowedHosts: []string{host},
 			},
-			http.StatusOK, "",
+			http.StatusForbidden, "private/reserved range",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -665,11 +680,8 @@ func TestGateAdmitsAPackageRegistryOnlyUnderItsFlag(t *testing.T) {
 	}
 }
 
-// A dial the curated registry set is the only reason for is held to the
-// platform's address floor, exactly as an MCP-only dial is: neither host is one
-// an operator vouched for by listing it, so a poisoned or rebound answer must
-// not reach a link-local or loopback address. An operator's own entry for the
-// same host is dialled unfloored, which is the precedence admit() encodes.
+// Both the registry flag and an explicit entry for the registry must enforce
+// the floor on its resolved address.
 func TestAPackageRegistryOnlyDialIsHeldToTheAddressFloor(t *testing.T) {
 	origin := echoOrigin(t)
 	defer origin.Close()
@@ -686,13 +698,13 @@ func TestAPackageRegistryOnlyDialIsHeldToTheAddressFloor(t *testing.T) {
 			domain.Networking{Type: domain.NetLimited, AllowPackageManagers: true},
 			http.StatusForbidden, "private/reserved range",
 		},
-		// The same address, admitted by the operator's own list, is dialled.
-		"and leaves an operator's own host alone": {
+		// An explicit allowlist match must enforce the same floor.
+		"and refuses the same host when explicitly listed": {
 			domain.Networking{
 				Type: domain.NetLimited, AllowPackageManagers: true,
 				AllowedHosts: []string{host},
 			},
-			http.StatusOK, "",
+			http.StatusForbidden, "private/reserved range",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -971,7 +983,10 @@ func TestGatePlainHTTPStripsResponseConnectionHeaders(t *testing.T) {
 	defer ln.Close()
 	host, _, _ := net.SplitHostPort(ln.Addr().String())
 
-	g := gate.New(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}}})
+	g := gate.New(gate.Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:  allowLoopback,
+	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 
@@ -1003,6 +1018,7 @@ func TestGatePlainHTTPBoundsRequestBody(t *testing.T) {
 
 	g := gate.New(gate.Config{
 		Networking:   domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:    allowLoopback,
 		MaxBodyBytes: 16,
 	})
 	gsrv := httptest.NewServer(g)
@@ -1047,7 +1063,10 @@ func TestGatePlainHTTPForwardsAuthorizedHostHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	g := gate.New(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{u.Hostname()}}})
+	g := gate.New(gate.Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{u.Hostname()}},
+		IPAllowed:  allowLoopback,
+	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 
@@ -1116,7 +1135,10 @@ func TestGateConnectHalfCloseDeliversResponse(t *testing.T) {
 	}()
 	host, _, _ := net.SplitHostPort(ln.Addr().String())
 
-	g := gate.New(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}}})
+	g := gate.New(gate.Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:  allowLoopback,
+	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 
@@ -1165,7 +1187,10 @@ func TestGateConnectForwardsPipelinedClientBytes(t *testing.T) {
 	}()
 	host, _, _ := net.SplitHostPort(ln.Addr().String())
 
-	g := gate.New(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}}})
+	g := gate.New(gate.Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:  allowLoopback,
+	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 
@@ -1234,6 +1259,7 @@ func TestGateConnectIdleTunnelClosedAfterDeadline(t *testing.T) {
 
 	g := gate.New(gate.Config{
 		Networking:        domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:         allowLoopback,
 		TunnelIdleTimeout: 150 * time.Millisecond,
 	})
 	gsrv := httptest.NewServer(g)
@@ -1288,6 +1314,7 @@ func TestGateConnectActiveTunnelSurvivesIdleWindow(t *testing.T) {
 
 	g := gate.New(gate.Config{
 		Networking:        domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:         allowLoopback,
 		TunnelIdleTimeout: idle,
 	})
 	gsrv := httptest.NewServer(g)
@@ -1329,7 +1356,10 @@ func TestGatePlainHTTPDoesNotDecompressResponse(t *testing.T) {
 	defer origin.Close()
 	host := hostOf(t, origin.URL)
 
-	g := gate.New(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}}})
+	g := gate.New(gate.Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:  allowLoopback,
+	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 
@@ -1384,6 +1414,7 @@ func TestGatePlainHTTPBadGatewayWhenOriginStalls(t *testing.T) {
 
 	g := gate.New(gate.Config{
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:             allowLoopback,
 		ResponseHeaderTimeout: 200 * time.Millisecond,
 	})
 	gsrv := httptest.NewServer(g)

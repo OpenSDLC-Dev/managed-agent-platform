@@ -85,9 +85,7 @@ type Dialer struct {
 	// Allow judges every resolved address before any connect. Nil selects
 	// IPAllowed.
 	//
-	// It takes a context because a caller's answer can depend on one: the gate
-	// floors a dial for some admission classes and not others, and the class
-	// travels in the request context. It is called once per address, never per
+	// It is called once per address, never per
 	// connection attempt, so an address refused here is never dialled at all.
 	Allow func(ctx context.Context, ip net.IP) error
 

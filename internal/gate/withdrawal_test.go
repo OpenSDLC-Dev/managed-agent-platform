@@ -15,10 +15,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dialguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/egress"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gate"
 )
+
+// A live update rechecks connected addresses. Start with the loopback fixture
+// permitted, then withdraw it while the environment still admits the host.
+type testAddressFloor struct {
+	withdrawn atomic.Bool
+}
+
+func (f *testAddressFloor) allow(ip net.IP) error {
+	if f.withdrawn.Load() {
+		return dialguard.IPAllowed(ip)
+	}
+	return allowLoopback(ip)
+}
 
 func assertConnClosed(t *testing.T, c net.Conn, br *bufio.Reader, label string) {
 	t.Helper()
@@ -44,6 +58,7 @@ func TestGatePlainHTTPWithdrawnBeforeOutboundCannotDial(t *testing.T) {
 	host := hostOf(t, origin.URL)
 
 	g := gate.New(gate.Config{
+		IPAllowed:             allowLoopback,
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
 		MaxBodyBytes:          1024,
 		MaxTotalBodyBytes:     1500,
@@ -118,6 +133,7 @@ func TestGatePlainHTTPCredentialWithdrawnBeforeOutboundNotSubstituted(t *testing
 	const secret = "super-secret-value-must-not-leak"
 
 	g := gate.New(gate.Config{
+		IPAllowed:             allowLoopback,
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
 		MaxBodyBytes:          2048,
 		MaxTotalBodyBytes:     1500,
@@ -210,7 +226,9 @@ func TestGateActivePlainHTTPStreamCancelledOnWithdrawalAndUnaffectedSurvives(t *
 	const placeholder = "vltph_stream_cred_00000000000000000"
 	const secret = "stream-secret"
 
+	var floor testAddressFloor
 	g := gate.New(gate.Config{
+		IPAllowed:  floor.allow,
 		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{hostA}},
 		Credentials: []egress.Credential{
 			{Placeholder: placeholder, Secret: secret, Hosts: egress.NewHostSet([]string{hostA}), Header: true},
@@ -293,9 +311,9 @@ func TestGateActivePlainHTTPStreamCancelledOnWithdrawalAndUnaffectedSurvives(t *
 	case <-time.After(80 * time.Millisecond):
 	}
 
-	// Tightening from operator-vouched hostA (unfloored) to unrestricted
-	// (floored over loopback 127.0.0.1) must abort plainDone with a stream error too.
-	g.Update(gate.Config{Networking: domain.Networking{Type: domain.NetUnrestricted}})
+	// The current host remains listed, but its connected address is withdrawn.
+	floor.withdrawn.Store(true)
+	g.Update(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{hostA}}})
 	select {
 	case err := <-plainDone:
 		if err == nil {
@@ -339,7 +357,9 @@ func TestGateConnectTunnelWithdrawnImmediatelyAndUnaffectedSurvives(t *testing.T
 		mu.Unlock()
 	}()
 
+	var floor testAddressFloor
 	g := gate.New(gate.Config{
+		IPAllowed:            floor.allow,
 		Networking:           domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"127.0.0.1", "localhost"}},
 		MaxConcurrentTunnels: 2,
 	})
@@ -407,12 +427,9 @@ func TestGateConnectTunnelWithdrawnImmediatelyAndUnaffectedSurvives(t *testing.T
 		t.Fatalf("unaffected CONNECT tunnel c2 failed after unrelated host withdrawal: %v", err)
 	}
 
-	// Tightening policy from operator-vouched localhost (unfloored) to
-	// unrestricted (floored by default dialguard.IPAllowed, which rejects
-	// loopback) must also close c2 immediately.
-	g.Update(gate.Config{
-		Networking: domain.Networking{Type: domain.NetUnrestricted},
-	})
+	// The current host remains listed, but its connected address is withdrawn.
+	floor.withdrawn.Store(true)
+	g.Update(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"localhost"}}})
 	assertConnClosed(t, c2, br2, "floor-tightened CONNECT tunnel c2")
 }
 
@@ -435,15 +452,16 @@ func TestGateIdleConnectionsClosedOnPolicyWithdrawal(t *testing.T) {
 	defer origin.Close()
 	host := hostOf(t, origin.URL)
 
+	var floor testAddressFloor
 	g := gate.New(gate.Config{
+		IPAllowed:  floor.allow,
 		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
 	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
 	client := proxyClient(t, gsrv.URL, nil)
 
-	// Warm a pooled keep-alive connection to loopback origin under operator-vouched
-	// (unfloored) allowed_hosts.
+	// Warm an idle connection while the test floor permits the loopback origin.
 	resp, err := client.Get(origin.URL + "/warm")
 	if err != nil {
 		t.Fatal(err)
@@ -454,11 +472,9 @@ func TestGateIdleConnectionsClosedOnPolicyWithdrawal(t *testing.T) {
 		t.Fatalf("warm request = %d (hits=%d), want 200 (1)", resp.StatusCode, hits.Load())
 	}
 
-	// Switch to unrestricted (which still passes host admission into RoundTrip
-	// but enforces the loopback address floor). The warm idle socket MUST close
-	// and never be reused by RoundTrip — forcing a fresh dial that hits the
-	// floor and returns 403 with zero additional origin hits.
-	g.Update(gate.Config{Networking: domain.Networking{Type: domain.NetUnrestricted}})
+	// Force a fresh dial under the tightened floor while the host stays listed.
+	floor.withdrawn.Store(true)
+	g.Update(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}}})
 	select {
 	case <-connClosed:
 	case <-time.After(2 * time.Second):

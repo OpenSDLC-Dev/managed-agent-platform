@@ -1,0 +1,1 @@
+- The egress gate now applies the platform address floor to every destination in an environment’s `allowed_hosts`. Requests to loopback and link-local addresses receive HTTP 403, including when an allowed name resolves to one of those addresses.

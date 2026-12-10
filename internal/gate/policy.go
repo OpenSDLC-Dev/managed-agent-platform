@@ -20,25 +20,10 @@ import (
 // `example.com`, one environment. An unknown type fails closed (admits
 // nothing).
 //
-// The three admitting sets are kept apart because they are not equally trusted.
-// `allowed_hosts` is an operator's list, entered through a validated grammar in
-// which `*.example.com` is a deliberate suffix rule. The MCP set comes from the
-// agent spec, so it is matched on host **and port** — the reference widens by
-// "MCP server endpoints configured on the agent", and an endpoint is what an
-// agent declares. The package-registry set is neither author's: it is this
-// platform's own (egress.PackageRegistryHosts), matched by host like an
-// operator's entry rather than by endpoint. That contrast is the reference's
-// own wording rather than an inference from the probes' silence about ports:
-// beside the endpoint sentence above, it widens by "public package registries …
-// beyond those listed in the `allowed_hosts` array", and that array's own unit
-// is the domain ("Specifies domains the container can reach").
-//
-// A request admitted by either flag alone is held to the platform's address
-// floor at the dial (gate.go); one admitted by `allowed_hosts` is not. The
-// dividing line is not who typed the hostname but whether an operator did:
-// these two sets widen an operator's own egress by a rule the operator did not
-// write, so the name they admit is one nobody here vouched for, and a poisoned
-// or rebound answer for it must not reach a link-local or loopback address.
+// Environment developers can configure exact hosts and wildcard suffixes in
+// allowed_hosts. The MCP set matches the agent's declared host and port, and
+// the package-registry set matches curated hosts. All admissions are subject
+// to the same address floor at dial time.
 type policy struct {
 	admitAll bool
 	allowed  *egress.HostSet
@@ -91,24 +76,10 @@ func newPolicy(net domain.Networking, mcpEndpoints []string) *policy {
 	}
 }
 
-// admit reports which of the policy's sets let a request to host:port out, or
-// admitNone if none did. The class is the answer rather than a bare yes because
-// what happens below the handler depends on which set it was — the address floor
-// and, for one of them, the rooted lookup.
-//
-// A host can sit in more than one set, so the order is a precedence rule and
-// both steps of it are load-bearing. The operator's own list is consulted
-// first, so a registry or endpoint an operator also listed is dialled as the
-// operator's host, unfloored: putting it in allowed_hosts is the vouching the
-// floor stands in for. A `*.` entry counts as that vouching too — an operator
-// who opens a family has opened its members, so `*.org` carries `pypi.org` out
-// of the registry class and into the operator's own, floor and rooting alike.
-// The registry set is then consulted before the MCP set, so a curated host an
-// agent *also* declares an MCP server at keeps the rooted lookup. The two
-// classes agree on the floor and differ only there, so reading a host as the
-// registry's can only harden its dial — while the other order let an agent
-// author switch #596's fix off on a grant that is the operator's, by declaring
-// an endpoint at a host the operator's own flag had opened.
+// admit reports which set admits host:port. Explicit allowed_hosts entries
+// (including wildcards) keep their normal resolver behavior. A curated registry
+// takes precedence over an MCP endpoint so the agent cannot disable the
+// registry's absolute DNS lookup by declaring an endpoint at the same host.
 func (p *policy) admit(host, port string) admission {
 	// An authority naming no host is refused before any set is consulted,
 	// because admitAll would otherwise answer before a host is examined at all:
@@ -124,7 +95,7 @@ func (p *policy) admit(host, port string) admission {
 		return admitUnrestricted
 	}
 	if p.allowed.Match(host) {
-		return admitOperator
+		return admitAllowedHost
 	}
 	if p.packages.Match(host) {
 		return admitRegistry
@@ -135,42 +106,16 @@ func (p *policy) admit(host, port string) admission {
 	return admitNone
 }
 
-// admission is which of the policy's sets let a request out. It is one value
-// rather than a bool because the gate asks two different questions of one
-// lookup, and they do not have the same answer.
+// admission identifies the matching policy so the dialer can root registry names.
 type admission uint8
 
 const (
 	admitNone         admission = iota // refused
 	admitUnrestricted                  // every host, under `unrestricted`
-	admitOperator                      // the operator's own allowed_hosts
+	admitAllowedHost                   // the environment's allowed_hosts
 	admitMCP                           // an endpoint the session's agent declared
 	admitRegistry                      // a package registry this platform curates
 )
-
-// floored reports whether the dial is held to the platform's address floor.
-// Every class but one is: both widening flags admit a name no operator vouched
-// for, and `unrestricted` admits every name there is.
-//
-// `unrestricted` used to be exempt, on the reading that a mode named that way
-// cannot also refuse. A recording of the reference (#570, 2026-09-03) shows it
-// refusing `169.254.169.254` with 403 on an `unrestricted` environment while
-// answering `example.com` with 200, so the two questions this type exists to
-// keep apart are the two the reference answers differently: every *host* is
-// admitted, and the *address* underneath is still judged.
-//
-// The exemption left is the one that was always the argument: a host in
-// allowed_hosts is an operator naming a destination, and naming a private one
-// there is the vouching.
-//
-// It is written as the exemption rather than as the members so that the floor
-// is what a class gets unless someone writes down why it should not. Two
-// classes of caller depend on that direction: an admitting set added later is
-// floored until its author says otherwise, and so is the zero value — a
-// context no handler marked, which is to say a dial that reached the dialler
-// without passing admit at all, and therefore the last one to trust with an
-// unfloored socket.
-func (a admission) floored() bool { return a != admitOperator }
 
 // rooted reports whether the gate resolves the name absolutely — appending the
 // trailing dot that makes a resolver skip its `search` list (#596).
@@ -210,9 +155,8 @@ func (a admission) floored() bool { return a != admitOperator }
 // from a public name is what `ndots` exists to guess at, so it is a policy
 // decision and not a predicate.
 //
-// And `allowed_hosts` is the operator's own list resolving through the
-// operator's own resolver: second-guessing it narrows reach, buys no floor, and
-// would be a plan 12 policy decision rather than this fix.
+// Environment allowed_hosts also support relative names. Their resolved
+// addresses are checked by the same dialer.
 func (a admission) rooted() bool { return a == admitRegistry }
 
 // endpointKey is how one host and port are spelled in the MCP set, on the way in

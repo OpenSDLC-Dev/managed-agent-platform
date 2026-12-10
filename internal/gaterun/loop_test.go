@@ -139,6 +139,7 @@ func TestRunFetchLoopSharesLimiterAcrossSwaps(t *testing.T) {
 	originHost := originURL.Hostname()
 
 	initial := gate.New(gate.Config{
+		IPAllowed:             func(net.IP) error { return nil }, // allow the loopback test origin
 		Networking:            domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{originHost}},
 		MaxConcurrentRequests: 1,
 	})
@@ -247,6 +248,7 @@ func TestRunFetchLoopRevocationClosesActiveTunnel(t *testing.T) {
 	}()
 
 	h := gaterun.NewSwappableHandler(gate.New(gate.Config{
+		IPAllowed:  func(net.IP) error { return nil }, // allow the loopback test origin
 		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"127.0.0.1"}},
 	}))
 	gsrv := httptest.NewServer(h)

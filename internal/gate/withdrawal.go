@@ -19,8 +19,8 @@ var errPolicyWithdrawn = errors.New("host not permitted by the updated networkin
 // snapshot holds one immutable generation of the gate's networking policy,
 // credential substitution engine, and outbound HTTP transport (plan 70 slice 3).
 // Giving each snapshot its own *http.Transport structurally prevents a socket
-// returned to an earlier generation's idle pool (for example, an unfloored
-// operator-vouched socket) from ever being reused under a newer policy.
+// returned to an earlier generation's idle pool from being reused under a
+// newer policy.
 type snapshot struct {
 	policy    *policy
 	engine    *egress.Engine
@@ -123,7 +123,7 @@ func (g *Gate) Update(cfg Config) {
 
 	for t := range g.tunnels {
 		how := next.policy.admit(t.host, t.port)
-		if how == admitNone || (how.floored() && t.remoteIP != nil && g.ipAllowed(t.remoteIP) != nil) {
+		if how == admitNone || (t.remoteIP != nil && g.ipAllowed(t.remoteIP) != nil) {
 			t.withdrawn = true
 			if t.upstream != nil {
 				closeConns = append(closeConns, t.upstream)
@@ -137,7 +137,7 @@ func (g *Gate) Update(cfg Config) {
 	for r := range g.requests {
 		how := next.policy.admit(r.host, r.port)
 		disallowed := how == admitNone || !next.allowsUsed(r.host, r.used)
-		if !disallowed && how.floored() {
+		if !disallowed {
 			for _, ip := range r.ips {
 				if ip != nil && g.ipAllowed(ip) != nil {
 					disallowed = true
@@ -166,7 +166,7 @@ func (g *Gate) registerTunnel(host, port string, remoteIP net.IP, upstream net.C
 	g.activeMu.Lock()
 	defer g.activeMu.Unlock()
 	how := g.snap.Load().policy.admit(host, port)
-	if how == admitNone || (how.floored() && remoteIP != nil && g.ipAllowed(remoteIP) != nil) {
+	if how == admitNone || (remoteIP != nil && g.ipAllowed(remoteIP) != nil) {
 		return nil, false
 	}
 	t := &activeTunnel{
@@ -231,7 +231,7 @@ func (g *Gate) recordRequestIP(ar *activeRequest, ip net.IP) bool {
 	}
 	cur := g.snap.Load()
 	how := cur.policy.admit(ar.host, ar.port)
-	if how == admitNone || !cur.allowsUsed(ar.host, ar.used) || (how.floored() && ip != nil && g.ipAllowed(ip) != nil) {
+	if how == admitNone || !cur.allowsUsed(ar.host, ar.used) || (ip != nil && g.ipAllowed(ip) != nil) {
 		ar.withdrawn.Store(true)
 		ar.cancel()
 		return false
