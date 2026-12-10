@@ -401,15 +401,14 @@ func TestAnAuthorityWithNoHostIsRefusedByThePolicy(t *testing.T) {
 	}
 }
 
-// Exercise the dialer's address check with literal and resolved inputs, without
-// opening a socket or consulting DNS.
+// Use a local resolver stub for refused dials and check public admission
+// directly so the positive control never opens a socket.
 func TestAllowedHostsAddressFloor(t *testing.T) {
-	d := newDialer(dialguard.IPAllowed)
 	for _, tc := range []struct {
 		name, entry, host, ip string
 		refused               bool
 	}{
-		{"link-local literal", "169.254.169.254", "169.254.169.254", "169.254.169.254", true},
+		{"link-local literal", "169.254.0.42", "169.254.0.42", "169.254.0.42", true},
 		{"wildcard resolving to loopback", "*.example.com", "api.example.com", "127.0.0.1", true},
 		{"public host", "example.com", "example.com", "93.184.216.34", false},
 	} {
@@ -419,13 +418,28 @@ func TestAllowedHostsAddressFloor(t *testing.T) {
 			if how != admitAllowedHost {
 				t.Fatalf("admit(%q) = %v, want allowed_hosts match", tc.host, how)
 			}
-			err := d.Allow(withAdmission(context.Background(), how), net.ParseIP(tc.ip))
-			if tc.refused {
-				if !errors.Is(err, errFloorRefused) {
-					t.Errorf("floor(%s) = %v, want floor refusal", tc.ip, err)
+			ctx := withAdmission(t.Context(), how)
+			d := newDialer(dialguard.IPAllowed)
+			if !tc.refused {
+				if err := d.Allow(ctx, net.ParseIP(tc.ip)); err != nil {
+					t.Errorf("floor(%s) = %v, want public address admitted", tc.ip, err)
 				}
-			} else if err != nil {
-				t.Errorf("floor(%s) = %v, want public address admitted", tc.ip, err)
+				return
+			}
+			var lookedUp string
+			d.Lookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+				lookedUp = host
+				return []net.IPAddr{{IP: net.ParseIP(tc.ip)}}, nil
+			}
+			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(tc.host, "443"))
+			if conn != nil {
+				conn.Close()
+			}
+			if net.ParseIP(tc.host) == nil && lookedUp != tc.host {
+				t.Errorf("looked up %q, want %q", lookedUp, tc.host)
+			}
+			if !errors.Is(err, errFloorRefused) {
+				t.Errorf("DialContext(%s) = %v, want floor refusal", tc.host, err)
 			}
 		})
 	}
