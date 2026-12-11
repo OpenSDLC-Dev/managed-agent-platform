@@ -255,10 +255,8 @@ func mcpEndpoint(raw string) (string, bool) {
 	if egress.ValidateHostEntry(host) != nil {
 		return "", false
 	}
-	// An address the platform's own MCP client would refuse — loopback,
-	// link-local (cloud metadata), the unspecified address, multicast, and the
-	// IPv4 targets hidden inside the IPv6 transition forms. Only a literal can be
-	// judged here; a *name* is judged where it is resolved, at the gate's dial.
+	// Use the same address floor as the platform's MCP client, including its
+	// cloud metadata refusals. The gate checks names after resolution at dial time.
 	if ip := stdnet.ParseIP(host); ip != nil && dialguard.IPAllowed(ip) != nil {
 		return "", false
 	}

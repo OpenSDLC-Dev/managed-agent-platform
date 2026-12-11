@@ -1,0 +1,1 @@
+- The outbound address floor now blocks the Alibaba Cloud, Volcengine, and AWS IPv6 instance metadata endpoints. Gated sessions receive HTTP 403 for these destinations, including with unrestricted networking or an explicit allowed host.

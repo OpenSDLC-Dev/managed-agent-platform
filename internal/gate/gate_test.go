@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -836,6 +837,37 @@ func TestGateUnrestrictedFloorsTheResolvedAddress(t *testing.T) {
 			t.Errorf("CONNECT status = %q, want 403 — a refused address is policy, not an unreachable host", status)
 		}
 	})
+}
+
+func TestGateRefusesCloudMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, ip    string
+		allowedHost bool
+	}{
+		{name: "link-local", ip: "169.254.169.254"},
+		{name: "Alibaba Cloud", ip: "100.100.100.200"},
+		{name: "Volcengine", ip: "100.96.0.96"},
+		{name: "AWS IPv6", ip: "fd00:ec2::254"},
+		{name: "explicit allowed host", ip: "100.100.100.200", allowedHost: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			networking := domain.Networking{Type: domain.NetUnrestricted}
+			if tc.allowedHost {
+				networking = domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{tc.ip}}
+			}
+			g := gate.New(gate.Config{Networking: networking})
+			// The floor checks literals before dialing. Cancel the CONNECT context
+			// so a regression cannot open an outbound socket.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			r := httptest.NewRequestWithContext(ctx, http.MethodConnect, net.JoinHostPort(tc.ip, "443"), nil)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || strings.TrimSpace(w.Body.String()) != "Destination IP is in a private/reserved range" {
+				t.Errorf("CONNECT to %s returned %d (%q), want the address floor's 403", tc.ip, w.Code, w.Body.String())
+			}
+		})
+	}
 }
 
 // TestGateStillReportsAnUnreachableHostAsUnreachable keeps the two apart. The
