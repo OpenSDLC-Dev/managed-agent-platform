@@ -108,29 +108,14 @@ func (e *Executor) threadMCPFor(ctx context.Context, sid domain.ID, primary []mc
 	return out, nil
 }
 
-// runMCPTools answers each outstanding call and returns the events to append:
-// one agent.mcp_tool_result per call, plus a session.error for every call that
-// never reached its server.
-//
-// Both, never one or the other. A transport failure is the model's business —
-// it must see an answer or the turn cannot continue, and every later replay
-// would carry a tool_use no result answers — and it is the platform's, which
-// has a connection to heal and an operator to tell. A tool that ran and *failed*
-// is only the model's: that is an ordinary result with is_error, and reporting
-// it as a session error would cry wolf on a server that is working exactly as
-// designed.
-//
-// A dead context stops the pass, and what happens then depends on which death it
-// was. A lost lease or a shutdown settles nothing — the row is someone else's, or
-// nothing may be trusted — and the reclaim re-runs the calls this pass had not
-// answered. A *stall* is the exception this lane and the web driver share: the
-// claimant still holds the item, and a call that returned ran in a third party's
-// system, so its answer commits and only the rest is re-derived (#383).
-// Discovery has no such exception: a listing is re-derivable, so it stays
-// all-or-nothing whichever death it was.
+var errMCPOutcomeUnknown = errors.New("lost MCP tool reply")
+
+// runMCPTools preserves confirmed results up to the first uncertain call.
+// A failed lookup has no remote effect. An unanswered tools/call may have
+// changed the remote system, so it ends the pass even after a good prefix.
 func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig,
 	vaultIDs []string, threads map[domain.ID]threadMCP, spill *mcpSpiller,
-	uses []mcpToolUse, retry queue.MCPLookupRetry, progress func()) ([]events.NewEvent, error, error) {
+	uses []mcpToolUse, item *queue.Item, progress func()) ([]events.NewEvent, error, error) {
 
 	var out []events.NewEvent
 	deadline := time.Now().Add(e.cfg.MCPPassTimeout)
@@ -164,22 +149,24 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 			continue
 		}
 		res, failure := mcpAnswer{}, mcpFailure{}
-		exhausted := false
 		th := threads[u.thread]
 		if endpoint, refusal := callEndpoint(th.declared, th.ready, u.server); refusal != "" {
 			res = mcpFailed("%s", refusal)
 		} else {
 			var runErr error
 			cctx, stop := e.answeredWatch(ctx, spill.sid, u.id, e.cfg.LeaseTTL/3)
-			res, failure, runErr = e.runMCPTool(cctx, cfg, vaultIDs, endpoint, u)
+			res, failure, runErr = e.runMCPTool(cctx, cfg, vaultIDs, endpoint, u, item)
 			if stop() {
 				toolset.RecordRun(ctx, mcpToolMetricName, time.Since(start),
 					toolset.Result{IsError: true}, context.Canceled)
 				continue
 			}
+			if errors.Is(runErr, errMCPOutcomeUnknown) {
+				toolset.RecordRun(ctx, mcpToolMetricName, time.Since(start), toolset.Result{IsError: true}, runErr)
+				return out, runErr, nil
+			}
 			var lookup *mcpLookupFault
-			if errors.As(runErr, &lookup) && lastMCPLookup(retry, lookup.operation) {
-				exhausted = true
+			if errors.As(runErr, &lookup) && lastMCPLookup(item.MCPLookup, lookup.operation) {
 				res = mcpFailed("MCP tool was not called. %s", mcpLookupUnavailable)
 				failure = mcpFailure{message: mcpLookupUnavailable}
 			} else if runErr != nil {
@@ -200,11 +187,6 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 		// where it costs storage rather than cardinality.
 		toolset.RecordRun(ctx, mcpToolMetricName, time.Since(start),
 			toolset.Result{IsError: res.isError}, ctx.Err())
-		// A stalled final lookup has a known, local answer. No request
-		// left this process and there is nothing to spill.
-		if ctx.Err() != nil && !(exhausted && errors.Is(context.Cause(ctx), queue.ErrWorkStalled)) {
-			return out, fmt.Errorf("mcp tool %s (%s): %w", u.name, u.id, ctx.Err()), nil
-		}
 		// Spilled here rather than where the answer was rendered so that the
 		// metric above measures the server and not this platform: a spill reaches
 		// the sandbox endpoint and writes a file, and recording that as MCP
@@ -222,7 +204,7 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 		}
 		ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
 		out = append(out, ev)
-		delete(retry, u.id.String())
+		delete(item.MCPLookup, u.id.String())
 		if failure.message != "" {
 			ev, err := mcpFailureEvent(u.server, failure)
 			if err != nil {
@@ -233,8 +215,9 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 			ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
 			out = append(out, ev)
 		}
-		if exhausted && ctx.Err() != nil {
-			break
+		// A racing stall does not erase a reply already received.
+		if ctx.Err() != nil {
+			return out, fmt.Errorf("mcp tool %s (%s): %w", u.name, u.id, ctx.Err()), nil
 		}
 	}
 	// The pass boundary: the report at the top of the loop covers every call but
@@ -258,16 +241,9 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 // A turn whose only remaining calls are client-executed custom tools schedules
 // nothing and waits for the client, exactly as the others do.
 func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess sessionRun, calls []mcpToolUse) error {
-	// Keep the lease across the calls: a tool that takes its time would
-	// otherwise outlast a fixed TTL and lose the item mid-call.
-	// Progress is one call answered, not one pass finished. The pass is already
-	// bounded whole by Config.MCPPassTimeout, which is well inside the stall
-	// budget at both defaults (5m against 30m) — but the two knobs are
-	// independently tunable, and a deployment that raises the pass budget past
-	// the stall budget would otherwise have every pass cancelled at 30 minutes.
-	// The settlement below keeps the calls that answered, so that converges
-	// rather than looping — at the price of calling a third party's tool twice
-	// for the one cut off in flight, every reclaim (#383).
+	// Count progress per call. A stall can interrupt a dispatched call
+	// even when the pass has time left. Preserve earlier replies and
+	// pause a thread whose dispatched call has no answer.
 	threads, err := e.threadMCPFor(ctx, item.SessionID, sess.mcpServers, calls)
 	if err != nil {
 		return err
@@ -275,15 +251,10 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
 	spill := &mcpSpiller{exec: e, sid: item.SessionID, sess: sess}
 	results, faultErr, runErr := e.runMCPTools(
-		kctx, sess.envConfig, sess.vaultIDs, threads, spill, calls, item.MCPLookup, keeper.Progress)
+		kctx, sess.envConfig, sess.vaultIDs, threads, spill, calls, item, keeper.Progress)
 	kerr := keeper.Close()
-	// A stall commits what answered, for the reason the tool_exec lane does: an
-	// MCP call that returned ran in *someone else's system*, and discarding its
-	// answer would have the reclaim call it a second time — a second write to a
-	// third-party server, which is the one thing this settlement can prevent and
-	// no retry can undo. Only the call the stall cut short and the ones behind it
-	// are re-derived, and the Then below hands this very item back for them. A
-	// lease genuinely lost still commits nothing.
+	// A stall can settle the confirmed prefix. On lease loss, a new
+	// claimant resolves any unfinished dispatch from the event log.
 	stalled := errors.Is(kerr, queue.ErrWorkStalled)
 	if kerr != nil && !stalled {
 		return fmt.Errorf("lease keeper: %w", kerr)
@@ -291,21 +262,18 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	if runErr != nil {
 		return runErr
 	}
+	lost := errors.Is(faultErr, errMCPOutcomeUnknown)
 	var retry *mcpLookupFault
-	if faultErr != nil && !errors.As(faultErr, &retry) && !stalled {
+	if faultErr != nil && !errors.As(faultErr, &retry) && !stalled && !lost {
 		return faultErr
 	}
-	if stalled && len(results) == 0 && retry == nil {
-		// Nothing to commit, but the fault still names the call the stall cut
-		// short — which with zero results is the *first* one, and the only place
-		// its identity is written down.
-		return fmt.Errorf("lease keeper: %w", stallFault(kerr, faultErr))
-	}
-	// Folded once, before the settlement, so every exit below carries both the
-	// sentinel and the call the stall cut short — the failing-append path most
-	// of all, being the one where nothing else records either (#383).
 	if stalled {
 		faultErr = stallFault(kerr, faultErr)
+	}
+	opts := drainOptions{retry: retry}
+	if stalled || lost {
+		opts.dispatch = domain.EventAgentMCPToolUse
+		opts.leaveLive = stalled && len(results) == 0 && retry == nil
 	}
 
 	// The chain is settleDrain's: an MCP call still runnable hands this very
@@ -315,7 +283,7 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	// queued); the other kinds enqueue and complete; each thread whose calls
 	// are all answered is woken.
 	if err := e.commitResults(ctx, item, results, func(ctx context.Context, tx pgx.Tx) error {
-		return e.settleDrain(ctx, tx, item, drainOptions{retry: retry})
+		return e.settleDrain(ctx, tx, item, opts)
 	}); err != nil {
 		// The stall rides along, as it does in the tool_exec lane: the answers
 		// are lost and the item is left to the lease, and the append error alone
@@ -325,24 +293,10 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 		}
 		return fmt.Errorf("append mcp tool results: %w", err)
 	}
-	// Committed, and still a stall: the item is settled but the run was cut
-	// short, and the operator needs to know which of the two happened.
-	//
-	// Almost always the settlement above requeued, because a stall latched during
-	// a *call* leaves that call unanswered — the ctx check after it returns runs
-	// before the result is appended. One window escapes that: the answer's spill
-	// to the sandbox sits between the two, so a tick landing during the last
-	// call's spill latches a stall with every call answered, and the Then
-	// completes the item. The error below is then a report and not a state — the
-	// item is finished, nothing is requeued or billed twice — and the residue is
-	// one "work item faulted" line about a pass that in fact finished. Accepted:
-	// the alternative is a second flag threaded out of the Then to suppress a log
-	// line, and a stall that reached that far is worth an operator's attention
-	// either way (#383).
 	if stalled {
 		return fmt.Errorf("lease keeper: %w", faultErr)
 	}
-	if retry != nil && len(results) == 0 {
+	if lost || (retry != nil && len(results) == 0) {
 		return faultErr
 	}
 	return nil
@@ -404,7 +358,7 @@ func callEndpoint(declared, ready map[string]string, server string) (string, str
 // failure from touching another's call — the same reason discovery dials each
 // server on its own.
 func (e *Executor) runMCPTool(ctx context.Context, cfg domain.EnvironmentConfig,
-	vaultIDs []string, endpoint string, u mcpToolUse) (mcpAnswer, mcpFailure, error) {
+	vaultIDs []string, endpoint string, u mcpToolUse, item *queue.Item) (mcpAnswer, mcpFailure, error) {
 
 	host, err := mcpEndpointHost(endpoint)
 	if err != nil {
@@ -433,12 +387,20 @@ func (e *Executor) runMCPTool(ctx context.Context, cfg domain.EnvironmentConfig,
 	conn, err := mcp.Connect(ctx, mcp.Config{
 		URL: endpoint, HTTPClient: e.mcpCallHTTP(), BearerToken: token})
 	if err != nil {
+		if ctx.Err() != nil {
+			return mcpAnswer{}, mcpFailure{}, ctx.Err()
+		}
 		msg := storableReason(err.Error(), endpoint, token)
 		return mcpFailed("MCP server %q could not be reached: %s", u.server, msg),
 			mcpFailure{message: msg, authentication: mcpAuthFailure(err)}, nil
 	}
 	defer conn.Close()
 
+	// Discovery and connection setup are safe to repeat. Commit the
+	// marker immediately before the first possibly effectful request.
+	if err := e.queue.StartTool(ctx, item, u.id); err != nil {
+		return mcpAnswer{}, mcpFailure{}, err
+	}
 	res, err := conn.CallTool(ctx, u.name, u.input)
 	if err != nil {
 		msg := storableReason(err.Error(), endpoint, token)
@@ -463,6 +425,9 @@ func (e *Executor) runMCPTool(ctx context.Context, cfg domain.EnvironmentConfig,
 			// mcp_connection_failed_error is the wire's word for a connection
 			// that failed and there is no connection here to heal.
 			failure = mcpFailure{}
+		default:
+			// A proxy error does not prove whether the upstream executed.
+			return mcpAnswer{}, mcpFailure{}, fmt.Errorf("mcp tool %s: %w", u.id, errMCPOutcomeUnknown)
 		}
 		return mcpFailed("MCP tool %q on server %q could not be run: %s", u.name, u.server, msg), failure, nil
 	}

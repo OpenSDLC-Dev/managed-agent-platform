@@ -387,7 +387,14 @@ func terminateThread(ctx context.Context, tx pgx.Tx, log *events.Log, row thread
 	if err != nil {
 		return row, nil, err
 	}
-	batch, err := events.InterruptResults(uses)
+	var env domain.EnvironmentKind
+	if len(uses) > 0 {
+		env, err = events.SessionEnvironmentKind(ctx, tx, domain.ID(row.sessionID))
+		if err != nil {
+			return row, nil, err
+		}
+	}
+	batch, err := events.InterruptResults(uses, env)
 	if err != nil {
 		return row, nil, err
 	}

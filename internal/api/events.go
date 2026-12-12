@@ -579,6 +579,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 			// the call. A denial received after it finds the call answered.
 			answered := append(events.ToolResultRefs(newEvents), events.DeniedRefs(newEvents[:interruptAt(tid)])...)
 			out, err := s.interruptThreadInTx(ctx, tx, interruptThreadIn{
+				env:       domain.EnvironmentKind(envKind),
 				sessionID: domain.ID(id), threadID: tid, agentName: th.agentName,
 				status: status, answered: answered,
 				all: interruptAll, primaryInterrupted: primaryInterrupted,
@@ -981,6 +982,7 @@ func sendCheckError(err error) error {
 // interruptThreadIn is one thread's slice of an interrupt: the thread itself
 // and the four facts the arm reads from the send (or the runner) around it.
 type interruptThreadIn struct {
+	env       domain.EnvironmentKind
 	sessionID domain.ID
 	threadID  domain.ID
 	agentName string
@@ -1078,7 +1080,7 @@ func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, in interrup
 	}
 	settling := interruptible && (in.status == string(domain.SessionRunning) || flow.Unsettled)
 	if settling {
-		results, err := events.InterruptResults(abandoned)
+		results, err := events.InterruptResults(abandoned, in.env)
 		if err != nil {
 			return out, err
 		}
@@ -1486,6 +1488,7 @@ func (s *server) interruptSessionInTx(ctx context.Context, tx pgx.Tx, sessionID 
 	var cancelSession, outcomeFlip bool
 	for _, th := range threads {
 		out, err := s.interruptThreadInTx(ctx, tx, interruptThreadIn{
+			env:       domain.EnvironmentKind(envKind),
 			sessionID: domain.ID(sessionID), threadID: th.id, agentName: th.agentName,
 			status: th.status, all: true, primaryInterrupted: true,
 		})

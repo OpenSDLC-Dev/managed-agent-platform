@@ -46,12 +46,25 @@ type UnknownTool struct {
 	Detail string
 }
 
+// SessionEnvironmentKind selects the result family for abandoned built-ins.
+// The platform runs MCP on both cloud and self-hosted sessions.
+func SessionEnvironmentKind(ctx context.Context, q Querier, sid domain.ID) (domain.EnvironmentKind, error) {
+	var kind domain.EnvironmentKind
+	err := q.QueryRow(ctx, `SELECT e.kind FROM sessions s JOIN environments e ON e.id=s.environment_id
+    WHERE s.id=$1 AND s.workspace_id=$2`, sid, workspace.ID(ctx)).Scan(&kind)
+	return kind, err
+}
+
 // PauseDispatched holds the session lock through answers, status changes
 // and settlement. Only threads with an unresolved start are paused. Close
 // the rest of their turn so new input never resumes an old tool use.
 func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, family domain.EventType, cause UnknownTool) (bool, error) {
 	pending, err := DispatchedTools(ctx, tx, sid, family)
 	if err != nil || len(pending) == 0 {
+		return false, err
+	}
+	env, err := SessionEnvironmentKind(ctx, tx, sid)
+	if err != nil {
 		return false, err
 	}
 	started := map[string]bool{}
@@ -70,7 +83,7 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 		if err != nil {
 			return false, err
 		}
-		answers, err := closeToolCalls(calls, func(id string) string {
+		answers, err := closeToolCalls(calls, env, func(id string) string {
 			if started[id] {
 				if id == cause.ID.String() && cause.Detail != "" {
 					return cause.Detail
@@ -105,10 +118,22 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 		if tid != "" {
 			instruction = fmt.Sprintf("Send a new message with session_thread_id %s to continue.", tid)
 		}
-		notice := NewEvent{Type: domain.EventSessionError, ThreadID: tid, CrossPosted: tid != "", Payload: mustJSON(map[string]any{"error": map[string]any{
+		detail := map[string]any{
 			"type": "unknown_error", "retry_status": map[string]string{"type": "terminal"},
 			"message": fmt.Sprintf("The result of tool call %s is unknown. It may have taken effect. This thread is paused. Check the outcome first. %s", use.ID, instruction),
-		}})}
+		}
+		if use.Type == domain.EventAgentMCPToolUse {
+			// Even after a crash, report the server on the original call.
+			// Neither endpoint credentials nor gateway text belong here.
+			var server string
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(payload->>'mcp_server_name','') FROM events
+				WHERE session_id=$1 AND id=$2 AND workspace_id=$3`, sid, use.ID, workspace.ID(ctx)).Scan(&server); err != nil {
+				return false, err
+			}
+			detail["type"] = "mcp_connection_failed_error"
+			detail["mcp_server_name"] = server
+		}
+		notice := NewEvent{Type: domain.EventSessionError, ThreadID: tid, CrossPosted: tid != "", Payload: mustJSON(map[string]any{"error": detail})}
 		batch := []NewEvent{notice}
 		if tid != "" {
 			stopped, err := ChildEndedNotice(ctx, tx, sid, tid, func(name string) string {
