@@ -24,11 +24,11 @@ deliberate divergences from the reference are in
 | **Sandbox image** | Requires `/bin/bash` + a POSIX userland — bash 4.0 or newer for the `bash` tool and `glob` — and wants a `stat` accepting `-c`; pulls the image you name | Building and pinning a hardened, minimal image; keeping it patched |
 | **Resource limits** | **By default** caps every sandbox at 2 CPUs (`SANDBOX_CPU_MILLIS`) and every **Docker** sandbox at 512 processes (`SANDBOX_PIDS_LIMIT`); an optional memory cap, plus an optional **Kubernetes-only** disk cap (`SANDBOX_EPHEMERAL_STORAGE_BYTES`, enforced by evicting the pod). The gap runs both ways: Kubernetes has no per-pod process limit to set, so `SANDBOX_PIDS_LIMIT` does nothing there, and whether a Docker daemon enforces a disk quota depends on its storage driver, so the disk cap does nothing there rather than sometimes-nothing | Tuning the caps; on Kubernetes, the kubelet's `podPidsLimit`; on Docker, bounding the disk at the host |
 | **Non-root execution** | Runs the image's default user, or the uid `SANDBOX_RUN_AS_USER` names | Shipping an image whose default user is unprivileged, and whose workdir that user can reach |
-| **Linux capabilities** | **By default** drops `NET_RAW`/`SETUID`/`SETGID` from every sandbox and forbids privilege escalation (`SANDBOX_CAP_DROP`, `ALL` accepted); a **gated** sandbox drops those three whatever the config says — the `NET_ADMIN` holders are the gate container/sidecar and the K8s netsetup init container, below | Widening or narrowing the drop set; AppArmor/SELinux profiles |
-| **Syscall filtering** | On **Kubernetes**, sets `seccompProfile: RuntimeDefault` on every sandbox pod, always — covering the sandbox container, the gate sidecar and the netsetup init container. Not configurable, and it is the runtime's own curated filter, not one the platform authors. Docker containers already receive their runtime's default | Not disabling it out of band (a node whose runtime has no default profile refuses the pod); AppArmor/SELinux, which are still yours |
+| **Linux capabilities** | **By default** drops `NET_RAW`/`SETUID`/`SETGID` from every sandbox and forbids privilege escalation (`SANDBOX_CAP_DROP`, `ALL` accepted); a **gated** sandbox drops those three whatever the config says — only the gate gets `NET_ADMIN` in cloud sandboxes | Widening or narrowing the drop set; AppArmor/SELinux profiles |
+| **Syscall filtering** | On **Kubernetes**, sets `seccompProfile: RuntimeDefault` on every sandbox pod, always — covering the sandbox container and its gate sidecar. Not configurable, and it is the runtime's own curated filter, not one the platform authors. Docker containers already receive their runtime's default | Not disabling it out of band (a node whose runtime has no default profile refuses the pod); AppArmor/SELinux, which are still yours |
 | **Read-only root filesystem** | Set on request (`SANDBOX_READONLY_ROOTFS`), with writable mounts arranged over every path the platform itself writes (workdir, `/workspace` where repositories mount, `/tmp`, the shell state root, the file-resource mount root) | Deciding to turn it on, and shipping an image that tolerates one |
-| **Sandbox egress** | `limited` = `allowed_hosts`, plus — each under its own flag — the `host:port` endpoints the session's agent declares MCP servers at (`allow_mcp_servers`) and the platform's curated 30-host package-registry set, which reaches source forges and container registries too (`allow_package_managers`; §5), through the per-session egress gate (both backends, executor opt-in); without the gate `limited` **fails closed** (no route out); default networking is unrestricted | Firewalling / `NetworkPolicy` for the default (non-`limited`) case |
-| **Runtime isolation** | Sets `runtimeClassName` on sandbox pods (`SANDBOX_K8S_RUNTIME_CLASS`; the chart's `sandboxRuntimeClass`) | Running gVisor/Kata on the nodes and naming it; on Docker, a daemon-level runtime or userns-remap |
+| **Sandbox egress** | The gate checks destination addresses for every cloud session. `limited` also enforces `allowed_hosts` and its two widening flags (§5). | Firewalling or `NetworkPolicy` for sensitive destinations, including private services |
+| **Runtime isolation** | Sets `runtimeClassName` on sandbox pods (`SANDBOX_K8S_RUNTIME_CLASS`; the chart's `sandboxRuntimeClass`) | Selecting a runtime that supports the gate firewall; on Docker, a daemon-level runtime or userns-remap |
 | **Sandbox placement** | On **Kubernetes**, puts your `nodeSelector` and `tolerations` on every sandbox pod (`SANDBOX_K8S_NODE_SELECTOR` / `SANDBOX_K8S_TOLERATIONS`; the chart's `sandboxPlacement`), and refuses a malformed one at startup | Building the node pool, labelling and tainting it, and keeping the platform's own workloads off it |
 | **Environment-key lifecycle** | Server-generated secrets, hash-only storage, one key per host with a one-year expiry, individual revocation, per-environment scope | Provisioning keys, rotation cadence, transport secrecy |
 | **Management-key lifecycle** | Server-generated secrets, hash-only storage, a masked hint as the only surviving trace; a reversible `inactive` and a permanent `archived`; an expiry the caller sets and the database's clock enforces, derived and never stored; current-owner authorization on every request | Choosing an expiry at all (absent means never), one key per consumer, rotation cadence, and configuring SSO if "which human issued this" must have an answer |
@@ -103,32 +103,21 @@ tests and the reference design commits to.
   the sandbox runs with `HostConfig.Init: true` so orphaned tool subprocesses are
   reaped rather than piling up as zombies (`internal/sandbox/docker/docker.go`).
 
-- **`limited` networking is enforced.** A `limited` environment means "only the
-  allowed hosts". With the egress gate opted in (`CONTROLPLANE_URL` +
-  `EXECUTOR_GATE_IMAGE` on the executor — the stock compose stack ships this;
-  Helm's `executor.gateImage` wires the same pair) that is enforced literally
-  on both backends: the sandbox shares a network namespace with its
+- **Every cloud sandbox requires an egress gate.** The executor requires
+  `CONTROLPLANE_URL` and `EXECUTOR_GATE_IMAGE` at startup. Compose and Helm
+  configure both. The sandbox shares a network namespace with its
   per-session gate (on Docker a paired container the sandbox's netns joins, on
   Kubernetes a native sidecar in the sandbox pod whose startup probe blocks
   the sandbox container until the firewall is verified), egress rides the
-  injected `HTTP(S)_PROXY` through it, the gate admits CONNECT and plain-HTTP
-  requests only for the environment's `allowed_hosts`, and an iptables
+  injected `HTTP(S)_PROXY` through it, and an iptables
   **owner-match** ruleset lets only the gate's dropped-to UID leave the
   namespace — traffic that ignores the proxy is dropped, not routed. The
   ruleset lives in a chain the gate owns (`MAP-GATE-EGRESS`), jumped to first
   from `OUTPUT`, applied by *reconciling* rather than flushing — pre-existing
   rules (a CNI's or service mesh's, in a shared Kubernetes pod netns) survive
   below the jump, where the chain's terminal verdicts make them unreachable.
-  Where the gate does not run, the platform still refuses to guess: an
-  un-opted-in `limited` Docker sandbox gets `NetworkMode: none` (no route out
-  at all), and an un-opted-in `limited` Kubernetes sandbox gets an init
-  container that flushes the pod netns routing table and **fails the pod** if
-  any IPv4 route survives.
-  It never silently falls open to unrestricted egress. (The K8s flush is not
-  equivalent to `NetworkMode: none` on every cluster: raw `AF_PACKET` sockets
-  can still reach the segment, and only the main IPv4 table is inspected, so
-  policy-routing CNIs and IPv6 egress want the gate opt-in, whose owner-match
-  DROP covers both families and does not depend on routes.)
+  The gate checks resolved addresses in both networking modes. For `limited`
+  it also checks CONNECT and plain HTTP against the host policy (§5).
 
 - **The container is the boundary.** Tools run inside the per-session sandbox
   with no host filesystem access. The built-in file and search tools do **no**
@@ -481,14 +470,12 @@ workdir.
 
 For gated sandboxes, Docker replaces the image's `HEALTHCHECK` with the
 platform's identity check. Kubernetes runs that check as a startup probe.
-Set `EXECUTOR_GATE_IMAGE` to the matching image on executors that enable the gate.
+Set `EXECUTOR_GATE_IMAGE` to the matching gate image.
 During rollout, drain and recreate old gated sandboxes and any gate left alone
 for a session. An executor refuses to adopt a workspace created without the
 launcher and preserves its files.
-The `NET_ADMIN` holders are the gate
-container/sidecar itself (it installs the firewall, then drops privileges) and,
-on Kubernetes, the short-lived `netsetup` init container that enforces gate-less
-`limited` networking — never the sandbox container.
+Only the gate gets `NET_ADMIN` in a cloud sandbox. It installs the firewall
+and then drops privileges.
 
 Alongside the drops, cgroup limits — the containment for a process that escaped
 the exec deadline's process-group kill:
@@ -564,29 +551,10 @@ What is still yours at the runtime layer:
   `--security-opt seccomp=unconfined`. **Seccomp is no longer in this list on
   Kubernetes** — see the *Syscall filtering* row in the shared-responsibility
   table above.
-- **Pod Security Admission.** A namespace **enforcing** `restricted`
-  (`pod-security.kubernetes.io/enforce=restricted`) still rejects the sandbox
-  pod, in every configuration; the `audit` and `warn` modes admit it and record
-  or surface the violation instead. Two of the three reasons it
-  used to reject an *unrestricted* pod are now closed — `SANDBOX_CAP_DROP=ALL`
-  makes `capabilities.drop` contain `ALL`, and the pod carries a
-  `seccompProfile` of the shape `restricted` accepts — leaving one:
-  `runAsNonRoot: true`, a *different* field from `SANDBOX_RUN_AS_USER`, which
-  the provider does not set.
-  <br>That accounting covers the sandbox container of a pod that has no init
-  container at all. **`restricted` evaluates every container in the pod, init
-  containers included**, and every pod that carries one fails outright on it:
-  the gate sidecar, or the `netsetup` init container. Both *add* `NET_ADMIN`
-  (which `restricted` permits only for `NET_BIND_SERVICE`), neither drops
-  `ALL`, and neither sets `allowPrivilegeEscalation: false`.
-  <br>Which pods those are is wider than the networking type suggests, and is
-  the boundary to get right: the gate rides **`limited` networking *or* any
-  attached vault**, so a vault-attached *unrestricted* session gets the sidecar
-  too. A `limited` session without a gate configured gets `netsetup` instead.
-  The only shape left with no init container is unrestricted **and**
-  vault-less — and that one is still rejected for `runAsNonRoot`. So no
-  configuration produces a `restricted`-acceptable sandbox pod, and no amount
-  of `SANDBOX_*` tuning changes it.
+- **Pod Security Admission.** Namespaces enforcing `baseline` or `restricted`
+  reject all cloud sandbox pods because admission checks include the native
+  sidecar, which requires `NET_ADMIN`. Tuning `SANDBOX_CAP_DROP` or setting
+  `SANDBOX_RUN_AS_USER` only changes the sandbox container.
 
 ### 4. Read-only root filesystem
 
@@ -680,18 +648,14 @@ intact, and otherwise it must be removed by hand (`docker rm` /
 platform's automatic teardowns target broken sandboxes — a wedged gated pod,
 a gate-shape change — never a healthy one that merely mismatches, so nothing
 will clear a refused sandbox for you. So for these three
-settings, drain the running sessions **before** the roll — a gate-less
-networking flip or an executor image/workdir roll turns every still-running
-session's next tool call into an error, not a quiet downgrade. For a
+settings, drain the running sessions **before** the roll. For a
 configuration change in the silently-kept group, draining before or after the
 roll both work.
 
 ### 5. Egress restriction
 
-For a `limited` environment, egress is already enforced by the platform
-(above) — `allowed_hosts` through the per-session gate where it runs, plus
-whatever its two widening flags open; no-route-out elsewhere, with the CNI
-caveats noted. `allow_mcp_servers` is the one place an *agent author* rather
+For a `limited` environment the gate enforces `allowed_hosts` plus any
+destinations enabled by the two widening flags. `allow_mcp_servers` is the one place an *agent author* rather
 than you widens a `limited` environment, so it is scoped to the exact
 `host:port` each declaration names. `allow_package_managers` widens by a list
 neither of you wrote — the platform's own, thirty hosts each observed admitted
@@ -800,21 +764,17 @@ network is one way to produce that answer; split-horizon DNS serving the name
 from an internal view, or a zone somebody controls publishing an RFC 1918 record
 for it outright, are others, and the floor admits all of them by the same
 deliberate rule — your own MCP servers live on those addresses.
-**For the default
-(non-`limited`) case, egress is unrestricted**: a default Docker sandbox
-gets `NetworkMode: bridge`, and the Kubernetes sandbox pod carries no
-`NetworkPolicy`. If your agents should not reach the open internet or your
-internal network, you must restrict it yourself:
+**The default `unrestricted` policy admits all hosts.** The gate still
+blocks loopback, link-local and other reserved destinations, including the
+metadata address `169.254.169.254`. RFC 1918 services remain reachable.
+For tighter restrictions, use `limited` or add network controls.
 
 - **Kubernetes:** apply a default-deny egress `NetworkPolicy` (plus explicit
   allows) to the namespace the sandbox pods run in. The platform ships none.
 - **Docker / hosts:** firewall the sandbox network, or front outbound traffic
   with an egress proxy you control.
 
-On gate-wired deployments (either backend), `allowed_hosts` per-host
-allowlisting for `limited` environments is enforced in-platform (above).
-Everywhere else — un-opted-in deployments and every non-`limited` environment —
-network-layer controls remain the mechanism. The built-in `web_fetch` /
+The built-in `web_fetch` /
 `web_search` tools are the deliberate exception: their egress originates in the
 **executor process**, not the sandbox, and deliberately not through the gate —
 the reference documents that the environment's networking policy does not
@@ -1673,12 +1633,10 @@ the handler on the nodes (gVisor's `runsc`, Kata's) — nothing the chart can do
 for you. On **Docker** there is no per-container equivalent: the runtime is a
 daemon-level choice (`--default-runtime`, or userns-remap).
 
-One combination to test before you rely on it: the RuntimeClass applies to the
-whole sandbox pod, **including a gated session's gate sidecar**, which holds
-`CAP_NET_ADMIN` and installs an iptables owner-match ruleset. gVisor's netfilter
-support is partial, so a gate under `runsc` is not something this platform has
-verified — run a `limited` session end to end on your own cluster before
-combining the two.
+The RuntimeClass applies to the entire pod. Every cloud sandbox requires
+a gate sidecar that uses `CAP_NET_ADMIN` to install an iptables owner-match
+ruleset. [GKE Sandbox](deploy-gcp.md#gvisor) cannot install that ruleset.
+Test your runtime with a real sandbox before rolling it out.
 
 ### Sandbox node placement (Kubernetes)
 

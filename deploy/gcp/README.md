@@ -414,7 +414,7 @@ without them — which is why they are called out here rather than left to be di
 | Value | Why |
 | --- | --- |
 | `image.tag` | the tag `cloudbuild.yaml` pushed. An empty value uses the chart's `appVersion` (`0.6.0`). Without that tag in Artifact Registry, the platform pods enter `ImagePullBackOff`. |
-| `executor.gateImage` | the full `…/gate:TAG` reference. Empty is *valid* and means no gate: `limited` and vault-attached sessions fall back to the backend's own fail-closed networking, and credential substitution does not happen |
+| `executor.gateImage` | Required full `…/gate:TAG` reference for every sandbox Pod. An empty value fails chart rendering. |
 
 Pass them on the `helm` command line, **not** by appending to the values file. The fragment
 already contains a top-level `image:` mapping, and a second one does not merge with it:

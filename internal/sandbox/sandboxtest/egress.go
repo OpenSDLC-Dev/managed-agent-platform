@@ -13,8 +13,8 @@ import (
 )
 
 // GateFixture is what a gate-declaring backend's Harness.Gate returns: the
-// GateSpec its gated rows provision with, plus the egress targets and the one
-// credential the fixture's stand-in controlplane serves for them.
+// GateSpec its gated rows provision with, plus the egress targets and a test
+// credential served only under the limited policy.
 type GateFixture struct {
 	// SandboxImage builds a fixture image and makes it available to this backend.
 	SandboxImage func(*testing.T, string) string
@@ -22,7 +22,7 @@ type GateFixture struct {
 	Spec *sandbox.GateSpec
 	// AllowedAddr is the host:port — reachable from the gate container — of an
 	// origin whose /echo endpoint reflects the Authorization header and body it
-	// received. Its host is the single entry on the policy's allowed_hosts.
+	// received. Its host is the limited policy's only allowed host.
 	AllowedAddr string
 	// DeniedHost is a host the policy does not admit.
 	DeniedHost string
@@ -33,14 +33,10 @@ type GateFixture struct {
 	Secret      string
 }
 
-// gateRows asserts the gated meaning of `limited`: only allowed_hosts, and only
-// through the gate. One sandbox carries the whole story — the probes build on
-// each other (the refusal asserts are meaningful only once the allowed host is
-// known reachable, since a gate serves deny-all before its first config fetch).
 func gateRows(t *testing.T, newHarness func(t *testing.T) Harness) {
 	t.Run("GatedSandboxImageIdentity", func(t *testing.T) {
 		h := newHarness(t)
-		fx := h.Gate(t)
+		fx := h.Gate(t, domain.NetLimited)
 		ctx := context.Background()
 		for _, tc := range []struct {
 			user string
@@ -88,46 +84,7 @@ func gateRows(t *testing.T, newHarness func(t *testing.T) Harness) {
 	})
 
 	t.Run("GatedLimitedEgressOnlyThroughGate", func(t *testing.T) {
-		h := newHarness(t)
-		fx := h.Gate(t)
-		allowedHost, allowedPort, err := net.SplitHostPort(fx.AllowedAddr)
-		if err != nil {
-			t.Fatalf("GateFixture.AllowedAddr %q: %v", fx.AllowedAddr, err)
-		}
-		sid := domain.NewID("sesn")
-		ctx := context.Background()
-		sb, err := h.Provider.Provision(ctx, sandbox.Spec{
-			SessionID: sid, Image: h.Image, Workdir: workdir,
-			Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{allowedHost}},
-			Gate:       fx.Spec,
-		})
-		if err != nil {
-			t.Fatalf("provision: %v", err)
-		}
-		t.Cleanup(func() {
-			if err := sb.Destroy(context.Background()); err != nil {
-				t.Errorf("destroy: %v", err)
-			}
-		})
-
-		// An allowed host is reachable through the proxy the provider injected.
-		// Polled: the gate serves deny-all (403) until its first config fetch
-		// lands, so the row waits for the policy, then holds it to account.
-		plainReq := `GET http://` + fx.AllowedAddr + `/echo HTTP/1.1\r\n` +
-			`Host: ` + fx.AllowedAddr + `\r\nAuthorization: ` + fx.Placeholder +
-			`\r\nConnection: close\r\n\r\n`
-		var out string
-		for deadline := time.Now().Add(45 * time.Second); ; {
-			out = proxyExchange(t, sb, plainReq)
-			if strings.Contains(out, "HTTP/1.1 200") {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("allowed host never became reachable through the gate; last response:\n%s", out)
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
-
+		sb, fx, out := gatedEgress(t, newHarness(t), domain.NetLimited)
 		// Plain HTTP is where the platform holds the request plaintext: the
 		// origin's echo shows the substituted secret, never the placeholder.
 		if !strings.Contains(out, "authorization="+fx.Secret) {
@@ -168,22 +125,91 @@ func gateRows(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if !strings.Contains(refusedTunnel, "HTTP/1.1 403") {
 			t.Errorf("CONNECT to a non-allowed host was not refused:\n%s", refusedTunnel)
 		}
+	})
 
-		// Egress that bypasses the proxy is dropped by the gate's owner-match
-		// firewall. The target is the same origin the gate just reached, so a
-		// pass here can only mean the firewall blocked the sandbox's own dial —
-		// not an unreachable fixture.
-		res, err := sb.Exec(ctx, sandbox.ExecRequest{
-			Command: `timeout 3 bash -c 'exec 3<>"/dev/tcp/` + allowedHost + `/` + allowedPort + `"' 2>/dev/null && echo OPEN || echo BLOCKED`,
-			Timeout: 30 * time.Second,
-		})
-		if err != nil {
-			t.Fatalf("direct-dial probe: %v", err)
+	t.Run("GatedUnrestrictedWithoutVault", func(t *testing.T) {
+		sb, fx, out := gatedEgress(t, newHarness(t), domain.NetUnrestricted)
+		if !strings.Contains(out, "authorization="+fx.Placeholder) || strings.Contains(out, fx.Secret) {
+			t.Errorf("vault-less request changed credentials:\n%s", out)
 		}
-		if !strings.Contains(res.Stdout, "BLOCKED") {
-			t.Errorf("direct egress bypassing the proxy was not blocked: %q", res.Stdout)
+		for _, req := range []string{
+			`GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n`,
+			`CONNECT 169.254.169.254:9 HTTP/1.1\r\nHost: 169.254.169.254:9\r\n`,
+		} {
+			got := proxyExchange(t, sb, req+`Connection: close\r\n\r\n`)
+			if !strings.HasPrefix(got, "HTTP/1.1 403 ") || !strings.Contains(got, "Destination IP is in a private/reserved range") {
+				t.Errorf("expected address refusal for %q, got:\n%s", req, got)
+			}
 		}
 	})
+}
+
+// Prove that the policy is loaded and the same origin is reachable only
+// through the gate before interpreting any refusal as a policy decision.
+func gatedEgress(t *testing.T, h Harness, mode domain.NetworkingType) (sandbox.Sandbox, GateFixture, string) {
+	t.Helper()
+	fx := h.Gate(t, mode)
+	allowedHost, allowedPort, err := net.SplitHostPort(fx.AllowedAddr)
+	if err != nil {
+		t.Fatalf("GateFixture.AllowedAddr %q: %v", fx.AllowedAddr, err)
+	}
+	networking := domain.Networking{Type: mode}
+	if mode == domain.NetLimited {
+		networking.AllowedHosts = []string{allowedHost}
+	}
+	ctx := context.Background()
+	sb, err := h.Provider.Provision(ctx, sandbox.Spec{
+		SessionID: domain.NewID("sesn"), Image: h.Image, Workdir: workdir,
+		Networking: networking,
+		Gate:       fx.Spec,
+	})
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sb.Destroy(context.Background()); err != nil {
+			t.Errorf("destroy: %v", err)
+		}
+	})
+
+	// An allowed host is reachable through the proxy the provider injected.
+	// Polled: the gate serves deny-all (403) until its first config fetch
+	// lands, so the row waits for the policy, then holds it to account.
+	plainReq := `GET http://` + fx.AllowedAddr + `/echo HTTP/1.1\r\n` +
+		`Host: ` + fx.AllowedAddr + `\r\nAuthorization: ` + fx.Placeholder +
+		`\r\nConnection: close\r\n\r\n`
+	var out string
+	for deadline := time.Now().Add(45 * time.Second); ; {
+		out = proxyExchange(t, sb, plainReq)
+		if strings.Contains(out, "HTTP/1.1 200") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("allowed host never became reachable through the gate; last response:\n%s", out)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	// Egress that bypasses the proxy is dropped by the gate's owner-match
+	// firewall. The target is the same origin the gate just reached, so a
+	// pass here can only mean the firewall blocked the sandbox's own dial —
+	// not an unreachable fixture.
+	res, err := sb.Exec(ctx, sandbox.ExecRequest{
+		Command: `timeout 3 bash -c 'exec 3<>"/dev/tcp/` + allowedHost + `/` + allowedPort + `"' 2>/dev/null
+case $? in
+  1|124) echo BLOCKED ;;
+  0) echo OPEN ;;
+  *) echo BAD-PROBE ;;
+esac`,
+		Timeout: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("direct-dial probe: %v", err)
+	}
+	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "BLOCKED" {
+		t.Errorf("direct egress bypassing the proxy was not blocked: %q", res.Stdout)
+	}
+	return sb, fx, out
 }
 
 // proxyExchange writes one raw request — \r\n escapes rendered by printf %b —

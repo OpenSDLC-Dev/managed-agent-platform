@@ -137,8 +137,8 @@ func outboundAddr(t *testing.T) string {
 // GateStub is a stand-in controlplane and egress origin on one host listener:
 // it serves the gate's config fetch (gateconfig.Path, bearer-authenticated
 // with Token) and an /echo endpoint reflecting the Authorization header and
-// body that egress delivered to the origin. The config's policy admits exactly
-// the stub's own host and carries one header+body env-var credential.
+// body that egress delivered to the origin. Only limited mode has a credential
+// and an allowlist. Unrestricted models an environment without a vault.
 type GateStub struct {
 	// Addr is host:port reachable from a container on the default bridge.
 	Addr        string
@@ -149,16 +149,16 @@ type GateStub struct {
 
 // StartGateStub starts the stub addressed for a container on the default
 // bridge, cleaned up with the test.
-func StartGateStub(t *testing.T) *GateStub {
+func StartGateStub(t *testing.T, mode domain.NetworkingType) *GateStub {
 	t.Helper()
-	return StartGateStubAt(t, DockerHostAddr(t))
+	return StartGateStubAt(t, DockerHostAddr(t), mode)
 }
 
 // StartGateStubAt starts the stub with an explicit host address — the one the
 // backend under test's containers can reach the test host at (the Docker
 // bridge gateway, a kind network gateway, ...). The listener always binds
 // 0.0.0.0; hostAddr only decides how the served config and the fixture name it.
-func StartGateStubAt(t *testing.T, hostAddr string) *GateStub {
+func StartGateStubAt(t *testing.T, hostAddr string, mode domain.NetworkingType) *GateStub {
 	t.Helper()
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
@@ -170,9 +170,21 @@ func StartGateStubAt(t *testing.T, hostAddr string) *GateStub {
 		Placeholder: "vltph_sandboxtest",
 		Secret:      "sandboxtest-secret-value",
 	}
-	host, _, err := net.SplitHostPort(s.Addr)
-	if err != nil {
-		t.Fatalf("gate stub addr: %v", err)
+	cfg := gateconfig.Config{Networking: domain.Networking{Type: mode}}
+	switch mode {
+	case domain.NetLimited:
+		cfg.Networking.AllowedHosts = []string{hostAddr}
+		cfg.Credentials = []gateconfig.Credential{{
+			CredentialID:      "vcrd_sandboxtest",
+			Placeholder:       s.Placeholder,
+			Secret:            s.Secret,
+			Networking:        gateconfig.CredentialNetworking{Type: mode, AllowedHosts: []string{hostAddr}},
+			InjectionLocation: gateconfig.InjectionLocation{Header: true, Body: true},
+		}}
+	case domain.NetUnrestricted:
+	default:
+		_ = ln.Close()
+		t.Fatalf("unknown gate fixture mode %q", mode)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(gateconfig.Path, func(w http.ResponseWriter, r *http.Request) {
@@ -180,18 +192,7 @@ func StartGateStubAt(t *testing.T, hostAddr string) *GateStub {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(gateconfig.Config{
-			Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
-			Credentials: []gateconfig.Credential{{
-				CredentialID: "vcrd_sandboxtest",
-				Placeholder:  s.Placeholder,
-				Secret:       s.Secret,
-				Networking: gateconfig.CredentialNetworking{
-					Type: domain.NetLimited, AllowedHosts: []string{host},
-				},
-				InjectionLocation: gateconfig.InjectionLocation{Header: true, Body: true},
-			}},
-		})
+		_ = json.NewEncoder(w).Encode(cfg)
 	})
 	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)

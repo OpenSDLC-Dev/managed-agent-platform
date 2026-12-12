@@ -300,28 +300,8 @@ jobs:
           echo "$err" | grep 'requires bucket' > /dev/null \
             || { echo "the bucketless render failed for the wrong reason: $err" >&2; exit 1; }
           echo "ok: keyless GCS mode"
-      - name: gate is enabled by default, overridable, and can be disabled
-        run: |
-          app_version="$(helm show chart "$CHART" | sed -n 's/^appVersion: //p')"
-          out="$(helm template t "$CHART" -f "$VALUES" --show-only templates/executor-deployment.yaml)"
-          echo "$out" | grep -A1 'name: EXECUTOR_GATE_IMAGE$' | grep -F "value: \"ghcr.io/opensdlc-dev/managed-agent-platform/gate:$app_version\"" > /dev/null \
-            || { echo "default values must set EXECUTOR_GATE_IMAGE to the chart's published gate image" >&2; exit 1; }
-          echo "$out" | grep 'name: CONTROLPLANE_URL$' > /dev/null \
-            || { echo "default values must set CONTROLPLANE_URL alongside EXECUTOR_GATE_IMAGE" >&2; exit 1; }
-          echo "$out" | grep 'value: "http://t-managed-agent-platform-controlplane:8080"' > /dev/null \
-            || { echo "default gate wiring did not derive CONTROLPLANE_URL from the controlplane Service" >&2; exit 1; }
-          err="$(helm template t "$CHART" -f "$VALUES" --kube-version 1.26 2>&1 >/dev/null)" \
-            && { echo "default gateImage must fail the render on Kubernetes < 1.29 (native sidecars)" >&2; exit 1; }
-          echo "$err" | grep 'executor.gateImage needs Kubernetes >= 1.29' > /dev/null \
-            || { echo "the 1.26 render failed for the wrong reason: $err" >&2; exit 1; }
-          out="$(helm template t "$CHART" -f "$VALUES" --set executor.gateImage=reg/gate:v1 --show-only templates/executor-deployment.yaml)"
-          echo "$out" | grep -A1 'name: EXECUTOR_GATE_IMAGE$' | grep 'value: "reg/gate:v1"' > /dev/null \
-            || { echo "gateImage override did not reach EXECUTOR_GATE_IMAGE" >&2; exit 1; }
-          out="$(helm template t "$CHART" -f "$VALUES" --set executor.gateImage= --kube-version 1.26 --show-only templates/executor-deployment.yaml)"
-          echo "$out" | grep -E 'EXECUTOR_GATE_IMAGE|CONTROLPLANE_URL' > /dev/null \
-            && { echo "explicit empty executor.gateImage must opt the executor out of the gate" >&2; exit 1; }
-          python3 -I "$CHART/ci/gate_default_test.py"
-          echo "ok: gate default, override, and opt-out paths"
+      - name: every cloud sandbox requires the egress gate
+        run: python3 -I "$CHART/ci/gate_default_test.py"
       - name: sandbox hardening and RuntimeClass are off by default and complete when set
         run: |
           out="$(helm template t "$CHART" -f "$VALUES" --show-only templates/executor-deployment.yaml)"
@@ -784,7 +764,7 @@ jobs:
             || { echo "a domain-scoped project's connection name was refused or mangled" >&2; exit 1; }
           refuses 'cloudSQLProxy.enabled is incompatible with postgresql.enabled' \
             --set cloudSQLProxy.enabled=true --set cloudSQLProxy.instanceConnectionName=proj:us-central1:inst
-          refuses 'cloudSQLProxy.enabled needs Kubernetes >= 1.29' \
+          refuses 'chart requires kubeVersion: >=1.29.0-0' \
             "${on[@]}" --kube-version 1.26
           echo "ok: Cloud SQL Auth Proxy paths"
       - name: bundled MinIO gates readiness on its object layer

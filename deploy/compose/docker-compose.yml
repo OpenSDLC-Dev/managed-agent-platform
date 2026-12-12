@@ -412,9 +412,7 @@ services:
       BAO_ADDR: http://openbao:8200
       BAO_TOKEN: ${BAO_PLATFORM_TOKEN:-map-bao-dev-token}
       BAO_TRANSIT_KEY: ${BAO_TRANSIT_KEY:-map-secrets}
-      # Opt into the per-session egress gate — both URL and image must be set;
-      # either alone keeps the pre-gate fail-closed behavior (limited = no
-      # network). The gate fetches its policy from the controlplane by compose
+      # The required gate fetches its policy from the controlplane by compose
       # DNS name, so it must join this stack's own network rather than the
       # daemon's default bridge. Compose calls that network `<project>_default`
       # and offers the resolved project name — whether it came from `-p`, from
@@ -465,7 +463,7 @@ services:
   # Builds the per-session egress-gate image onto the host daemon, then exits.
   # The executor launches gate containers as host-daemon siblings (like the
   # sandboxes themselves), so the tag must exist on the host daemon before the
-  # first gate-needing session — a local-only tag cannot be pulled.
+  # first cloud session — a local-only tag cannot be pulled.
   #
   # Project-scoped for the same reason the gate network is (#438). A tag is a
   # host-daemon global, and the executor dereferences EXECUTOR_GATE_IMAGE when it

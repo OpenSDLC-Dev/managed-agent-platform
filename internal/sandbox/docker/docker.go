@@ -191,7 +191,7 @@ type Config struct {
 	// — the deploy network that carries real egress and reaches the control
 	// plane. The sandbox does not join it; it shares the gate's netns and reaches
 	// the world only through the gate's proxy. Empty defaults to "bridge". Unused
-	// for sessions with no Spec.Gate (unrestricted, no vault credentials).
+	// for callers without a gate, such as the BYOC worker.
 	GateNetwork string
 	// GateTokenRevoker, when non-nil, is called by Reap before it removes a
 	// session's containers, so a gate token never outlives its gate (#197). It
@@ -896,10 +896,8 @@ func (p *Provider) attach(id, workdir, gateID string) *container {
 	}
 }
 
-// networkMode fails closed on the ungated path (no Spec.Gate — a deployment
-// not opted into the egress gate): `limited` means "only AllowedHosts", which
-// needs the gate to enforce, so without one a limited sandbox gets no network
-// at all rather than silently unrestricted egress.
+// An ungated provider cannot enforce allowed_hosts, so limited sandboxes
+// get no network. The cloud executor always supplies a gate.
 func networkMode(net domain.Networking) string {
 	if net.Type == domain.NetLimited {
 		return "none"

@@ -50,7 +50,7 @@ import (
 type Harness struct {
 	Provider          sandbox.Provider
 	Image             string
-	Gate              func(t *testing.T) GateFixture
+	Gate              func(t *testing.T, mode domain.NetworkingType) GateFixture
 	EnforcesPidsLimit bool
 	// WithStallTimeout builds a provider targeting the same backend with its
 	// per-call silence budget set to d (#395). Required by Run so every backend

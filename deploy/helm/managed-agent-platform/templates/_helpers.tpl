@@ -375,9 +375,6 @@ would never fire for the deployments that need it.
 {{- if or $empty (lt (len $segments) 3) (gt (len $segments) 4) }}
 {{- fail (printf "cloudSQLProxy.instanceConnectionName must be an instance connection name — PROJECT:REGION:INSTANCE, or DOMAIN:PROJECT:REGION:INSTANCE for a domain-scoped project, with no empty part. Not %q. The proxy is given a name, never an address." .Values.cloudSQLProxy.instanceConnectionName) }}
 {{- end }}
-{{- if semverCompare "<1.29-0" .Capabilities.KubeVersion.Version }}
-{{- fail "cloudSQLProxy.enabled needs Kubernetes >= 1.29: the proxy runs as a native sidecar (an initContainer with restartPolicy Always), which older kubelets reject" }}
-{{- end }}
 initContainers:
   - name: cloud-sql-proxy
     image: {{ .Values.cloudSQLProxy.image | quote }}

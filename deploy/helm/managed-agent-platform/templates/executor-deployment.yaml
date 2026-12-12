@@ -35,8 +35,6 @@ spec:
               value: "k8s"
             - name: SANDBOX_K8S_NAMESPACE
               value: {{ .Release.Namespace | quote }}
-            - name: SANDBOX_K8S_NETSETUP_IMAGE
-              value: {{ .Values.executor.netSetupImage | quote }}
             - name: EXECUTOR_IMAGE
               value: {{ .Values.executor.sandboxImage | quote }}
             - name: EXECUTOR_WORKDIR
@@ -207,17 +205,14 @@ spec:
             - name: EXECUTOR_SANDBOX_IDLE_TTL
               value: {{ $sandboxIdleTTL | quote }}
             {{- end }}
-            {{- with .Values.executor.gateImage }}
-            {{- if semverCompare "<1.29-0" $.Capabilities.KubeVersion.Version }}
-            {{- fail "executor.gateImage needs Kubernetes >= 1.29: the gate runs as a native sidecar (initContainer restartPolicy Always), which older kubelets reject" }}
+            {{- $gate := .Values.executor.gateImage }}
+            {{- if or (not (kindIs "string" $gate)) (empty (trim $gate)) }}
+            {{- fail "executor.gateImage is required for all cloud sandboxes" }}
             {{- end }}
-            # Gate opt-in: both variables must be set (either alone keeps the
-            # pre-gate fail-closed behavior), so the chart sets them together.
             - name: EXECUTOR_GATE_IMAGE
-              value: {{ . | quote }}
+              value: {{ $gate | quote }}
             - name: CONTROLPLANE_URL
-              value: {{ printf "http://%s-controlplane:%v" (include "map.fullname" $) $.Values.controlplane.service.port | quote }}
-            {{- end }}
+              value: {{ printf "http://%s-controlplane:%v" (include "map.fullname" .) .Values.controlplane.service.port | quote }}
             {{- include "map.commonEnv" . | nindent 12 }}
             {{- include "map.blobEnv" . | nindent 12 }}
             {{- include "map.secretsEnv" . | nindent 12 }}
