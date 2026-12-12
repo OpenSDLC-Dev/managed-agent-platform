@@ -623,34 +623,15 @@ to enforce against a hostile in-sandbox actor.
 
 ### Rolling out a change to any of this
 
-Containment is bound when a sandbox is **created**, exactly as `Env` and the
-networking mode are. `Provision` is idempotent: it adopts a session's existing
-container or pod rather than replacing it — but what adoption does with a
-changed setting depends on which setting changed. Hardening and `Env` are
-**silently kept**: a session that was already running when you rolled the
-executor keeps the containment and environment it was created with until its
-sandbox is destroyed, and new sessions get the new settings immediately. This
-is deliberate — replacing a live session's sandbox to apply a setting would
-discard the workdir, its uploaded file resources and the persistent shell's
-state mid-task, which is a worse outcome than an already-running session
-finishing under the containment it started with.
+Existing sandboxes keep their hardening and environment until they are
+recreated. New sessions pick up the new settings immediately. The gate
+refreshes network policy independently.
 
-The networking mode, the sandbox image, and the workdir are different: both
-backends **refuse** to adopt a sandbox whose fixed-at-create value no longer
-matches the request (`ErrSpecMismatch`, #29 docker / #296 k8s), because
-silently keeping, say, an open-egress container under a session that now asks
-for `limited` would be a containment lie. The refusal deletes nothing — the
-stale sandbox stays, and every tool call for that session fails for as long
-as the request keeps carrying the new value: the check is per-request, so
-rolling the setting back makes the sandbox adoptable again with its state
-intact, and otherwise it must be removed by hand (`docker rm` /
-`kubectl delete pod`). The
-platform's automatic teardowns target broken sandboxes — a wedged gated pod,
-a gate-shape change — never a healthy one that merely mismatches, so nothing
-will clear a refused sandbox for you. So for these three
-settings, drain the running sessions **before** the roll. For a
-configuration change in the silently-kept group, draining before or after the
-roll both work.
+Drain running sessions before changing the sandbox image or workdir. Both
+backends refuse to adopt a sandbox with a different image or workdir
+(`ErrSpecMismatch`, #29 and #296). Only providers running without a gate also
+check the fixed networking mode. A mismatch leaves the workspace intact.
+Rolling the setting back restores access.
 
 ### 5. Egress restriction
 

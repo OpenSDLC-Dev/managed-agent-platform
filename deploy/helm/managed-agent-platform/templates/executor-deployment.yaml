@@ -217,6 +217,11 @@ spec:
             {{- include "map.blobEnv" . | nindent 12 }}
             {{- include "map.secretsEnv" . | nindent 12 }}
             {{- with .Values.executor.extraEnv }}
+            {{- range . }}
+            {{- if has .name (list "EXECUTOR_GATE_IMAGE" "CONTROLPLANE_URL") }}
+            {{- fail (printf "executor.extraEnv cannot override %s" .name) }}
+            {{- end }}
+            {{- end }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- with .Values.executor.resources }}

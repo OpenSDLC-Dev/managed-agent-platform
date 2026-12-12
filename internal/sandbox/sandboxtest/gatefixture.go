@@ -160,6 +160,14 @@ func StartGateStub(t *testing.T, mode domain.NetworkingType) *GateStub {
 // 0.0.0.0; hostAddr only decides how the served config and the fixture name it.
 func StartGateStubAt(t *testing.T, hostAddr string, mode domain.NetworkingType) *GateStub {
 	t.Helper()
+	// The direct and proxied probes must dial the same IP even where the
+	// sandbox has no DNS. Only the gate could resolve Docker Desktop's alias.
+	if hostAddr == "host.docker.internal" {
+		hostAddr = outboundAddr(t)
+	}
+	if net.ParseIP(hostAddr) == nil {
+		t.Fatalf("use a numeric MAP_DOCKER_HOST_ADDR or MAP_K8S_HOST_ADDR for the gate probe, got %q", hostAddr)
+	}
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		t.Fatalf("gate stub listen: %v", err)

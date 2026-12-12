@@ -217,7 +217,7 @@ executor:
     # value leaves the image's user alone; `none` fails startup as
     # "not a uid (0..N)".
     runAsUser: ""
-  # -- Extra literal env entries for the executor container, rendered verbatim.
+  # -- Additional executor env entries. The gate image and control plane URL are reserved.
   # The seam for deployment-shaped configuration the chart has no dedicated knob
   # for — e.g. the web tools' backends (TAVILY_API_KEY, JINA_API_KEY,
   # WEBSEARCH_BASE_URL, WEBFETCH_BASE_URL) and their operator allowlist

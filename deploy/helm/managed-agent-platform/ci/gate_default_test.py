@@ -81,6 +81,18 @@ class GateDefaultTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("executor.gateImage is required", result.stderr)
 
+    def test_extra_env_cannot_override_gate_settings(self):
+        for name in ["EXECUTOR_GATE_IMAGE", "CONTROLPLANE_URL"]:
+            with self.subTest(name=name):
+                env = f'executor:\n  extraEnv:\n    - name: {name}\n      value: ""\n'
+                result = self.render("-f", "-", values=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"executor.extraEnv cannot override {name}", result.stderr)
+        ok = self.render("--set", "executor.extraEnv[0].name=WEBTOOL_ALLOWED_DOMAINS",
+                         "--set", "executor.extraEnv[0].value=example.com")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("- name: WEBTOOL_ALLOWED_DOMAINS", ok.stdout)
+
     def test_chart_requires_native_sidecars(self):
         for version in ["1.26", "1.28.15"]:
             with self.subTest(version=version):
