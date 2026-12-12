@@ -533,14 +533,18 @@ func TestPlatformWritesAnswerThroughAStdoutFlood(t *testing.T) {
 // Compare against a direct exec in the same image, including file transfers.
 func TestCancellationPreservesImageShellStartup(t *testing.T) {
 	const hook = `
-printf '%s\n' started >> /tmp/image-startups
+printf '%s\n' "${__map_options-absent}" >> /tmp/image-startups
 export IMAGE_HOOK=loaded
 `
-	for _, options := range []string{"", "nounset:pipefail:notify:monitor"} {
-		for _, b := range hookedtest.BackendsFor(t, hook, "SHELLOPTS="+options, "BASHOPTS=dotglob") {
+	for _, options := range []string{"unset", "", "nounset:pipefail:notify:monitor"} {
+		env := []string{"__map_options=preserve-this-value=sentinel"}
+		if options != "unset" {
+			env = append(env, "SHELLOPTS="+options, "BASHOPTS=dotglob")
+		}
+		for _, b := range hookedtest.BackendsFor(t, hook, env...) {
 			t.Run(b.Name+"/shellopts="+options, func(t *testing.T) {
 				sb, _ := b.Provision(t, sandbox.Hardening{})
-				script := `printf '%s %s %s %s\n' "${IMAGE_HOOK-absent}" "$-" "$SHELLOPTS" "$BASHOPTS"`
+				script := `printf '%s %s %s %s %s\n' "${IMAGE_HOOK-absent}" "$-" "$SHELLOPTS" "$BASHOPTS" "${__map_options-absent}"`
 				run := func(ctx context.Context, cmd string) string {
 					t.Helper()
 					result, err := sb.Exec(ctx, sandbox.ExecRequest{Command: cmd, Timeout: 15 * time.Second})
@@ -550,7 +554,8 @@ export IMAGE_HOOK=loaded
 					return result.Stdout
 				}
 				direct := run(context.Background(), script)
-				if !strings.HasPrefix(direct, "loaded ") || !strings.Contains(direct, "dotglob") {
+				if !strings.HasPrefix(direct, "loaded ") || !strings.Contains(direct, "preserve-this-value=sentinel") ||
+					(options != "unset" && !strings.Contains(direct, "dotglob")) {
 					t.Fatalf("unexpected image defaults: %q", direct)
 				}
 				if got := run(t.Context(), script); got != direct {
@@ -566,10 +571,10 @@ export IMAGE_HOOK=loaded
 					if err != nil || string(data) != "payload" {
 						t.Fatalf("round trip: %q, %v", data, err)
 					}
-					return run(context.Background(), "wc -l < /tmp/image-startups")
+					return run(context.Background(), "cat /tmp/image-startups")
 				}
 				if want, got := transfers(context.Background()), transfers(t.Context()); want != got {
-					t.Errorf("file transfer startup count: %q, direct: %q", got, want)
+					t.Errorf("file transfer startups: %q, direct: %q", got, want)
 				}
 			})
 		}
