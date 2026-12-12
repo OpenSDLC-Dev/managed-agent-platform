@@ -1,17 +1,16 @@
 package executor
 
 import (
-	"context"
-	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 )
 
 // Only preparation can spend this budget. Nothing has dispatched a tool.
-// Discovery is one idempotent pass across all threads, while each tool
-// use gets a separate budget even if it shares a work item.
+// Threads starting discovery together share a pass. Each tool use gets
+// its own budget even when the queue item is shared.
 const (
 	maxMCPLookupAttempts = 3
 	discoveryLookup      = "discovery"
@@ -38,8 +37,10 @@ func pendingMCPLookups(retry queue.MCPLookupRetry, calls []mcpToolUse) queue.MCP
 		return nil
 	}
 	pending := make(queue.MCPLookupRetry)
-	if n := retry[discoveryLookup]; n > 0 {
-		pending[discoveryLookup] = n
+	for key, n := range retry {
+		if strings.HasPrefix(key, discoveryLookup+":") {
+			pending[key] = n
+		}
 	}
 	for _, u := range calls {
 		if n := retry[u.id.String()]; n > 0 {
@@ -49,23 +50,52 @@ func pendingMCPLookups(retry queue.MCPLookupRetry, calls []mcpToolUse) queue.MCP
 	return pending
 }
 
-// Called after the keeper has stopped, with the last acknowledged lease.
-// Back off for seconds without waiting out the normal 15-minute lease.
-func (e *Executor) recordMCPLookup(ctx context.Context, item *queue.Item, err error) error {
-	var fault *mcpLookupFault
-	if ctx.Err() != nil || !errors.As(err, &fault) {
-		return err
+func lookupDelay(faults int) time.Duration {
+	if faults == 0 {
+		return 2 * time.Second
 	}
-	if updateErr := e.requeueMCPLookup(ctx, e.pool, item, fault); updateErr != nil {
-		return fmt.Errorf("record mcp lookup fault: %w", updateErr)
-	}
-	return err
+	return 4 * time.Second
 }
 
-func (e *Executor) requeueMCPLookup(ctx context.Context, db queue.DB, item *queue.Item, fault *mcpLookupFault) error {
-	delay := 2 * time.Second
-	if item.MCPLookup[fault.operation] > 0 {
-		delay *= 2
+func (th threadServers) lookupID() string {
+	return fmt.Sprintf("%s:%s:%d", discoveryLookup, th.id, th.generation)
+}
+
+// A failed listing can be rediscovered on a later work item. Exclude
+// completed threads while this item finishes other work cycles.
+const discoverySettled = -1
+
+func hasPendingDiscovery(retry queue.MCPLookupRetry) bool {
+	for key, n := range retry {
+		if strings.HasPrefix(key, discoveryLookup+":") && n != discoverySettled {
+			return true
+		}
 	}
-	return e.queue.RequeueMCPLookup(ctx, db, item, fault.operation, delay)
+	return false
+}
+
+// A directed message can restart one child while its peers keep the
+// same item. Finish the earlier pass first. Each new generation starts
+// with a full budget, even if it declares the same URLs.
+func discoveryBatch(item *queue.Item, threads []threadServers) ([]threadServers, int) {
+	next := make(queue.MCPLookupRetry)
+	var batch []threadServers
+	attempts := 0
+	for _, th := range threads {
+		if len(th.servers) == 0 {
+			continue
+		}
+		key := th.lookupID()
+		n := item.MCPLookup[key]
+		next[key] = n
+		if n > attempts {
+			attempts = n
+			batch = batch[:0]
+		}
+		if n == attempts {
+			batch = append(batch, th)
+		}
+	}
+	item.MCPLookup = next
+	return batch, attempts
 }

@@ -23,7 +23,7 @@ import (
 // long-running tool). The timing semantics below are subtle enough that they
 // must exist once, not once per consumer.
 type LeaseKeeper struct {
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	quit   chan struct{}
 	done   chan struct{}
 	failed error // written once by the goroutine before done closes
@@ -65,7 +65,7 @@ type LeaseKeeper struct {
 // in-flight renewal can delay the next stall check by the remaining lease
 // budget plus one bounded read if the renewal times out.
 func (q *Queue) KeepLease(ctx context.Context, item *Item, ttl, stall time.Duration) (context.Context, *LeaseKeeper) {
-	kctx, cancel := context.WithCancel(ctx)
+	kctx, cancel := context.WithCancelCause(ctx)
 	k := &LeaseKeeper{cancel: cancel, quit: make(chan struct{}), done: make(chan struct{}), start: time.Now(),
 		q: q, item: item, ttl: ttl}
 	// Renew at a third of the lease. Guard the degenerate case: a sub-3ns TTL
@@ -110,12 +110,12 @@ func (q *Queue) KeepLease(ctx context.Context, item *Item, ttl, stall time.Durat
 				// duration ceiling, which time.ParseDuration accepts.
 				if stall > 0 && time.Since(k.start)-time.Duration(k.last.Load()) > stall {
 					k.failed = ErrWorkStalled
-					k.cancel()
+					k.cancel(ErrWorkStalled)
 					return
 				}
 				if err := k.extend(kctx); err != nil {
 					k.failed = err
-					k.cancel()
+					k.cancel(nil)
 					return
 				}
 			}
@@ -231,6 +231,6 @@ func (k *LeaseKeeper) Progress() { k.last.Store(int64(time.Since(k.start))) }
 func (k *LeaseKeeper) Close() error {
 	close(k.quit)
 	<-k.done
-	k.cancel()
+	k.cancel(nil)
 	return k.failed
 }

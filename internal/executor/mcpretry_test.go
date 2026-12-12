@@ -71,6 +71,7 @@ func TestMCPLookupOutageIsBoundedAcrossExecutors(t *testing.T) {
 				if len(h.sessionErrors(t)) != 0 || len(h.mcpResults(t)) != 0 || (!tc.call && len(h.catalog(t)) != 0) || h.liveOf(t, queue.ModelTurn) != 0 {
 					t.Fatalf("settled early on attempt %d", attempt)
 				}
+				h.checkLookupDelay(t, attempt)
 				h.expireMCPAttempt(t)
 			}
 			if tc.recover {
@@ -340,11 +341,12 @@ func (h *harness) lookupChild(t *testing.T, url string) domain.ID {
 
 func (h *harness) failLookupTwice(t *testing.T, operation string) {
 	t.Helper()
-	for range 2 {
+	for attempt := 1; attempt <= 2; attempt++ {
 		var fault *mcpLookupFault
 		if err := h.runMCPAttempt(t); !errors.As(err, &fault) || fault.operation != operation {
 			t.Fatalf("lookup %s: %v", operation, err)
 		}
+		h.checkLookupDelay(t, attempt)
 		h.expireMCPAttempt(t)
 	}
 }
@@ -358,5 +360,209 @@ func (h *harness) sendLookupEvent(t *testing.T, event string) {
 	api.NewHandler(h.pool, h.blobs, h.cipher, nil).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("send event: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func (h *harness) checkLookupDelay(t *testing.T, attempt int) {
+	t.Helper()
+	var stamp, next time.Time
+	if err := h.pool.QueryRow(t.Context(), `SELECT updated_at,lease_expires_at FROM work_items
+   WHERE session_id=$1 AND kind='mcp_exec' AND state='queued'`, h.sid).Scan(&stamp, &next); err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Duration(2*attempt) * time.Second; next.Sub(stamp) != want {
+		t.Fatalf("lookup %d scheduled after %v, want %v", attempt, next.Sub(stamp), want)
+	}
+}
+
+func TestMCPLookupRedirectStartsFreshDiscovery(t *testing.T) {
+	h := mcpHarness(t)
+	const url = "http://127.0.0.1:1/mcp"
+	h.attachVaultWithMCPCredential(t, url, "unused")
+	h.declareMCPServers(t, [2]string{"down", url})
+	// The session-keyed item stays live for this sibling during a primary redirect.
+	child := pgtest.NewChildThreadWithAgent(t, h.pool, h.sid, lookupThreadAgent)
+	h.setThread(t, child, "running", "")
+	h.enqueueMCP(t)
+	h.breakTheCredentialQuery(t)
+	h.failLookupTwice(t, discoveryLookup)
+	primary := domain.PrimaryThreadID(h.sid)
+	h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+primary.String()+`"},{"type":"user.message","content":[{"type":"text","text":"Try again."}]}`)
+	var generation int
+	if err := h.pool.QueryRow(t.Context(), "SELECT mcp_discovery_generation FROM session_threads WHERE id=$1", primary).Scan(&generation); err != nil || generation == 0 || h.liveOf(t, queue.MCPExec) != 1 {
+		t.Fatalf("redirect: generation %d, %v", generation, err)
+	}
+	h.failLookupTwice(t, discoveryLookup)
+	if err := h.runMCPAttempt(t); err != nil {
+		t.Fatal(err)
+	}
+	if h.catalog(t)["down"].status != "failed" || len(h.sessionErrors(t)) != 2 || h.liveOf(t, queue.MCPExec) != 0 {
+		t.Fatal("new work cycle did not settle once")
+	}
+}
+
+func TestMCPLookupWatchdog(t *testing.T) {
+	for _, mode := range []string{"discovery", "call"} {
+		t.Run(mode, func(t *testing.T) {
+			h := mcpHarnessWith(t, Config{StallTimeout: 250 * time.Millisecond, MCPPassTimeout: 8 * time.Second, LeaseTTL: time.Minute})
+			url, seen := serveRequiringBearer(t, "local", mcptest.Tool{Name: "ask", Result: "reply"})
+			h.attachVaultWithMCPCredential(t, url, "local")
+			h.declareMCPServers(t, [2]string{"down", url})
+			if mode == "call" {
+				h.listMCPServer(t, "down", url)
+				h.appendMCPToolUse(t, "down", "ask", `{}`)
+			}
+			h.enqueueMCP(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(t.Context())
+			if _, err := tx.Exec(ctx, "LOCK TABLE vault_credentials IN ACCESS EXCLUSIVE MODE"); err != nil {
+				t.Fatal(err)
+			}
+			for n := 1; n <= 3; n++ {
+				item, err := h.queue.Claim(ctx, queue.MCPExec, time.Minute)
+				if err != nil || item == nil {
+					t.Fatalf("claim %d: %v %v", n, item, err)
+				}
+				err = h.exec.processMCP(workspace.WithID(ctx, item.WorkspaceID), item)
+				if !errors.Is(err, queue.ErrWorkStalled) || ctx.Err() != nil {
+					t.Fatalf("watchdog %d: %v caller: %v", n, err, ctx.Err())
+				}
+				if n < 3 {
+					h.checkLookupDelay(t, n)
+					h.expireMCPAttempt(t)
+				}
+			}
+			if _, sent := seen(); sent || h.liveOf(t, queue.MCPExec) != 0 || h.liveOf(t, queue.ModelTurn) != 1 || len(h.sessionErrors(t)) != 1 {
+				t.Fatalf("sent=%v errors=%v", sent, h.sessionErrors(t))
+			}
+			if mode == "discovery" && h.catalog(t)["down"].reason != mcpLookupUnavailable {
+				t.Fatal("missing lookup failure")
+			}
+			if mode == "call" {
+				if got := h.mcpResults(t); len(got) != 1 || got[0]["is_error"] != true || !strings.Contains(blocksOf(t, got[0])[0]["text"].(string), "was not called") {
+					t.Fatalf("result %v", got)
+				}
+			}
+		})
+	}
+}
+
+// A thread-scoped interrupt can answer the failed use between the last
+// watcher tick and the session lock. Another thread is ready immediately.
+func TestMCPLookupInterruptedUseDoesNotDelaySibling(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prefix  bool
+		answers int
+	}{
+		{"first", false, 1}, {"after prefix", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := mcpHarnessWith(t, Config{LeaseTTL: time.Minute})
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(t.Context())
+			var pid int
+			if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			block := func() {
+				if _, err := tx.Exec(ctx, "ALTER TABLE vault_credentials RENAME TO unavailable_during_test"); err != nil {
+					t.Error(err)
+				}
+			}
+			url := serveInterceptingCalls(t, mcptest.Tool{Name: "ask", Result: "ok"}, block)
+			h.attachVaultWithMCPCredential(t, url, "local")
+			h.declareListedMCPServers(t, [2]string{"down", url})
+			child := h.lookupChild(t, url)
+			h.setThread(t, child, "running", "")
+			if tc.prefix {
+				h.appendMCPToolUse(t, "down", "ask", `{}`)
+			} else {
+				block()
+			}
+			use := h.appendOn(t, child, domain.EventAgentMCPToolUse, withPerm(`{"name":"ask","mcp_server_name":"down","input":{}}`, "allow"))
+			h.appendMCPToolUse(t, "down", "ask", `{}`)
+			h.enqueueMCP(t)
+			item, err := h.queue.Claim(ctx, queue.MCPExec, time.Minute)
+			if err != nil || item == nil {
+				t.Fatalf("claim %v %v", item, err)
+			}
+			done := make(chan error, 1)
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); done <- h.exec.processMCP(workspace.WithID(ctx, item.WorkspaceID), item) }()
+			defer func() { cancel(); <-stopped }()
+			for {
+				var blocked bool
+				if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked); err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("not blocked: %v", err)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`)
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				var f *mcpLookupFault
+				if !errors.As(err, &f) || f.operation != use.String() {
+					t.Fatal(err)
+				}
+			}
+			next, err := h.queue.Claim(ctx, queue.MCPExec, time.Minute)
+			if err != nil || next == nil || len(next.MCPLookup) != 0 {
+				t.Fatalf("sibling was delayed: %v %v", next, err)
+			}
+			if got := h.mcpResults(t); len(got) != tc.answers {
+				t.Fatalf("lost answers: %v", got)
+			}
+		})
+	}
+}
+
+func TestMCPLookupChildWakeKeepsPrimaryBudget(t *testing.T) {
+	h := mcpHarness(t)
+	const url = "http://127.0.0.1:1/mcp"
+	h.attachVaultWithMCPCredential(t, url, "unused")
+	h.declareMCPServers(t, [2]string{"down", url})
+	child := pgtest.NewChildThreadWithAgent(t, h.pool, h.sid, lookupThreadAgent)
+	h.setThread(t, child, "running", "")
+	h.enqueueMCP(t)
+	h.breakTheCredentialQuery(t)
+	h.failLookupTwice(t, discoveryLookup)
+	// A child awaiting the user's next message restarts only its own cycle.
+	h.setThread(t, child, "idle", `{"type":"end_turn"}`)
+	if _, err := h.pool.Exec(t.Context(), "UPDATE session_threads SET awaiting_tool_message=true WHERE id=$1", child.String()); err != nil {
+		t.Fatal(err)
+	}
+	h.sendLookupEvent(t, `{"type":"user.message","session_thread_id":"`+child.String()+`","content":[{"type":"text","text":"Try again."}]}`)
+	if err := h.runMCPAttempt(t); err != nil {
+		t.Fatal(err)
+	}
+	if events := h.sessionErrors(t); len(events) != 1 || events[0].ThreadID == child || h.liveOf(t, queue.MCPExec) != 1 {
+		t.Fatalf("only the primary should have spent three attempts: %v", events)
+	}
+	h.failLookupTwice(t, discoveryLookup)
+	if err := h.runMCPAttempt(t); err != nil {
+		t.Fatal(err)
+	}
+	if events := h.sessionErrors(t); len(events) != 2 || events[1].ThreadID != child || h.liveOf(t, queue.MCPExec) != 0 {
+		t.Fatalf("the child must settle separately: %v", events)
 	}
 }

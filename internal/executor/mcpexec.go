@@ -164,6 +164,7 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 			continue
 		}
 		res, failure := mcpAnswer{}, mcpFailure{}
+		exhausted := false
 		th := threads[u.thread]
 		if endpoint, refusal := callEndpoint(th.declared, th.ready, u.server); refusal != "" {
 			res = mcpFailed("%s", refusal)
@@ -178,6 +179,7 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 			}
 			var lookup *mcpLookupFault
 			if errors.As(runErr, &lookup) && lastMCPLookup(retry, lookup.operation) {
+				exhausted = true
 				res = mcpFailed("MCP tool was not called. %s", mcpLookupUnavailable)
 				failure = mcpFailure{message: mcpLookupUnavailable}
 			} else if runErr != nil {
@@ -198,7 +200,9 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 		// where it costs storage rather than cardinality.
 		toolset.RecordRun(ctx, mcpToolMetricName, time.Since(start),
 			toolset.Result{IsError: res.isError}, ctx.Err())
-		if ctx.Err() != nil {
+		// A stalled final lookup has a known, local answer. No request
+		// left this process and there is nothing to spill.
+		if ctx.Err() != nil && !(exhausted && errors.Is(context.Cause(ctx), queue.ErrWorkStalled)) {
 			return out, fmt.Errorf("mcp tool %s (%s): %w", u.name, u.id, ctx.Err()), nil
 		}
 		// Spilled here rather than where the answer was rendered so that the
@@ -228,6 +232,9 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 			// follows the result it explains.
 			ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
 			out = append(out, ev)
+		}
+		if exhausted && ctx.Err() != nil {
+			break
 		}
 	}
 	// The pass boundary: the report at the top of the loop covers every call but
@@ -285,10 +292,10 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 		return runErr
 	}
 	var retry *mcpLookupFault
-	if faultErr != nil && !stalled && (len(results) == 0 || !errors.As(faultErr, &retry)) {
-		return e.recordMCPLookup(ctx, item, faultErr)
+	if faultErr != nil && !errors.As(faultErr, &retry) && !stalled {
+		return faultErr
 	}
-	if stalled && len(results) == 0 {
+	if stalled && len(results) == 0 && retry == nil {
 		// Nothing to commit, but the fault still names the call the stall cut
 		// short — which with zero results is the *first* one, and the only place
 		// its identity is written down.
@@ -334,6 +341,9 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	// either way (#383).
 	if stalled {
 		return fmt.Errorf("lease keeper: %w", faultErr)
+	}
+	if retry != nil && len(results) == 0 {
+		return faultErr
 	}
 	return nil
 }
@@ -407,6 +417,9 @@ func (e *Executor) runMCPTool(ctx context.Context, cfg domain.EnvironmentConfig,
 	}
 
 	token, err := e.mcpBearer(ctx, vaultIDs, endpoint)
+	if errors.Is(context.Cause(ctx), queue.ErrWorkStalled) {
+		err = queue.ErrWorkStalled
+	}
 	if err != nil {
 		if !credentialUnusable(err) {
 			// No tool call has been sent. Only this lookup is retryable.
