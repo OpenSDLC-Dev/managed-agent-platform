@@ -631,6 +631,32 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
+	t.Run("ResolvedWriteReportsPhysicalParent", func(t *testing.T) {
+		sb, _, _ := provision(t, unrestricted)
+		ctx := t.Context()
+		w, ok := sb.(sandbox.ResolvedFileWriter)
+		if !ok {
+			t.Fatal("file writes cannot identify the physical mount")
+		}
+		if res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "mkdir -p /workspace/real && ln -s real /workspace/link && ln -s elsewhere /workspace/real/final"}); err != nil || res.ExitCode != 0 {
+			t.Fatalf("links: %+v %v", res, err)
+		}
+		// Only parent links are followed. The final link is replaced.
+		for _, name := range []string{"final", "a 'quoted' 目录\n/" + strings.Repeat("长", 70), "-empty"} {
+			data := []byte{0, 1, 255, 0}
+			if name == "-empty" {
+				data = nil
+			}
+			got, err := w.WriteFileResolved(ctx, workdir+"/link/"+name, data)
+			if want := workdir + "/real/" + name; err != nil || got != want {
+				t.Fatalf("destination=%q, %v; want %q", got, err, want)
+			}
+			if b, err := sb.ReadFile(ctx, got); err != nil || !bytes.Equal(b, data) {
+				t.Fatalf("%q: %x %v", got, b, err)
+			}
+		}
+	})
+
 	t.Run("FileRoundTripCreatesParents", func(t *testing.T) {
 		sb, _, _ := provision(t, unrestricted)
 		ctx := context.Background()

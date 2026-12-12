@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
@@ -60,7 +61,10 @@ func (c *memoryCheck) confirmed(ms *memorySync) bool {
 			if st.local[path] != c.file.SHA256 || st.next.Synced[path] != c.file.SHA256 {
 				return false
 			}
-		} else if st.pullOnly || st.restamp || st.counts.conflict+st.counts.refused+st.counts.withheld > 0 {
+		} else if st.pullOnly || st.restamp || st.counts.conflict+st.counts.refused+st.counts.withheld > 0 ||
+			!maps.Equal(st.local, st.next.Synced) {
+			// A pull without a conflict can undo a shell deletion
+			// when landing the baseline failed. Require the actual tree.
 			return false
 		}
 		confirmed++

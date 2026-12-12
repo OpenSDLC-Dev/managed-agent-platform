@@ -41,14 +41,10 @@
 // completion are one transaction under the session row lock, so a concurrent
 // trigger never sees a gap.
 //
-// At-most-once is the queue's lease, not a marker in the sandbox (which is
-// agent-writable and disposable — see internal/sandbox/shell). A lease keeper
-// holds the claim while tools run so two executors never run one session's
-// tools at once; a crash mid-run lets the lease lapse, and the reclaiming
-// executor re-runs only the still-unanswered tools — a committed result is
-// never re-run, so a tool's result is exactly-once even though a non-idempotent
-// command can run more than once across a crash. That residue is inherent to a
-// disposable sandbox and is documented, not solved here.
+// A lease serializes live owners. The session log records a possible
+// write before dispatch. On lease loss, a replacement closes unanswered
+// writes with an unknown-outcome error and pauses their threads. Reads
+// and failures before dispatch remain eligible for retry.
 package executor
 
 import (
@@ -473,6 +469,9 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 	// lapse mid-provision and a second executor reclaim and double-run the
 	// session's tools. Provisioning and every tool run happen under kctx, so
 	// losing the lease cancels the work.
+	if handled, err := e.recoverDispatch(ctx, item, domain.EventAgentToolUse); err != nil || handled {
+		return err
+	}
 	kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
 
 	run, faultErr, runErr := e.provisionAndRun(kctx, item, sess, keeper.Progress)
@@ -480,57 +479,25 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 	defer run.memory.end(ctx)
 	if kerr := keeper.Close(); kerr != nil {
 		if !errors.Is(kerr, queue.ErrWorkStalled) {
-			// The lease is gone — another executor may already own this item.
-			// Nothing of ours may commit; the results we ran are re-derived on
-			// the reclaiming pass (a committed result is never re-run).
+			// A replacement owns settlement, including any unanswered starts.
 			return fmt.Errorf("lease keeper: %w", kerr)
 		}
-		// A stall is the opposite case, and must not be treated as a lost lease:
-		// this claimant gave the lease up, so it still holds it here, and the
-		// tools that already answered really did run — in a sandbox, with their
-		// side effects already spent. Discarding them would leave the reclaim to
-		// run each of them a second time. So they commit down the fault path
-		// below (which asserts the lease, leaves the item live, and enqueues no
-		// turn while uses stay unanswered), and only the wedged tool and the
-		// ones behind it are re-derived (#383).
-		//
-		// Best-effort, and deliberately so: the keeper has stopped renewing, so
-		// a settlement slower than the lease's remainder finds the item
-		// reclaimed and rolls back to exactly the pre-#383 outcome. And a call
-		// that ignores cancellation never returns here at all — the run that
-		// commits nothing is the one still wedged (#396).
-		//
-		// Whichever error the run came back with rides along rather than being
-		// dropped. Both are the cancellation itself in the ordinary case — but
-		// the tool fault is the one that names the *tool_use that wedged*, which
-		// is the first thing an operator wants and the only place it is written
-		// down; the setup error is the diagnosis when nothing had started yet.
+		// A stall stops renewal. If we still own the claim, commit the
+		// completed prefix and reconcile the pending dispatch under the
+		// session lock. A later owner can recover from the log alone.
 		faultErr = stallFault(kerr, cmp.Or(faultErr, runErr))
 	} else if runErr != nil {
 		return runErr
 	}
 
-	// Commit the results, the resume, and the item's fate together under the
-	// session lock. The item is completed only when every tool ran: a backend
-	// fault leaves it live so a reclaim retries the tools still unanswered
-	// (the ones that did run are now committed and are skipped). Every state
-	// write this claimant makes must prove it still owns the item — the
-	// complete path through Complete/Requeue, the fault path by asserting the
-	// lease explicitly, otherwise a claim lost while blocked on the session
-	// lock could still commit a result a reclaiming executor also writes,
-	// duplicating it on the append-only log. What follows — the per-thread
-	// wake, the chain to the web or MCP driver for a call this sandbox pass
-	// cannot answer, the re-scan for a call a sibling committed under this
-	// live item — is settleDrain's, shared with the other drivers.
-	//
-	// The memory sync's settle phase rides the same transaction (plan 36
-	// decision 11): the store's rows and the run's results commit together,
-	// and the apply phase writes the sandbox only from what committed. So do
-	// the repositories' skills this run found (plan 65): the record of a
-	// checkout's lands with the wake of the turn the brain held for it, and
-	// what a read found lands with that read's result.
+	// Result, memory, skill and thread changes all roll back if the
+	// lease changed hands while we waited for the session lock.
 	if err := e.commitRun(ctx, item, &run, func(ctx context.Context, tx pgx.Tx) error {
-		if err := e.settleDrain(ctx, tx, item, queue.ToolExec, faultErr != nil); err != nil {
+		opts := drainOptions{leaveLive: faultErr != nil, unknown: run.unknown}
+		if faultErr != nil || run.unknown.ID != "" {
+			opts.dispatch = domain.EventAgentToolUse
+		}
+		if err := e.settleDrain(ctx, tx, item, opts); err != nil {
 			return err
 		}
 		return run.skills.record(ctx, tx, item.SessionID)
@@ -566,10 +533,12 @@ func consumerSpan(ctx context.Context, item *queue.Item, name string) (context.C
 }
 
 type toolRun struct {
-	results []events.NewEvent
-	skills  skillRecords
-	memory  *memorySync
-	check   *memoryCheck
+	interruptedWrite bool
+	unknown          events.UnknownTool
+	results          []events.NewEvent
+	skills           skillRecords
+	memory           *memorySync
+	check            *memoryCheck
 }
 
 // A tool fault commits completed results. A setup error commits nothing.
@@ -649,9 +618,9 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
 	})
 	nested := newNestedSkills(sb, item.SessionID, present, countRepoSkills(sess.repoSkills)+countRepoSkills(repoSkills))
-	run, faultErr := e.runTools(ctx, sb, item.SessionID, uses, sess.memories, nested, progress)
+	run, faultErr := e.runTools(ctx, sb, item, uses, sess.memories, nested, progress)
 	run.skills = skillRecords{repo: repoSkills, nested: nested.found}
-	if faultErr == nil {
+	if faultErr == nil && run.unknown.ID == "" && !run.interruptedWrite {
 		run.memory = e.readMemory(ctx, sb, item.SessionID, synced, progress)
 	}
 	return run, faultErr, nil
@@ -931,11 +900,14 @@ func GateTokenRevoker(pool *pgxpool.Pool) sandbox.GateTokenRevoker {
 // because the keeper itself cannot tell the driver), so an interrupted
 // `sleep 3600` costs one beat, not toolset.MaxTimeout, and the sibling calls
 // queued behind it are not held hostage.
-func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, uses []toolUse, memories []memoryRef, nested *nestedSkills, progress func()) (toolRun, error) {
+func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, item *queue.Item, uses []toolUse, memories []memoryRef, nested *nestedSkills, progress func()) (toolRun, error) {
 	// Workdir must match the one the sandbox was provisioned with, so the file
 	// tools resolve a relative path against the same directory bash runs in.
 	// Empty resolves to sandbox.DefaultWorkdir on both sides.
-	runner := toolset.Runner{Sandbox: sb, Session: sid, Workdir: e.cfg.Workdir}
+	sid := item.SessionID
+	runner := toolset.Runner{Sandbox: sb, Session: sid, Workdir: e.cfg.Workdir,
+		BeforeEffect: func(ctx context.Context, id domain.ID) error { return e.queue.StartTool(ctx, item, id) },
+	}
 	// The memory roots the file tools guard (plan 36 decision 12): every
 	// mounted store, and read-only the ones attached read_only or archived
 	// since — the store's state is read here, per run, because an archive
@@ -967,16 +939,24 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.
 			nested.forgetListings()
 		}
 		if stop() {
-			// Answered under it: whatever it returned, or failed with, is a
-			// late result for a call the log already closed.
 			progress()
+			// An interrupt can win after the effect but before the
+			// transport returns. As when it wins during readback, do
+			// not publish those bytes with a dropped answer.
+			if len(mounts) > 0 && (u.name == "write" || u.name == "edit" || u.name == "bash") {
+				run.interruptedWrite = true
+				break
+			}
 			continue
 		}
 		if err != nil {
-			// Backend fault: stop here. The results gathered so far are still
-			// appended so a retry does not re-run them; this tool and any after
-			// it stay unanswered for the reclaim.
+			// Settle the completed prefix. The dispatch marker distinguishes
+			// a lost write reply from a read or a failure before the call.
 			return run, fmt.Errorf("tool %s (%s): %w", u.name, u.id, err)
+		}
+		if res.OutcomeUnknown {
+			run.unknown = events.UnknownTool{ID: u.id, Detail: toolset.SanitizeText(res.Content)}
+			return run, nil
 		}
 		ev, err := toolResultEvent(u.id, res)
 		if err != nil {

@@ -1105,7 +1105,7 @@ func (e *Executor) settleMCP(ctx context.Context, item *queue.Item, rows []catal
 	// with an agent.tool_use still unanswered is a request the Messages API
 	// rejects. Whichever settlement finishes last finds the thread's set
 	// answered and wakes it, so the gate costs no wakeup.
-	if err := e.settleDrain(ctx, tx, item, queue.MCPExec, false); err != nil {
+	if err := e.settleDrain(ctx, tx, item, drainOptions{}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

@@ -2,16 +2,21 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
+	"github.com/jackc/pgx/v5"
 )
 
 // The next command fails after replacing a just-written file. A read after
@@ -37,25 +42,36 @@ func TestAcknowledgedMemorySurvivesLaterFaultAndSandboxLoss(t *testing.T) {
 		t.Fatalf("next tool ran before the memory result committed")
 	}
 	h.stepOnce(t)
-	if sb.files[memMount+"/MEMORY.md"] != "unconfirmed" || h.liveOf(t, queue.ToolExec) != 1 || h.liveOf(t, queue.ModelTurn) != 0 {
+	if sb.files[memMount+"/MEMORY.md"] != "unconfirmed" || h.liveOf(t, queue.ToolExec) != 0 || h.liveOf(t, queue.ModelTurn) != 0 {
 		t.Fatal("second tool did not fault over the pending work")
 	}
 	if got, _ := h.memoryContent(t, memStoreID, "/MEMORY.md"); got != "confirmed" {
 		t.Errorf("after fault, durable content was %q", got)
 	}
+	h.checkUnknown(t, "", uses[1].ID)
 	h.prov.sb = &fakeSandbox{}
-	if _, err := h.pool.Exec(t.Context(), `UPDATE work_items SET lease_expires_at=now()-interval '1 second' WHERE session_id=$1 AND kind='tool_exec'`, h.sid.String()); err != nil {
+	// The next message asks for the stored file in a fresh sandbox.
+	h.userSays(t, "Check which memory was saved.")
+	if err := pgx.BeginFunc(t.Context(), h.pool, func(tx pgx.Tx) error {
+		return events.ClearToolPause(workspace.WithID(t.Context(), workspace.Default), tx, h.sid, "")
+	}); err != nil {
 		t.Fatal(err)
 	}
+	pgtest.SetSessionStatus(t, h.pool, h.sid, "running")
+	read := h.suspend(t, readUse(memMount+"/MEMORY.md"))[0]
 	h.stepOnce(t)
+	if h.liveOf(t, queue.ToolExec) > 0 {
+		// The preceding idle can have scheduled an outputs harvest.
+		h.stepOnce(t)
+	}
 	if got := h.prov.sb.files[memMount+"/MEMORY.md"]; got != "confirmed" {
 		t.Errorf("new sandbox content = %q", got)
 	}
 	if got := h.versionsOf(t, memStoreID, "/MEMORY.md"); !slices.Equal(got, []string{"created/session_actor"}) {
 		t.Errorf("versions: %v", got)
 	}
-	if results := h.toolResults(t); len(results) != 2 || results[1].ToolUseID != uses[1].ID.String() || results[1].IsError {
-		t.Fatalf("results after reclaim: %+v", results)
+	if results := h.toolResults(t); len(results) != 3 || results[1].ToolUseID != uses[1].ID.String() || !results[1].IsError || results[2].ToolUseID != read.ID.String() || results[2].IsError {
+		t.Fatalf("results after new message: %+v", results)
 	}
 }
 
@@ -175,8 +191,9 @@ func TestMemorySyncChecksOwnerAfterSandboxRead(t *testing.T) {
 // changes with WriteFiles. The command has run even if persistence fails.
 type memoryWriteSandbox struct {
 	*fakeSandbox
-	writes     int
-	afterWrite func()
+	writes      int
+	afterWrite  func()
+	duringWrite func(context.Context)
 }
 
 func (s *memoryWriteSandbox) WriteFile(ctx context.Context, p string, data []byte) error {
@@ -185,6 +202,9 @@ func (s *memoryWriteSandbox) WriteFile(ctx context.Context, p string, data []byt
 	}
 	if p == memMount+"/new.md" {
 		s.writes++
+		if s.duringWrite != nil {
+			s.duringWrite(ctx)
+		}
 		if s.afterWrite != nil {
 			s.afterWrite()
 		}
@@ -411,5 +431,203 @@ func TestInterruptedMemoryResultDoesNotSettleLate(t *testing.T) {
 	}
 	if _, ok := h.memoryContent(t, memStoreID, "/notes.md"); ok {
 		t.Error("committed the interrupted tool's bytes with a dropped answer")
+	}
+}
+
+// The watcher can see the interrupt after the write landed but before
+// its transport returns. This timing skips the ordinary result path.
+func TestInterruptedMemoryWriteWhileReturning(t *testing.T) {
+	sb := &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}
+	p := &fakeProvider{sb: sb.fakeSandbox}
+	p.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+	h := newHarnessWith(t, p, Config{LeaseTTL: time.Second})
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, memStoreID, memMount, "read_write")
+	child := h.childThread(t, "running")
+	use := h.appendOn(t, child, domain.EventAgentToolUse, writeUse(memMount+"/new.md", "late"))
+	h.enqueueToolExec(t)
+	observed := false
+	sb.duringWrite = func(ctx context.Context) {
+		h.appendOn(t, child, domain.EventAgentToolResult, `{"tool_use_id":"`+use.String()+`","content":[{"type":"text","text":"`+events.InterruptResultText+`"}],"is_error":true}`)
+		h.setThread(t, child, "idle", `{"type":"end_turn"}`)
+		select {
+		case <-ctx.Done():
+			observed = true
+		case <-time.After(5 * time.Second):
+			t.Fatal("interrupted write was not cancelled")
+		}
+	}
+	h.stepOnce(t)
+	if results := h.toolResults(t); !observed || len(results) != 1 || resultText(results[0]) != events.InterruptResultText || sb.files[memMount+"/new.md"] != "late" {
+		t.Fatalf("interrupted write: %v, observed %v", results, observed)
+	}
+	if _, ok := h.memoryContent(t, memStoreID, "/new.md"); ok {
+		t.Fatal("interrupted bytes committed without a write result")
+	}
+}
+
+func TestMemoryWritesThroughDirectoryLinks(t *testing.T) {
+	for _, test := range []struct {
+		name, use string
+		reject    bool
+	}{
+		{"write", writeUse("notes/new.md", "changed"), true},
+		{"edit", `{"name":"edit","input":{"file_path":"notes/new.md","old_string":"original","new_string":"changed"}}`, true},
+		{"confirmed", writeUse("notes/new.md", "changed"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h, p := dockerRepoHarness(t)
+			h.seedMemoryStore(t, memStoreID, "Notes")
+			h.seedMemory(t, memStoreID, "/new.md", "original")
+			h.refMemory(t, memStoreID, memMount, "read_write")
+			sb := adopt(t, p, h)
+			if res, err := sb.Exec(t.Context(), sandbox.ExecRequest{Command: "ln -s " + memMount + " /workspace/notes"}); err != nil || res.ExitCode != 0 {
+				t.Fatalf("link: %v %v", res, err)
+			}
+			if test.reject {
+				refuseTestMemoryVersions(t, h)
+			}
+			uses := h.suspend(t, test.use, writeUse("later", "ok"))
+			h.stepOnce(t)
+			if got := readSandboxFile(t, sb, memMount+"/new.md"); got != "changed" {
+				t.Fatalf("sandbox: %q", got)
+			}
+			want := "changed"
+			if test.reject {
+				want = "original"
+			}
+			if got, _ := h.memoryContent(t, memStoreID, "/new.md"); got != want {
+				t.Fatalf("store = %q, want %q", got, want)
+			}
+			if got := h.toolResults(t); len(got) != 1 || got[0].ToolUseID != uses[0].ID.String() || got[0].IsError != test.reject {
+				t.Fatalf("link write: %+v, want one answer with is_error=%v", got, test.reject)
+			}
+		})
+	}
+}
+
+type incompleteLanding struct {
+	sandbox.Sandbox
+	partial bool
+}
+
+func (s *incompleteLanding) WriteFiles(ctx context.Context, ws []sandbox.FileWrite) error {
+	if !s.partial && len(ws) == 2 && ws[0].Path == memMount+"/old.md" && ws[1].Path == baselinePath(memStoreID) {
+		if err := s.Sandbox.WriteFiles(ctx, ws[:1]); err != nil {
+			return err
+		}
+		s.partial = true
+		return errors.New("baseline write failed after materializing the memory")
+	}
+	return s.Sandbox.WriteFiles(ctx, ws)
+}
+
+func TestShellMemoryDeletionNeedsCompleteBaseline(t *testing.T) {
+	for _, partial := range []bool{true, false} {
+		name := "lost during command"
+		if partial {
+			name = "partial materialization"
+		}
+		t.Run(name, func(t *testing.T) {
+			var wrapped *incompleteLanding
+			h, p := wrappedRepoHarness(t, func(p sandbox.Provider) sandbox.Provider {
+				if !partial {
+					return p
+				}
+				return incompleteProvider{Provider: p, wrap: func(sb sandbox.Sandbox) sandbox.Sandbox {
+					wrapped = &incompleteLanding{Sandbox: sb}
+					return wrapped
+				}}
+			})
+			h.seedMemoryStore(t, memStoreID, "Notes")
+			h.seedMemory(t, memStoreID, "/old.md", "keep")
+			h.refMemory(t, memStoreID, memMount, "read_write")
+			command := "rm " + memMount + "/old.md"
+			if !partial {
+				command += " " + baselinePath(memStoreID)
+			}
+			h.suspend(t, bash(command+" && test ! -e "+memMount+"/old.md && printf removed >/workspace/deletion"))
+			h.stepOnce(t)
+			if partial && (wrapped == nil || !wrapped.partial) {
+				t.Fatal("never interrupted materialization")
+			}
+			if got := readSandboxFile(t, adopt(t, p, h), "/workspace/deletion"); got != "removed" {
+				t.Fatal("file was not removed")
+			}
+			if data, ok := h.memoryContent(t, memStoreID, "/old.md"); !ok || data != "keep" {
+				t.Fatalf("unverified deletion changed store: %q", data)
+			}
+			if got := h.toolResults(t); len(got) != 1 || !got[0].IsError || !strings.Contains(resultText(got[0]), "could not be confirmed") {
+				t.Fatalf("unconfirmed deletion: %v", got)
+			}
+		})
+	}
+}
+
+type incompleteProvider struct {
+	sandbox.Provider
+	wrap func(sandbox.Sandbox) sandbox.Sandbox
+}
+
+func (p incompleteProvider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	sb, err := p.Provider.Provision(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return p.wrap(sb), nil
+}
+
+func TestReclaimedShellDoesNotRepeatMemoryWrite(t *testing.T) {
+	h, p := dockerRepoHarness(t)
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, memStoreID, memMount, "read_write")
+	sb := adopt(t, p, h)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	use := h.suspend(t, bash("printf X >> /workspace/counter; printf Y >> "+memMount+"/new.md; until [ -e /workspace/release ]; do sleep 0.04; done"))
+	done := make(chan error, 1)
+	go func() { _, err := h.exec.step(ctx); done <- err }()
+	for {
+		if v, e := sb.ReadFile(ctx, memMount+"/new.md"); e == nil && string(v) == "Y" {
+			break
+		}
+		select {
+		case e := <-done:
+			t.Fatalf("command ended early %v", e)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+	tag, err := h.pool.Exec(ctx, `UPDATE work_items SET lease_expires_at=lease_expires_at+interval '1 second' WHERE session_id=$1 AND kind='tool_exec' AND state='active'`, h.sid.String())
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("move lease: %v %v", tag, err)
+	}
+	if err = sb.WriteFile(ctx, "/workspace/release", []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := h.resultFor(t, use[0].ID); ok {
+		t.Fatal("stale answer published")
+	}
+	if _, ok := h.memoryContent(t, memStoreID, "/new.md"); ok {
+		t.Fatal("stale write published")
+	}
+	tag, err = h.pool.Exec(ctx, `UPDATE work_items SET lease_expires_at=now()-interval '1 second' WHERE session_id=$1 AND kind='tool_exec' AND state='active'`, h.sid.String())
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("expire lease: %v %v", tag, err)
+	}
+	h.stepOnce(t)
+	count := readSandboxFile(t, sb, "/workspace/counter")
+	durable, ok := h.memoryContent(t, memStoreID, "/new.md")
+	got := h.toolResults(t)
+	if len(got) != 1 || got[0].ToolUseID != use[0].ID.String() {
+		t.Fatalf("missing unique answer after reclaim: %+v", got)
+	}
+	versions := h.versionsOf(t, memStoreID, "/new.md")
+	if count != "X" || ok || len(versions) != 0 || !got[0].IsError || !strings.Contains(resultText(got[0]), "unknown") || h.liveOf(t, queue.ModelTurn) != 0 {
+		t.Fatalf("reclaim: count=%q memory=%q versions=%d error=%v text=%q turns=%d", count, durable, len(versions), got[0].IsError, resultText(got[0]), h.liveOf(t, queue.ModelTurn))
 	}
 }

@@ -99,6 +99,9 @@ type Result struct {
 	// MemoryWrite identifies the exact bytes a successful file tool put in
 	// a mounted store. It stays local to the runner and its caller.
 	MemoryWrite *MemoryWrite `json:"-"`
+	// OutcomeUnknown retains the image diagnosis but prevents a lost
+	// command status from resuming the model without user input.
+	OutcomeUnknown bool `json:"-"`
 }
 
 type MemoryWrite struct {
@@ -117,7 +120,10 @@ const NoOutput = "(no output)"
 
 // Runner executes built-in tool calls inside one session's sandbox.
 type Runner struct {
-	Sandbox sandbox.Sandbox
+	// BeforeEffect records a possible external effect at the boundary of
+	// a command or file mutation, after validation and preparatory reads.
+	BeforeEffect func(context.Context, domain.ID) error
+	Sandbox      sandbox.Sandbox
 	// Session scopes the bash shell's state in the container.
 	Session domain.ID
 	// Workdir is where relative tool paths resolve. Empty means the sandbox's
@@ -161,9 +167,9 @@ func (r Runner) dispatch(ctx context.Context, id domain.ID, name string, input j
 	case "read":
 		res, err = r.read(ctx, input)
 	case "write":
-		res, err = r.write(ctx, input)
+		res, err = r.write(ctx, id, input)
 	case "edit":
-		res, err = r.edit(ctx, input)
+		res, err = r.edit(ctx, id, input)
 	case "glob":
 		res, err = r.glob(ctx, input)
 	case "grep":
@@ -206,10 +212,12 @@ func (r Runner) dispatch(ctx context.Context, id domain.ID, name string, input j
 		if startup.Ran {
 			ran = " The command ran, but whether it succeeded is unknown."
 		}
-		return failf("%s: %s did not reach the output: the sandbox image's startup file (BASH_ENV) prints so much in every shell "+
+		res, _ := failf("%s: %s did not reach the output: the sandbox image's startup file (BASH_ENV) prints so much in every shell "+
 			"that it fills the %d-byte output cap ahead of what the platform reads back.%s "+
 			"A fault in the image, not in this call: running it again meets the same.",
 			name, startup.What, sandbox.MaxOutputBytes, ran)
+		res.OutcomeUnknown = name == "bash" && startup.Ran
+		return res, nil
 	case errors.As(err, &startupExit):
 		ran, again := "", " A fault in the image, not in this call: running it again meets the same."
 		if startupExit.MayHaveRun {
@@ -218,8 +226,10 @@ func (r Runner) dispatch(ctx context.Context, id domain.ID, name string, input j
 		if startupExit.Status > 128 {
 			again = " Running it again may meet the same."
 		}
-		return failf("%s: %s got no answer: %s.%s%s",
+		res, _ := failf("%s: %s got no answer: %s.%s%s",
 			name, startupExit.What, startupExit.Ended(), ran, again)
+		res.OutcomeUnknown = name == "bash" && startupExit.MayHaveRun
+		return res, nil
 	}
 	if err != nil {
 		return Result{}, err

@@ -935,6 +935,10 @@ const InterruptResultText = "Tool execution was interrupted before completion. P
 // this writes a user.custom_tool_result, for the reason toolUseAnswer gives.
 // The MCP arm stays inferred (docs/DIVERGENCES.md).
 func InterruptResults(uses []ToolUseRef) ([]NewEvent, error) {
+	return closeToolCalls(uses, func(string) string { return InterruptResultText })
+}
+
+func closeToolCalls(uses []ToolUseRef, message func(string) string) ([]NewEvent, error) {
 	now := time.Now().UTC()
 	out := make([]NewEvent, 0, len(uses))
 	for _, use := range uses {
@@ -947,7 +951,7 @@ func InterruptResults(uses []ToolUseRef) ([]NewEvent, error) {
 		}
 		fields := map[string]any{
 			answer.refKey: use.ID,
-			"content":     []map[string]any{{"type": "text", "text": InterruptResultText}},
+			"content":     []map[string]any{{"type": "text", "text": message(use.ID)}},
 			"is_error":    true,
 		}
 		if answer.thread {

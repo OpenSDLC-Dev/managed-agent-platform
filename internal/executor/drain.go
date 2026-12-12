@@ -9,6 +9,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -21,6 +22,26 @@ import (
 // the zero Kind.
 var execKinds = map[events.ExecClass]queue.Kind{
 	events.ExecMCP: queue.MCPExec, events.ExecWeb: queue.WebExec, events.ExecTool: queue.ToolExec,
+}
+
+// Recover before touching a replacement sandbox or preparing another
+// connection. Recheck under the session lock: a result can arrive while
+// the claimant waits for it.
+func (e *Executor) recoverDispatch(ctx context.Context, item *queue.Item, family domain.EventType) (bool, error) {
+	ctx = workspace.WithID(ctx, item.WorkspaceID)
+	uses, err := events.DispatchedTools(ctx, e.pool, item.SessionID, family)
+	if err != nil || len(uses) == 0 {
+		return false, err
+	}
+	return true, e.commitResults(ctx, item, nil, func(ctx context.Context, tx pgx.Tx) error {
+		return e.settleDrain(ctx, tx, item, drainOptions{dispatch: family})
+	})
+}
+
+type drainOptions struct {
+	dispatch  domain.EventType
+	unknown   events.UnknownTool
+	leaveLive bool
 }
 
 // settleDrain schedules what follows a driver's pass, inside the settlement's
@@ -39,13 +60,26 @@ var execKinds = map[events.ExecClass]queue.Kind{
 // on the lock commits nothing) — the chain to another kind still runs, since
 // only that kind's driver can answer those calls — unless nothing runnable
 // of any kind remains, when it has nothing left to do and completes.
-func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item, own queue.Kind, leaveLive bool) error {
+func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item, opts drainOptions) error {
+	own := item.Kind
 
+	idled := false
+	if opts.dispatch != "" {
+		paused, err := e.log.PauseDispatched(ctx, tx, item.SessionID, opts.dispatch, opts.unknown)
+		if paused {
+			// The failed call is answered. Hand runnable siblings back
+			// immediately and check whether to harvest on a full idle.
+			opts.leaveLive = false
+			idled = true
+		}
+		if err != nil {
+			return err
+		}
+	}
 	toolThreads, err := events.ToolFlowThreads(ctx, tx, item.SessionID)
 	if err != nil {
 		return err
 	}
-	idled := false
 	for _, tid := range toolThreads {
 		flow, err := e.log.AdvanceThreadTools(ctx, tx, item.SessionID, tid, func(name string) bool { return toolset.IsWebTool(name) || toolset.IsDelegationTool(name) })
 		if err != nil {
@@ -96,7 +130,7 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 		}
 	}
 	switch {
-	case leaveLive:
+	case opts.leaveLive:
 		// The reclaim's pass answers what it can; its complete settlement
 		// chains whatever else is left.
 		return e.queue.Assert(ctx, tx, item)
@@ -164,6 +198,7 @@ func (e *Executor) commitResults(ctx context.Context, item *queue.Item, results 
 }
 
 func (e *Executor) commitRun(ctx context.Context, item *queue.Item, run *toolRun, settle func(context.Context, pgx.Tx) error) error {
+	ctx = workspace.WithID(ctx, item.WorkspaceID)
 	sid := item.SessionID
 	results := run.results
 	tx, err := e.pool.Begin(ctx)

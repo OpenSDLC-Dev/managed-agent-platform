@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -43,14 +44,14 @@ func refuse(format string, args ...any) error {
 // same surfaces — whatever thread the client named (answerClaim drops that
 // claim). An interrupt's claim names the one thread it ends: it must be a live
 // thread of this session (a *ThreadNotFoundError when it names none); the
-// primary's own id means the primary. user.message, user.define_outcome and
-// system.message carry no thread and address the primary (ThreadID stays
-// empty). A child-scoped interrupt is cross-posted: the client sent it through
+// primary's own id means the primary. A user.message normally addresses
+// the primary. Only an unknown-effect pause admits a message to a child.
+// A child-scoped interrupt or message is cross-posted: the client sent it through
 // the session, so the session view shows it with the thread named, the
 // child's own view with null — as the answers to a cross-posted call are
 // (INFERRED, docs/DIVERGENCES.md). On return each event's ThreadID and
 // CrossPosted are what the append stores; the returned slice marks the
-// interrupts that named a thread — what tells a thread-scoped interrupt (the
+// requests that named a thread — what tells a thread-scoped interrupt (the
 // primary's own id included) from a session-wide one once both carry an empty
 // ThreadID. A call that several events of the send name is read once: a send
 // may carry many copies of one result (ValidateToolResults).
@@ -78,8 +79,8 @@ func RouteInbound(ctx context.Context, q Querier, sessionID domain.ID, evs []New
 			if !ok {
 				var thread string
 				err = q.QueryRow(ctx,
-					`SELECT COALESCE(thread_id, ''), cross_posted FROM events WHERE session_id = $1 AND id = $2`,
-					sessionID.String(), ref).Scan(&thread, &r.crossPosted)
+					`SELECT COALESCE(thread_id, ''), cross_posted FROM events WHERE session_id = $1 AND id = $2 AND workspace_id = $3`,
+					sessionID.String(), ref, workspace.ID(ctx)).Scan(&thread, &r.crossPosted)
 				if errors.Is(err, pgx.ErrNoRows) {
 					return nil, refuse("events[%d]: %s %q does not name a tool use in this session", i, refKey, ref)
 				}
@@ -90,21 +91,30 @@ func RouteInbound(ctx context.Context, q Querier, sessionID domain.ID, evs []New
 				routes[ref] = r
 			}
 			ev.ThreadID, ev.CrossPosted = r.thread, r.crossPosted
-		case domain.EventUserInterrupt:
+		case domain.EventSystemMessage:
+			// A trailing instruction stays with the recovery message.
+			if i > 0 && evs[i-1].Type == domain.EventUserMessage && evs[i-1].ThreadID != "" {
+				ev.ThreadID, ev.CrossPosted = evs[i-1].ThreadID, true
+			}
+		case domain.EventUserInterrupt, domain.EventUserMessage:
 			claim := ev.ThreadID
 			if claim == "" {
 				continue
 			}
 			scoped[i] = true
 			if claim == primary {
+				if ev.Type == domain.EventUserMessage {
+					return nil, refuse("events[%d]: omit session_thread_id to address the primary", i)
+				}
 				ev.ThreadID = ""
 				continue
 			}
 			var archivedAt *time.Time
 			var status string
+			var awaiting bool
 			err := q.QueryRow(ctx,
-				`SELECT archived_at, status FROM session_threads WHERE id = $1 AND session_id = $2`,
-				claim.String(), sessionID.String()).Scan(&archivedAt, &status)
+				`SELECT archived_at, status, awaiting_tool_message FROM session_threads WHERE id = $1 AND session_id = $2 AND workspace_id = $3`,
+				claim.String(), sessionID.String(), workspace.ID(ctx)).Scan(&archivedAt, &status, &awaiting)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, &ThreadNotFoundError{ID: claim}
 			}
@@ -118,6 +128,9 @@ func RouteInbound(ctx context.Context, q Querier, sessionID domain.ID, evs []New
 			// travel together today, but the claim's rule is the fold's.
 			if status == string(domain.SessionTerminated) {
 				return nil, refuse("events[%d]: thread %s is terminated", i, claim)
+			}
+			if ev.Type == domain.EventUserMessage && (!awaiting || status != string(domain.SessionIdle)) {
+				return nil, refuse("events[%d]: thread %s is not waiting for a message after an unknown tool outcome", i, claim)
 			}
 			ev.CrossPosted = true
 		}

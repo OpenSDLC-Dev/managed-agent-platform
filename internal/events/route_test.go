@@ -10,6 +10,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -36,7 +37,7 @@ func TestSendChecksTellRefusalsFromFaults(t *testing.T) {
 	}
 	noCall := domain.NewID(domain.PrefixEvent).String()
 	route := func(ctx context.Context, ev string) error {
-		_, err := events.RouteInbound(ctx, pool, sid, normalize(ev))
+		_, err := events.RouteInbound(workspace.WithID(ctx, workspace.Default), pool, sid, normalize(ev))
 		return err
 	}
 	outcomes := func(ctx context.Context, ev string) error {
@@ -142,7 +143,7 @@ func (q *countingQuerier) Query(ctx context.Context, sql string, args ...any) (p
 // still routed to its call's thread: the call here is a child's, cross-posted,
 // so a copy routed from an empty cache entry would land on the primary.
 func TestASendReadsEachCallOnce(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	log := events.NewLog(pool)
 	for _, answered := range []bool{false, true} {

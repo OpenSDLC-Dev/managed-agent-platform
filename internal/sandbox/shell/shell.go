@@ -105,9 +105,12 @@ const snapPrefix = "snap"
 
 // Request is one bash tool call.
 type Request struct {
-	Command string        // user command bytes, run verbatim
-	Restart bool          // reset the shell (cwd/env/functions/aliases/options) first
-	Timeout time.Duration // per-command; 0 means only the context bounds it
+	// BeforeEffect runs once, just before a reset or the command itself.
+	// Staging the script alone is safe to repeat.
+	BeforeEffect func(context.Context, domain.ID) error
+	Command      string        // user command bytes, run verbatim
+	Restart      bool          // reset the shell (cwd/env/functions/aliases/options) first
+	Timeout      time.Duration // per-command; 0 means only the context bounds it
 }
 
 // Result is the command's sandbox.ExecResult, with the restart flag the tool
@@ -124,6 +127,15 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 	state := stateRoot + "/" + session.String()
 	var res Result
 
+	start := func() error {
+		if req.BeforeEffect == nil {
+			return nil
+		}
+		f := req.BeforeEffect
+		req.BeforeEffect = nil
+		return f(ctx, id)
+	}
+
 	if req.Restart {
 		// Emptying the head pointer is the whole reset: the restore reads head with
 		// `$(<head)`, so an empty file is no committed snapshot and the next call
@@ -139,6 +151,9 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 		// resolves `mv` against the container's PATH, and an agent that plants one
 		// can fool its own restart the same way. Closing that would take a file API
 		// that never shells out at all, which neither backend has.
+		if err := start(); err != nil {
+			return Result{}, err
+		}
 		if err := sb.WriteFile(ctx, state+"/head", nil); err != nil {
 			return Result{}, err
 		}
@@ -164,6 +179,9 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 		"__SNAP__", shellSingleQuote(snap),
 	).Replace(templateScript)
 
+	if err := start(); err != nil {
+		return Result{}, err
+	}
 	er, err := sb.Exec(ctx, sandbox.ExecRequest{Command: script, Timeout: req.Timeout})
 	if err != nil {
 		return Result{}, err

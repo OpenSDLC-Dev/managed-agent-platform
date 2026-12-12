@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 )
 
@@ -80,7 +81,7 @@ func (r Runner) read(ctx context.Context, raw json.RawMessage) (res Result, err 
 	return succeed(strings.Join(lines[start:end], "\n"))
 }
 
-func (r Runner) write(ctx context.Context, raw json.RawMessage) (Result, error) {
+func (r Runner) write(ctx context.Context, id domain.ID, raw json.RawMessage) (Result, error) {
 	var in writeInput
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return failf("invalid write input: %v", err)
@@ -99,13 +100,10 @@ func (r Runner) write(ctx context.Context, raw json.RawMessage) (Result, error) 
 		return failf("write: %s", why)
 	}
 	data := []byte(in.Content)
-	if err := r.Sandbox.WriteFile(ctx, p, data); err != nil {
-		return fileFault("write", in.FilePath, err)
-	}
-	return written(p, data, fmt.Sprintf("wrote %d bytes to %s", len(in.Content), in.FilePath))
+	return r.writeData(ctx, id, "write", in.FilePath, p, data, fmt.Sprintf("wrote %d bytes to %s", len(in.Content), in.FilePath))
 }
 
-func (r Runner) edit(ctx context.Context, raw json.RawMessage) (Result, error) {
+func (r Runner) edit(ctx context.Context, id domain.ID, raw json.RawMessage) (Result, error) {
 	var in editInput
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return failf("invalid edit input: %v", err)
@@ -141,15 +139,28 @@ func (r Runner) edit(ctx context.Context, raw json.RawMessage) (Result, error) {
 	}
 	updated := strings.Replace(content, in.OldString, in.NewString, count)
 	data = []byte(updated)
-	if err := r.Sandbox.WriteFile(ctx, p, data); err != nil {
-		return fileFault("edit", in.FilePath, err)
-	}
-	return written(p, data, fmt.Sprintf("edited %s (%d replacement(s))", in.FilePath, count))
+	return r.writeData(ctx, id, "edit", in.FilePath, p, data, fmt.Sprintf("edited %s (%d replacement(s))", in.FilePath, count))
 }
 
-func written(p string, data []byte, message string) (Result, error) {
+func (r Runner) writeData(ctx context.Context, id domain.ID, verb, display, p string, data []byte, message string) (Result, error) {
+	if r.BeforeEffect != nil {
+		if err := r.BeforeEffect(ctx, id); err != nil {
+			return Result{}, err
+		}
+	}
+	requestedMemory := under(p, MemoryMountRoot)
+	var err error
+	if w, ok := r.Sandbox.(sandbox.ResolvedFileWriter); ok && len(r.MemoryRoots) > 0 {
+		p, err = w.WriteFileResolved(ctx, p, data)
+	} else {
+		err = r.Sandbox.WriteFile(ctx, p, data)
+	}
+	if err != nil {
+		return fileFault(verb, display, err)
+	}
+
 	result := Result{Content: message}
-	if under(p, MemoryMountRoot) {
+	if requestedMemory || p == "" || under(p, MemoryMountRoot) {
 		result.MemoryWrite = &MemoryWrite{Path: p, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
 	}
 	return result, nil

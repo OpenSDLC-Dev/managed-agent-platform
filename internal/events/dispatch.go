@@ -1,0 +1,146 @@
+package events
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
+	"github.com/jackc/pgx/v5"
+)
+
+// StartTool runs under the session lock after the caller proves its claim.
+// Commit this marker before dispatch. A crash in the gap can conservatively
+// report an unknown outcome, but it cannot authorize a second dispatch.
+func StartTool(ctx context.Context, tx pgx.Tx, sid, id domain.ID, family domain.EventType) error {
+	tag, err := tx.Exec(ctx, `UPDATE events tu SET tool_dispatched = true
+          WHERE tu.session_id = $1 AND tu.id = $2 AND tu.type = $3 AND tu.workspace_id = $5
+            AND NOT tu.tool_dispatched AND NOT `+answeredBy(4), sid.String(), id.String(), string(family), toolResultTypes, workspace.ID(ctx))
+	if err != nil {
+		return fmt.Errorf("record tool dispatch: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("tool use %s no longer available for dispatch", id)
+	}
+	return nil
+}
+
+// DispatchedTools selects only this driver's unanswered starts. A confirmed
+// result, including a concurrent interrupt, always wins over its marker.
+func DispatchedTools(ctx context.Context, q Querier, sid domain.ID, family domain.EventType) ([]ToolUseRef, error) {
+	return scanToolUseRefs(q.Query(ctx, `SELECT tu.id, tu.type, COALESCE(tu.thread_id,''), tu.cross_posted
+           FROM events tu
+          WHERE tu.session_id = $1 AND tu.type = $2 AND tu.workspace_id = $4
+            AND tu.tool_dispatched AND NOT `+answeredBy(3)+` ORDER BY tu.seq`, sid.String(), string(family), toolResultTypes, workspace.ID(ctx)))
+}
+
+const (
+	unknownResult = "The outcome of this tool call is unknown. It may have taken effect. Check the outcome before deciding what to do next."
+	notRunResult  = "This tool call was closed because an earlier call had an unknown outcome."
+)
+
+// UnknownTool carries an optional diagnosis for a specific started call.
+// A replacement executor may have only the durable dispatch marker.
+type UnknownTool struct {
+	ID     domain.ID
+	Detail string
+}
+
+// PauseDispatched holds the session lock through answers, status changes
+// and settlement. Only threads with an unresolved start are paused. Close
+// the rest of their turn so new input never resumes an old tool use.
+func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, family domain.EventType, cause UnknownTool) (bool, error) {
+	pending, err := DispatchedTools(ctx, tx, sid, family)
+	if err != nil || len(pending) == 0 {
+		return false, err
+	}
+	started := map[string]bool{}
+	for _, use := range pending {
+		started[use.ID] = true
+	}
+	seen := map[domain.ID]bool{}
+	paused := false
+	for _, use := range pending {
+		tid := use.ThreadID
+		if seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		calls, err := UnansweredThreadToolUses(ctx, tx, sid, tid, nil)
+		if err != nil {
+			return false, err
+		}
+		answers, err := closeToolCalls(calls, func(id string) string {
+			if started[id] {
+				if id == cause.ID.String() && cause.Detail != "" {
+					return cause.Detail
+				}
+				return unknownResult
+			}
+			return notRunResult
+		})
+		if err != nil {
+			return false, err
+		}
+		if len(answers) == 0 {
+			continue
+		}
+		if err := StampSupersededAnswers(ctx, tx, sid, calls, *answers[0].ProcessedAt); err != nil {
+			return false, err
+		}
+		if _, err := l.AppendInTx(ctx, tx, sid, answers, AppendOptions{}); err != nil {
+			return false, err
+		}
+
+		// A result received out of order was already on the log. It keeps
+		// its payload and can now be processed behind the missing answer.
+		flow, err := l.AdvanceThreadTools(ctx, tx, sid, tid, func(string) bool { return false })
+		if err != nil {
+			return false, err
+		}
+		if flow.Unsettled {
+			return false, fmt.Errorf("unsettled tools after pausing thread %s", tid)
+		}
+		instruction := "Send a new message to this thread to continue."
+		if tid != "" {
+			instruction = fmt.Sprintf("Send a new message with session_thread_id %s to continue.", tid)
+		}
+		notice := NewEvent{Type: domain.EventSessionError, ThreadID: tid, CrossPosted: tid != "", Payload: mustJSON(map[string]any{"error": map[string]any{
+			"type": "unknown_error", "retry_status": map[string]string{"type": "terminal"},
+			"message": fmt.Sprintf("The result of tool call %s is unknown. It may have taken effect. This thread is paused. Check the outcome first. %s", use.ID, instruction),
+		}})}
+		status, _, err := TransitionThread(ctx, tx, sid, ThreadTransition{ThreadID: tid, Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted}, Reemit: true})
+		if err != nil {
+			return false, err
+		}
+		if err := setToolPause(ctx, tx, sid, tid, true); err != nil {
+			return false, err
+		}
+		if _, err := l.AppendInTx(ctx, tx, sid, append([]NewEvent{notice}, status...), AppendOptions{}); err != nil {
+			return false, err
+		}
+		paused = true
+	}
+	return paused, nil
+}
+
+// ClearToolPause releases a thread only in the transaction accepting its
+// next user.message. The caller holds the session lock.
+func ClearToolPause(ctx context.Context, tx pgx.Tx, sid, tid domain.ID) error {
+	return setToolPause(ctx, tx, sid, tid, false)
+}
+
+func setToolPause(ctx context.Context, tx pgx.Tx, sid, tid domain.ID, paused bool) error {
+	if tid == "" {
+		tid = domain.PrimaryThreadID(sid)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE session_threads SET awaiting_tool_message=$3
+		WHERE session_id=$1 AND id=$2 AND workspace_id=$4 AND archived_at IS NULL AND status='idle'`, sid, tid, paused, workspace.ID(ctx))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("missing idle thread %s for tool pause", tid)
+	}
+	return nil
+}

@@ -346,10 +346,10 @@ func TestAnMCPFailureIsAnnouncedPerThread(t *testing.T) {
 // sibling's MCP call committed under the live tool_exec gets its mcp_exec
 // queued even as the faulted item stays leased for the reclaim.
 func TestAFaultedPassStillChainsTheOtherDriver(t *testing.T) {
-	h := newHarness(t, &fakeSandbox{writeErr: errors.New("connection refused")})
+	h := newHarness(t, &fakeSandbox{readErr: errors.New("connection refused")})
 	h.exec.onFault = func(*queue.Item, error) {}
 	b := h.childThread(t, "running")
-	h.suspend(t, writeUse("out.txt", "hi"))
+	h.suspend(t, readUse("out.txt"))
 	h.appendOn(t, b, domain.EventAgentMCPToolUse,
 		`{"name":"lookup","mcp_server_name":"srv","input":{},"evaluated_permission":"allow","session_thread_id":null}`)
 

@@ -19,6 +19,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
 )
 
@@ -97,6 +98,16 @@ func (s *stack) reapAll() {
 
 func newStack(t *testing.T, scripts [][]provider.Chunk) *stack {
 	t.Helper()
+	sbx, err := docker.New(docker.Config{})
+	if err != nil {
+		t.Fatalf("the rehearsal requires Docker: %v", err)
+	}
+
+	return newStackWithProvider(t, scripts, sbx)
+}
+
+func newStackWithProvider(t *testing.T, scripts [][]provider.Chunk, sbx sandbox.Provider) *stack {
+	t.Helper()
 	ctx := context.Background()
 
 	pool := pgtest.NewPool(t)
@@ -125,11 +136,6 @@ func newStack(t *testing.T, scripts [][]provider.Chunk) *stack {
 	)
 	if err != nil {
 		t.Fatalf("build the provider registry: %v", err)
-	}
-
-	sbx, err := docker.New(docker.Config{})
-	if err != nil {
-		t.Fatalf("the rehearsal requires Docker: %v", err)
 	}
 
 	s := &stack{url: srv.URL, key: apitest.SetupKey(t, pool, srv.URL)}

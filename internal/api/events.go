@@ -200,8 +200,8 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	// confirmation or result the thread of the call it answers (whatever
 	// session_thread_id it carries, as the reference stores one), an interrupt
 	// the thread it names — a 404 when that is no thread of this session — or
-	// every live thread, a message / define_outcome / system.message the
-	// primary. Routed here, validated, before the triggers decide per thread.
+	// every live thread. A message reaches the primary unless it explicitly
+	// addresses a child paused after a lost tool reply.
 	scoped, err := events.RouteInbound(ctx, tx, domain.ID(id), newEvents)
 	if err != nil {
 		return nil, sendCheckError(err)
@@ -268,7 +268,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	// session lock. Receipt prevents duplicates; processing controls blockers
 	// and scheduling. Idle external waits and legacy running waits share this
 	// path. The session's status is the fold over its live threads.
-	type addressed struct{ interrupt, confirmation, toolResult bool }
+	type addressed struct{ interrupt, confirmation, toolResult, message bool }
 	addr := map[domain.ID]*addressed{}
 	at := func(tid domain.ID) *addressed {
 		a := addr[tid]
@@ -278,11 +278,11 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 		}
 		return a
 	}
-	var hasUserMessage, hasInterrupt, interruptAll bool
+	var hasInterrupt, interruptAll bool
 	for i, ev := range newEvents {
 		switch ev.Type {
 		case domain.EventUserMessage:
-			hasUserMessage = true
+			at(ev.ThreadID).message = true
 		case domain.EventUserToolResult, domain.EventUserCustomToolRes:
 			at(ev.ThreadID).toolResult = true
 		case domain.EventUserToolConfirm:
@@ -320,6 +320,13 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 		if th.id == "" {
 			primaryStatus = th.status
 		}
+		if th.awaitingToolMessage && at(th.id).message {
+			// Only this batch's validated, addressed user input releases the
+			// pause. A rejected batch rolls the change back with its messages.
+			if err := events.ClearToolPause(ctx, tx, domain.ID(id), th.id); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// A message or an outcome posted while the primary rests idle on a
 	// response — a confirmation, a custom call's result, a worker's — is the
@@ -334,7 +341,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	// moves before the arm runs.
 	var primaryFlow events.ToolFlow
 	if primaryStatus == string(domain.SessionIdle) && slices.ContainsFunc(newEvents, func(ev events.NewEvent) bool {
-		return ev.Type == domain.EventUserMessage || ev.Type == domain.EventUserDefineOutcome
+		return (ev.Type == domain.EventUserMessage && ev.ThreadID == "") || ev.Type == domain.EventUserDefineOutcome
 	}) {
 		flow, awaited, err := events.ThreadWaits(ctx, tx, domain.ID(id), "", envKind, platformExecuted)
 		if err != nil {
@@ -563,6 +570,9 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	for _, th := range threads {
 		a, tid, status := at(th.id), th.id, th.status
 		isPrimary := tid == ""
+		if isPrimary && th.awaitingToolMessage && hasDefineOutcome && !a.message {
+			return nil, errInvalid("The primary thread is paused after an unknown tool outcome. Send a new user.message to continue.")
+		}
 		settle, settles := settling[tid]
 		switch {
 		case a.interrupt:
@@ -575,7 +585,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 				sessionID: domain.ID(id), threadID: tid, agentName: th.agentName,
 				status: status, answered: answered,
 				all: interruptAll, primaryInterrupted: primaryInterrupted,
-				resume: hasUserMessage || hasDefineOutcome,
+				resume: a.message || hasDefineOutcome, awaitingToolMessage: th.awaitingToolMessage,
 			})
 			if err != nil {
 				return nil, err
@@ -709,7 +719,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 				}
 				return nil
 			})
-		case isPrimary && (hasUserMessage || hasDefineOutcome) && status == string(domain.SessionIdle):
+		case isPrimary && (a.message || hasDefineOutcome) && status == string(domain.SessionIdle):
 			// A message reaching an idle primary that still awaits a response
 			// was refused above; one behind a call that awaits nothing more
 			// from outside — its answer in but not yet processed, or the
@@ -726,7 +736,16 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 			}
 			layout.woke("", pair)
 			thens = append(thens, startWorkCycle)
-
+		}
+		if !isPrimary && a.message {
+			// RouteInbound admitted this child only for a lost tool reply.
+			// Wake its own turn, including after a same-batch interrupt.
+			pair, err := move(events.ThreadTransition{ThreadID: tid, Status: domain.SessionRunning})
+			if err != nil {
+				return nil, err
+			}
+			layout.woke(tid, pair)
+			thens = append(thens, enqueueTurn(tid))
 		}
 	}
 	// An interrupt is consumed right here, on receipt, whatever it reaches, as
@@ -981,7 +1000,8 @@ type interruptThreadIn struct {
 	primaryInterrupted bool
 	// resume: a user.message or user.define_outcome in the same batch redirects
 	// the primary as soon as this interrupt has settled it.
-	resume bool
+	resume              bool
+	awaitingToolMessage bool
 }
 
 // interruptThreadOut is what the arm leaves its caller to place: the events to
@@ -1118,8 +1138,13 @@ func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, in interrup
 		// thread is already idle and its clients still need the new stop
 		// reason — and so is the session's when it stays idle (Reemit);
 		// the column only moves when the fold really changes.
+		stop := domain.StopEndTurn
+		if in.awaitingToolMessage {
+			// Leave automatic thread deliveries unable to restart this turn.
+			stop = domain.StopRetriesExhausted
+		}
 		if err := transition(&out.idled, events.ThreadTransition{ThreadID: in.threadID, Status: domain.SessionIdle,
-			Stop: &domain.StopReason{Type: domain.StopEndTurn}, Reemit: true}); err != nil {
+			Stop: &domain.StopReason{Type: stop}, Reemit: true}); err != nil {
 			return out, err
 		}
 		// The queue work the caller cancels for this settlement: the
@@ -2078,7 +2103,7 @@ func writeSSEFrame(w io.Writer, name string, data []byte) {
 var threadAddressable = map[domain.EventType]bool{
 	domain.EventAgentToolUse: true, domain.EventAgentMCPToolUse: true, domain.EventAgentCustomToolUse: true,
 	domain.EventUserToolConfirm: true, domain.EventUserCustomToolRes: true, domain.EventUserToolResult: true,
-	domain.EventUserInterrupt: true,
+	domain.EventUserInterrupt: true, domain.EventUserMessage: true,
 }
 
 // eventWire renders a stored event onto the wire: the type-specific payload

@@ -40,7 +40,7 @@ func (r Runner) bash(ctx context.Context, id domain.ID, raw json.RawMessage) (Re
 	}
 
 	res, err := shell.Run(ctx, r.Sandbox, r.Session, id, shell.Request{
-		Command: in.Command, Restart: in.Restart, Timeout: timeout,
+		Command: in.Command, Restart: in.Restart, Timeout: timeout, BeforeEffect: r.BeforeEffect,
 	})
 	if err != nil {
 		return Result{}, err

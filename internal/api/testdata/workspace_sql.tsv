@@ -58,7 +58,6 @@ internal/api/skills.go.listSkillVersions	f4654388691643ea	Version belongs to the
 internal/api/skillsimport.go.importSkillDir	00dbefe1351795b2 487383455a9a9d27 70774af569089494 e874384f00abb44b	The operator imports the reserved global Anthropic catalog and its versions.
 internal/api/threads.go.listThreads	f1046363e14718e7	The scoped, authorized session fixes the owning thread set.
 internal/api/threads.go.terminateThread	834e10a0aebdace1 dc66bd274ae22b68	The scoped, authorized session fixes the owning thread set.
-internal/api/threadstate.go.liveThreads	e0011af1edf0c7ad	The scoped, authorized session fixes the owning thread set.
 internal/api/vaultcredentials.go.createVaultCredential	b78f90098480c922 d424562f2f7f1636	Child access follows the authorized vault or the locked credential's scoped parent.
 internal/api/vaultcredentials.go.listVaultCredentials	b82c220dd64e47c0	Child access follows the authorized vault or the locked credential's scoped parent.
 internal/api/vaultcredentials.go.updateVaultCredential	17ba47c3475f5f24	Child access follows the authorized vault or the locked credential's scoped parent.
@@ -112,7 +111,6 @@ internal/events/orderedtools.go.threadCallsOf	4f33f311085ff00c	Internal event-lo
 internal/events/outcomes.go.BeginOutcomeWork	6bef7fe8eaf16bf0	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/outcomes.go.InterruptOutcomes	1c7c121805c39c81 a1ffeb0caf579942	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/outcomes.go.ValidateDefineOutcomes	a1ffeb0caf579942	Internal event-log operation for the authorized session or its locked worker claim.
-internal/events/route.go.RouteInbound	3a213cc80a6f615b 4afd089a09d7fa40	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/status.go.AppendTransition	1f0e46b08445adec a3a74328c37891d9	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/status.go.TransitionThread	1f0e46b08445adec 21617878e7381faf 282a5aec04850963	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/status.go.foldSession	aa6f9693f5843d12	Internal event-log operation for the authorized session or its locked worker claim.
