@@ -187,10 +187,9 @@ func TestMaterializesMemoryStore(t *testing.T) {
 	if b.Synced["/notes.md"] != sha256hex([]byte("hello")) || b.Synced["/a/b.md"] != sha256hex([]byte("deep")) || len(b.Synced) != 2 {
 		t.Errorf("baseline = %+v", b)
 	}
-	// The claim (an empty baseline, then the marker), then two memories and
-	// the baseline in one batch.
-	if !slices.Equal(sb.bulkSizes, []int{2, 3}) {
-		t.Errorf("batches = %v, want the claim's two and then one of three members", sb.bulkSizes)
+	// The claim, then two memories with their receipts and the baseline in one batch.
+	if !slices.Equal(sb.bulkSizes, []int{2, 5}) {
+		t.Errorf("batches = %v, want the claim's two and then one of five members", sb.bulkSizes)
 	}
 	// Every memory file is 0666 (decision 10); the marker and the baseline
 	// take the default.
@@ -759,8 +758,8 @@ func TestMemorySyncCapRefusesTheCreate(t *testing.T) {
 	}
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	h.step(t)
-	if !slices.Contains(sb.bulkSizes, memsync.MaxMemoriesPerStore+1) {
-		t.Fatalf("batches = %v, want the full store and its baseline in one", sb.bulkSizes)
+	if !slices.Contains(sb.bulkSizes, 2*memsync.MaxMemoriesPerStore+1) {
+		t.Fatalf("batches = %v, want the full store, receipts and baseline in one", sb.bulkSizes)
 	}
 	sb.files[memMount+"/one-more.md"] = "over the cap"
 	h.step(t)

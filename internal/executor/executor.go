@@ -592,15 +592,17 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	// store's change reaches a session at its next run.
 	// A store whose directory's listing did not answer is left out of this
 	// run's syncs (materializeMemory); the tools still see its mount.
-	existing, unanswered := e.materializeMemory(ctx, sb, item.SessionID, sess.memories, progress)
+	existing, unanswered, pending := e.materializeMemory(ctx, sb, item.SessionID, sess.memories, keeper)
 	synced := withoutStores(sess.memories, unanswered)
-	var pending []memoryRef
-	if existing > 0 {
-		before := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, synced, progress)}
-		if _, err := e.commitMemoryRun(ctx, item, keeper, &before); err != nil {
+	if len(existing) > 0 {
+		before := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, existing, progress)}
+		need, err := e.commitMemoryRun(ctx, item, keeper, &before)
+		if err != nil {
 			pending = memoryMounts(sess.memories)
 			slog.WarnContext(ctx, "memory stores not refreshed before the run, retrying before tools",
 				"session_id", item.SessionID, "err", err)
+		} else {
+			pending = append(pending, need...)
 		}
 	}
 	progress()
@@ -619,8 +621,8 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	uses = slices.DeleteFunc(uses, func(u toolUse) bool {
 		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
 	})
-	if len(uses) > 0 && len(pending) == 0 {
-		pending, err = e.pendingRefresh(ctx, item.SessionID, sess.memories)
+	if len(uses) > 0 {
+		pending, err = e.pendingRefresh(ctx, item.SessionID, sess.memories, pending)
 		if err != nil {
 			return toolRun{}, nil, err
 		}

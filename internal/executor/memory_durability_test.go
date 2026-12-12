@@ -677,7 +677,7 @@ type incompleteLanding struct {
 }
 
 func (s *incompleteLanding) WriteFiles(ctx context.Context, ws []sandbox.FileWrite) error {
-	if !s.partial && len(ws) == 2 && ws[0].Path == memMount+"/old.md" && ws[1].Path == baselinePath(memStoreID) {
+	if !s.partial && len(ws) == 3 && ws[0].Path == memMount+"/old.md" && ws[2].Path == baselinePath(memStoreID) {
 		if err := s.Sandbox.WriteFiles(ctx, ws[:1]); err != nil {
 			return err
 		}
@@ -688,12 +688,16 @@ func (s *incompleteLanding) WriteFiles(ctx context.Context, ws []sandbox.FileWri
 }
 
 func TestShellMemoryDeletionNeedsCompleteBaseline(t *testing.T) {
-	for _, partial := range []bool{true, false} {
-		name := "lost during command"
-		if partial {
-			name = "partial materialization"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		partial, loseDuringCommand bool
+	}{
+		{"lost during command", false, true},
+		{"partial landing then lost during command", true, true},
+		{"partial landing then successful retry", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			partial := tc.partial
 			var wrapped *incompleteLanding
 			h, p := wrappedRepoHarness(t, func(p sandbox.Provider) sandbox.Provider {
 				if !partial {
@@ -708,7 +712,7 @@ func TestShellMemoryDeletionNeedsCompleteBaseline(t *testing.T) {
 			h.seedMemory(t, memStoreID, "/old.md", "keep")
 			h.refMemory(t, memStoreID, memMount, "read_write")
 			command := "rm " + memMount + "/old.md"
-			if !partial {
+			if tc.loseDuringCommand {
 				command += " " + baselinePath(memStoreID)
 			}
 			h.suspend(t, bash(command+" && test ! -e "+memMount+"/old.md && printf removed >/workspace/deletion"))
@@ -718,6 +722,17 @@ func TestShellMemoryDeletionNeedsCompleteBaseline(t *testing.T) {
 			}
 			if got := readSandboxFile(t, adopt(t, p, h), "/workspace/deletion"); got != "removed" {
 				t.Fatal("file was not removed")
+			}
+			if !tc.loseDuringCommand {
+				// The retry must restore the missing baseline before the shell
+				// starts. Its explicit deletion can now be confirmed exactly once.
+				if _, ok := h.memoryContent(t, memStoreID, "/old.md"); ok || len(h.versionsOf(t, memStoreID, "/old.md")) != 2 {
+					t.Fatal("retried landing did not allow the confirmed deletion")
+				}
+				if got := h.toolResults(t); len(got) != 1 || got[0].IsError {
+					t.Fatalf("confirmed deletion: %v", got)
+				}
+				return
 			}
 			if data, ok := h.memoryContent(t, memStoreID, "/old.md"); !ok || data != "keep" {
 				t.Fatalf("unverified deletion changed store: %q", data)

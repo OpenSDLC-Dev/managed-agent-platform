@@ -76,6 +76,7 @@ func TestMemoryRefreshBeforeTail(t *testing.T) {
 		{"pull twice", false, false, 2, ""}, {"remove twice", true, false, 2, ""},
 		{"reclaimed and refreshed", false, true, 1, ""}, {"reclaimed and still stale", false, true, 3, ""},
 		{"reclaimed without baseline", false, true, 1, baselinePath(memStoreID)},
+		{"reclaimed without receipt", false, true, 1, baselinePath(memStoreID) + ".applied"},
 		{"reclaimed without marker", false, true, 1, memMount + "/" + memsync.MarkerName},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,6 +404,343 @@ func TestMemoryRefreshPreservesRecreation(t *testing.T) {
 				t.Fatalf("recreation lost: head=%q local=%q versions=%v", got, sb.files[file], h.versionsOf(t, memStoreID, "/notes.md"))
 			}
 			assertRefreshCount(t, h, 0)
+		})
+	}
+}
+
+type replacementMount struct {
+	*fakeSandbox
+	failures, attempts, reads int
+	afterPrefix               func()
+}
+
+func (s *replacementMount) WriteFiles(ctx context.Context, batch []sandbox.FileWrite) error {
+	for i, w := range batch {
+		if w.Path != memMount+"/z.md" {
+			continue
+		}
+		s.attempts++
+		if s.attempts <= s.failures {
+			if i > 0 {
+				if err := s.fakeSandbox.WriteFiles(ctx, batch[:i]); err != nil {
+					return err
+				}
+			}
+			if s.afterPrefix != nil {
+				s.afterPrefix()
+				s.afterPrefix = nil
+			}
+			return errors.New("replacement interrupted after prefix")
+		}
+	}
+	return s.fakeSandbox.WriteFiles(ctx, batch)
+}
+func (s *replacementMount) ReadFile(ctx context.Context, p string) ([]byte, error) {
+	if p == memMount+"/z.md" {
+		s.reads++
+	}
+	return s.fakeSandbox.ReadFile(ctx, p)
+}
+
+// The old mount's accepted write must not become a local deletion
+// when the replacement has loaded only the beginning of the store.
+func TestMemoryRefreshOnReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		lostBaseline bool
+		failures     int
+	}{
+		{"completed baseline", false, 1},
+		{"lost baseline", true, 0},
+		{"partial replacement", true, 1},
+		{"failed twice", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, old := materialized(t, "read_write")
+			if tc.lostBaseline {
+				old.failPath = memStoreID
+			}
+			const file = memMount + "/z.md"
+			id := h.suspend(t, writeUse(file, "confirmed"))[0].ID.String()
+			h.stepOnce(t)
+			if got := h.toolResults(t); len(got) != 2 || got[1].IsError || got[1].ToolUseID != id {
+				t.Fatalf("unconfirmed write: %+v", got)
+			}
+			if tc.lostBaseline {
+				assertRefreshCount(t, h, 1)
+			} else {
+				assertRefreshCount(t, h, 0)
+			}
+			fresh := &replacementMount{fakeSandbox: &fakeSandbox{}, failures: tc.failures}
+			h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return fresh, nil }
+			tail := h.suspend(t, readUse(file), writeUse("tail.txt", "done"))
+			h.stepOnce(t)
+			results := h.toolResults(t)
+			if len(results) != 4 || results[1].IsError || results[1].ToolUseID != id {
+				t.Fatalf("prefix: %+v", results)
+			}
+			if v, ok := h.memoryContent(t, memStoreID, "/z.md"); !ok || v != "confirmed" || len(h.versionsOf(t, memStoreID, "/z.md")) != 1 {
+				t.Fatalf("accepted file changed: %q, versions %v", v, h.versionsOf(t, memStoreID, "/z.md"))
+			}
+			if fresh.attempts != min(tc.failures+1, 2) || fresh.files[memMount+"/notes.md"] != "hello" {
+				t.Fatalf("partial landing attempts=%d, files=%v", fresh.attempts, fresh.files)
+			}
+			if tc.failures == 2 {
+				if fresh.reads != 0 || fresh.files["/workspace/tail.txt"] != "" {
+					t.Fatal("stale tools ran")
+				}
+				for i, r := range results[2:] {
+					if r.ToolUseID != tail[i].ID.String() || !r.IsError || !strings.Contains(resultText(r), "did not run") {
+						t.Fatalf("unexecuted tool: %+v", r)
+					}
+				}
+				assertRefreshCount(t, h, 1)
+				h.suspend(t, readUse(file))
+				h.stepOnce(t)
+				if got := h.toolResults(t); len(got) != 5 || got[4].IsError || !strings.Contains(resultText(got[4]), "confirmed") || fresh.files["/workspace/tail.txt"] != "" {
+					t.Fatalf("later recovery: %+v", got)
+				}
+			} else if results[2].IsError || !strings.Contains(resultText(results[2]), "confirmed") || results[3].IsError || fresh.files["/workspace/tail.txt"] != "done" {
+				t.Fatalf("missing refreshed data: %+v", results)
+			}
+			assertRefreshCount(t, h, 0)
+		})
+	}
+}
+
+func TestMemoryRefreshRejectsExpiredReplacement(t *testing.T) {
+	h, old := materialized(t, "read_write")
+	old.failPath = memStoreID
+	const file = memMount + "/z.md"
+	h.suspend(t, writeUse(file, "confirmed"))
+	h.stepOnce(t)
+	snapshot := func() string {
+		t.Helper()
+		var state string
+		if err := h.pool.QueryRow(t.Context(), `SELECT revision::text||paths::text FROM session_memory_refreshes WHERE session_id=$1 AND memory_store_id=$2`, h.sid.String(), memStoreID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	before := snapshot()
+	fresh := &fakeSandbox{}
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) {
+		tag, err := h.pool.Exec(t.Context(), `UPDATE work_items SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1 AND kind='tool_exec' AND state='active'`, h.sid.String())
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("expire claim: %v %v", tag, err)
+		}
+		return fresh, nil
+	}
+	h.suspend(t, readUse(file))
+	h.stepOnce(t)
+	if snapshot() != before || len(h.toolResults(t)) != 2 || fresh.files[file] != "" || fresh.files[memMount+"/"+memsync.MarkerName] != "" || fresh.files[baselinePath(memStoreID)] != "" {
+		t.Fatalf("old claim replaced state: files=%v results=%v", fresh.files, h.toolResults(t))
+	}
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return fresh, nil }
+	h.stepOnce(t)
+	if got := h.toolResults(t); len(got) != 3 || got[2].IsError || !strings.Contains(resultText(got[2]), "confirmed") {
+		t.Fatalf("takeover: %+v", got)
+	}
+	assertRefreshCount(t, h, 0)
+}
+
+func TestMemoryRefreshReplacementKeepsConcurrentDelete(t *testing.T) {
+	h, _ := materialized(t, "read_write")
+	h.seedMemory(t, memStoreID, "/z.md", "last")
+	fresh := &replacementMount{fakeSandbox: &fakeSandbox{}, failures: 1}
+	fresh.afterPrefix = func() {
+		if fresh.files[memMount+"/notes.md"] != "hello" {
+			t.Fatal("no prefix")
+		}
+		tag, err := h.pool.Exec(t.Context(), `DELETE FROM memories WHERE memory_store_id=$1 AND path='/notes.md'`, memStoreID)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("delete: %v %v", tag, err)
+		}
+	}
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return fresh, nil }
+	h.suspend(t, readUse(memMount+"/z.md"))
+	h.stepOnce(t)
+	if fresh.attempts != 2 || fresh.afterPrefix != nil {
+		t.Fatal("did not retry the partial landing")
+	}
+	if _, ok := h.memoryContent(t, memStoreID, "/notes.md"); ok || fresh.files[memMount+"/notes.md"] != "" {
+		t.Fatal("partial landing recreated a remotely deleted file")
+	}
+	if got := h.toolResults(t); len(got) != 2 || got[1].IsError || !strings.Contains(resultText(got[1]), "last") {
+		t.Fatalf("retry: %+v", got)
+	}
+	assertRefreshCount(t, h, 0)
+}
+
+func TestMemoryRefreshLandingNeedsDurableState(t *testing.T) {
+	h, _ := materialized(t, "read_write")
+	if _, err := h.pool.Exec(t.Context(), `
+ CREATE FUNCTION refuse_landing() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'refresh unavailable'; END $$;
+ CREATE TRIGGER refuse_landing BEFORE INSERT ON session_memory_refreshes
+ FOR EACH ROW EXECUTE FUNCTION refuse_landing()`); err != nil {
+		t.Fatal(err)
+	}
+	fresh := &fakeSandbox{}
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return fresh, nil }
+	uses := h.suspend(t, readUse(memMount+"/notes.md"), writeUse("tail.txt", "done"))
+	h.stepOnce(t)
+	got := h.toolResults(t)
+	if len(got) != 3 || fresh.files["/workspace/tail.txt"] != "" || fresh.files[memMount+"/notes.md"] != "" {
+		t.Fatalf("used unrefreshed mount: %+v files=%v", got, fresh.files)
+	}
+	for i, r := range got[1:] {
+		if !r.IsError || r.ToolUseID != uses[i].ID.String() || !strings.Contains(resultText(r), "did not run") {
+			t.Fatalf("unexecuted call: %+v", r)
+		}
+	}
+	if _, err := h.pool.Exec(t.Context(), `DROP TRIGGER refuse_landing ON session_memory_refreshes`); err != nil {
+		t.Fatal(err)
+	}
+	h.suspend(t, readUse(memMount+"/notes.md"))
+	h.stepOnce(t)
+	if got := h.toolResults(t); len(got) != 4 || got[3].IsError || !strings.Contains(resultText(got[3]), "hello") || fresh.files["/workspace/tail.txt"] != "" {
+		t.Fatalf("recovery: %+v", got)
+	}
+}
+
+// A file that still has its pre-pull bytes may also be a deliberate
+// edit back to those bytes. Exercise both sides of that distinction.
+type missedPullReply struct {
+	*fakeSandbox
+	stop           string
+	readbackFailed bool
+}
+
+func (s *missedPullReply) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
+	if s.readbackFailed {
+		return sandbox.ExecResult{}, errors.New("replacement unavailable for readback")
+	}
+	return s.fakeSandbox.Exec(ctx, req)
+}
+func (s *missedPullReply) WriteFiles(ctx context.Context, ws []sandbox.FileWrite) error {
+	if s.stop == "" || len(ws) == 0 || ws[0].Path != memMount+"/notes.md" {
+		return s.fakeSandbox.WriteFiles(ctx, ws)
+	}
+	n := 0
+	switch s.stop {
+	case "after file":
+		n = 1
+	case "before baseline":
+		n = len(ws) - 1
+		s.readbackFailed = true
+	}
+	s.stop = ""
+	if n > 0 {
+		if err := s.fakeSandbox.WriteFiles(ctx, ws[:n]); err != nil {
+			return err
+		}
+	}
+	return errors.New("lost pull reply")
+}
+func TestMemoryRefreshDistinguishesRevertedPull(t *testing.T) {
+	for _, stop := range []string{"before file", "after file", "before baseline", "lost acknowledgement"} {
+		t.Run(stop, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			const file = memMount + "/notes.md"
+			if _, err := h.pool.Exec(t.Context(), `UPDATE memories SET content='remote',content_sha256=$2 WHERE memory_store_id=$1 AND path='/notes.md'`, memStoreID, sha256hex([]byte("remote"))); err != nil {
+				t.Fatal(err)
+			}
+			w := &missedPullReply{fakeSandbox: sb, stop: stop}
+			if stop == "lost acknowledgement" {
+				w.stop = ""
+				if _, err := h.pool.Exec(t.Context(), `
+       CREATE FUNCTION ignore_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN RETURN NULL; END $$;
+       CREATE TRIGGER ignore_ack BEFORE DELETE ON session_memory_refreshes FOR EACH ROW EXECUTE FUNCTION ignore_ack()`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.exec.syncMemoryStandalone(t.Context(), w, h.sid); err != nil {
+				t.Fatal(err)
+			}
+			if w.stop != "" {
+				t.Fatal("pull did not reach the sandbox")
+			}
+			if stop == "before baseline" && !w.readbackFailed {
+				t.Fatal("expected unavailable readback")
+			}
+			assertRefreshCount(t, h, 1)
+			if stop == "lost acknowledgement" {
+				if _, err := h.pool.Exec(t.Context(), `DROP TRIGGER ignore_ack ON session_memory_refreshes`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := "remote"
+			if stop != "before file" {
+				if sb.files[file] != "remote" {
+					t.Fatalf("pull did not land: %q", sb.files[file])
+				}
+				sb.files[file] = "hello"
+				want = "hello"
+			}
+			h.suspend(t, readUse(file))
+			h.stepOnce(t)
+			v, ok := h.memoryContent(t, memStoreID, "/notes.md")
+			got := h.toolResults(t)
+			if !ok || v != want || sb.files[file] != want || len(got) != 2 || got[1].IsError || !strings.Contains(resultText(got[1]), want) {
+				t.Fatalf("store=%q local=%q want %q", v, sb.files[file], want)
+			}
+			assertRefreshCount(t, h, 0)
+		})
+	}
+}
+
+func TestMemoryRefreshBeforeToolsNeedsDurableState(t *testing.T) {
+	for _, once := range []bool{true, false} {
+		name := "persistent"
+		if once {
+			name = "once"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			if _, err := h.pool.Exec(t.Context(), `UPDATE memories SET content='remote',content_sha256=$2 WHERE memory_store_id=$1 AND path='/notes.md'`, memStoreID, sha256hex([]byte("remote"))); err != nil {
+				t.Fatal(err)
+			}
+			condition := "true"
+			if once {
+				condition = "attempt=1"
+			}
+			if _, err := h.pool.Exec(t.Context(), `
+      CREATE SEQUENCE refresh_attempt;
+      CREATE FUNCTION fail_stage() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE attempt integer := nextval('refresh_attempt');
+      BEGIN
+        IF `+condition+` THEN RAISE EXCEPTION 'refresh unavailable'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER fail_stage BEFORE INSERT ON session_memory_refreshes FOR EACH ROW EXECUTE FUNCTION fail_stage()`); err != nil {
+				t.Fatal(err)
+			}
+			h.suspend(t, readUse(memMount+"/notes.md"), writeUse("tail.txt", "done"))
+			h.stepOnce(t)
+			got := h.toolResults(t)
+			var attempts int
+			if err := h.pool.QueryRow(t.Context(), `SELECT last_value FROM refresh_attempt`).Scan(&attempts); err != nil {
+				t.Fatal(err)
+			}
+			if attempts != 2 || len(got) != 3 {
+				t.Fatalf("attempts=%d results=%+v", attempts, got)
+			}
+			if once {
+				if got[1].IsError || !strings.Contains(resultText(got[1]), "remote") || got[2].IsError || sb.files["/workspace/tail.txt"] != "done" {
+					t.Fatalf("read stale data: %+v", got)
+				}
+			} else {
+				if sb.files["/workspace/tail.txt"] != "" {
+					t.Fatal("executed on stale store")
+				}
+				for _, r := range got[1:] {
+					if !r.IsError || !strings.Contains(resultText(r), "did not run") {
+						t.Fatalf("stale response: %+v", r)
+					}
+				}
+			}
 		})
 	}
 }
