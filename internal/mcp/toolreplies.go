@@ -37,13 +37,21 @@ func (w *toolReplies) clear() {
 }
 
 // Both transports POST from a bytes.Reader. Leave the real body untouched.
-func (w *toolReplies) observeCall(req *http.Request) error {
+func (w *toolReplies) observeCall(req *http.Request) (int64, error) {
+	// A resumed stream belongs to the active round. The legacy GET opens
+	// before the first call and spans the entire session.
+	if req.Method == http.MethodGet {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.id, nil
+	}
+
 	if req.Method != http.MethodPost || req.GetBody == nil {
-		return nil
+		return 0, nil
 	}
 	body, err := req.GetBody()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer body.Close()
 	var call struct {
@@ -51,10 +59,10 @@ func (w *toolReplies) observeCall(req *http.Request) error {
 		ID     json.RawMessage
 	}
 	if err := json.NewDecoder(body).Decode(&call); err != nil {
-		return err
+		return 0, err
 	}
 	if call.Method != "tools/call" {
-		return nil
+		return 0, nil
 	}
 
 	// The SDK issues positive integer IDs (checked against go-sdk v1.7.0 —
@@ -62,32 +70,34 @@ func (w *toolReplies) observeCall(req *http.Request) error {
 	// same call needs a response to the previous one before it may leave.
 	var id int64
 	if err := json.Unmarshal(call.ID, &id); err != nil {
-		return err
+		return 0, err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if id <= 0 || (w.id != 0 && !w.confirmedLocked(false)) {
-		return errors.New("mcp: unconfirmed tool reply before input round")
+		return 0, errors.New("mcp: unconfirmed tool reply before input round")
 	}
 	w.id = id
 	w.body = nil
 	w.source = nil
-	return nil
+	return id, nil
 }
 
 func (w *toolReplies) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := w.observeCall(req); err != nil {
+	id, err := w.observeCall(req)
+	if err != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
 		return nil, err
 	}
 	resp, err := w.base.RoundTrip(req)
-	if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Body != nil {
+	watch := req.Method == http.MethodGet || (id != 0 && !w.legacy)
+	if watch && err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Body != nil {
 		typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		stream := req.Method == http.MethodGet || typ == "text/event-stream"
 		if stream || typ == "application/json" {
-			resp.Body = &replyBody{resp.Body, w, stream}
+			resp.Body = &replyBody{resp.Body, w, stream, id}
 		}
 	}
 	return resp, err
@@ -97,6 +107,7 @@ type replyBody struct {
 	io.ReadCloser
 	replies *toolReplies
 	stream  bool
+	id      int64
 }
 
 func (b *replyBody) Read(p []byte) (int, error) {
@@ -104,7 +115,9 @@ func (b *replyBody) Read(p []byte) (int, error) {
 	if n > 0 {
 		w := b.replies
 		w.mu.Lock()
-		if w.id != 0 {
+		// The SDK drains a completed stream asynchronously. Late bytes
+		// from an earlier input round cannot replace a newer partial reply.
+		if w.id != 0 && (b.id == w.id || w.legacy) {
 			// A resumed SSE response starts a new event stream.
 			if w.source != b {
 				w.body = nil
