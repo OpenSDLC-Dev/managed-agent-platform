@@ -113,7 +113,7 @@ func (e *Executor) processWeb(ctx context.Context, item *queue.Item) (err error)
 	// a stall cut the pass short, or a sibling committed one under this live
 	// item — hands THIS item back rather than enqueuing a second (#383);
 	// nothing runnable completes the item.
-	if err := e.commitResults(ctx, item.SessionID, results, func(ctx context.Context, tx pgx.Tx) error {
+	if err := e.commitResults(ctx, item, results, func(ctx context.Context, tx pgx.Tx) error {
 		return e.settleDrain(ctx, tx, item, queue.WebExec, false)
 	}); err != nil {
 		// The stall rides along, as it does in the tool_exec lane: a settlement

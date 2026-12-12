@@ -2,6 +2,7 @@ package toolset
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,10 +98,11 @@ func (r Runner) write(ctx context.Context, raw json.RawMessage) (Result, error) 
 	if why := r.unwritable(in.FilePath, p); why != "" {
 		return failf("write: %s", why)
 	}
-	if err := r.Sandbox.WriteFile(ctx, p, []byte(in.Content)); err != nil {
+	data := []byte(in.Content)
+	if err := r.Sandbox.WriteFile(ctx, p, data); err != nil {
 		return fileFault("write", in.FilePath, err)
 	}
-	return succeed(fmt.Sprintf("wrote %d bytes to %s", len(in.Content), in.FilePath))
+	return written(p, data, fmt.Sprintf("wrote %d bytes to %s", len(in.Content), in.FilePath))
 }
 
 func (r Runner) edit(ctx context.Context, raw json.RawMessage) (Result, error) {
@@ -138,10 +140,19 @@ func (r Runner) edit(ctx context.Context, raw json.RawMessage) (Result, error) {
 		return failf("edit: old_string appears %d times in %s (must be unique)", count, in.FilePath)
 	}
 	updated := strings.Replace(content, in.OldString, in.NewString, count)
-	if err := r.Sandbox.WriteFile(ctx, p, []byte(updated)); err != nil {
+	data = []byte(updated)
+	if err := r.Sandbox.WriteFile(ctx, p, data); err != nil {
 		return fileFault("edit", in.FilePath, err)
 	}
-	return succeed(fmt.Sprintf("edited %s (%d replacement(s))", in.FilePath, count))
+	return written(p, data, fmt.Sprintf("edited %s (%d replacement(s))", in.FilePath, count))
+}
+
+func written(p string, data []byte, message string) (Result, error) {
+	result := Result{Content: message}
+	if under(p, MemoryMountRoot) {
+		result.MemoryWrite = &MemoryWrite{Path: p, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
+	}
+	return result, nil
 }
 
 // Linux's NAME_MAX is the longest name a directory entry can hold.

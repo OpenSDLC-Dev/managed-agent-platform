@@ -9,6 +9,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -62,7 +63,7 @@ func TestDelayedApprovalWaitAfterExecutorCommit(t *testing.T) {
 	}
 	result, _ := json.Marshal(map[string]any{"tool_use_id": first, "content": []any{map[string]any{"type": "text", "text": "written"}}})
 	rolledBack := errors.New("settlement rollback")
-	err = h.exec.commitResults(ctx, h.sid, []events.NewEvent{{Type: domain.EventAgentToolResult, Payload: result}}, func(ctx context.Context, tx pgx.Tx) error {
+	err = h.exec.commitResults(ctx, &queue.Item{SessionID: h.sid, WorkspaceID: workspace.Default}, []events.NewEvent{{Type: domain.EventAgentToolResult, Payload: result}}, func(ctx context.Context, tx pgx.Tx) error {
 		if _, err := h.log.AdvanceThreadTools(ctx, tx, h.sid, "", func(string) bool { return false }); err != nil {
 			return err
 		}

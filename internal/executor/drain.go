@@ -159,17 +159,21 @@ func (e *Executor) answeredWatch(ctx context.Context, sid, useID domain.ID, beat
 // event riding beside a dropped result — the MCP lane's failure explaining
 // it — goes with it. One query for the whole batch, so the lock is held for
 // two round trips however large it is. An emptied batch still settles.
-func (e *Executor) commitResults(ctx context.Context, sid domain.ID, results []events.NewEvent, settle func(context.Context, pgx.Tx) error) error {
+func (e *Executor) commitResults(ctx context.Context, item *queue.Item, results []events.NewEvent, settle func(context.Context, pgx.Tx) error) error {
+	return e.commitRun(ctx, item, &toolRun{results: results}, settle)
+}
+
+func (e *Executor) commitRun(ctx context.Context, item *queue.Item, run *toolRun, settle func(context.Context, pgx.Tx) error) error {
+	sid := item.SessionID
+	results := run.results
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE`, sid.String()); err != nil {
-		return err
-	}
 	var before, after domain.SessionStatus
-	if err := tx.QueryRow(ctx, "SELECT status FROM sessions WHERE id=$1", sid.String()).Scan(&before); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT status FROM sessions WHERE id=$1 AND workspace_id=$2 FOR UPDATE`,
+		sid, item.WorkspaceID).Scan(&before); err != nil {
 		return err
 	}
 	approvalThreads, err := events.PendingApprovalThreads(ctx, tx, sid)
@@ -197,6 +201,18 @@ func (e *Executor) commitResults(ctx context.Context, sid domain.ID, results []e
 			kept = append(kept, r)
 		}
 	}
+	// Resolve persistence before serializing the corresponding answer.
+	// Lease validation, memory versions and results share this transaction.
+	if run.check != nil && answered[run.check.use] {
+		run.memory = nil
+	} else {
+		if err := e.settleMemory(ctx, tx, run.memory); err != nil {
+			return err
+		}
+		if err := run.check.confirm(run.memory, kept); err != nil {
+			return err
+		}
+	}
 	if _, err := e.log.AppendInTx(ctx, tx, sid, kept, events.AppendOptions{Then: settle}); err != nil {
 		return err
 	}
@@ -210,7 +226,7 @@ func (e *Executor) commitResults(ctx context.Context, sid domain.ID, results []e
 			approvalWaits = append(approvalWaits, *seconds)
 		}
 	}
-	if err := tx.QueryRow(ctx, "SELECT status FROM sessions WHERE id=$1", sid.String()).Scan(&after); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT status FROM sessions WHERE id=$1 AND workspace_id=$2`, sid, item.WorkspaceID).Scan(&after); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {

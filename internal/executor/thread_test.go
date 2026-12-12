@@ -13,6 +13,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -298,7 +299,7 @@ func TestALateResultIsDroppedUnderTheSessionLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	settled := false
-	if err := h.exec.commitResults(context.Background(), h.sid, []events.NewEvent{late, fresh},
+	if err := h.exec.commitResults(t.Context(), &queue.Item{SessionID: h.sid, WorkspaceID: workspace.Default}, []events.NewEvent{late, fresh},
 		func(context.Context, pgx.Tx) error { settled = true; return nil }); err != nil {
 		t.Fatalf("commitResults: %v", err)
 	}
@@ -418,5 +419,15 @@ func TestAStrayDelegationCallReArmsNoDriver(t *testing.T) {
 		if n := h.liveOf(t, kind); n != 0 {
 			t.Errorf("live %s after the pass = %d, want none — the item is done, not re-armed", kind, n)
 		}
+	}
+}
+
+func TestExecutorSettlementRequiresClaimWorkspace(t *testing.T) {
+	h := newHarness(t, &fakeSandbox{})
+	item := &queue.Item{SessionID: h.sid, WorkspaceID: "other"}
+	called := false
+	err := h.exec.commitResults(t.Context(), item, nil, func(context.Context, pgx.Tx) error { called = true; return nil })
+	if !errors.Is(err, pgx.ErrNoRows) || called {
+		t.Fatalf("settlement ran=%v err=%v", called, err)
 	}
 }

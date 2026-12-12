@@ -475,9 +475,9 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 	// losing the lease cancels the work.
 	kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
 
-	results, found, ms, faultErr, runErr := e.provisionAndRun(kctx, item, sess, keeper.Progress)
+	run, faultErr, runErr := e.provisionAndRun(kctx, item, sess, keeper.Progress)
 	// Whatever the paths below decide, the sync's span ends once.
-	defer ms.end(ctx)
+	defer run.memory.end(ctx)
 	if kerr := keeper.Close(); kerr != nil {
 		if !errors.Is(kerr, queue.ErrWorkStalled) {
 			// The lease is gone — another executor may already own this item.
@@ -529,14 +529,11 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 	// the repositories' skills this run found (plan 65): the record of a
 	// checkout's lands with the wake of the turn the brain held for it, and
 	// what a read found lands with that read's result.
-	if err := e.commitResults(ctx, item.SessionID, results, func(ctx context.Context, tx pgx.Tx) error {
+	if err := e.commitRun(ctx, item, &run, func(ctx context.Context, tx pgx.Tx) error {
 		if err := e.settleDrain(ctx, tx, item, queue.ToolExec, faultErr != nil); err != nil {
 			return err
 		}
-		if err := found.record(ctx, tx, item.SessionID); err != nil {
-			return err
-		}
-		return e.settleMemory(ctx, tx, ms)
+		return run.skills.record(ctx, tx, item.SessionID)
 	}); err != nil {
 		// The diagnosis the branch above built rides along rather than being
 		// replaced. A settlement that fails on the stall path is the worst case
@@ -549,7 +546,7 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 		}
 		return fmt.Errorf("append tool results: %w", err)
 	}
-	e.applyMemory(ctx, ms)
+	e.applyMemory(ctx, run.memory)
 	return faultErr
 }
 
@@ -568,16 +565,18 @@ func consumerSpan(ctx context.Context, item *queue.Item, name string) (context.C
 		))
 }
 
-// provisionAndRun provisions the session's sandbox and runs its unanswered
-// tools under ctx (the lease-kept context). It returns the result events to
-// append, the repositories' skills this run found, the first backend fault a
-// tool hit (nil if every tool ran), and a setup error from provisioning or
-// reading the log — which stops the item with nothing committed, distinct from
-// a tool fault, which commits what did run.
-func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess sessionRun, progress func()) ([]events.NewEvent, skillRecords, *memorySync, error, error) {
+type toolRun struct {
+	results []events.NewEvent
+	skills  skillRecords
+	memory  *memorySync
+	check   *memoryCheck
+}
+
+// A tool fault commits completed results. A setup error commits nothing.
+func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess sessionRun, progress func()) (toolRun, error, error) {
 	sb, err := e.provisionSandbox(ctx, item.SessionID, sess, progress)
 	if err != nil {
-		return nil, skillRecords{}, nil, nil, err
+		return toolRun{}, nil, err
 	}
 	// Each step this run finishes tells the keeper the run is alive (#383).
 	// Reported at the boundaries a wedged sandbox call stops the run from
@@ -636,7 +635,7 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	progress()
 	uses, err := e.runnableToolUses(ctx, item.SessionID)
 	if err != nil {
-		return nil, skillRecords{}, nil, nil, err
+		return toolRun{}, nil, err
 	}
 	// The web tools are the web driver's (webwork.go), never this sandbox
 	// pass's — and normally never even seen here: a tool_exec is enqueued only
@@ -650,15 +649,12 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
 	})
 	nested := newNestedSkills(sb, item.SessionID, present, countRepoSkills(sess.repoSkills)+countRepoSkills(repoSkills))
-	results, faultErr := e.runTools(ctx, sb, item.SessionID, uses, sess.memories, nested, progress)
-	// The memory sync's read phase (plan 36 decision 11) closes every run
-	// whose tools all answered — a run that faulted or stalled has a sandbox
-	// nothing here should wait on, and the next run, or the reaper, syncs it.
-	var ms *memorySync
+	run, faultErr := e.runTools(ctx, sb, item.SessionID, uses, sess.memories, nested, progress)
+	run.skills = skillRecords{repo: repoSkills, nested: nested.found}
 	if faultErr == nil {
-		ms = e.readMemory(ctx, sb, item.SessionID, synced, progress)
+		run.memory = e.readMemory(ctx, sb, item.SessionID, synced, progress)
 	}
-	return results, skillRecords{repo: repoSkills, nested: nested.found}, ms, faultErr, nil
+	return run, faultErr, nil
 }
 
 // skillRecords is what a run found of its repositories' skills: each newly
@@ -935,7 +931,7 @@ func GateTokenRevoker(pool *pgxpool.Pool) sandbox.GateTokenRevoker {
 // because the keeper itself cannot tell the driver), so an interrupted
 // `sleep 3600` costs one beat, not toolset.MaxTimeout, and the sibling calls
 // queued behind it are not held hostage.
-func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, uses []toolUse, memories []memoryRef, nested *nestedSkills, progress func()) ([]events.NewEvent, error) {
+func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, uses []toolUse, memories []memoryRef, nested *nestedSkills, progress func()) (toolRun, error) {
 	// Workdir must match the one the sandbox was provisioned with, so the file
 	// tools resolve a relative path against the same directory bash runs in.
 	// Empty resolves to sandbox.DefaultWorkdir on both sides.
@@ -948,7 +944,7 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.
 	mounts := memoryMounts(memories)
 	archived, err := e.archivedStores(ctx, mounts)
 	if err != nil {
-		return nil, fmt.Errorf("memory stores: %w", err)
+		return toolRun{}, fmt.Errorf("memory stores: %w", err)
 	}
 	for _, m := range mounts {
 		runner.MemoryRoots = append(runner.MemoryRoots, m.MountPath)
@@ -956,10 +952,10 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.
 			runner.ReadOnlyRoots = append(runner.ReadOnlyRoots, m.MountPath)
 		}
 	}
-	var results []events.NewEvent
+	var run toolRun
 	for _, u := range uses {
 		if answered, err := events.Answered(ctx, e.pool, sid, u.id); err != nil {
-			return results, fmt.Errorf("tool %s (%s): answered check: %w", u.name, u.id, err)
+			return run, fmt.Errorf("tool %s (%s): answered check: %w", u.name, u.id, err)
 		} else if answered {
 			continue
 		}
@@ -980,11 +976,11 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.
 			// Backend fault: stop here. The results gathered so far are still
 			// appended so a retry does not re-run them; this tool and any after
 			// it stay unanswered for the reclaim.
-			return results, fmt.Errorf("tool %s (%s): %w", u.name, u.id, err)
+			return run, fmt.Errorf("tool %s (%s): %w", u.name, u.id, err)
 		}
 		ev, err := toolResultEvent(u.id, res)
 		if err != nil {
-			return results, err
+			return run, err
 		}
 		ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
 		// A read below a repository's root announces the skills of the
@@ -993,11 +989,16 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, sid domain.
 		if res.ReadPath != "" {
 			ev.ID = e.afterRead(ctx, nested, u.thread, res.ReadPath, progress)
 		}
-		results = append(results, ev)
-		// A tool answered: the run is moving, however long the next one takes.
+		run.results = append(run.results, ev)
 		progress()
+		// Settle the write before a later tool can lose the sandbox or
+		// modify the same path. settleDrain requeues unanswered uses.
+		run.check = checkMemoryWrite(u, res, mounts, archived)
+		if run.check != nil {
+			break
+		}
 	}
-	return results, nil
+	return run, nil
 }
 
 // toolResultEvent renders a Result as an agent.tool_result event body:

@@ -96,6 +96,14 @@ type Result struct {
 	// it, for the executor's scan of the skills above it (plan 65 decision
 	// 5). No result event carries it.
 	ReadPath string
+	// MemoryWrite identifies the exact bytes a successful file tool put in
+	// a mounted store. It stays local to the runner and its caller.
+	MemoryWrite *MemoryWrite `json:"-"`
+}
+
+type MemoryWrite struct {
+	Path   string
+	SHA256 string
 }
 
 // NoOutput is the text block posted for a Result whose Content is empty — a

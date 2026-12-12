@@ -267,12 +267,8 @@ func TestMemoryMountsOrderByStore(t *testing.T) {
 	}
 }
 
-// TestMemorySettleFailureSkipsTheStore: a store whose settlement fails — here
-// a version row the database refuses — is skipped for the run, its baseline
-// kept and its sync retried next time, while the run's own result commits:
-// the tools do not re-run for a memory they never depended on.
-func TestMemorySettleFailureSkipsTheStore(t *testing.T) {
-	h, sb := materialized(t, "read_write")
+func refuseTestMemoryVersions(t *testing.T, h *harness) func() {
+	t.Helper()
 	ctx := workspace.WithID(context.Background(), workspace.Default)
 	if _, err := h.pool.Exec(ctx, `
 		CREATE OR REPLACE FUNCTION map_test_refuse_version() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -283,6 +279,16 @@ func TestMemorySettleFailureSkipsTheStore(t *testing.T) {
 	}
 	dropTrigger := func() { _, _ = h.pool.Exec(ctx, `DROP TRIGGER IF EXISTS map_test_refuse_version ON memory_versions`) }
 	t.Cleanup(dropTrigger)
+	return dropTrigger
+}
+
+// TestMemorySettleFailureSkipsTheStore: a store whose settlement fails — here
+// a version row the database refuses — is skipped for the run, its baseline
+// kept and its sync retried next time, while the run's own result commits:
+// the tools do not re-run for a memory they never depended on.
+func TestMemorySettleFailureSkipsTheStore(t *testing.T) {
+	h, sb := materialized(t, "read_write")
+	dropTrigger := refuseTestMemoryVersions(t, h)
 	before := sb.files[baselinePath(memStoreID)]
 	sb.files[memMount+"/new.md"] = "fresh"
 	h.step(t)
