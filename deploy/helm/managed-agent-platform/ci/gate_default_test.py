@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify Helm chart defaults enable executor.gateImage with a real release ref."""
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -48,11 +49,56 @@ class GateDefaultTest(unittest.TestCase):
             f"executor.gateImage ({gate_image!r}) must match the chart's published gate image ({expected!r})",
         )
 
-    def test_executor_deployment_wires_gate_image_and_controlplane_url(self):
-        template = (CHART / "templates/executor-deployment.yaml").read_text()
-        self.assertIn("{{- with .Values.executor.gateImage }}", template)
-        self.assertRegex(template, r"- name: EXECUTOR_GATE_IMAGE\n\s+value: \{\{ \. \| quote \}\}")
-        self.assertIn("- name: CONTROLPLANE_URL", template)
+    def render(self, *args, values=None):
+        return subprocess.run(
+            ["helm", "template", "t", str(CHART), "-f", str(CHART / "ci/example-values.yaml"),
+             "--show-only", "templates/executor-deployment.yaml", *args],
+            input=values, capture_output=True, text=True,
+        )
+
+    def test_gate_is_wired_for_default_and_custom_images(self):
+        chart = subprocess.check_output(["helm", "show", "chart", str(CHART)], text=True)
+        version = re.search(r"(?m)^appVersion: (\S+)$", chart).group(1)
+        default = f"ghcr.io/opensdlc-dev/managed-agent-platform/gate:{version}"
+        for image, args in [(default, []), ("reg/gate:v1", ["--set", "executor.gateImage=reg/gate:v1"])]:
+            with self.subTest(image=image):
+                result = self.render("--kube-version", "1.29.0", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for key, value in [
+                    ("EXECUTOR_GATE_IMAGE", image),
+                    ("CONTROLPLANE_URL", "http://t-managed-agent-platform-controlplane:8080"),
+                ]:
+                    self.assertEqual(result.stdout.count(f"- name: {key}\n"), 1)
+                    self.assertRegex(result.stdout, rf'(?m)- name: {key}\n\s+value: "{re.escape(value)}"$')
+
+    def test_gate_cannot_be_disabled(self):
+        result = self.render("--set", "executor.gateImage=")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("executor.gateImage is required", result.stderr)
+        for value in ['""', '"   "', "null", "false", "123456789", "1.5", "{}", "[]"]:
+            with self.subTest(value=value):
+                result = self.render("-f", "-", values=f"executor:\n  gateImage: {value}\n")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("executor.gateImage is required", result.stderr)
+
+    def test_extra_env_cannot_override_gate_settings(self):
+        for name in ["EXECUTOR_GATE_IMAGE", "CONTROLPLANE_URL"]:
+            with self.subTest(name=name):
+                env = f'executor:\n  extraEnv:\n    - name: {name}\n      value: ""\n'
+                result = self.render("-f", "-", values=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"executor.extraEnv cannot override {name}", result.stderr)
+        ok = self.render("--set", "executor.extraEnv[0].name=WEBTOOL_ALLOWED_DOMAINS",
+                         "--set", "executor.extraEnv[0].value=example.com")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("- name: WEBTOOL_ALLOWED_DOMAINS", ok.stdout)
+
+    def test_chart_requires_native_sidecars(self):
+        for version in ["1.26", "1.28.15"]:
+            with self.subTest(version=version):
+                result = self.render("--kube-version", version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("chart requires kubeVersion: >=1.29.0-0", result.stderr)
 
 
 if __name__ == "__main__":

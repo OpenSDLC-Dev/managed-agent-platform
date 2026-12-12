@@ -537,11 +537,8 @@ the legacy backend with `can't initialize iptables table 'filter'`. The gate **f
 closed**: `gaterun.Setup` errors and the process exits before anything listens, so the
 HEALTHCHECK that admits the sandbox never passes.
 
-The consequence, stated precisely because the imprecise version is alarming and wrong:
-**gated sessions on gVisor are unusable, not unprotected.** A session with a `limited`
-network policy or an attached vault will not start. Sessions that are not gated run on
-gVisor normally. So `sandboxRuntimeClass.name: gvisor` is safe to set if you do not use
-gated sessions, and breaks them if you do.
+Leave `sandboxRuntimeClass.name: gvisor` unset on GKE Sandbox. Every cloud session
+requires the gate, including `unrestricted` sessions without vaults.
 
 NetworkPolicy *does* bind on gVisor pods — raw-IP egress times out at the TCP layer, so
 that enforcement is non-cooperative — and an HTTPS `CONNECT` tunnel from inside gVisor to a

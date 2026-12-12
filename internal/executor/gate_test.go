@@ -39,6 +39,13 @@ func TestGateSpecGatesAllSessions(t *testing.T) {
 			sess: sessionRun{networking: domain.Networking{Type: domain.NetLimited}},
 		},
 		{
+			name: "limited with vaults",
+			sess: sessionRun{
+				networking: domain.Networking{Type: domain.NetLimited},
+				vaultIDs:   []string{"vlt_x"},
+			},
+		},
+		{
 			name: "unrestricted with vaults",
 			sess: sessionRun{
 				networking: domain.Networking{Type: domain.NetUnrestricted},
@@ -61,11 +68,8 @@ func TestGateSpecGatesAllSessions(t *testing.T) {
 	}
 }
 
-// TestGateSpecWithoutConfigReturnsNoGate: an executor with no gate configured
-// (an explicit opt-out) asks for no gate even for sessions that would use one —
-// the backend then applies its own ungated networking (Docker `limited` → no
-// egress, K8s → its init-container isolation), rather than faulting the
-// provision. It must not silently return a gate the deployment cannot serve.
+// Tests which build a standalone executor can exercise an ungated provider.
+// The executable rejects missing configuration before connecting to the database.
 func TestGateSpecWithoutConfigReturnsNoGate(t *testing.T) {
 	for _, cfg := range []Config{
 		{},                             // neither set

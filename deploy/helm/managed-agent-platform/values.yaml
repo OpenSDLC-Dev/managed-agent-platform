@@ -166,19 +166,9 @@ executor:
   # (the brain names the skills under it), so set it here, never through
   # extraEnv, which would move the executor's alone.
   sandboxWorkdir: "/workspace"
-  # -- Image carrying `ip` for the limited-networking init container.
-  netSetupImage: "busybox"
-  # -- Per-session egress-gate sidecar image (the `--target gate` build); full
-  # ref. Enabled by default so every cloud sandbox pod (`unrestricted` and
-  # `limited`, with or without vaults) gets the gate sidecar, its owner-match
-  # firewall, and its address floor (the chart derives CONTROLPLANE_URL from the
-  # controlplane Service). Set to "" only to opt out explicitly (keeps the
-  # pre-gate behavior — `limited` uses the route-flush init container,
-  # `unrestricted` runs ungated without the address floor, and no credential
-  # substitution runs). The sidecar needs CAP_NET_ADMIN, so the release
-  # namespace must not enforce the `baseline` or `restricted` Pod Security
-  # levels — and it is a native sidecar, so the cluster must be Kubernetes >=
-  # 1.29 (the template fails the render on older clusters).
+  # -- Required gate image for all cloud sandboxes. The chart supplies the
+  # control plane URL. The native sidecar needs Kubernetes >= 1.29 and
+  # CAP_NET_ADMIN in the sandbox namespace.
   gateImage: "ghcr.io/opensdlc-dev/managed-agent-platform/gate:0.8.0"
   # -- Containment applied to every sandbox pod at provision time (#65). The
   # executor's own defaults hold where a value is empty — 2000 millicores (2
@@ -227,7 +217,7 @@ executor:
     # value leaves the image's user alone; `none` fails startup as
     # "not a uid (0..N)".
     runAsUser: ""
-  # -- Extra literal env entries for the executor container, rendered verbatim.
+  # -- Additional executor env entries. The gate image and control plane URL are reserved.
   # The seam for deployment-shaped configuration the chart has no dedicated knob
   # for — e.g. the web tools' backends (TAVILY_API_KEY, JINA_API_KEY,
   # WEBSEARCH_BASE_URL, WEBFETCH_BASE_URL) and their operator allowlist
@@ -275,11 +265,9 @@ modelgateway:
   tolerations: []
   affinity: {}
 
-# -- Hardened container runtime for sandbox pods. The sandbox runs untrusted,
-# model-directed commands, so the strength of the container boundary is the
-# strength of your isolation: a sandboxing runtime (gVisor, Kata) is the
-# strongest lever an operator has. This block both names the RuntimeClass the
-# executor puts on sandbox pods and, optionally, creates the object.
+# -- RuntimeClass for every sandbox pod, including the required gate
+# sidecar. The runtime must support its owner-match iptables rules.
+# GKE Sandbox cannot install these rules.
 sandboxRuntimeClass:
   # -- RuntimeClass name set on every sandbox pod. Empty uses the cluster's
   # default runtime. A name no RuntimeClass defines makes the kubelet refuse the
@@ -326,8 +314,7 @@ sandboxPlacement:
 # an operator who pointed the platform at a private registry almost always
 # pulls the sandbox image from it too. An explicit [] opts sandbox pods out;
 # anything other than null or a list refuses to render.
-# Pod-level, so one setting also covers a limited session's net-setup image and
-# a gated session's gate sidecar.
+# The setting covers both the sandbox image and the gate sidecar.
 sandboxImagePullSecrets: null
 
 # -- In-cluster Postgres. For production, disable this and point externalDatabase

@@ -196,7 +196,7 @@ func TestK8sLimitedNetworkingFailsClosedWhenFlushNoOps(t *testing.T) {
 // (sideloaded into kind; Docker Desktop's cluster shares the daemon's image
 // store), and stands in for the controlplane + egress origin on one host
 // listener the gate sidecar can reach from a pod.
-func k8sGateFixture(t *testing.T) sandboxtest.GateFixture {
+func k8sGateFixture(t *testing.T, mode domain.NetworkingType) sandboxtest.GateFixture {
 	image := sandboxtest.BuildGateImage(t)
 	kubeCtx := sandboxtest.KubeContext(t)
 	// On kind, the pods run this run's own image of the gate: the suite's
@@ -216,7 +216,7 @@ func k8sGateFixture(t *testing.T) sandboxtest.GateFixture {
 		image = dockertest.ImageFrom(t, "gate", "FROM "+image+"\nLABEL map.gate.load="+hex.EncodeToString(load[:])+"\n")
 		sandboxtest.LoadIntoKind(t, kubeCtx, image)
 	}
-	stub := sandboxtest.StartGateStubAt(t, k8sHostAddr(t, kubeCtx))
+	stub := sandboxtest.StartGateStubAt(t, k8sHostAddr(t, kubeCtx), mode)
 	return sandboxtest.GateFixture{
 		SandboxImage: func(t *testing.T, dockerfile string) string {
 			ref := dockertest.ImageFrom(t, "image-identity", dockerfile)

@@ -38,7 +38,7 @@ compute, outside the platform cluster, and reaches the control plane only over t
 
 ## Prerequisites
 
-- Kubernetes ≥ 1.26 and Helm ≥ 3.
+- Kubernetes ≥ 1.29 with native sidecars and Helm ≥ 3.
 - **Container images.** From v0.2.0 onward, releases publish `controlplane`,
   `brain`, and `executor` images to `ghcr.io/opensdlc-dev/managed-agent-platform`,
   and `modelgateway` from the first release carrying the gateway (one build, one
@@ -658,8 +658,8 @@ the example maps it to user, which cannot read. Use developer for readers.
 
 - **Sandbox Pod network isolation.** The executor launches sandbox Pods in the release
   namespace, alongside the control plane, brain, and Postgres. `executor.gateImage` is
-  enabled by default, so every cloud session (`limited` and `unrestricted`, with or without
-  vaults) gets the per-session egress gate sidecar: it enforces `allowed_hosts` plus
+  required. Every cloud session (`limited` and `unrestricted`, with or without
+  vaults) gets an egress gate sidecar. It enforces `allowed_hosts` plus
   whatever `allow_mcp_servers` and `allow_package_managers` open on `limited` sessions, and
   enforces the address floor (`dialguard.IPAllowed` — blocking cloud metadata / link-local,
   loopback, unspecified, multicast, and IPv6 transition targets) on `unrestricted` sessions
@@ -669,13 +669,8 @@ the example maps it to user, which cannot read. Use developer for readers.
   Pods (label `app.kubernetes.io/part-of: managed-agent-platform` is **not** set on them;
   select by the provider's `dev.opensdlc.managed-agent-platform.session-id` label) egress
   to the control-plane and Postgres Services, or use `networking.type: limited`.
-- **Pod Security Admission and the gate/limited paths.** By default (`executor.gateImage`
-  set), every cloud session's sandbox Pod carries the `NET_ADMIN` **gate sidecar** (no route
-  flush). If `executor.gateImage` is explicitly set to `""`, only `networking.type: limited`
-  sessions get a `NET_ADMIN` init container (route flush), while `unrestricted` sessions
-  run without the gate or address floor. Any Pod carrying `NET_ADMIN` is rejected at
-  admission by a namespace enforcing the `baseline` or `restricted` Pod Security Standard,
-  failing tool calls in those sessions. Install into a namespace that permits `NET_ADMIN`.
+- **Pod Security Admission.** The gate needs `NET_ADMIN` to install its firewall.
+  A namespace enforcing `baseline` or `restricted` rejects every sandbox Pod.
 
 ## Managing your own Secret
 
@@ -725,9 +720,9 @@ storage, while `gcpKMS` needs it on the controlplane, executor and model gateway
 
 Four things worth understanding before you turn them on:
 
-- **A hardened runtime is your strongest lever.** The sandbox runs untrusted,
-  model-directed commands, so `sandboxRuntimeClass.name` — pointed at a gVisor or
-  Kata RuntimeClass — does more for isolation than any other value here.
+- **Test the runtime with the gate.** `sandboxRuntimeClass.name` applies to the
+  entire Pod. [GKE Sandbox](../../../docs/deploy-gcp.md#gvisor) cannot install
+  the gate's firewall, so cloud sandboxes cannot start on that runtime.
 - **Sandbox Pods are not the executor's Pod.** `sandboxPlacement.*` places the
   per-session sandboxes; `executor.nodeSelector`/`.tolerations` place the executor
   Deployment. A dedicated, tainted sandbox node pool needs both, aimed at different
@@ -744,13 +739,6 @@ Four things worth understanding before you turn them on:
   too low ends sessions mid-call
   ([docs/DIVERGENCES.md](../../../docs/DIVERGENCES.md),
   [docs/self-hosted-security.md](../../../docs/self-hosted-security.md) §3).
-- **The egress gate needs a privileged sidecar.** `executor.gateImage` is enabled by
-  default so every cloud session (`limited` and `unrestricted`, with or without vaults) gets
-  per-session egress filtering, the address floor, and credential substitution. The sidecar
-  needs `CAP_NET_ADMIN`, which neither the `baseline` nor the `restricted` Pod Security
-  level admits, so the namespace must enforce neither — and it needs Kubernetes ≥ 1.29.
-  Explicitly setting `executor.gateImage=""` opts out (returning `limited` sessions to the
-  route-flush init container and leaving `unrestricted` sessions ungated).
 - **There is no single spelling for turning a `sandboxHardening` knob off.** Numeric caps
   take `0`, `capDrop` takes `none`, `readOnlyRootfs` takes `false` or empty — and
   `runAsUser` takes **empty only**, because `0` there is a valid uid meaning **root**.

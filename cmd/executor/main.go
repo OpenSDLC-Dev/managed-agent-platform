@@ -69,17 +69,9 @@
 //	                         whether it is listing a session's MCP servers or
 //	                         running a turn's calls; what it does not reach is
 //	                         retried on the next pass rather than failing the run
-//	CONTROLPLANE_URL         where a session's egress gate fetches its config;
-//	                         set with EXECUTOR_GATE_IMAGE to enable the gate for
-//	                         every cloud session (both limited and unrestricted,
-//	                         with or without vaults). Unset: no gate runs; limited
-//	                         sessions fall back to the backend's own fail-closed
-//	                         networking (Docker limited -> no egress, K8s limited
-//	                         -> route-flush init container), and unrestricted
-//	                         sessions network directly without the gate floor
-//	EXECUTOR_GATE_IMAGE      the egress-gate container image (built with
-//	                         `docker build --target gate`); enables the gate
-//	                         together with CONTROLPLANE_URL
+//	CONTROLPLANE_URL         required control plane endpoint for the egress gate
+//	EXECUTOR_GATE_IMAGE      required per-session gate image for all cloud
+//	                         sandboxes, including unrestricted ones without vaults
 //	SANDBOX_BACKEND          "docker" (default) or "k8s"
 //	SANDBOX_STALL_TIMEOUT    per-call sandbox transport silence budget, Go
 //	                         duration (default "5m"); a call moving zero bytes
@@ -103,8 +95,6 @@
 //	SANDBOX_K8S_IMAGE_PULL_SECRETS   Secrets every sandbox pod pulls images
 //	                         with, as comma-separated Secret names; empty adds
 //	                         nothing. Malformed fails startup
-//	SANDBOX_K8S_NETSETUP_IMAGE   image carrying `ip` for the limited-networking
-//	                         init container (default "busybox")
 //	BLOB_BACKEND             object storage: "s3" (default when empty) or
 //	                         "gcs"; unset with no BLOB_ENDPOINT disables
 //	                         skills materialization
@@ -231,6 +221,14 @@ func run(ctx context.Context) error {
 		JinaAPIKey:       os.Getenv("JINA_API_KEY"),
 		WebSearchBaseURL: os.Getenv("WEBSEARCH_BASE_URL"),
 		WebFetchBaseURL:  os.Getenv("WEBFETCH_BASE_URL"),
+	}
+	// A missing half of the pair would let unrestricted sandboxes connect
+	// directly, bypassing the address checks in the gate.
+	if strings.TrimSpace(cfg.GateImage) == "" {
+		return errors.New("EXECUTOR_GATE_IMAGE is required")
+	}
+	if strings.TrimSpace(cfg.ControlplaneURL) == "" {
+		return errors.New("CONTROLPLANE_URL is required")
 	}
 	var err error
 	if cfg.WebAllowedDomains, err = splitDomains(os.Getenv("WEBTOOL_ALLOWED_DOMAINS")); err != nil {
@@ -361,7 +359,6 @@ func run(ctx context.Context) error {
 		K8sKubeconfig:       os.Getenv("SANDBOX_K8S_KUBECONFIG"),
 		K8sContext:          os.Getenv("SANDBOX_K8S_CONTEXT"),
 		K8sNamespace:        os.Getenv("SANDBOX_K8S_NAMESPACE"),
-		K8sNetSetupImage:    os.Getenv("SANDBOX_K8S_NETSETUP_IMAGE"),
 		K8sRuntimeClass:     os.Getenv("SANDBOX_K8S_RUNTIME_CLASS"),
 		K8sNodeSelector:     os.Getenv("SANDBOX_K8S_NODE_SELECTOR"),
 		K8sTolerations:      os.Getenv("SANDBOX_K8S_TOLERATIONS"),

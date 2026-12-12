@@ -107,9 +107,9 @@ func TestExportWorksOnAStoppedContainer(t *testing.T) {
 // gateFixture builds the real gate image and stands in for the controlplane
 // and the egress origin on one host listener the gate can reach from the
 // default bridge network.
-func gateFixture(t *testing.T) sandboxtest.GateFixture {
+func gateFixture(t *testing.T, mode domain.NetworkingType) sandboxtest.GateFixture {
 	image := sandboxtest.BuildGateImage(t)
-	stub := sandboxtest.StartGateStub(t)
+	stub := sandboxtest.StartGateStub(t, mode)
 	return sandboxtest.GateFixture{
 		SandboxImage: func(t *testing.T, dockerfile string) string {
 			return dockertest.ImageFrom(t, "image-identity", dockerfile, "--host", docker.DaemonHost())
