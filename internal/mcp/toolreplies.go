@@ -165,8 +165,16 @@ func (w *toolReplies) confirmedLocked(requireEmpty bool) bool {
 	}
 	want := strconv.FormatInt(w.id, 10)
 	check := func(data []byte) (consumed, confirmed bool) {
-		var response struct{ ID, Method json.RawMessage }
-		if json.Unmarshal(data, &response) != nil || response.Method != nil || len(response.ID) == 0 {
+		var response struct {
+			ID, Method json.RawMessage
+			Result     *struct{}
+			Error      *struct {
+				Code    *int64
+				Message *string
+			}
+		}
+		decodeErr := json.Unmarshal(data, &response)
+		if response.Method != nil || len(response.ID) == 0 {
 			return false, false
 		}
 		raw := string(response.ID)
@@ -174,7 +182,16 @@ func (w *toolReplies) confirmedLocked(requireEmpty bool) bool {
 		if err != nil || int64(n) != w.id {
 			return false, false
 		}
-		if !sameToolID(raw, want) {
+		// A type error can leave the ID intact. It must still stop the scan.
+		if decodeErr != nil || !sameToolID(raw, want) {
+			return true, false
+		}
+		// Gateway errors may have an ID but no JSON-RPC error fields.
+		// Pointers distinguish missing or null fields from valid zero values.
+		if problem := response.Error; problem != nil {
+			return true, !requireEmpty && response.Result == nil && problem.Code != nil && problem.Message != nil
+		}
+		if response.Result == nil {
 			return true, false
 		}
 		if !requireEmpty {

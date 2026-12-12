@@ -881,6 +881,11 @@ func TestCallToolConfirmsTheReplyTheSDKUsed(t *testing.T) {
 		{"text", ".75", `"result":{"content":[{"type":"text","text":"other call"}]}`},
 		{"structured", ".75", `"result":{"structuredContent":{"ok":true}}`},
 		{"failure", ".75", `"result":{"isError":true}`},
+		{"empty error", "", `"error":{}`},
+		{"missing code", "", `"error":{"message":"lost"}`},
+		{"missing message", "", `"error":{"code":-32601}`},
+		{"irrelevant result beside error", "", `"result":1,"error":{"code":-32601,"message":"lost"}`},
+		{"both outcomes", "", `"result":{"content":[]},"error":{"code":-32601,"message":"lost"}`},
 		{"rpc error", ".75", `"error":{"code":-32601,"message":"other method"}`},
 		{"input", ".75", `"result":{"resultType":"input_required","inputRequests":{}}`},
 	} {
@@ -906,5 +911,16 @@ func TestCallToolConfirmsTheReplyTheSDKUsed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Both fields are present, even when their values are the Go zero values.
+func TestCallToolAcceptsZeroValuedRPCError(t *testing.T) {
+	url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":0,"message":""}}`, id)
+	})
+	if result, err := connect(t, url).CallTool(t.Context(), "echo", nil); result != nil || !errors.Is(err, mcp.ErrServerAnswered) {
+		t.Fatalf("zero-valued error: %+v %v", result, err)
 	}
 }
