@@ -167,12 +167,12 @@ type Config struct {
 	// attached. Its gate container (GateImage) fetches that session's egress
 	// config from ControlplaneURL and enforces the networking policy, vault
 	// credential substitution, and the dialguard address floor (blocking
-	// loopback, link-local / cloud metadata, unspecified, multicast, and
-	// embedded IPv6 transition targets even on `unrestricted` sessions). When
-	// either is empty, no gate is requested and the backend keeps its pre-gate
-	// behavior (Docker `limited` → no egress, K8s `limited` → its init-container
-	// isolation, `unrestricted` → direct network, vault-attached → inert
-	// placeholders). See gateSpec.
+	// loopback, link-local, listed cloud metadata, unspecified, and multicast
+	// addresses, including when embedded in supported IPv6 transition forms,
+	// even on `unrestricted` sessions). When either is empty, no gate is
+	// requested and the backend keeps its pre-gate behavior (Docker `limited`
+	// → no egress, K8s `limited` → its init-container isolation, `unrestricted`
+	// → direct network, vault-attached → inert placeholders). See gateSpec.
 	ControlplaneURL string
 	GateImage       string
 	// OTelEndpoint and OTelInsecure are the deployment's OTLP collector config,
@@ -886,10 +886,11 @@ func (e *Executor) sandboxEnv(ctx context.Context, sessionID domain.ID, vaultIDs
 // Every cloud session wants a gate — `limited` sessions for allowed_hosts
 // enforcement, vault-attached sessions for credential substitution, and
 // `unrestricted` sessions so every outbound dial still passes through the
-// gate's owner-match firewall and address floor (blocking loopback, link-local /
-// cloud metadata, unspecified, multicast, and IPv6 transition targets). It
-// returns a GateSpec whenever the executor is configured with both GateImage
-// and ControlplaneURL. When either is empty, it returns nil and the backend
+// gate's owner-match firewall and address floor, which blocks loopback,
+// link-local, listed cloud metadata, unspecified, and multicast addresses,
+// including when embedded in supported IPv6 transition forms. It returns a
+// GateSpec whenever the executor is configured with both GateImage and
+// ControlplaneURL. When either is empty, it returns nil and the backend
 // falls back to its ungated networking instead (Docker `limited` → NetworkMode
 // "none", K8s `limited` → route-flush init container, vault-attached → inert
 // placeholders). The backend that runs the gate wires the sandbox to it and

@@ -7,8 +7,8 @@
 // and one that returns response bodies is a full-read vector. The guard refuses
 // the address classes that are never a legitimate third-party endpoint but are
 // prime exfiltration targets: loopback (the platform's own surfaces),
-// link-local (cloud metadata, 169.254.169.254 / fe80::/10), the unspecified
-// address, and multicast.
+// link-local (including 169.254.169.254), the unspecified address, and
+// multicast. It also refuses specific non-link-local cloud metadata addresses.
 //
 // Two properties matter more than the list. The check runs on the *resolved*
 // address, on every dial, and this package performs that resolution itself
@@ -130,10 +130,24 @@ func IPAllowed(ip net.IP) error {
 	return nil
 }
 
-// refused is the address-class list, applied to one address.
+var nonLinkLocalMetadataIPs = [...]net.IP{
+	net.ParseIP("100.100.100.200"), // Alibaba Cloud
+	net.ParseIP("100.96.0.96"),     // Volcengine
+	net.ParseIP("fd00:ec2::254"),   // AWS IMDS IPv6
+}
+
+// refused checks the floor for one address.
 func refused(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsMulticast()
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	for _, metadataIP := range nonLinkLocalMetadataIPs {
+		if ip.Equal(metadataIP) {
+			return true
+		}
+	}
+	return false
 }
 
 // embeddedIPv4 returns the IPv4 addresses an IPv6 transition form could be
