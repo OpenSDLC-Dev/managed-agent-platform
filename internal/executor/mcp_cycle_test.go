@@ -73,12 +73,12 @@ func TestUnknownToolChildResetsInFlightDiscovery(t *testing.T) {
 		t.Fatalf("resume: %d %s", rec.Code, rec.Body.String())
 	}
 	finish()
-	if len(h.catalog(t)) != 0 || len(h.sessionErrors(t)) != 1 {
-		t.Fatalf("old discovery crossed the reset: rows=%v, errors=%d", h.catalog(t), len(h.sessionErrors(t)))
+	if len(h.threadCatalog(t, child)) != 0 || len(h.sessionErrors(t)) != 1 {
+		t.Fatalf("old discovery crossed the reset: rows=%v, errors=%d", h.threadCatalog(t, child), len(h.sessionErrors(t)))
 	}
 	h.enqueueMCP(t)
 	h.stepOnce(t)
-	if h.catalog(t)["down"].status != "failed" || len(h.sessionErrors(t)) != 2 {
-		t.Fatalf("lost current discovery: rows=%v, errors=%d", h.catalog(t), len(h.sessionErrors(t)))
+	if h.threadCatalog(t, child)["down"].status != "failed" || len(h.sessionErrors(t)) != 2 {
+		t.Fatalf("lost current discovery: rows=%v, errors=%d", h.threadCatalog(t, child), len(h.sessionErrors(t)))
 	}
 }

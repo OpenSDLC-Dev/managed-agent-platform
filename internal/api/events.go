@@ -1090,6 +1090,11 @@ func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, in interrup
 			if err := events.StampSupersededAnswers(ctx, tx, in.sessionID, abandoned, *results[0].ProcessedAt); err != nil {
 				return out, err
 			}
+			if !in.all {
+				if err := queue.ReleaseMCPLookup(ctx, tx, in.sessionID, abandoned); err != nil {
+					return out, err
+				}
+			}
 		}
 		// A child stopped mid-turn and the report it owed will never
 		// come, so its coordinator is told (plan 35 decision 7) — and

@@ -397,6 +397,9 @@ func terminateThread(ctx context.Context, tx pgx.Tx, log *events.Log, row thread
 		if err := events.StampSupersededAnswers(ctx, tx, domain.ID(row.sessionID), uses, *batch[0].ProcessedAt); err != nil {
 			return row, nil, err
 		}
+		if err := queue.ReleaseMCPLookup(ctx, tx, domain.ID(row.sessionID), uses); err != nil {
+			return row, nil, err
+		}
 	}
 	// The session's idle stop reason is a pick over its idle threads'
 	// (decision 4), this child's among them — its asks in the union, or its

@@ -42,6 +42,8 @@ type drainOptions struct {
 	dispatch  domain.EventType
 	unknown   events.UnknownTool
 	leaveLive bool
+	// A delayed retry commits with any earlier answers in this pass.
+	retry *mcpLookupFault
 }
 
 // settleDrain schedules what follows a driver's pass, inside the settlement's
@@ -121,10 +123,13 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 		}
 	}
 	kind := execKinds[class]
-	if kind == "" {
+	// A call can interrupt a delayed discovery pass. Keep its item until
+	// discovery itself settles, even after the last call is answered.
+	discovery := own == queue.MCPExec && hasPendingDiscovery(item.MCPLookup)
+	if kind == "" && !discovery {
 		return e.queue.Complete(ctx, tx, item)
 	}
-	if kind != own {
+	if kind != "" && kind != own {
 		if _, err := e.queue.Enqueue(ctx, tx, item.EnvironmentID, item.SessionID, kind); err != nil {
 			return err
 		}
@@ -134,7 +139,20 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 		// The reclaim's pass answers what it can; its complete settlement
 		// chains whatever else is left.
 		return e.queue.Assert(ctx, tx, item)
-	case kind == own:
+	case kind == own && opts.retry != nil:
+		// A thread interrupt can answer this use after the watch stopped.
+		// A runnable sibling must not inherit its backoff.
+		answered, err := events.Answered(ctx, tx, item.SessionID, domain.ID(opts.retry.operation))
+		if err != nil {
+			return err
+		}
+		if answered {
+			delete(item.MCPLookup, opts.retry.operation)
+			return e.queue.Requeue(ctx, tx, item)
+		}
+		op := opts.retry.operation
+		return e.queue.RequeueMCPLookup(ctx, tx, item, op, lookupDelay(item.MCPLookup[op]))
+	case kind == own || discovery:
 		return e.queue.Requeue(ctx, tx, item)
 	default:
 		return e.queue.Complete(ctx, tx, item)
