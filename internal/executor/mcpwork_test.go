@@ -128,9 +128,15 @@ type catalogEntry struct {
 
 func (h *harness) catalog(t *testing.T) map[string]catalogEntry {
 	t.Helper()
-	rows, err := h.pool.Query(context.Background(),
+	return h.threadCatalog(t, "")
+}
+
+// A server name identifies a listing only within its thread.
+func (h *harness) threadCatalog(t *testing.T, thread domain.ID) map[string]catalogEntry {
+	t.Helper()
+	rows, err := h.pool.Query(t.Context(),
 		`SELECT server_name, url, status, coalesce(error, ''), tools FROM mcp_catalogs
-		  WHERE session_id = $1 ORDER BY server_name`, h.sid.String())
+		  WHERE session_id = $1 AND thread_id IS NOT DISTINCT FROM $2`, h.sid.String(), events.NullableThread(thread))
 	if err != nil {
 		t.Fatalf("read catalog: %v", err)
 	}

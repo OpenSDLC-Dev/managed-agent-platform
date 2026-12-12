@@ -145,6 +145,11 @@ func TestMCPLookupOutageAnnouncesEachWaitingThread(t *testing.T) {
 	if told[a.String()] != 1 || told[b.String()] != 1 || len(told) != 2 {
 		t.Fatalf("announcements: %v", told)
 	}
+	for _, tid := range []domain.ID{a, b} {
+		if row := h.threadCatalog(t, tid)["down"]; row.reason != mcpLookupUnavailable {
+			t.Fatalf("thread %s: %+v", tid, row)
+		}
+	}
 	if got := h.catalog(t)["ready"]; got.status != "ready" {
 		t.Fatalf("unaffected listing: %+v", got)
 	}
@@ -397,7 +402,8 @@ func TestMCPLookupRedirectStartsFreshDiscovery(t *testing.T) {
 	if err := h.runMCPAttempt(t); err != nil {
 		t.Fatal(err)
 	}
-	if h.catalog(t)["down"].status != "failed" || len(h.sessionErrors(t)) != 2 || h.liveOf(t, queue.MCPExec) != 0 {
+	if h.catalog(t)["down"].status != "failed" || h.threadCatalog(t, child)["down"].status != "failed" ||
+		len(h.sessionErrors(t)) != 2 || h.liveOf(t, queue.MCPExec) != 0 {
 		t.Fatal("new work cycle did not settle once")
 	}
 }
@@ -670,15 +676,25 @@ func TestMCPLookupCompletedDiscoveryStaysSettled(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if h.catalog(t)["down"].reason != mcpLookupUnavailable || h.liveOf(t, queue.MCPExec) != 1 {
-		t.Fatal("missing completed discovery or pending sibling")
+	if h.liveOf(t, queue.MCPExec) != 1 {
+		t.Fatal("missing pending sibling")
 	}
+	assertListings := func() {
+		t.Helper()
+		primary := h.catalog(t)["down"]
+		ready := h.threadCatalog(t, child)["down"]
+		if primary.reason != mcpLookupUnavailable || ready.status != "ready" {
+			t.Fatalf("primary=%+v child=%+v", primary, ready)
+		}
+	}
+	assertListings()
 	h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`)
 	h.setLookupAvailable(t, true)
 	if err := h.runMCPAttempt(t); err != nil {
 		t.Fatal(err)
 	}
-	if _, sent := seen(); sent || h.catalog(t)["down"].reason != mcpLookupUnavailable || len(h.sessionErrors(t)) != 1 || h.liveOf(t, queue.MCPExec) != 0 {
-		t.Fatalf("settled discovery ran again: contacted=%v row=%+v", sent, h.catalog(t)["down"])
+	assertListings()
+	if _, sent := seen(); sent || len(h.sessionErrors(t)) != 1 || h.liveOf(t, queue.MCPExec) != 0 {
+		t.Fatalf("settled discovery ran again: contacted=%v", sent)
 	}
 }
