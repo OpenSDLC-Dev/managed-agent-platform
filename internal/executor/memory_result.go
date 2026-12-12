@@ -158,10 +158,18 @@ func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper
 // Recompute a failed pull once under the same claim. A partial write
 // may have landed, and the store may have changed in the meantime.
 // The already committed tool and its answer are never part of this retry.
-func (e *Executor) retryMemoryPull(ctx context.Context, sb sandbox.Sandbox, item *queue.Item, keeper *queue.LeaseKeeper, refs []memoryRef) (bool, error) {
+func (e *Executor) retryMemoryPull(ctx context.Context, sb sandbox.Sandbox, item *queue.Item, keeper *queue.LeaseKeeper, refs []memoryRef, unanswered map[string]bool) (bool, error) {
 	retry := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, refs, keeper.Progress)}
 	if retry.memory == nil {
 		return false, nil
+	}
+	for _, st := range retry.memory.stores {
+		if unanswered[st.ref.MemoryStoreID] && !st.markerOK {
+			// No evidence this directory was ever ours. Leave it untouched
+			// until the next materialization, including if it looks empty.
+			retry.memory.end(ctx)
+			return false, nil
+		}
 	}
 	pending, err := e.commitMemoryRun(ctx, item, keeper, &retry)
 	if err != nil {

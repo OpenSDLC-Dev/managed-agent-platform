@@ -112,14 +112,8 @@ func (e *Executor) archivedStores(ctx context.Context, mounts []memoryRef) (map[
 // failed new mounts there would give them an extra attempt whenever a
 // second store was already present.
 //
-// unanswered names the stores whose directory's listing, or marker's read,
-// did not answer (errListingUnanswered, errMarkerUnanswered): nothing is known
-// of such a directory, so it is
-// neither held nor landed, and the caller leaves it out of this run's syncs,
-// so the next run's materialization asks again. Since #867 a sync no longer
-// fills an empty unmarked directory without its marker, so this is no longer
-// what keeps one trusted (#860 added it as that); it stays because a listing
-// that just failed to answer is no ground for a sync either.
+// An unanswered marker or listing cannot authorize a fresh landing.
+// Only reconcile it if the retry establishes the mount's identity.
 func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, keeper *queue.LeaseKeeper) (existing []memoryRef, unanswered map[string]bool, failed []memoryRef) {
 	progress := keeper.Progress
 	mounts := memoryMounts(refs)
@@ -145,9 +139,10 @@ func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, si
 				unanswered = map[string]bool{}
 			}
 			unanswered[m.MemoryStoreID] = true
-			why := "memory store not materialized: its directory's listing did not answer; not synced this run, and asked again the next"
+			failed = append(failed, m)
+			why := "memory store not materialized: its directory's listing did not answer"
 			if errors.Is(err, errMarkerUnanswered) {
-				why = "memory store not materialized: its marker's read did not answer; not synced this run, and asked again the next"
+				why = "memory store not materialized: its marker's read did not answer"
 			}
 			slog.WarnContext(ctx, why,
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath, "err", err)
@@ -345,8 +340,8 @@ type storeSync struct {
 	// be read or trusted, a settlement that failed, or a store whose row is
 	// gone.
 	skipped bool
-	// A failed savepoint can leave a required pull without a journal
-	// row. Carry it to the retry independently of the durable record.
+	// A failed read or savepoint can leave no journal entry. Assume
+	// a pull may be needed until we know the store and its plan.
 	retryPull bool
 	// restamp marks a rebuilt directory: the marker goes back with the files.
 	restamp bool
@@ -380,7 +375,7 @@ func (e *Executor) readMemory(ctx context.Context, sb sandbox.Sandbox, sid domai
 	span.SetAttributes(attribute.Int("memory.stores", len(mounts)))
 	for _, m := range mounts {
 		progress()
-		st := &storeSync{ref: m}
+		st := &storeSync{ref: m, retryPull: true}
 		ms.stores = append(ms.stores, st)
 		if err := e.readStore(ctx, sb, sid, st); err != nil {
 			st.skipped = true
@@ -536,7 +531,7 @@ func (e *Executor) settleMemory(ctx context.Context, tx pgx.Tx, ms *memorySync) 
 		if err := e.settleStore(ctx, sp, ms.sid, st); err != nil {
 			_ = sp.Rollback(ctx)
 			st.skipped = true
-			slog.WarnContext(ctx, "memory store not synced: its settlement failed; retried at the next run",
+			slog.WarnContext(ctx, "memory store not synced: its settlement failed",
 				"session_id", ms.sid, "memory_store_id", st.ref.MemoryStoreID, "err", err)
 			continue
 		}
@@ -570,6 +565,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Deleted since attachment, or the dream released its target.
 		st.skipped = true
+		st.retryPull = false
 		slog.InfoContext(ctx, "memory store no longer available to this session",
 			"session_id", sid, "memory_store_id", id)
 		return nil
@@ -621,7 +617,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 	st.counts.refused += len(plan.Skipped)
 	st.counts.withheld = plan.Withheld
 	st.restamp = plan.Rebuild
-	st.retryPull = st.restamp || slices.ContainsFunc(plan.Actions, func(a memsync.Action) bool {
+	st.retryPull = st.readRevision != "" || st.restamp || slices.ContainsFunc(plan.Actions, func(a memsync.Action) bool {
 		return a.Kind == memsync.Pull || a.Kind == memsync.RemoveLocal
 	})
 	switch {
@@ -837,7 +833,7 @@ func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) []memoryRef {
 	defer ms.end(ctx)
 	for _, st := range ms.stores {
 		if st.skipped {
-			if st.retryPull {
+			if st.retryPull || len(st.removals) != 0 {
 				pending = append(pending, st.ref)
 			}
 			continue

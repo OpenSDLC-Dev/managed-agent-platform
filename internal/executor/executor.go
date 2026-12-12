@@ -590,8 +590,6 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	// reconciled before the tools read it — the store's changes since the
 	// last run land now, and what a faulted run wrote goes up — so a
 	// store's change reaches a session at its next run.
-	// A store whose directory's listing did not answer is left out of this
-	// run's syncs (materializeMemory); the tools still see its mount.
 	existing, unanswered, pending := e.materializeMemory(ctx, sb, item.SessionID, sess.memories, keeper)
 	synced := withoutStores(sess.memories, unanswered)
 	if len(existing) > 0 {
@@ -621,16 +619,10 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	uses = slices.DeleteFunc(uses, func(u toolUse) bool {
 		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
 	})
-	if len(uses) > 0 {
-		pending, err = e.pendingRefresh(ctx, item.SessionID, sess.memories, pending)
-		if err != nil {
-			return toolRun{}, nil, err
-		}
-	}
 	nested := newNestedSkills(sb, item.SessionID, present, countRepoSkills(sess.repoSkills)+countRepoSkills(repoSkills))
 	for {
 		if len(pending) > 0 && len(uses) > 0 {
-			ready, err := e.retryMemoryPull(ctx, sb, item, keeper, pending)
+			ready, err := e.retryMemoryPull(ctx, sb, item, keeper, pending, unanswered)
 			if err != nil {
 				return toolRun{}, nil, err
 			}
@@ -638,6 +630,8 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 				stopped, err := unrefreshedTools(uses, skillRecords{repo: repoSkills, nested: nested.found})
 				return stopped, nil, err
 			}
+			synced = sess.memories
+			unanswered = nil
 		}
 		run, faultErr := e.runTools(ctx, sb, item, uses, sess.memories, nested, progress)
 		run.skills = skillRecords{repo: repoSkills, nested: nested.found}

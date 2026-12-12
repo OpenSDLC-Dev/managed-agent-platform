@@ -833,6 +833,9 @@ func TestAStoreWhoseListingLostItsFrameLandsNextRun(t *testing.T) {
 	h.seedMemory(t, memStoreID, "/notes.md", "hello")
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	h.step(t)
+	if results := h.toolResults(t); len(results) != 1 || !results[0].IsError || !strings.Contains(resultText(results[0]), "did not run") {
+		t.Fatalf("unconfirmed mount exposed to tools: %+v", results)
+	}
 	for _, p := range []string{memMount + "/.anthropic-memory-store", memMount + "/notes.md", baselinePath(memStoreID)} {
 		if _, ok := sb.files[p]; ok {
 			t.Errorf("%s was written in the run whose listing did not answer", p)

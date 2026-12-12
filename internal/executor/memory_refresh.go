@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -193,28 +192,4 @@ func finishRefresh(ctx context.Context, db queue.DB, sid domain.ID, st *storeSyn
 		return errors.New("memory refresh superseded")
 	}
 	return nil
-}
-
-// A previous claimant may have committed the result and then vanished.
-// Include unanswered mounts here even when their marker or baseline
-// could not be read during the normal pre-run sync.
-func (e *Executor) pendingRefresh(ctx context.Context, sid domain.ID, refs, failed []memoryRef) ([]memoryRef, error) {
-	mounts := memoryMounts(refs)
-	if len(mounts) == 0 {
-		return nil, nil
-	}
-	rows, err := e.pool.Query(ctx, `SELECT memory_store_id FROM session_memory_refreshes
-         WHERE session_id=$1 AND workspace_id=$2`, sid.String(), workspace.ID(ctx))
-	if err != nil {
-		return nil, err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, err
-	}
-	// A failed transaction may have rolled back the record itself.
-	for _, m := range failed {
-		ids = append(ids, m.MemoryStoreID)
-	}
-	return slices.DeleteFunc(mounts, func(m memoryRef) bool { return !slices.Contains(ids, m.MemoryStoreID) }), nil
 }

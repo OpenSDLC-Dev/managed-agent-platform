@@ -238,14 +238,14 @@ func TestUnconfirmedMemoryWriteIsAnsweredOnce(t *testing.T) {
 			sb := &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}
 			h := newHarness(t, sb.fakeSandbox)
 			h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
-			h.seedMemoryStore(t, memStoreID, "Notes")
+			if fault != "unconfirmed mount" {
+				h.seedMemoryStore(t, memStoreID, "Notes")
+			}
 			h.refMemory(t, memStoreID, memMount, "read_write")
 			data := "new content"
 			switch fault {
 			case "store failure":
 				refuseTestMemoryVersions(t, h)
-			case "unconfirmed mount":
-				sb.unframedNext = 1
 			case "listing failure":
 				sb.afterWrite = func() { sb.listExit = 1 }
 			case "changed bytes":
@@ -274,7 +274,11 @@ func TestUnconfirmedMemoryWriteIsAnsweredOnce(t *testing.T) {
 					t.Fatalf("conflicting head now %q", value)
 				}
 			}
-			if got[2].ToolUseID != uses[2].ID.String() || got[2].IsError || sb.writes != 1 || h.liveOf(t, queue.ToolExec) != 0 {
+			blocked := fault == "listing failure"
+			if blocked && (!strings.Contains(resultText(got[2]), "did not run") || sb.files["/workspace/later"] != "") {
+				t.Fatalf("ran a later tool without a current listing: %+v", got[2])
+			}
+			if got[2].ToolUseID != uses[2].ID.String() || got[2].IsError != blocked || sb.writes != 1 || h.liveOf(t, queue.ToolExec) != 0 {
 				t.Fatalf("after continuing: writes=%d results=%+v", sb.writes, got)
 			}
 		})

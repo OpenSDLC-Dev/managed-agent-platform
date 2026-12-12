@@ -10,6 +10,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type refreshSandbox struct {
@@ -17,6 +18,7 @@ type refreshSandbox struct {
 	failures, attempts, reads int
 	beforeApply               func()
 	readFailure               string
+	beforeRead                func(string)
 	partial, baselineOnly     bool
 }
 
@@ -54,6 +56,9 @@ func (s *refreshSandbox) Exec(ctx context.Context, req sandbox.ExecRequest) (san
 	return s.fakeSandbox.Exec(ctx, req)
 }
 func (s *refreshSandbox) ReadFile(ctx context.Context, p string) ([]byte, error) {
+	if s.beforeRead != nil {
+		s.beforeRead(p)
+	}
 	if p == s.readFailure {
 		return nil, &sandbox.StartupExitError{What: "refresh metadata"}
 	}
@@ -742,5 +747,123 @@ func TestMemoryRefreshBeforeToolsNeedsDurableState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Return a release hook so a one-off lock timeout ends exactly when the
+// second read starts, regardless of how long the host takes to schedule it.
+func holdRefreshLock(t *testing.T, h *harness, fault string) func() {
+	t.Helper()
+	ctx := t.Context()
+	cfg := h.pool.Config()
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "100ms"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	h.exec.pool = pool
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	switch fault {
+	case "store lock":
+		_, err = tx.Exec(ctx, "SELECT id FROM memory_stores WHERE id=$1 FOR UPDATE", memStoreID)
+	case "heads lock":
+		_, err = tx.Exec(ctx, "LOCK TABLE memories IN ACCESS EXCLUSIVE MODE")
+	case "journal lock":
+		_, err = tx.Exec(ctx, "LOCK TABLE session_memory_refreshes IN ACCESS EXCLUSIVE MODE")
+	default:
+		t.Fatal(fault)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMemoryRefreshBeforePlan(t *testing.T) {
+	for _, fault := range []string{"store lock", "heads lock", "journal lock", "baseline", "listing", "marker"} {
+		for _, once := range []bool{false, true} {
+			name := "persistent"
+			if once {
+				name = "once"
+			}
+			t.Run(fault+"/"+name, func(t *testing.T) {
+				ctx := t.Context()
+				sb := &refreshSandbox{memoryWriteSandbox: &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}}
+				h := newHarness(t, sb.fakeSandbox)
+				h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+				h.seedMemoryStore(t, memStoreID, "Notes")
+				h.refMemory(t, memStoreID, memMount, "read_write")
+				id := h.seedMemory(t, memStoreID, "/other.md", "old")
+				h.suspend(t, writeUse(memMount+"/new.md", "first"))
+				h.stepOnce(t)
+				assertRefreshCount(t, h, 0)
+				if _, err := h.pool.Exec(ctx, "UPDATE memories SET content='new',content_sha256=$2 WHERE id=$1", id, sha256hex([]byte("new"))); err != nil {
+					t.Fatal(err)
+				}
+				probe := baselinePath(memStoreID)
+				var release func()
+				switch fault {
+				case "baseline", "marker":
+					if fault == "marker" {
+						probe = memMount + "/" + memsync.MarkerName
+					}
+					sb.readFailure = probe
+					release = func() { sb.readFailure = "" }
+				case "listing":
+					if once {
+						sb.unframedNext = 1
+					} else {
+						sb.listExit = 1
+					}
+				default:
+					release = holdRefreshLock(t, h, fault)
+				}
+				attempts := 0
+				sb.beforeRead = func(p string) {
+					if p == probe {
+						attempts++
+						if once && attempts == 2 && release != nil {
+							release()
+						}
+					}
+				}
+				uses := h.suspend(t, readUse(memMount+"/other.md"), writeUse("tail.txt", "done"))
+				h.stepOnce(t)
+				results := h.toolResults(t)
+				if len(results) != 3 || results[0].IsError || sb.writes != 1 || results[1].ToolUseID != uses[0].ID.String() || results[2].ToolUseID != uses[1].ID.String() {
+					t.Fatalf("writes=%d results=%+v", sb.writes, results)
+				}
+				if fault != "listing" && (attempts < 2 || (!once && attempts != 2)) {
+					t.Fatalf("attempts = %d", attempts)
+				}
+				var dispatched bool
+				if err := h.pool.QueryRow(ctx, "SELECT tool_dispatched FROM events WHERE id=$1", uses[1].ID).Scan(&dispatched); err != nil {
+					t.Fatal(err)
+				}
+				if once {
+					if sb.reads != 1 || results[1].IsError || !strings.Contains(resultText(results[1]), "new") || results[2].IsError || !dispatched || sb.files["/workspace/tail.txt"] != "done" {
+						t.Fatalf("read after retry: %+v, reads=%d", results, sb.reads)
+					}
+					return
+				}
+				if sb.reads != 0 || dispatched || sb.files["/workspace/tail.txt"] != "" {
+					t.Fatalf("ran on stale data: %+v", results)
+				}
+				for _, r := range results[1:] {
+					if !r.IsError || !strings.Contains(resultText(r), "did not run") {
+						t.Fatalf("missing error: %+v", r)
+					}
+				}
+			})
+		}
 	}
 }
