@@ -108,7 +108,7 @@ import (
 const execWrapper = `
 set +m
 exec 3>&2 2>/dev/null
-` + execgroup.Env + `"$3:$$" setsid /bin/bash -c "$1" 2>&3 3>&- &
+` + execgroup.Env + `"$3:${BASHPID:-$$}" setsid /bin/bash -c "$1" 2>&3 3>&- &
 cmd=$!
 t0=
 read -r t0 _ </proc/uptime || :

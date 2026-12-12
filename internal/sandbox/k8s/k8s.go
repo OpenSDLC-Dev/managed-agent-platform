@@ -1799,7 +1799,7 @@ func (c *client) execWork(ctx context.Context, pod string, argv []string, stdin 
 	}
 	if ctx.Done() != nil {
 		state := "/tmp/.map-exec-" + nonce()
-		argv = append([]string{"env", execgroup.Direct(state)}, argv...)
+		argv = execgroup.Label(state, argv)
 		defer c.cancelOnError(ctx, pod, state, &err)
 	}
 	return c.exec(ctx, pod, containerName, argv, stdin, stdout, stderr)

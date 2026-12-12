@@ -6,17 +6,18 @@ import (
 	"time"
 )
 
-// The kernel ties this per-exec label to a live process. It disappears on
-// exit, cannot block on a FIFO and cannot name a recycled PID. It is visible
-// to the command and is neither a credential nor a security boundary.
-// Use the persistent shell's reserved prefix to keep it out of snapshots.
+// The non-secret label binds this invocation to the original process
+// group. Members inherit it. A child that creates its own session keeps
+// the old label, so cancellation cannot mistake it for the original group.
 const Name = "__map_exec_group"
 const Env = Name + "="
 
-// Direct is for an exec started by the runtime outside the container's PID
-// namespace. An in-pod wrapper instead records its own PID after the colon.
-// A child opening a new session inherits the label but has a different parent.
-func Direct(state string) string { return Env + state + ":0" }
+// Label a direct Docker or CRI exec with its own group ID before running
+// any image startup code. exec preserves the PID. Bash -p skips BASH_ENV
+// in this small launcher so the command's normal startup still runs once.
+func Label(state string, argv []string) []string {
+	return append([]string{"/bin/bash", "-p", "-c", `export ` + Env + `"$1:$$"; shift; exec "$@"`, "map-start", state}, argv...)
+}
 
 // Budget bounds the complete cleanup round trip, including command startup.
 const Budget = 1500 * time.Millisecond
@@ -30,10 +31,9 @@ func Cancel(ctx context.Context, state string, run func(context.Context, []strin
 	run(cleanup, []string{"/bin/bash", "-p", "-c", stop, "map-cancel", state})
 }
 
-// Docker exec, CRI exec and the k8s wrapper's setsid create a new session
-// with the command as group leader. A second lookup just before signalling
-// rejects a leader that has exited. A cancelled request can also race ahead
-// of startup. Bound that wait inside the sandbox as well as at the caller.
+// The shell can exit while an ordinary background child still holds the
+// stream open. Match a live member, including after a Kubernetes exit
+// record, and check the label again just before signalling its group.
 const stop = `
 exec 2>/dev/null
 owner() {
@@ -45,20 +45,19 @@ owner() {
 }
 wrapped=0
 for ((attempt=0; attempt<24; attempt++)); do
-  [[ ! -f "$1.exit" ]] || break
   for dir in /proc/[0-9]*; do
     pid=${dir##*/}
     [[ $pid != 1 && $pid != "$$" ]] || continue
     IFS= read -r row <"$dir/stat" || continue
     read -r status parent pg sid _ <<<"${row##*) }"
-    [[ $pid == "$pg" && $pg == "$sid" && $status != Z ]] || continue
-    owner "$pid" "$1" "$parent" || continue
-    [[ $parent == 0 ]] || wrapped=1
-    if kill -0 "$pid" && owner "$pid" "$1" "$parent"; then
-      kill -KILL -- "-$pid" || :
+    [[ $pg == "$sid" && $pg != 1 && $status != Z ]] || continue
+    owner "$pid" "$1" "$pg" || continue
+    if [[ $parent != 0 && $pid == "$pg" ]]; then wrapped=1; fi
+    if kill -0 "$pid" && owner "$pid" "$1" "$pg"; then
+      kill -KILL -- "-$pg" && break 2
     fi
-    break 2
   done
+  [[ ! -f "$1.exit" ]] || break
   sleep 0.04 || break
 done
 # The Kubernetes deadline wrapper writes .exit after reaping its child.

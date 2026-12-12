@@ -69,21 +69,47 @@ EOF`})
 			tc.check(t, sb)
 		})
 	}
+	t.Run("LeaderExited", func(t *testing.T) {
+		// Exercise the late cleanup directly. Some runtimes return as soon
+		// as the shell exits. Others block while a child holds the stream.
+		// Redirect output so both reach the same point before cancellation.
+		res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: `
+setsid sleep 987658 </dev/null >/dev/null 2>&1 &
+sleep 987657 </dev/null >/dev/null 2>&1 &
+echo "$$ $!" >/tmp/same-group
+echo "${__map_exec_group%:*}"`})
+		state := strings.TrimSpace(Unbanner(res.Stdout))
+		if err != nil || res.ExitCode != 0 || !strings.HasPrefix(state, "/tmp/.map-exec-") {
+			t.Fatalf("launch background children: %+v %v", res, err)
+		}
+		// Leave the exit record as the pod wrapper does before the
+		// transport returns. The original session must still be identified.
+		res, err = sb.Exec(ctx, sandbox.ExecRequest{Command: `
+read -r leader child </tmp/same-group || exit 1
+read -r _ _ status parent group sid _ <"/proc/$child/stat" || exit 2
+[[ $parent != "$leader" && $group == "$leader" && $sid == "$leader" && $status != Z ]] || exit 3
+: > ` + shellArg(state+".exit") + `
+` + stopCommand(ctx, state)})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("late cancellation: %+v %v", res, err)
+		}
+		if n := CountProcesses(t, sb, "sleep 987657"); n != 0 {
+			t.Errorf("same-group children after leader exit: %d", n)
+		}
+		if n := CountProcesses(t, sb, "sleep 987658"); n != 1 {
+			t.Errorf("children in independent sessions: %d", n)
+		}
+		assertNoExecResidue(t, sb)
+	})
 	t.Run("StalePID", func(t *testing.T) {
 		// The previous command is gone. Point its stale PID record at
 		// the inspecting command itself. No live label can match.
-		var argv []string
-		execgroup.Cancel(ctx, "/tmp/.map-exec-gone", func(_ context.Context, cmd []string) {
-			for _, arg := range cmd {
-				argv = append(argv, "'"+strings.ReplaceAll(arg, "'", `'\''`)+"'")
-			}
-		})
 		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		before := time.Now()
 		res, err := sb.Exec(bounded, sandbox.ExecRequest{Command: `
 echo "$$" >/tmp/.map-exec-gone.pid
-` + strings.Join(argv, " ") + `
+` + stopCommand(ctx, "/tmp/.map-exec-gone") + `
 test ! -e /tmp/.map-exec-gone.pid && echo survived`})
 		if err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, "survived") {
 			t.Fatalf("late cancellation targeted another command or left stale state: %+v, %v", res, err)
@@ -92,6 +118,18 @@ test ! -e /tmp/.map-exec-gone.pid && echo survived`})
 			t.Error("missing command exhausted the cleanup bound")
 		}
 	})
+}
+
+func shellArg(arg string) string { return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'" }
+
+func stopCommand(ctx context.Context, state string) string {
+	var argv []string
+	execgroup.Cancel(ctx, state, func(_ context.Context, cmd []string) {
+		for _, arg := range cmd {
+			argv = append(argv, shellArg(arg))
+		}
+	})
+	return strings.Join(argv, " ")
 }
 
 type cancelCase struct {

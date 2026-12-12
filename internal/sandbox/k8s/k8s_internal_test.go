@@ -3340,8 +3340,8 @@ func execsAsked(t *testing.T) (*pod, func() []string) {
 		if strings.HasSuffix(r.URL.Path, "/exec") {
 			mu.Lock()
 			argv := r.URL.Query()["command"]
-			if len(argv) >= 2 && argv[0] == "env" && strings.HasPrefix(argv[1], "__map_exec_group=/tmp/.map-exec-") {
-				argv = argv[2:]
+			if len(argv) >= 6 && argv[4] == "map-start" && strings.HasPrefix(argv[5], "/tmp/.map-exec-") {
+				argv = argv[6:]
 			}
 			if len(argv) < 4 {
 				t.Errorf("short command: %q", argv)

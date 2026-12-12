@@ -17,9 +17,8 @@ import (
 )
 
 func (c *container) createExec(ctx context.Context, argv []string, stdin bool, state string) (string, error) {
-	var env []string
 	if state != "" && ctx.Done() != nil {
-		env = []string{execgroup.Direct(state)}
+		argv = execgroup.Label(state, argv)
 	}
 	if c.guardVolume != "" {
 		// Docker can resolve a named image user again when it starts an exec.
@@ -27,7 +26,7 @@ func (c *container) createExec(ctx context.Context, argv []string, stdin bool, s
 	}
 	return c.api.execCreate(ctx, c.id, execConfig{
 		AttachStdin: stdin, AttachStdout: true, AttachStderr: true,
-		Cmd: argv, WorkingDir: c.workdir, Env: env,
+		Cmd: argv, WorkingDir: c.workdir,
 	})
 }
 

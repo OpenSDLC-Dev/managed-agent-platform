@@ -18,9 +18,9 @@ Kubernetes also runs file reads and checkpoint exports as pod commands.
 Closing an export early requests cancellation of its tar process.
 
 A fresh exec keeps request values and has 1.5 seconds for startup, signalling
-and cleanup. It looks for a live session leader carrying the invocation label
-and expected parent. This replaces the proposed Docker PID file. Kubernetes
-still writes deadline records, which the cancellation path removes after
+and cleanup. It checks a live member's invocation label and original process
+group. A background child can keep the stream open after its shell exits.
+Kubernetes still writes deadline records, which the cancellation path removes after
 giving the wrapper time to collect its child. The label is visible to the
 command. Clearing the environment on exec, hiding process information or
 changing the runtime's process topology can prevent a match.
