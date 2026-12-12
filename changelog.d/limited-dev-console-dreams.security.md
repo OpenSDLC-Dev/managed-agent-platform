@@ -1,1 +1,0 @@
-- **Console dream access requires a workspace developer or admin.** The Console proxy now returns HTTP 403 for the `limited_developer` role across the dreams family, preventing that role from listing workspace dream inputs or starting a session that writes to a memory store (#1123).

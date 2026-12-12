@@ -4,7 +4,7 @@ An open-source, self-hostable platform for **long-horizon AI agents**, written i
 
 The platform ships one Apache-2.0 feature set. Run it on-premises or in your VPC and choose the compute, storage and model endpoints that handle your data.
 
-> **Status: v0.7.5.** A `v*` tag publishes container images and the Helm chart to GHCR. The GitHub Release includes worker binaries and release notes. See [the release process](./docs/RELEASING.md).
+> **Status: v0.8.0.** A `v*` tag publishes container images and the Helm chart to GHCR. The GitHub Release includes worker binaries and release notes. See [the release process](./docs/RELEASING.md).
 
 Deploy locally with [Compose](./deploy/compose) or on Kubernetes with the [Helm chart](./deploy/helm). Compose defaults to development password login. Its `console` profile adds the Console and a same-origin edge. Helm enables both by default and requires the public origin and a native login mode. Existing installations should check the [Default workspace upgrade](./docs/ARCHITECTURE.md#default-workspace-upgrade) and the [upgrade from unowned keys](./docs/UPGRADING_PLAN69.md).
 
