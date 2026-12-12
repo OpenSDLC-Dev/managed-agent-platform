@@ -845,7 +845,7 @@ func TestCallToolRequiresAnOutcome(t *testing.T) {
 }
 
 func TestCallToolMatchesEmptyResultsByIDValue(t *testing.T) {
-	for _, suffix := range []string{".0", "e0", ".75"} {
+	for _, suffix := range []string{".0", "e0", "00E-2", ".75"} {
 		t.Run(suffix, func(t *testing.T) {
 			url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -868,5 +868,43 @@ data: "result":{"content":[]}}
 				t.Fatalf("empty result: %+v %v", result, err)
 			}
 		})
+	}
+}
+
+// The SDK takes the first frame whose numeric ID converts to the request's
+// integer. A later frame must never validate a different result it consumed.
+func TestCallToolConfirmsTheReplyTheSDKUsed(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix, body string
+	}{
+		{"rounded empty", ".000000000000000001", `"result":{"content":[]}`},
+		{"text", ".75", `"result":{"content":[{"type":"text","text":"other call"}]}`},
+		{"structured", ".75", `"result":{"structuredContent":{"ok":true}}`},
+		{"failure", ".75", `"result":{"isError":true}`},
+		{"rpc error", ".75", `"error":{"code":-32601,"message":"other method"}`},
+		{"input", ".75", `"result":{"resultType":"input_required","inputRequests":{}}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				var calls atomic.Int32
+				url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+					calls.Add(1)
+					wrong := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s%s,%s}`, id, tc.suffix, tc.body)
+					if !stream {
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprint(w, wrong)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: %s\n\ndata: "+`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}`+"\n\n", wrong, id)
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				result, err := connect(t, url).CallTool(ctx, "echo", nil)
+				if err == nil || errors.Is(err, mcp.ErrServerAnswered) || result != nil || calls.Load() != 1 {
+					t.Fatalf("calls=%d answer=%+v err=%v", calls.Load(), result, err)
+				}
+			})
+		}
 	}
 }

@@ -3,74 +3,91 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
-	"math"
 	"mime"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
-
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
-// The SDK decodes null, {}, and {"content":[]} identically
-// (checked against go-sdk v1.7.0 — mcp/protocol.go CallToolResult.UnmarshalJSON).
-// Only the last confirms an empty success. Keep the current call's bounded
-// response bytes until CallTool can tell whether it needs that distinction.
-// Wrapping the SDK connection itself would break sessionUpdated (see Connect).
+// The SDK converts response IDs through float64 to int64 (checked against
+// go-sdk v1.7.0 — internal/jsonrpc2/messages.go MakeID). It also decodes
+// null, {}, and {"content":[]} identically (checked against go-sdk v1.7.0 —
+// mcp/protocol.go CallToolResult.UnmarshalJSON).
+// Retain only the current call's bounded reply so we can confirm its ID
+// and distinguish an explicit empty success. Substituting a connection
+// would break sessionUpdated (see Connect).
 type toolReplies struct {
 	base   http.RoundTripper
+	legacy bool
 	mu     sync.Mutex // a legacy SSE reader can outlive several sequential calls
-	id     jsonrpc.ID
+	id     int64
 	body   []byte
 	source *replyBody
-}
-
-// Compare JSON-RPC IDs by value, preserving the difference between
-// numbers and strings. The SDK converts numbers to int64, so reject
-// a fractional ID before it can be truncated to the current call.
-func toolCallID(raw any) jsonrpc.ID {
-	if n, ok := raw.(float64); ok && n != math.Trunc(n) {
-		return jsonrpc.ID{}
-	}
-	id, err := jsonrpc.MakeID(raw)
-	if err != nil {
-		return jsonrpc.ID{}
-	}
-	return id
 }
 
 func (w *toolReplies) clear() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.id = jsonrpc.ID{}
+	w.id = 0
 	w.body = nil
 	w.source = nil
 }
 
+// Both transports POST from a bytes.Reader. Leave the real body untouched.
+func (w *toolReplies) observeCall(req *http.Request) error {
+	if req.Method != http.MethodPost || req.GetBody == nil {
+		return nil
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	var call struct {
+		Method string
+		ID     json.RawMessage
+	}
+	if err := json.NewDecoder(body).Decode(&call); err != nil {
+		return err
+	}
+	if call.Method != "tools/call" {
+		return nil
+	}
+
+	// The SDK issues positive integer IDs (checked against go-sdk v1.7.0 —
+	// internal/jsonrpc2/conn.go Connection.Call). Each further round for the
+	// same call needs a response to the previous one before it may leave.
+	var id int64
+	if err := json.Unmarshal(call.ID, &id); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if id <= 0 || (w.id != 0 && !w.confirmedLocked(false)) {
+		return errors.New("mcp: unconfirmed tool reply before input round")
+	}
+	w.id = id
+	w.body = nil
+	w.source = nil
+	return nil
+}
+
 func (w *toolReplies) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Both SDK transports POST from a bytes.Reader. Leave the real request
-	// untouched and correlate each round of an input request separately.
-	if req.Method == http.MethodPost && req.GetBody != nil {
-		if body, err := req.GetBody(); err == nil {
-			var call struct {
-				Method string
-				ID     any
-			}
-			err = json.NewDecoder(body).Decode(&call)
-			body.Close()
-			if err == nil && call.Method == "tools/call" {
-				w.mu.Lock()
-				w.id = toolCallID(call.ID)
-				w.body = nil
-				w.mu.Unlock()
-			}
+	if err := w.observeCall(req); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
 		}
+		return nil, err
 	}
 	resp, err := w.base.RoundTrip(req)
 	if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Body != nil {
 		typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		if typ == "application/json" || typ == "text/event-stream" {
-			resp.Body = &replyBody{resp.Body, w, typ == "text/event-stream"}
+		stream := req.Method == http.MethodGet || typ == "text/event-stream"
+		if stream || typ == "application/json" {
+			resp.Body = &replyBody{resp.Body, w, stream}
 		}
 	}
 	return resp, err
@@ -87,7 +104,7 @@ func (b *replyBody) Read(p []byte) (int, error) {
 	if n > 0 {
 		w := b.replies
 		w.mu.Lock()
-		if w.id.IsValid() {
+		if w.id != 0 {
 			// A resumed SSE response starts a new event stream.
 			if w.source != b {
 				w.body = nil
@@ -100,30 +117,60 @@ func (b *replyBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Decode only the ambiguous case, after the SDK has seen the reply. Waiting
-// for EOF here would block on an open stream.
-func (w *toolReplies) confirmedEmpty() bool {
-	if w == nil {
-		return false
+// Compare an already parsed JSON number with a positive decimal integer
+// without rounding or expanding the exponent. For example, 0.30e1, 3 and
+// 300e-2 have the same significant digits and decimal point position.
+func sameToolID(number, want string) bool {
+	if number == want {
+		return true
 	}
+	exp := 0
+	if i := strings.IndexAny(number, "eE"); i >= 0 {
+		n, err := strconv.Atoi(number[i+1:])
+		if err != nil {
+			return false
+		}
+		exp = n
+		number = number[:i]
+	}
+	whole, frac, _ := strings.Cut(number, ".")
+	digits := strings.TrimLeft(whole+frac, "0")
+	return exp == len(want)+len(frac)-len(digits) && strings.TrimRight(digits, "0") == strings.TrimRight(want, "0")
+}
+
+func (w *toolReplies) confirmed(requireEmpty bool) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	check := func(data []byte) (matches, empty bool) {
-		var response struct {
-			ID     any
-			Method string
-			Result struct {
-				Content []json.RawMessage `json:"content"`
-			} `json:"result"`
-		}
-		if json.Unmarshal(data, &response) != nil || response.Method != "" || !w.id.IsValid() || toolCallID(response.ID) != w.id {
+	return w.confirmedLocked(requireEmpty)
+}
+
+// Stop at the first response the SDK would consume, even if a later frame
+// has the right ID. An open event stream need not have reached EOF.
+func (w *toolReplies) confirmedLocked(requireEmpty bool) bool {
+	if w.source == nil || w.id == 0 {
+		return false
+	}
+	want := strconv.FormatInt(w.id, 10)
+	check := func(data []byte) (consumed, confirmed bool) {
+		var response struct{ ID, Method json.RawMessage }
+		if json.Unmarshal(data, &response) != nil || response.Method != nil || len(response.ID) == 0 {
 			return false, false
 		}
-		content := response.Result.Content
-		return true, content != nil && len(content) == 0
-	}
-	if w.source == nil {
-		return false
+		raw := string(response.ID)
+		n, err := strconv.ParseFloat(raw, 64)
+		if err != nil || int64(n) != w.id {
+			return false, false
+		}
+		if !sameToolID(raw, want) {
+			return true, false
+		}
+		if !requireEmpty {
+			return true, true
+		}
+		var reply struct {
+			Result struct{ Content []json.RawMessage }
+		}
+		return true, json.Unmarshal(data, &reply) == nil && reply.Result.Content != nil && len(reply.Result.Content) == 0
 	}
 	if !w.source.stream {
 		_, ok := check(w.body)
@@ -131,11 +178,12 @@ func (w *toolReplies) confirmedEmpty() bool {
 	}
 	var data []byte
 	var event string
+	allowed := func() bool { return w.legacy || event == "" || event == "message" }
 	for line := range bytes.Lines(w.body) {
 		line = bytes.TrimRight(line, "\r\n")
 		switch {
 		case len(line) == 0:
-			if len(data) > 0 && (event == "" || event == "message") {
+			if len(data) > 0 && allowed() {
 				if match, ok := check(data); match {
 					return ok
 				}
@@ -150,5 +198,5 @@ func (w *toolReplies) confirmedEmpty() bool {
 		}
 	}
 	_, ok := check(data)
-	return ok && (event == "" || event == "message")
+	return ok && allowed()
 }

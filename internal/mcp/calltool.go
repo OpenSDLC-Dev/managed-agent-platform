@@ -187,18 +187,20 @@ func (c *Conn) CallTool(ctx context.Context, name string, arguments json.RawMess
 		if c.auth.refused() {
 			return nil, c.auth.mark(fmt.Errorf("mcp: call tool %q: %w", name, err))
 		}
-		if answered(c.auth, err) {
+		if answered(c.auth, err) && c.replies.confirmed(false) {
 			return nil, fmt.Errorf("mcp: call tool %q: %w: %w", name, ErrServerAnswered, err)
 		}
 		return nil, fmt.Errorf("mcp: call tool %q: %w", name, err)
+	}
+	empty := !res.NeedsInput() && !res.IsError && len(res.Content) == 0 && res.StructuredContent == nil
+	if !c.replies.confirmed(empty) {
+		return nil, fmt.Errorf("mcp: call tool %q: missing or mismatched tool outcome", name)
 	}
 	if res.NeedsInput() {
 		return nil, fmt.Errorf("mcp: call tool %q: %w: the server asked for further input, "+
 			"which this platform has no surface to supply", name, ErrServerAnswered)
 	}
-	if !res.IsError && len(res.Content) == 0 && res.StructuredContent == nil && !c.replies.confirmedEmpty() {
-		return nil, fmt.Errorf("mcp: call tool %q: missing tool outcome", name)
-	}
+
 	out := &CallResult{IsError: res.IsError, Content: convertContent(res.Content)}
 	// A tool that declares an outputSchema answers with structuredContent, and
 	// the spec only SHOULDs that it also duplicate the value as a text block.

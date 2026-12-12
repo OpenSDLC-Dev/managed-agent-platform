@@ -395,6 +395,8 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	// alone, and joining the context's error to a server's real refusal would
 	// make the refusal read as the caller running out of time.
 	if legacy.settle() && connErr != nil && ctx.Err() == nil {
+		// The legacy reader forwards every event name to its JSON-RPC decoder.
+		replies.legacy = true
 		var legacyErr error
 		session, legacyErr = connectOver(ctx, client, legacyTransport{&sdk.SSEClientTransport{
 			Endpoint:   cfg.URL,
