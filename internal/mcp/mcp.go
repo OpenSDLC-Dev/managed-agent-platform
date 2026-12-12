@@ -152,14 +152,11 @@ type Conn struct {
 
 // DefaultClient is the guarded HTTP client used when a Config supplies none.
 //
-// Two protections, both of which the platform needs because the URL is
-// customer-supplied. The dial-time address guard (internal/dialguard) refuses
-// loopback, link-local, the unspecified address and multicast on the resolved
-// IP of every dial, so neither a hostile MCP server URL nor a DNS rebind
-// reaches the platform's own surfaces or a cloud metadata endpoint. And
-// redirects are never followed: following one would replay the request — with
-// its Authorization header — to a target the per-hop guard vets but never
-// approved as a destination.
+// The customer supplies the URL. On every dial, internal/dialguard checks
+// the resolved addresses against the platform's address floor, including
+// loopback, link-local and the listed non-link-local cloud metadata addresses.
+// The client also refuses redirects so it cannot replay the request and its
+// Authorization header to another destination.
 //
 // The transport is spelled out rather than cloned from http.DefaultTransport,
 // so three of its settings are decisions rather than omissions.

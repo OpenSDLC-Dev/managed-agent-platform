@@ -21,12 +21,11 @@ import (
 // The dial guard is here because the URL that matters is remote-supplied: the
 // configured issuer and key URL are operator process configuration, but the
 // jwks_uri this package actually fetches arrives INSIDE the discovery document,
-// from the remote issuer. A hostile or compromised provider is already game over
-// for authentication — but the guard still denies it a blind, credential-free
-// SSRF primitive against the control plane's own loopback surfaces and the cloud
-// metadata endpoint, and resolving the name once and judging every address it
-// returned before any connect makes DNS rebinding ineffective. It is not a defence against a hostile issuer, and it is
-// not a substitute for the scheme rule.
+// from the remote issuer. The guard prevents that URL from directing a fetch
+// to loopback, link-local or the cloud metadata addresses listed in dialguard.
+// It resolves the name once and checks every address before connecting to
+// prevent DNS rebinding. Authentication still depends on a trusted issuer,
+// and the scheme rule applies separately.
 //
 // The two rules are separate and must not be conflated. requireHTTPS is a SCHEME
 // rule with a loopback exception for tests; the guard is a DIAL rule on the
