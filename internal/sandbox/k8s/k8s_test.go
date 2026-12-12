@@ -59,6 +59,88 @@ func TestK8sProviderContract(t *testing.T) {
 	})
 }
 
+// Put a process behind a file read and an export that stays alive after
+// the stream closes. Both use remote commands outside the Exec wrapper.
+func TestK8sCancelledReadAndExportStopCommands(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
+	defer stop()
+	p, err := k8s.New(k8s.Config{Context: os.Getenv("MAP_K8S_CONTEXT"), Namespace: os.Getenv("MAP_K8S_NAMESPACE")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := domain.NewID("sesn")
+	t.Cleanup(func() {
+		if err := p.Reap(context.Background(), sid); err != nil {
+			t.Error(err)
+		}
+	})
+	sb, err := p.Provision(ctx, sandbox.Spec{
+		SessionID: sid, Image: testImage, Workdir: "/workspace",
+		Networking: domain.Networking{Type: domain.NetUnrestricted},
+		Env:        map[string]string{"PATH": "/tmp/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := sb.Exec(ctx, sandbox.ExecRequest{Command: `
+mkdir /tmp/bin &&
+touch /workspace/blocked &&
+printf '#!/bin/sh\nif [ "$1" = /workspace/blocked ]; then exec sleep 987657; fi\nexec /bin/cat "$@"\n' >/tmp/bin/cat &&
+printf '#!/bin/sh\nexec sleep 987658\n' >/tmp/bin/tar &&
+chmod +x /tmp/bin/{cat,tar}`})
+	if err != nil || setup.ExitCode != 0 {
+		t.Fatalf("install barriers: %+v, %v", setup, err)
+	}
+
+	waitFor := func(t *testing.T, marker string) {
+		t.Helper()
+		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for sandboxtest.CountProcesses(t, sb, marker) == 0 {
+			select {
+			case <-wait.Done():
+				t.Fatalf("never observed %q: %v", marker, wait.Err())
+			case <-tick.C:
+			}
+		}
+	}
+	t.Run("ReadFile", func(t *testing.T) {
+		run, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := sb.ReadFile(run, "/workspace/blocked"); done <- err }()
+		waitFor(t, "sleep 987657")
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled read: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancelled read hung")
+		}
+		if n := sandboxtest.CountProcesses(t, sb, "sleep 987657"); n != 0 {
+			t.Errorf("%d readers still running", n)
+		}
+	})
+	t.Run("ExportClose", func(t *testing.T) {
+		rc, err := p.Export(ctx, sid, "/workspace")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rc.Close()
+		waitFor(t, "sleep 987658")
+		if err := rc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if n := sandboxtest.CountProcesses(t, sb, "sleep 987658"); n != 0 {
+			t.Errorf("%d exporters still running", n)
+		}
+	})
+}
+
 // liveSandbox provisions one throwaway pod for a backend-specific behaviour the
 // shared contract does not pin (because the docker backend enforces it through a
 // different mechanism). Same cluster gating as the contract test.

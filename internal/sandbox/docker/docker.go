@@ -1085,8 +1085,11 @@ func (c *container) aliveOrTimedOut(ctx context.Context, pid int) bool {
 // treats any command that outlived its deadline as timed out no matter what
 // exit code it chose. The one thing a command buys by killing its watchdog is
 // overrunSlop of unnoticed overrun.
-func (c *container) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
+func (c *container) Exec(ctx context.Context, req sandbox.ExecRequest) (result sandbox.ExecResult, err error) {
 	if err := sandbox.CheckCommand(req.Command); err != nil {
+		return sandbox.ExecResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return sandbox.ExecResult{}, err
 	}
 	seconds := 0
@@ -1100,7 +1103,7 @@ func (c *container) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.
 	state := execState()
 	argv := []string{"/bin/bash", "-c", execWrapper,
 		"map-exec", req.Command, strconv.Itoa(seconds), state}
-	execID, err := c.createExec(ctx, argv, false)
+	execID, err := c.createExec(ctx, argv, false, state)
 	if err != nil {
 		return sandbox.ExecResult{}, c.wrap(err)
 	}
@@ -1118,6 +1121,7 @@ func (c *container) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.
 	// guard only the HTTP handshake because the command may legitimately run
 	// silently up to ExecRequest.Timeout (which runCtx already bounds).
 	start := time.Now()
+	defer c.cancelOnError(ctx, state, &err)
 	stream, err := c.api.execStart(runCtx, execID, seconds == 0)
 	if err != nil {
 		return sandbox.ExecResult{}, c.wrap(err)

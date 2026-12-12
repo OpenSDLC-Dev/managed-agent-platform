@@ -134,10 +134,10 @@ redirect, the no-op case, and the cancelled work item) and brain tests in `inter
 uncommittable, immediately; what actually tears the work down is the lease keeper noticing
 its next `Extend` fail, which it attempts at TTL/3 (≈40s on the 2-minute default). So an
 interrupted model stream can keep generating tokens for up to that long, and an
-interrupted tool keeps running in its sandbox with whatever side effects it has left. The
-outcome is unaffected either way — nothing the claimant *settles* can commit — and
-cancelling faster means a wake-up channel from the control plane to a claimant, which the
-pull protocol deliberately does not have. The cancel binds settlements, not every append:
+interrupted tool can still cause side effects during that interval. Once the keeper
+cancels the call, the sandbox makes a bounded attempt to stop its process group
+([plan 47](./47_cancelled-exec-kills-nothing.md)). The claimant can no longer settle
+the item. Earlier cancellation would require a wake-up channel from the control plane. The cancel binds settlements, not every append:
 `agent.thinking` and `span.model_request_start` are written mid-stream without a lease
 proof, so an interrupted turn can still land a stray thinking event after its
 `session.status_idle`. Replay reconstructs nothing from either, and both are already

@@ -466,6 +466,7 @@ func splitImageRef(ref string) (name, tag string) {
 }
 
 type execConfig struct {
+	Env          []string `json:"Env,omitempty"`
 	AttachStdin  bool     `json:"AttachStdin,omitempty"`
 	AttachStdout bool     `json:"AttachStdout"`
 	AttachStderr bool     `json:"AttachStderr"`

@@ -13,25 +13,31 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun/uidguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/internal/execgroup"
 )
 
-func (c *container) createExec(ctx context.Context, argv []string, stdin bool) (string, error) {
+func (c *container) createExec(ctx context.Context, argv []string, stdin bool, state string) (string, error) {
+	var env []string
+	if state != "" && ctx.Done() != nil {
+		env = []string{execgroup.Direct(state)}
+	}
 	if c.guardVolume != "" {
 		// Docker can resolve a named image user again when it starts an exec.
 		argv = uidguard.Command(argv)
 	}
 	return c.api.execCreate(ctx, c.id, execConfig{
 		AttachStdin: stdin, AttachStdout: true, AttachStderr: true,
-		Cmd: argv, WorkingDir: c.workdir,
+		Cmd: argv, WorkingDir: c.workdir, Env: env,
 	})
 }
 
-func (c *container) fileExec(ctx context.Context, argv []string, stdin io.Reader) (sandbox.ExecResult, error) {
-	id, err := c.createExec(ctx, argv, stdin != nil)
+func (c *container) fileExec(ctx context.Context, argv []string, stdin io.Reader) (res sandbox.ExecResult, err error) {
+	state := execState()
+	id, err := c.createExec(ctx, argv, stdin != nil, state)
 	if err != nil {
 		return sandbox.ExecResult{}, c.wrap(err)
 	}
-	var res sandbox.ExecResult
+	defer c.cancelOnError(ctx, state, &err)
 	if stdin != nil {
 		res, err = c.api.execInput(ctx, id, stdin)
 	} else {
@@ -47,6 +53,27 @@ func (c *container) fileExec(ctx context.Context, argv []string, stdin io.Reader
 	}
 	res.ExitCode, err = c.exitCode(ctx, id)
 	return res, err
+}
+
+// The daemon has no exec signal operation. Issue a fresh guarded exec in the
+// same container, without the command label, and drain it before returning.
+func (c *container) cancelOnError(ctx context.Context, state string, err *error) {
+	if *err == nil || ctx.Err() == nil {
+		return
+	}
+	*err = ctx.Err()
+	execgroup.Cancel(ctx, state, func(cleanup context.Context, argv []string) {
+		id, e := c.createExec(cleanup, argv, false, "")
+		if e != nil {
+			return
+		}
+		stream, e := c.api.execStart(cleanup, id, true)
+		if e != nil {
+			return
+		}
+		defer stream.Close()
+		_, _ = io.Copy(io.Discard, stream)
+	})
 }
 
 func readExecOutput(r io.Reader) (sandbox.ExecResult, error) {

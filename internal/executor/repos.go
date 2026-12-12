@@ -248,12 +248,9 @@ func (e *Executor) materializeRepo(ctx context.Context, sb sandbox.Sandbox, sid 
 	if err := sb.WriteFileStream(ctx, sandboxTar, f, size); err != nil {
 		return 0, fmt.Errorf("%w: %w", errExtraction, err)
 	}
-	// From here the sandbox holds up to the whole byte budget in /tmp, and the
-	// only thing that removes it is the extraction command's own cleanup tail.
-	// A context cancelled between the two — the clone deadline, or a lost lease
-	// — makes Exec return without ever running that tail, stranding a file the
-	// size of the repository inside the session's sandbox for its whole life.
-	// Swept here instead, on a context the cancellation cannot reach.
+	// Cancellation can skip the extraction command's cleanup tail. Exec
+	// first tries to stop the extraction group. Sweep the staged archive and
+	// tree on a fresh context even if that bounded attempt failed.
 	defer func() {
 		if ctx.Err() == nil {
 			return

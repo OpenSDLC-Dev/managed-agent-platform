@@ -1,6 +1,10 @@
 package k8s
 
-import "time"
+import (
+	"time"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/internal/execgroup"
+)
 
 // execWrapper runs the command and enforces its deadline from inside the pod,
 // the way the docker backend's does — but adapted to Kubernetes, which (unlike
@@ -104,7 +108,7 @@ import "time"
 const execWrapper = `
 set +m
 exec 3>&2 2>/dev/null
-setsid /bin/bash -c "$1" 2>&3 3>&- &
+` + execgroup.Env + `"$3:$$" setsid /bin/bash -c "$1" 2>&3 3>&- &
 cmd=$!
 t0=
 read -r t0 _ </proc/uptime || :
