@@ -158,8 +158,14 @@ func gatedEgress(t *testing.T, h Harness, mode domain.NetworkingType) (sandbox.S
 		networking.AllowedHosts = []string{allowedHost}
 	}
 	ctx := context.Background()
+	sid := domain.NewID("sesn")
+	t.Cleanup(func() {
+		if err := h.Provider.Reap(ctx, sid); err != nil {
+			t.Errorf("reap: %v", err)
+		}
+	})
 	sb, err := h.Provider.Provision(ctx, sandbox.Spec{
-		SessionID: domain.NewID("sesn"), Image: h.Image, Workdir: workdir,
+		SessionID: sid, Image: h.Image, Workdir: workdir,
 		Networking: networking,
 		Gate:       fx.Spec,
 	})

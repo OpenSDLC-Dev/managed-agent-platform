@@ -627,6 +627,11 @@ Existing sandboxes keep their hardening and environment until they are
 recreated. New sessions pick up the new settings immediately. The gate
 refreshes network policy independently.
 
+Before enabling the gate on a deployment with ungated sandboxes, finish
+those sessions or configure object storage for a checkpoint. Without storage,
+the executor preserves the workspace and refuses further sandbox tools for
+that session.
+
 Drain running sessions before changing the sandbox image or workdir. Both
 backends refuse to adopt a sandbox with a different image or workdir
 (`ErrSpecMismatch`, #29 and #296). Only providers running without a gate also
