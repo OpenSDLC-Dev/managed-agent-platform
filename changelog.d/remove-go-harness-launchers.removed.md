@@ -1,1 +1,0 @@
-- **Go harness launchers** — Run `python3 .harness doctor` for project checks. Project hooks use the Python launcher, and the independent review workflow is available as the `review` skill in Claude Code, Codex and Antigravity.

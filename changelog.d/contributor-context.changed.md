@@ -1,1 +1,0 @@
-- Contributor sessions now load a short root guide. CI checks migration history, plan metadata, domain imports and source references in maintained guides. The architecture guide links to the implementation and its contract tests.

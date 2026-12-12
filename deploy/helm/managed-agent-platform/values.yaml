@@ -179,7 +179,7 @@ executor:
   # namespace must not enforce the `baseline` or `restricted` Pod Security
   # levels — and it is a native sidecar, so the cluster must be Kubernetes >=
   # 1.29 (the template fails the render on older clusters).
-  gateImage: "ghcr.io/opensdlc-dev/managed-agent-platform/gate:0.7.5"
+  gateImage: "ghcr.io/opensdlc-dev/managed-agent-platform/gate:0.8.0"
   # -- Containment applied to every sandbox pod at provision time (#65). The
   # executor's own defaults hold where a value is empty — 2000 millicores (2
   # CPUs) and the `NET_RAW,SETUID,SETGID` capability drops — so these knobs are
