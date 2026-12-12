@@ -16,8 +16,27 @@ const Env = Name + "="
 // any image startup code. exec preserves the PID. Bash -p skips BASH_ENV
 // in this small launcher so the command's normal startup still runs once.
 func Label(state string, argv []string) []string {
-	return append([]string{"/bin/bash", "-p", "-c", `export ` + Env + `"$1:$$"; shift; exec "$@"`, "map-start", state}, argv...)
+	return append([]string{"/bin/bash", "-p", "-c", start, "map-start", state}, argv...)
 }
+
+// Bash rewrites exported SHELLOPTS and BASHOPTS even when -p ignored
+// them at startup. Inheriting that copy would also put the real shell
+// in privileged mode and suppress its BASH_ENV. Restore just these two
+// entries from the launcher's initial environment, including empty values.
+const start = `
+__map_options=()
+while IFS= read -r -d '' __map_exec_group; do
+  case $__map_exec_group in
+    SHELLOPTS=*|BASHOPTS=*) __map_options+=("$__map_exec_group") ;;
+  esac
+done </proc/self/environ || exit 125
+export ` + Env + `"$1:$$"
+shift
+if (( ${#__map_options[@]} )); then
+  exec "$(command -pv env)" "${__map_options[@]}" "$@"
+fi
+exec "$@"
+`
 
 // Budget bounds the complete cleanup round trip, including command startup.
 const Budget = 1500 * time.Millisecond

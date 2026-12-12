@@ -75,8 +75,18 @@ EOF`})
 		// Redirect output so both reach the same point before cancellation.
 		res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: `
 setsid sleep 987658 </dev/null >/dev/null 2>&1 &
+detached=$!
 sleep 987657 </dev/null >/dev/null 2>&1 &
-echo "$$ $!" >/tmp/same-group
+child=$!
+# A fork is not a setsid. Wait until the control has actually left
+# the original group before letting the leader exit.
+for ((i=0; i<200; i++)); do
+  read -r _ comm _ _ pg sid _ <"/proc/$detached/stat" || exit 4
+  [[ $comm == '(sleep)' && $pg == "$detached" && $sid == "$detached" ]] && break
+  sleep 0.01
+done
+(( i < 200 )) || exit 5
+echo "$$ $child $detached" >/tmp/same-group
 echo "${__map_exec_group%:*}"`})
 		state := strings.TrimSpace(Unbanner(res.Stdout))
 		if err != nil || res.ExitCode != 0 || !strings.HasPrefix(state, "/tmp/.map-exec-") {
@@ -85,7 +95,9 @@ echo "${__map_exec_group%:*}"`})
 		// Leave the exit record as the pod wrapper does before the
 		// transport returns. The original session must still be identified.
 		res, err = sb.Exec(ctx, sandbox.ExecRequest{Command: `
-read -r leader child </tmp/same-group || exit 1
+read -r leader child detached </tmp/same-group || exit 1
+read -r _ _ status _ group sid _ <"/proc/$detached/stat" || exit 6
+[[ $group == "$detached" && $sid == "$detached" && $status != Z ]] || exit 7
 read -r _ _ status parent group sid _ <"/proc/$child/stat" || exit 2
 [[ $parent != "$leader" && $group == "$leader" && $sid == "$leader" && $status != Z ]] || exit 3
 : > ` + shellArg(state+".exit") + `
