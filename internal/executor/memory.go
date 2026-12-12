@@ -809,10 +809,13 @@ func insertSessionVersion(ctx context.Context, tx pgx.Tx, versionID, storeID, me
 // re-derives what this one could not land: a push already committed then
 // reads as agreement, a pull as still pending. What the settlement committed
 // is counted before the sandbox is touched, so a failed apply never hides it.
-func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) {
+// Return the mounts whose remote contents could not be applied. A
+// baseline-only failure leaves the actual files available to the tools.
+func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) []memoryRef {
 	if ms == nil {
-		return
+		return nil
 	}
+	var pending []memoryRef
 	defer ms.end(ctx)
 	for _, st := range ms.stores {
 		if st.skipped {
@@ -840,6 +843,7 @@ func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) {
 			}
 		}
 		if !removed {
+			pending = append(pending, st.ref)
 			continue
 		}
 		// A sync that moved nothing and agrees with the baseline it read has
@@ -857,10 +861,14 @@ func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) {
 		}
 		writes = append(writes, sandbox.FileWrite{Path: baselinePath(id), Data: next})
 		if err := ms.sb.WriteFiles(ctx, writes); err != nil {
+			if len(st.writes) > 0 || st.restamp {
+				pending = append(pending, st.ref)
+			}
 			slog.WarnContext(ctx, "memory changes not applied; the baseline is kept for the next sync",
 				"session_id", ms.sid, "memory_store_id", id, "err", err)
 		}
 	}
+	return pending
 }
 
 // end closes the sync's span and records its duration, once, whichever phase
@@ -918,28 +926,32 @@ func (e *Executor) syncMemoryStandalone(ctx context.Context, sb sandbox.Sandbox,
 // after (scope decision 7), and a run that faulted before its sync pushes
 // what it wrote at the next.
 func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) error {
+	_, err := e.syncMemoryPass(ctx, sb, sid, refs, progress)
+	return err
+}
+
+func (e *Executor) syncMemoryPass(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) ([]memoryRef, error) {
 	ms := e.readMemory(ctx, sb, sid, refs, progress)
 	if ms == nil {
-		return nil
+		return nil, nil
 	}
 	defer ms.end(ctx)
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	// A concurrent delete clears dreams.session_id. A read made before
 	// deletion grants no right to write after the session has disappeared.
 	tag, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 AND workspace_id = $2 FOR UPDATE`, sid.String(), workspace.ID(ctx))
 	if err != nil || tag.RowsAffected() == 0 {
-		return err
+		return nil, err
 	}
 	if err := e.settleMemory(ctx, tx, ms); err != nil {
-		return err
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	e.applyMemory(ctx, ms)
-	return nil
+	return e.applyMemory(ctx, ms), nil
 }

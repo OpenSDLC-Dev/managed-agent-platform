@@ -19,6 +19,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
@@ -326,6 +327,56 @@ func TestUnconfirmedShellWritesReturnAnError(t *testing.T) {
 	}
 }
 
+// A failed command may have written memory first. If those bytes cannot
+// be committed, both failures must reach the caller in the one answer.
+func TestShellMemoryFailureKeepsCommandStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		refuse       bool
+		result       sandbox.ExecResult
+	}{
+		{"stored", "exit code: 7", false, sandbox.ExecResult{ExitCode: 7, Stdout: "changed"}},
+		{"refused", "exit code: 7", true, sandbox.ExecResult{ExitCode: 7, Stdout: "changed"}},
+		{"timeout and refusal", "command timed out", true, sandbox.ExecResult{TimedOut: true, Stdout: "changed" + strings.Repeat("读", 40000)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			want := "late"
+			if tc.refuse {
+				refuseTestMemoryVersions(t, h)
+				want = "hello"
+			}
+			id := h.suspend(t, bash("change-memory"))[0].ID
+			runs := 0
+			sb.execHook = func(req sandbox.ExecRequest) *sandbox.ExecResult {
+				if !strings.Contains(req.Command, id.String()) {
+					return nil
+				}
+				runs++
+				sb.files[memMount+"/notes.md"] = "late"
+				return &tc.result
+			}
+			h.stepOnce(t)
+			got := h.toolResults(t)
+			if runs != 1 || len(got) != 2 || got[1].ToolUseID != id.String() || !got[1].IsError {
+				t.Fatalf("runs=%d results=%d", runs, len(got))
+			}
+			text := resultText(got[1])
+			if !strings.Contains(text, "changed") || !strings.Contains(text, tc.status) ||
+				strings.Contains(text, "memory changes could not be confirmed") != tc.refuse ||
+				len(text) > toolset.MaxOutputBytes || strings.Contains(text, "\uFFFD") {
+				t.Fatalf("lost command or memory error in %d bytes: %.80q", len(text), text)
+			}
+			if tc.result.TimedOut && !strings.Contains(text, "/tmp/tool_outputs/") {
+				t.Fatal("lost the path to the complete command output")
+			}
+			if got, _ := h.memoryContent(t, memStoreID, "/notes.md"); got != want {
+				t.Fatalf("stored %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestMemoryVersionsAndAnswerRollBackTogetherOnLostLease(t *testing.T) {
 	sb := &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}
 	h := newHarness(t, sb.fakeSandbox)
@@ -454,17 +505,39 @@ func TestInterruptedMemoryResultDoesNotSettleLate(t *testing.T) {
 // A pending tail must not start a second sync in that same pass, even if
 // every remaining call has already received an interrupt result.
 func TestInterruptedMemoryStopsPreparedBatch(t *testing.T) {
-	for _, tail := range []string{"same thread", "sibling"} {
-		t.Run(tail, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sibling bool
+		shell   *sandbox.ExecResult
+	}{
+		{"same thread", false, nil},
+		{"sibling", true, nil},
+		{"failed shell", true, &sandbox.ExecResult{ExitCode: 7}},
+		{"timed out shell", false, &sandbox.ExecResult{TimedOut: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			sb := &memoryHandoffSandbox{fakeSandbox: &fakeSandbox{}}
 			h := newHarness(t, sb.fakeSandbox)
 			h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
 			h.seedMemoryStore(t, memStoreID, "Notes")
 			h.refMemory(t, memStoreID, memMount, "read_write")
 			child := h.childThread(t, "running")
-			first := h.appendOn(t, child, domain.EventAgentToolUse, writeUse(memMount+"/notes.md", "late"))
+			use := writeUse(memMount+"/notes.md", "late")
+			if tc.shell != nil {
+				use = bash("change-memory")
+			}
+			first := h.appendOn(t, child, domain.EventAgentToolUse, use)
+			if tc.shell != nil {
+				sb.execHook = func(req sandbox.ExecRequest) *sandbox.ExecResult {
+					if !strings.Contains(req.Command, first.String()) {
+						return nil
+					}
+					sb.files[memMount+"/notes.md"] = "late"
+					return tc.shell
+				}
+			}
 			other := child
-			if tail == "sibling" {
+			if tc.sibling {
 				other = h.childThread(t, "running")
 			}
 			last := h.appendOn(t, other, domain.EventAgentToolUse, writeUse("tail.txt", "done"))

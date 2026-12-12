@@ -438,8 +438,19 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	// it resumes the existing cycle and keeps its failed listings.
 	startWorkCycle := func(tid domain.ID) func(context.Context, pgx.Tx) error {
 		return func(ctx context.Context, tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx,
-				`DELETE FROM mcp_catalogs WHERE session_id = $1 AND status = 'failed'`, id); err != nil {
+			// A primary wake retains the session-wide reset. A directed
+			// child wake affects only that child. Advance even with no failed
+			// rows, since an in-flight pass may be about to insert one.
+			target := events.NullableThread(tid)
+			if _, err := tx.Exec(ctx, `UPDATE session_threads
+                SET mcp_discovery_generation=mcp_discovery_generation+1
+                WHERE session_id=$1 AND workspace_id=$3 AND archived_at IS NULL
+                  AND ($2::text IS NULL OR id=$2)`, id, target, workspace.ID(ctx)); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM mcp_catalogs c USING sessions s
+                WHERE c.session_id=s.id AND s.id=$1 AND s.workspace_id=$3
+                  AND c.status='failed' AND ($2::text IS NULL OR c.thread_id=$2)`, id, target, workspace.ID(ctx)); err != nil {
 				return err
 			}
 			return enqueueTurn(tid)(ctx, tx)

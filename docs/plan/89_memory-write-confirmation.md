@@ -6,7 +6,7 @@ issue: "#626"
 # Confirming cloud memory writes
 
 Before the next tool can replace a file or lose the sandbox, confirm each
-successful memory write, edit or shell command with writable mounts.
+memory write or edit. Check a shell's writable mounts even on failure.
 Confirm the physical destination and digest against the locked store.
 A shell can change any writable mount. Require every local tree to agree
 with the store, including deletions.
@@ -14,7 +14,8 @@ with the store, including deletions.
 Commit the versions and result with the lease check. If confirmation
 fails, answer that call once with a tool error and keep earlier answers.
 Keep the claim while applying the resulting changes to the prepared
-sandbox, then continue the batch there. A later sync can still recover
+sandbox. If a pull fails, resync those mounts once. On repeated failure
+answer the remaining calls as unexecuted. A later sync can still recover
 unconfirmed bytes.
 
 Closing an in-place dream releases its target (#631). Check ownership

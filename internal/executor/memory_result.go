@@ -3,11 +3,13 @@ package executor
 import (
 	"context"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/jackc/pgx/v5"
 )
@@ -15,16 +17,22 @@ import (
 // A file tool knows what it wrote. A shell can change any writable mount.
 // Either closes this pass before another tool can invalidate its evidence.
 type memoryCheck struct {
-	use    domain.ID
-	stores []string
-	file   *toolset.MemoryWrite
+	use     domain.ID
+	stores  []string
+	file    *toolset.MemoryWrite
+	failure *toolset.ShellFailure
 }
 
 func checkMemoryWrite(u toolUse, res toolset.Result, mounts []memoryRef, archived map[string]bool) *memoryCheck {
-	if res.IsError || (res.MemoryWrite == nil && u.name != "bash") {
+	// A command may write before exiting nonzero or timing out. Validation
+	// errors have no command status and leave no such effect to settle.
+	if res.IsError && res.ShellFailure == nil {
 		return nil
 	}
-	check := &memoryCheck{use: u.id, file: res.MemoryWrite}
+	if res.MemoryWrite == nil && u.name != "bash" {
+		return nil
+	}
+	check := &memoryCheck{use: u.id, file: res.MemoryWrite, failure: res.ShellFailure}
 	for _, m := range mounts {
 		if m.Access == "read_only" || archived[m.MemoryStoreID] {
 			continue
@@ -85,7 +93,11 @@ func (c *memoryCheck) confirm(ms *memorySync, kept []events.NewEvent) error {
 		if resultRef(kept[i]) != c.use {
 			continue
 		}
-		ev, err := toolResultEvent(c.use, toolset.Result{IsError: true, Content: "The tool ran, but its memory changes could not be confirmed in the store. Other effects may have occurred. Check the store before retrying."})
+		message := "The tool ran, but its memory changes could not be confirmed in the store. Other effects may have occurred. Check the store before retrying."
+		if c.failure != nil {
+			message = c.failure.WithNote(message)
+		}
+		ev, err := toolResultEvent(c.use, toolset.Result{IsError: true, Content: message})
 		if err != nil {
 			return err
 		}
@@ -95,10 +107,21 @@ func (c *memoryCheck) confirm(ms *memorySync, kept []events.NewEvent) error {
 	return nil
 }
 
+// File receipts identify the physical mount. Check only that mount
+// between calls. A shell and the end of the batch still sync every store.
+func (r *toolRun) memoryScope(synced []memoryRef) []memoryRef {
+	if len(r.tail) == 0 || r.check == nil || r.check.file == nil {
+		return synced
+	}
+	return slices.DeleteFunc(slices.Clone(synced), func(m memoryRef) bool {
+		return !slices.Contains(r.check.stores, m.MemoryStoreID)
+	})
+}
+
 // Commit the prefix with its memory versions but leave the item active.
 // The keeper protects the sandbox pulls and baseline updates that follow.
 // After a crash, a new owner skips the answered prefix in the event log.
-func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper *queue.LeaseKeeper, run *toolRun) error {
+func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper *queue.LeaseKeeper, run *toolRun) ([]memoryRef, error) {
 	defer run.memory.end(ctx)
 	if err := e.commitRun(ctx, item, run, func(ctx context.Context, tx pgx.Tx) error {
 		if err := run.skills.record(ctx, tx, item.SessionID); err != nil {
@@ -106,10 +129,40 @@ func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper
 		}
 		return keeper.AssertLive(ctx, tx)
 	}); err != nil {
-		return err
+		return nil, err
 	}
 	keeper.Progress()
-	e.applyMemory(ctx, run.memory)
+	pending := e.applyMemory(ctx, run.memory)
 	keeper.Progress()
-	return ctx.Err()
+	return pending, ctx.Err()
+}
+
+// Recompute a failed pull once under the same claim. A partial write
+// may have landed, and the store may have changed in the meantime.
+// The already committed tool and its answer are never part of this retry.
+func (e *Executor) retryMemoryPull(ctx context.Context, sb sandbox.Sandbox, item *queue.Item, keeper *queue.LeaseKeeper, refs []memoryRef) (bool, error) {
+	retry := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, refs, keeper.Progress)}
+	if retry.memory == nil {
+		return false, nil
+	}
+	pending, err := e.commitMemoryRun(ctx, item, keeper, &retry)
+	if err != nil {
+		return false, err
+	}
+	return len(pending) == 0 && !slices.ContainsFunc(retry.memory.stores, func(s *storeSync) bool { return s.skipped }), nil
+}
+
+// Only unanswered calls get this error. commitRun still filters any
+// interrupt that arrived while the refresh was in progress.
+func unrefreshedTools(uses []toolUse, skills skillRecords) (toolRun, error) {
+	run := toolRun{skills: skills}
+	for _, u := range uses {
+		ev, err := toolResultEvent(u.id, toolset.Result{IsError: true, Content: "The tool did not run because the sandbox could not load the latest memory changes. Check the memory store before trying again."})
+		if err != nil {
+			return toolRun{}, err
+		}
+		ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
+		run.results = append(run.results, ev)
+	}
+	return run, nil
 }

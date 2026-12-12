@@ -99,6 +99,9 @@ type Result struct {
 	// MemoryWrite identifies the exact bytes a successful file tool put in
 	// a mounted store. It stays local to the runner and its caller.
 	MemoryWrite *MemoryWrite `json:"-"`
+	// ShellFailure distinguishes a command that ran and failed from
+	// rejected input. Keep the status when adding a storage error.
+	ShellFailure *ShellFailure `json:"-"`
 	// OutcomeUnknown retains the image diagnosis but prevents a lost
 	// command status from resuming the model without user input.
 	OutcomeUnknown bool `json:"-"`

@@ -594,9 +594,12 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	// run's syncs (materializeMemory); the tools still see its mount.
 	existing, unanswered := e.materializeMemory(ctx, sb, item.SessionID, sess.memories, progress)
 	synced := withoutStores(sess.memories, unanswered)
+	var pending []memoryRef
 	if existing > 0 {
-		if err := e.syncMemoryNow(ctx, sb, item.SessionID, synced, progress); err != nil {
-			slog.WarnContext(ctx, "memory stores not refreshed before the run; the run's end retries",
+		pending, err = e.syncMemoryPass(ctx, sb, item.SessionID, synced, progress)
+		if err != nil {
+			pending = synced
+			slog.WarnContext(ctx, "memory stores not refreshed before the run, retrying before tools",
 				"session_id", item.SessionID, "err", err)
 		}
 	}
@@ -618,16 +621,27 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	})
 	nested := newNestedSkills(sb, item.SessionID, present, countRepoSkills(sess.repoSkills)+countRepoSkills(repoSkills))
 	for {
+		if len(pending) > 0 && len(uses) > 0 {
+			ready, err := e.retryMemoryPull(ctx, sb, item, keeper, pending)
+			if err != nil {
+				return toolRun{}, nil, err
+			}
+			if !ready {
+				stopped, err := unrefreshedTools(uses, skillRecords{repo: repoSkills, nested: nested.found})
+				return stopped, nil, err
+			}
+		}
 		run, faultErr := e.runTools(ctx, sb, item, uses, sess.memories, nested, progress)
 		run.skills = skillRecords{repo: repoSkills, nested: nested.found}
 		if faultErr != nil || run.unknown.ID != "" || run.interruptedWrite {
 			return run, faultErr, nil
 		}
-		run.memory = e.readMemory(ctx, sb, item.SessionID, synced, progress)
+		run.memory = e.readMemory(ctx, sb, item.SessionID, run.memoryScope(synced), progress)
 		if run.memory == nil && run.check == nil {
 			return run, nil, nil
 		}
-		if err := e.commitMemoryRun(ctx, item, keeper, &run); err != nil {
+		pending, err = e.commitMemoryRun(ctx, item, keeper, &run)
+		if err != nil {
 			return toolRun{}, nil, err
 		}
 		if len(run.tail) == 0 {

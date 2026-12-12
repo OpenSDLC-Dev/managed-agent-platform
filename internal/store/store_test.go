@@ -1746,14 +1746,15 @@ func TestToolDispatchUpgradePreservesPendingUses(t *testing.T) {
 		t.Fatal(err)
 	}
 	var dispatched, paused bool
+	var generation int64
 	var name string
-	if err := pool.QueryRow(ctx, `SELECT ev.tool_dispatched, th.awaiting_tool_message, ev.payload->>'name'
+	if err := pool.QueryRow(ctx, `SELECT ev.tool_dispatched, th.awaiting_tool_message, th.mcp_discovery_generation, ev.payload->>'name'
   FROM events ev JOIN session_threads th ON th.session_id=ev.session_id
-  WHERE ev.id='sevt_before_dispatch'`).Scan(&dispatched, &paused, &name); err != nil {
+  WHERE ev.id='sevt_before_dispatch'`).Scan(&dispatched, &paused, &generation, &name); err != nil {
 		t.Fatal(err)
 	}
-	if dispatched || paused || name != "write" {
-		t.Fatalf("migrated use: %v %v %q", dispatched, paused, name)
+	if dispatched || paused || generation != 0 || name != "write" {
+		t.Fatalf("migrated use: %v %v %d %q", dispatched, paused, generation, name)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE session_threads SET status='running',awaiting_tool_message=true WHERE session_id=$1`, sid); err == nil || !strings.Contains(err.Error(), "awaiting_tool_message_is_idle") {
 		t.Fatalf("running while paused: %v", err)

@@ -215,15 +215,18 @@ func TestUnknownToolNewChildMessageRetriesFailedMCPListings(t *testing.T) {
 	sid := eventsFixture(t, s)
 	child := insertChild(t, s, sid, "running")
 	pauseToolThread(t, s, sid, child)
-	if _, err := s.pool.Exec(t.Context(), `INSERT INTO mcp_catalogs(session_id,server_name,url,tools,status)
-        VALUES ($1,'ok','https://mcp.example/ok','[]','ready'),
-               ($1,'down','https://mcp.example/down','[]','failed')`, sid); err != nil {
+	sibling := insertChild(t, s, sid, "running")
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO mcp_catalogs(session_id,thread_id,server_name,url,tools,status)
+        VALUES ($1,$2,'ok','https://mcp.example/ok','[]','ready'),
+               ($1,$2,'down','https://mcp.example/down','[]','failed'),
+               ($1,$3,'sibling','https://mcp.example/sibling','[]','failed'),
+               ($1,NULL,'primary','https://mcp.example/primary','[]','failed')`, sid, child, sibling); err != nil {
 		t.Fatal(err)
 	}
 	msg := userMessage("Check the result now.")
 	msg["session_thread_id"] = child
 	sendEvents(t, s, sid, msg)
-	if rows := catalogRows(t, s, sid); !slices.Equal(rows, []string{"ok"}) {
+	if rows := catalogRows(t, s, sid); !slices.Equal(rows, []string{"ok", "primary", "sibling"}) {
 		t.Fatalf("catalog after child message: %v", rows)
 	}
 }
