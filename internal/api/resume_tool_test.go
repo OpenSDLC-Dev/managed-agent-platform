@@ -209,3 +209,21 @@ func TestUnknownToolInterruptDoesNotReleasePause(t *testing.T) {
 		t.Fatalf("turns=%v", s.liveTurns(t, sid))
 	}
 }
+
+func TestUnknownToolNewChildMessageRetriesFailedMCPListings(t *testing.T) {
+	s := newTestServer(t)
+	sid := eventsFixture(t, s)
+	child := insertChild(t, s, sid, "running")
+	pauseToolThread(t, s, sid, child)
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO mcp_catalogs(session_id,server_name,url,tools,status)
+        VALUES ($1,'ok','https://mcp.example/ok','[]','ready'),
+               ($1,'down','https://mcp.example/down','[]','failed')`, sid); err != nil {
+		t.Fatal(err)
+	}
+	msg := userMessage("Check the result now.")
+	msg["session_thread_id"] = child
+	sendEvents(t, s, sid, msg)
+	if rows := catalogRows(t, s, sid); !slices.Equal(rows, []string{"ok"}) {
+		t.Fatalf("catalog after child message: %v", rows)
+	}
+}

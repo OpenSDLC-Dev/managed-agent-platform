@@ -109,6 +109,25 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 			"type": "unknown_error", "retry_status": map[string]string{"type": "terminal"},
 			"message": fmt.Sprintf("The result of tool call %s is unknown. It may have taken effect. This thread is paused. Check the outcome first. %s", use.ID, instruction),
 		}})}
+		batch := []NewEvent{notice}
+		if tid != "" {
+			stopped, err := ChildEndedNotice(ctx, tx, sid, tid, func(name string) string {
+				return fmt.Sprintf("[agent %s paused because the outcome of tool call %s is unknown]\n\n"+
+					"Only a new user message to this child can resume it. Do not repeat the call.", name, use.ID)
+			})
+			if err != nil {
+				return false, err
+			}
+			if stopped != nil {
+				// Check for other busy children before idling this one. The
+				// drain enqueues the coordinator if delivery wakes it.
+				told, err := DeliverThreadEnded(ctx, tx, sid, tid, *stopped)
+				if err != nil {
+					return false, err
+				}
+				batch = append(batch, told.Events()...)
+			}
+		}
 		status, _, err := TransitionThread(ctx, tx, sid, ThreadTransition{ThreadID: tid, Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted}, Reemit: true})
 		if err != nil {
 			return false, err
@@ -116,7 +135,7 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 		if err := setToolPause(ctx, tx, sid, tid, true); err != nil {
 			return false, err
 		}
-		if _, err := l.AppendInTx(ctx, tx, sid, append([]NewEvent{notice}, status...), AppendOptions{}); err != nil {
+		if _, err := l.AppendInTx(ctx, tx, sid, append(batch, status...), AppendOptions{}); err != nil {
 			return false, err
 		}
 		paused = true

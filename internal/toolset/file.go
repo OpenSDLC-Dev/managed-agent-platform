@@ -148,7 +148,6 @@ func (r Runner) writeData(ctx context.Context, id domain.ID, verb, display, p st
 			return Result{}, err
 		}
 	}
-	requestedMemory := under(p, MemoryMountRoot)
 	var err error
 	if w, ok := r.Sandbox.(sandbox.ResolvedFileWriter); ok && len(r.MemoryRoots) > 0 {
 		p, err = w.WriteFileResolved(ctx, p, data)
@@ -165,7 +164,9 @@ func (r Runner) writeData(ctx context.Context, id domain.ID, verb, display, p st
 	}
 
 	result := Result{Content: message}
-	if requestedMemory || p == "" || under(p, MemoryMountRoot) {
+	// A resolved parent can cross the mount boundary in either direction.
+	// An absent destination still needs confirmation and cannot pass it.
+	if p == "" || under(p, MemoryMountRoot) {
 		result.MemoryWrite = &MemoryWrite{Path: p, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
 	}
 	return result, nil

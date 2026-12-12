@@ -1,12 +1,15 @@
 package executor
 
 import (
+	"context"
 	"maps"
 	"strings"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
+	"github.com/jackc/pgx/v5"
 )
 
 // A file tool knows what it wrote. A shell can change any writable mount.
@@ -90,4 +93,23 @@ func (c *memoryCheck) confirm(ms *memorySync, kept []events.NewEvent) error {
 		break
 	}
 	return nil
+}
+
+// Commit the prefix with its memory versions but leave the item active.
+// The keeper protects the sandbox pulls and baseline updates that follow.
+// After a crash, a new owner skips the answered prefix in the event log.
+func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper *queue.LeaseKeeper, run *toolRun) error {
+	defer run.memory.end(ctx)
+	if err := e.commitRun(ctx, item, run, func(ctx context.Context, tx pgx.Tx) error {
+		if err := run.skills.record(ctx, tx, item.SessionID); err != nil {
+			return err
+		}
+		return keeper.AssertLive(ctx, tx)
+	}); err != nil {
+		return err
+	}
+	keeper.Progress()
+	e.applyMemory(ctx, run.memory)
+	keeper.Progress()
+	return ctx.Err()
 }

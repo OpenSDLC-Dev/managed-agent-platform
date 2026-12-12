@@ -27,21 +27,32 @@ func TestAcknowledgedMemorySurvivesLaterFaultAndSandboxLoss(t *testing.T) {
 	h.seedMemoryStore(t, memStoreID, "Notes")
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	uses := h.suspend(t, writeUse(memMount+"/MEMORY.md", "confirmed"), writeUse("faulty.txt", "x"))
+	observed := false
+	probe := &memoryWriteSandbox{fakeSandbox: sb, beforeWrite: func(p string) {
+		if p != "/workspace/faulty.txt" {
+			return
+		}
+		observed = true
+		results := h.toolResults(t)
+		if len(results) != 1 || results[0].ToolUseID != uses[0].ID.String() || results[0].IsError {
+			t.Fatalf("expected only a successful memory result, got %+v", results)
+		}
+		if got, _ := h.memoryContent(t, memStoreID, "/MEMORY.md"); got != "confirmed" {
+			t.Errorf("after success, durable content was %q", got)
+		}
+		if h.liveOf(t, queue.ToolExec) != 1 || h.liveOf(t, queue.ModelTurn) != 0 {
+			t.Fatal("resumed before the second call")
+		}
+		if sb.files[memMount+"/MEMORY.md"] != "confirmed" {
+			t.Fatalf("next tool ran before the memory result committed")
+		}
+	}}
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return probe, nil }
 	h.stepOnce(t)
-	results := h.toolResults(t)
-	if len(results) != 1 || results[0].ToolUseID != uses[0].ID.String() || results[0].IsError {
-		t.Fatalf("expected only a successful memory result, got %+v", results)
+	h.prov.provisionHook = nil
+	if !observed {
+		t.Fatal("the second tool did not run")
 	}
-	if got, _ := h.memoryContent(t, memStoreID, "/MEMORY.md"); got != "confirmed" {
-		t.Errorf("after success, durable content was %q", got)
-	}
-	if h.liveOf(t, queue.ToolExec) != 1 || h.liveOf(t, queue.ModelTurn) != 0 {
-		t.Fatal("resumed before the second call")
-	}
-	if sb.files[memMount+"/MEMORY.md"] != "confirmed" {
-		t.Fatalf("next tool ran before the memory result committed")
-	}
-	h.stepOnce(t)
 	if sb.files[memMount+"/MEMORY.md"] != "unconfirmed" || h.liveOf(t, queue.ToolExec) != 0 || h.liveOf(t, queue.ModelTurn) != 0 {
 		t.Fatal("second tool did not fault over the pending work")
 	}
@@ -192,11 +203,15 @@ func TestMemorySyncChecksOwnerAfterSandboxRead(t *testing.T) {
 type memoryWriteSandbox struct {
 	*fakeSandbox
 	writes      int
+	beforeWrite func(string)
 	afterWrite  func()
 	duringWrite func(context.Context)
 }
 
 func (s *memoryWriteSandbox) WriteFile(ctx context.Context, p string, data []byte) error {
+	if s.beforeWrite != nil {
+		s.beforeWrite(p)
+	}
 	if err := s.fakeSandbox.WriteFile(ctx, p, data); err != nil {
 		return err
 	}
@@ -240,7 +255,7 @@ func TestUnconfirmedMemoryWriteIsAnsweredOnce(t *testing.T) {
 			uses := h.suspend(t, writeUse("earlier", "ok"), writeUse(memMount+"/new.md", data), writeUse("later", "ok"))
 			h.stepOnce(t)
 			got := h.toolResults(t)
-			if len(got) != 2 || got[0].IsError || got[0].ToolUseID != uses[0].ID.String() || got[1].ToolUseID != uses[1].ID.String() || !got[1].IsError || !strings.Contains(resultText(got[1]), "memory changes could not be confirmed") {
+			if len(got) != 3 || got[0].IsError || got[0].ToolUseID != uses[0].ID.String() || got[1].ToolUseID != uses[1].ID.String() || !got[1].IsError || !strings.Contains(resultText(got[1]), "memory changes could not be confirmed") {
 				t.Fatalf("results: %+v", got)
 			}
 			if sb.writes != 1 {
@@ -254,9 +269,7 @@ func TestUnconfirmedMemoryWriteIsAnsweredOnce(t *testing.T) {
 					t.Fatalf("conflicting head now %q", value)
 				}
 			}
-			h.stepOnce(t)
-			got = h.toolResults(t)
-			if len(got) != 3 || got[2].ToolUseID != uses[2].ID.String() || got[2].IsError || sb.writes != 1 || h.liveOf(t, queue.ToolExec) != 0 {
+			if got[2].ToolUseID != uses[2].ID.String() || got[2].IsError || sb.writes != 1 || h.liveOf(t, queue.ToolExec) != 0 {
 				t.Fatalf("after continuing: writes=%d results=%+v", sb.writes, got)
 			}
 		})
@@ -268,12 +281,13 @@ func TestMemoryEditAndShellSurviveSandboxReplacement(t *testing.T) {
 	h.seedMemoryStore(t, memStoreID, "Notes")
 	h.seedMemory(t, memStoreID, "/notes.md", "original")
 	h.refMemory(t, memStoreID, memMount, "read_write")
-	uses := h.suspend(t, `{"name":"edit","input":{"file_path":"/mnt/memory/notes/notes.md","old_string":"original","new_string":"edited"}}`,
-		bash("printf ' via shell' >> "+memMount+"/notes.md"), readUse(memMount+"/notes.md"))
+	calls := []string{`{"name":"edit","input":{"file_path":"/mnt/memory/notes/notes.md","old_string":"original","new_string":"edited"}}`,
+		bash("printf ' via shell' >> " + memMount + "/notes.md"), readUse(memMount + "/notes.md")}
 	for i, want := range []string{"edited", "edited via shell", "edited via shell"} {
+		use := h.suspend(t, calls[i])[0]
 		h.stepOnce(t)
 		got := h.toolResults(t)
-		if len(got) != i+1 || got[i].ToolUseID != uses[i].ID.String() || got[i].IsError {
+		if len(got) != i+1 || got[i].ToolUseID != use.ID.String() || got[i].IsError {
 			t.Fatalf("step %d: %+v", i, got)
 		}
 		if v, _ := h.memoryContent(t, memStoreID, "/notes.md"); v != want {
@@ -300,12 +314,10 @@ func TestUnconfirmedShellWritesReturnAnError(t *testing.T) {
 	h.suspend(t, bash("echo once >> /workspace/count && echo changed > "+memMount+"/new.md"), readUse("/workspace/count"))
 	h.stepOnce(t)
 	got := h.toolResults(t)
-	if len(got) != 1 || !got[0].IsError || !strings.Contains(resultText(got[0]), "memory changes could not be confirmed") {
+	if len(got) != 2 || !got[0].IsError || !strings.Contains(resultText(got[0]), "memory changes could not be confirmed") {
 		t.Fatalf("unconfirmed shell: %+v", got)
 	}
-	h.stepOnce(t)
-	got = h.toolResults(t)
-	if len(got) != 2 || got[1].IsError || strings.Count(resultText(got[1]), "once") != 1 {
+	if got[1].IsError || strings.Count(resultText(got[1]), "once") != 1 {
 		t.Fatalf("effects after continuing: %+v", got)
 	}
 }
@@ -499,8 +511,8 @@ func TestMemoryWritesThroughDirectoryLinks(t *testing.T) {
 			if got, _ := h.memoryContent(t, memStoreID, "/new.md"); got != want {
 				t.Fatalf("store = %q, want %q", got, want)
 			}
-			if got := h.toolResults(t); len(got) != 1 || got[0].ToolUseID != uses[0].ID.String() || got[0].IsError != test.reject {
-				t.Fatalf("link write: %+v, want one answer with is_error=%v", got, test.reject)
+			if got := h.toolResults(t); len(got) != 2 || got[0].ToolUseID != uses[0].ID.String() || got[0].IsError != test.reject || got[1].ToolUseID != uses[1].ID.String() || got[1].IsError {
+				t.Fatalf("link write: %+v, want first is_error=%v then success", got, test.reject)
 			}
 		})
 	}
@@ -583,10 +595,18 @@ func TestReclaimedShellDoesNotRepeatMemoryWrite(t *testing.T) {
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	sb := adopt(t, p, h)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-	defer cancel()
 	use := h.suspend(t, bash("printf X >> /workspace/counter; printf Y >> "+memMount+"/new.md; until [ -e /workspace/release ]; do sleep 0.04; done"))
 	done := make(chan error, 1)
-	go func() { _, err := h.exec.step(ctx); done <- err }()
+	go func() {
+		defer close(done)
+		_, err := h.exec.step(ctx)
+		done <- err
+	}()
+	defer func() {
+		cancel()
+		for range done {
+		}
+	}()
 	for {
 		if v, e := sb.ReadFile(ctx, memMount+"/new.md"); e == nil && string(v) == "Y" {
 			break
@@ -629,5 +649,100 @@ func TestReclaimedShellDoesNotRepeatMemoryWrite(t *testing.T) {
 	versions := h.versionsOf(t, memStoreID, "/new.md")
 	if count != "X" || ok || len(versions) != 0 || !got[0].IsError || !strings.Contains(resultText(got[0]), "unknown") || h.liveOf(t, queue.ModelTurn) != 0 {
 		t.Fatalf("reclaim: count=%q memory=%q versions=%d error=%v text=%q turns=%d", count, durable, len(versions), got[0].IsError, resultText(got[0]), h.liveOf(t, queue.ModelTurn))
+	}
+}
+
+func TestMemoryPassKeepsMovedUploadAbsent(t *testing.T) {
+	h, p := dockerRepoHarness(t)
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, memStoreID, memMount, "read_write")
+	h.seedFile(t, "file_move", "content")
+	const path = "/mnt/session/uploads/input.txt"
+	if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resources=resources||jsonb_build_array(
+        jsonb_build_object('type','file','file_id','file_move','mount_path',$2::text))
+        WHERE id=$1`, h.sid, path); err != nil {
+		t.Fatal(err)
+	}
+	h.suspend(t, bash("mv "+path+" /workspace/saved.txt && echo changed > "+memMount+"/note.md"), bash("test ! -e "+path))
+	h.stepOnce(t)
+	if h.liveOf(t, queue.ToolExec) > 0 {
+		h.stepOnce(t)
+	}
+	if results := h.toolResults(t); len(results) != 2 || results[0].IsError || results[1].IsError {
+		t.Fatalf("upload was restored between tools: %+v", results)
+	}
+	if got := readSandboxFile(t, adopt(t, p, h), "/workspace/saved.txt"); got != "content" {
+		t.Fatalf("saved: %q", got)
+	}
+	if got, _ := h.memoryContent(t, memStoreID, "/note.md"); got != "changed\n" {
+		t.Fatalf("memory: %q", got)
+	}
+}
+
+func TestMemoryAliasPointingOutOfStoreWritesOrdinaryFile(t *testing.T) {
+	h, p := dockerRepoHarness(t)
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, memStoreID, memMount, "read_write")
+	h.suspend(t, bash("mkdir /workspace/plain && ln -s /workspace/plain "+memMount+"/link"),
+		writeUse(memMount+"/link/out.txt", "normal"))
+	h.stepOnce(t)
+	if h.liveOf(t, queue.ToolExec) > 0 {
+		h.stepOnce(t)
+	}
+	results := h.toolResults(t)
+	if len(results) != 2 || results[1].IsError {
+		t.Fatalf("an ordinary write must not need a store receipt: %+v", results)
+	}
+	if got := readSandboxFile(t, adopt(t, p, h), "/workspace/plain/out.txt"); got != "normal" {
+		t.Errorf("physical path: %q", got)
+	}
+	if _, ok := h.memoryContent(t, memStoreID, "/link/out.txt"); ok {
+		t.Fatal("ordinary file pushed to store")
+	}
+}
+
+type inspectMemoryApply struct {
+	*memoryWriteSandbox
+	atPull func()
+}
+
+func (s *inspectMemoryApply) WriteFiles(ctx context.Context, writes []sandbox.FileWrite) error {
+	for _, w := range writes {
+		if w.Path == memMount+"/other.md" && string(w.Data) == "remote" && s.atPull != nil {
+			s.atPull()
+			s.atPull = nil
+		}
+	}
+	return s.fakeSandbox.WriteFiles(ctx, writes)
+}
+
+func TestMemoryApplyHoldsClaimUntilPullLands(t *testing.T) {
+	sb := &inspectMemoryApply{memoryWriteSandbox: &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}}
+	h := newHarness(t, sb.fakeSandbox)
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, memStoreID, memMount, "read_write")
+	sb.afterWrite = func() { h.seedMemory(t, memStoreID, "/other.md", "remote") }
+	sb.atPull = func() {
+		if got, _ := h.memoryContent(t, memStoreID, "/new.md"); got != "first" || len(h.toolResults(t)) != 1 {
+			t.Fatal("write and result not committed before apply")
+		}
+		if next, err := queue.New(h.pool).Claim(t.Context(), queue.ToolExec, time.Minute); err != nil || next != nil {
+			t.Fatalf("another executor can claim the tail while the old pull is still applying: %+v %v", next, err)
+		}
+	}
+	h.suspend(t, writeUse(memMount+"/new.md", "first"), writeUse(memMount+"/other.md", "second"))
+	h.stepOnce(t)
+	if sb.atPull != nil {
+		t.Fatal("missing staged pull")
+	}
+	if h.liveOf(t, queue.ToolExec) > 0 {
+		h.stepOnce(t)
+	}
+	if got, _ := h.memoryContent(t, memStoreID, "/other.md"); got != "second" || sb.files[memMount+"/other.md"] != "second" {
+		t.Fatalf("store=%q local=%q", got, sb.files[memMount+"/other.md"])
+	}
+	if got := h.toolResults(t); len(got) != 2 || got[0].IsError || got[1].IsError {
+		t.Fatalf("results: %+v", got)
 	}
 }

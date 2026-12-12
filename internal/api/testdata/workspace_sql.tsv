@@ -79,7 +79,6 @@ internal/brain/delegate.go.createAgent	1b8946e3b286dd4f	Claimed model turn suppl
 internal/brain/delegate.go.cutExhaustedRun	3355675f4e9ef205 38ec8c99af7127e4	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.liveChildren	2c6bba2cd7378d10	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.sessionStatusNow	1f0e46b08445adec	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
-internal/brain/grader.go.childEndedNotice	4e48f8a3391bb9e2	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/grader.go.gradingHistory	154c4dd34869b8a0	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/grader.go.liveChildMessage	d034d3c11ae67b0b	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/grader.go.settleEndTurn	d3200ad6575230ab	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
@@ -120,6 +119,7 @@ internal/events/thinking.go.DropThinking	1ee0bf4ce34025fa	Internal event-log ope
 internal/events/thinking.go.ThinkingBlocks	3e16d25bbbb7b857	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/thinking.go.insertThinking	f863b374ccae1a7f	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/threadmsg.go.BusyChild	93da3125ff7ff7b0	Internal event-log operation for the authorized session or its locked worker claim.
+internal/events/threadmsg.go.ChildEndedNotice	4e48f8a3391bb9e2	Thread identity is read under the authorized session lock for a child-stop notice.
 internal/events/threadmsg.go.wakeOnThreadEnded	0775a155a0b30f6d	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/threadmsg.go.wakeThread	16a242d6e0f80de2	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/toolflow.go	5ca40c6faf31b2ac 969a7b2cd85f2975 a3e4b28d3447801d	Internal event-log operation for the authorized session or its locked worker claim.

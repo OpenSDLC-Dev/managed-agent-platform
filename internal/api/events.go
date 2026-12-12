@@ -432,32 +432,18 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 			return err
 		}
 	}
-	// startWorkCycle is the primary's enqueueTurn where the turn begins a *new*
-	// cycle rather than resuming a suspended one — an idle session woken by a
-	// message or a new outcome, and the same pair redirecting a turn an
-	// interrupt just ended.
-	//
-	// It re-attempts the MCP servers the last cycle could not reach, and this
-	// delete is what makes it one. A failed catalog row is an answer rather than
-	// an absence, so the brain runs its turn without that server instead of
-	// suspending to re-dial an endpoint that just refused — which is right within
-	// a cycle and wrong across them: the discovery driver runs only when a turn
-	// suspends for a server with no row, so without this the first failure would
-	// stand for the whole life of the session, however long ago it was and
-	// whatever the operator has fixed since. Dropping the rows puts those servers
-	// back in the state a turn suspends for, so the next turn re-dials them once,
-	// and a server that is still down costs one dial per message rather than one
-	// per turn. It is the cadence the reference documents — retry on the
-	// session.status_idle → session.status_running transition — which is why the
-	// two arms that make that transition on a new cycle are the two that call
-	// this, and the resuming ones (a confirmation clearing the last gate, a tool
-	// result completing the set) are not: their turn is already under way.
-	startWorkCycle := func(ctx context.Context, tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM mcp_catalogs WHERE session_id = $1 AND status = 'failed'`, id); err != nil {
-			return err
+	// A new message waking an idle thread starts a new work cycle, as
+	// does an outcome or interrupt redirect on the primary. Retry failed
+	// MCP discovery once per new cycle. Answering a tool or confirming
+	// it resumes the existing cycle and keeps its failed listings.
+	startWorkCycle := func(tid domain.ID) func(context.Context, pgx.Tx) error {
+		return func(ctx context.Context, tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx,
+				`DELETE FROM mcp_catalogs WHERE session_id = $1 AND status = 'failed'`, id); err != nil {
+				return err
+			}
+			return enqueueTurn(tid)(ctx, tx)
 		}
-		return enqueueTurn("")(ctx, tx)
 	}
 
 	// Each denial is answered with an error result (the model protocol
@@ -657,7 +643,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 				thens = append(thens, enqueueTurn(""))
 			}
 			if out.resumed {
-				thens = append(thens, startWorkCycle)
+				thens = append(thens, startWorkCycle(""))
 			}
 			outcomeFlip = outcomeFlip || out.outcomeFlip
 		case settles:
@@ -735,7 +721,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 				return nil, err
 			}
 			layout.woke("", pair)
-			thens = append(thens, startWorkCycle)
+			thens = append(thens, startWorkCycle(""))
 		}
 		if !isPrimary && a.message {
 			// RouteInbound admitted this child only for a lost tool reply.
@@ -745,7 +731,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 				return nil, err
 			}
 			layout.woke(tid, pair)
-			thens = append(thens, enqueueTurn(tid))
+			thens = append(thens, startWorkCycle(tid))
 		}
 	}
 	// An interrupt is consumed right here, on receipt, whatever it reaches, as

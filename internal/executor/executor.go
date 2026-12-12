@@ -37,9 +37,9 @@
 // for a built-in tool, commits the agent.tool_use intents and enqueues one
 // tool_exec item; this executor answers every unanswered agent.tool_use for the
 // session, then — once the set is complete — enqueues the model_turn that wakes
-// the brain to continue. The result append, the resume enqueue, and the item's
-// completion are one transaction under the session row lock, so a concurrent
-// trigger never sees a gap.
+// the brain to continue. A memory checkpoint commits the finished prefix
+// under the running claim. The final drain schedules any remaining work
+// and releases the item in one transaction under the session row lock.
 //
 // A lease serializes live owners. The session log records a possible
 // write before dispatch. On lease loss, a replacement closes unanswered
@@ -474,9 +474,7 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 	}
 	kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
 
-	run, faultErr, runErr := e.provisionAndRun(kctx, item, sess, keeper.Progress)
-	// Whatever the paths below decide, the sync's span ends once.
-	defer run.memory.end(ctx)
+	run, faultErr, runErr := e.provisionAndRun(kctx, item, sess, keeper)
 	if kerr := keeper.Close(); kerr != nil {
 		if !errors.Is(kerr, queue.ErrWorkStalled) {
 			// A replacement owns settlement, including any unanswered starts.
@@ -513,7 +511,6 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 		}
 		return fmt.Errorf("append tool results: %w", err)
 	}
-	e.applyMemory(ctx, run.memory)
 	return faultErr
 }
 
@@ -539,10 +536,12 @@ type toolRun struct {
 	skills           skillRecords
 	memory           *memorySync
 	check            *memoryCheck
+	tail             []toolUse
 }
 
-// A tool fault commits completed results. A setup error commits nothing.
-func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess sessionRun, progress func()) (toolRun, error, error) {
+// Preserve the prepared sandbox through every checkpoint in the batch.
+func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess sessionRun, keeper *queue.LeaseKeeper) (toolRun, error, error) {
+	progress := keeper.Progress
 	sb, err := e.provisionSandbox(ctx, item.SessionID, sess, progress)
 	if err != nil {
 		return toolRun{}, nil, err
@@ -618,12 +617,28 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
 	})
 	nested := newNestedSkills(sb, item.SessionID, present, countRepoSkills(sess.repoSkills)+countRepoSkills(repoSkills))
-	run, faultErr := e.runTools(ctx, sb, item, uses, sess.memories, nested, progress)
-	run.skills = skillRecords{repo: repoSkills, nested: nested.found}
-	if faultErr == nil && run.unknown.ID == "" && !run.interruptedWrite {
+	for {
+		run, faultErr := e.runTools(ctx, sb, item, uses, sess.memories, nested, progress)
+		run.skills = skillRecords{repo: repoSkills, nested: nested.found}
+		if faultErr != nil || run.unknown.ID != "" || run.interruptedWrite {
+			return run, faultErr, nil
+		}
 		run.memory = e.readMemory(ctx, sb, item.SessionID, synced, progress)
+		if run.memory == nil && run.check == nil {
+			return run, nil, nil
+		}
+		if err := e.commitMemoryRun(ctx, item, keeper, &run); err != nil {
+			return toolRun{}, nil, err
+		}
+		if len(run.tail) == 0 {
+			return toolRun{}, nil, nil
+		}
+		// Only the remaining calls may run. Keep the sandbox and the skill
+		// discovery state, but never record a prior answer or finding twice.
+		uses = run.tail
+		repoSkills = nil
+		clear(nested.found)
 	}
-	return run, faultErr, nil
 }
 
 // skillRecords is what a run found of its repositories' skills: each newly
@@ -925,7 +940,7 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, item *queue
 		}
 	}
 	var run toolRun
-	for _, u := range uses {
+	for i, u := range uses {
 		if answered, err := events.Answered(ctx, e.pool, sid, u.id); err != nil {
 			return run, fmt.Errorf("tool %s (%s): answered check: %w", u.name, u.id, err)
 		} else if answered {
@@ -972,9 +987,10 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, item *queue
 		run.results = append(run.results, ev)
 		progress()
 		// Settle the write before a later tool can lose the sandbox or
-		// modify the same path. settleDrain requeues unanswered uses.
+		// modify the same path. Keep the claim through the apply.
 		run.check = checkMemoryWrite(u, res, mounts, archived)
 		if run.check != nil {
+			run.tail = uses[i+1:]
 			break
 		}
 	}

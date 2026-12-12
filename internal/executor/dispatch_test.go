@@ -355,3 +355,41 @@ func TestDispatchExpiresWhileBlocked(t *testing.T) {
 		})
 	}
 }
+
+func TestUnknownToolNotifiesCoordinatorAfterChildPause(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sibling bool
+	}{
+		{"last-busy-child", false},
+		{"sibling-awaits-approval", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &fakeSandbox{failPath: "lost.txt"}
+			h := newHarness(t, sb)
+			h.setThread(t, domain.PrimaryThreadID(h.sid), "idle", `{"type":"end_turn"}`)
+			child := h.childThread(t, "running")
+			if tc.sibling {
+				sibling := h.childThread(t, "idle")
+				ask := h.appendOn(t, sibling, domain.EventAgentToolUse, withPerm(writeUse("ask.txt", "ok"), "ask"))
+				h.setThread(t, sibling, "idle", `{"type":"requires_action","event_ids":["`+ask.String()+`"]}`)
+			}
+			id := h.appendOn(t, child, domain.EventAgentToolUse, writeUse("lost.txt", "one"))
+			h.enqueueToolExec(t)
+			h.stepOnce(t)
+			h.checkUnknown(t, child, id)
+			turns := h.liveTurnThreads(t)
+			if tc.sibling && len(turns) != 0 || !tc.sibling && (len(turns) != 1 || turns[0] != "") {
+				t.Fatalf("coordinator turn count = %d, threads = %q", len(turns), turns)
+			}
+			var count int
+			var message string
+			err := h.pool.QueryRow(t.Context(), `SELECT count(*), COALESCE(max(payload->'content'->0->>'text'),'')
+				FROM events WHERE session_id=$1 AND thread_id IS NULL AND type='agent.thread_message_received'
+					AND payload->>'from_session_thread_id'=$2`, h.sid, child).Scan(&count, &message)
+			if err != nil || count != 1 || !strings.Contains(message, "unknown") || !strings.Contains(message, id.String()) || !strings.Contains(message, "user") {
+				t.Fatalf("notices = %d, text = %q, err = %v", count, message, err)
+			}
+		})
+	}
+}
