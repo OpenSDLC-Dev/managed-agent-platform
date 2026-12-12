@@ -218,6 +218,7 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 		}
 		ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
 		out = append(out, ev)
+		delete(retry, u.id.String())
 		if failure.message != "" {
 			ev, err := mcpFailureEvent(u.server, failure)
 			if err != nil {

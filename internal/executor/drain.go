@@ -123,10 +123,13 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 		}
 	}
 	kind := execKinds[class]
-	if kind == "" {
+	// A call can interrupt a delayed discovery pass. Keep its item until
+	// discovery itself settles, even after the last call is answered.
+	discovery := own == queue.MCPExec && item.MCPLookup[discoveryLookup] > 0
+	if kind == "" && !discovery {
 		return e.queue.Complete(ctx, tx, item)
 	}
-	if kind != own {
+	if kind != "" && kind != own {
 		if _, err := e.queue.Enqueue(ctx, tx, item.EnvironmentID, item.SessionID, kind); err != nil {
 			return err
 		}
@@ -138,7 +141,7 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 		return e.queue.Assert(ctx, tx, item)
 	case kind == own && opts.retry != nil:
 		return e.requeueMCPLookup(ctx, tx, item, opts.retry)
-	case kind == own:
+	case kind == own || discovery:
 		return e.queue.Requeue(ctx, tx, item)
 	default:
 		return e.queue.Complete(ctx, tx, item)

@@ -27,7 +27,26 @@ func (f *mcpLookupFault) Error() string { return f.cause.Error() }
 func (f *mcpLookupFault) Unwrap() error { return f.cause }
 
 func lastMCPLookup(retry queue.MCPLookupRetry, operation string) bool {
-	return retry.Operation == operation && retry.Faults >= maxMCPLookupAttempts-1
+	return retry[operation] >= maxMCPLookupAttempts-1
+}
+
+// An interrupted call can disappear between claims. Keep only the
+// budgets that can still be spent, including a discovery pass preempted
+// by a newly runnable call.
+func pendingMCPLookups(retry queue.MCPLookupRetry, calls []mcpToolUse) queue.MCPLookupRetry {
+	if len(retry) == 0 {
+		return nil
+	}
+	pending := make(queue.MCPLookupRetry)
+	if n := retry[discoveryLookup]; n > 0 {
+		pending[discoveryLookup] = n
+	}
+	for _, u := range calls {
+		if n := retry[u.id.String()]; n > 0 {
+			pending[u.id.String()] = n
+		}
+	}
+	return pending
 }
 
 // Called after the keeper has stopped, with the last acknowledged lease.
@@ -45,7 +64,7 @@ func (e *Executor) recordMCPLookup(ctx context.Context, item *queue.Item, err er
 
 func (e *Executor) requeueMCPLookup(ctx context.Context, db queue.DB, item *queue.Item, fault *mcpLookupFault) error {
 	delay := 2 * time.Second
-	if item.MCPLookup.Operation == fault.operation && item.MCPLookup.Faults > 0 {
+	if item.MCPLookup[fault.operation] > 0 {
 		delay *= 2
 	}
 	return e.queue.RequeueMCPLookup(ctx, db, item, fault.operation, delay)

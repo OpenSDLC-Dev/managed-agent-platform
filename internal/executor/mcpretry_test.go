@@ -3,10 +3,15 @@ package executor
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api/apitest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp/mcptest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
@@ -243,5 +248,115 @@ func TestMCPLookupPassDeadlineBoundsCatalog(t *testing.T) {
 	}
 	if h.liveOf(t, queue.MCPExec) != 1 || h.liveOf(t, queue.ModelTurn) != 0 || len(h.sessionErrors(t)) != 0 {
 		t.Fatal("failed catalog read settled discovery or reported an endpoint error")
+	}
+}
+
+// A confirmation can put an older use in front of a call that is
+// already on its last attempt. Neither that use's lookup failure nor
+// an ordinary pass boundary may give the original call more attempts.
+func TestMCPLookupOlderApproval(t *testing.T) {
+	for _, earlier := range []string{"lookup outage", "ordinary requeue"} {
+		t.Run(earlier, func(t *testing.T) {
+			h := mcpHarness(t)
+			url := serveInterceptingCalls(t, mcptest.Tool{Name: "ask", Blocks: []mcptest.Block{{Type: "text", Text: "ok"}}}, func() {
+				if _, err := h.pool.Exec(t.Context(), "ALTER TABLE vault_credentials RENAME TO unavailable_during_test"); err != nil {
+					t.Error(err)
+				}
+			})
+			h.attachVaultWithMCPCredential(t, url, "unused")
+			h.declareListedMCPServers(t, [2]string{"down", url})
+			child := h.lookupChild(t, url)
+			use := h.appendOn(t, child, domain.EventAgentMCPToolUse, withPerm(`{"name":"ask","mcp_server_name":"down","input":{}}`, "ask"))
+			h.setThread(t, child, "idle", `{"type":"requires_action","event_ids":["`+use.String()+`"]}`)
+			primary := h.appendMCPToolUse(t, "down", "ask", `{}`)
+			h.enqueueMCP(t)
+			if _, err := h.pool.Exec(t.Context(), "ALTER TABLE vault_credentials RENAME TO unavailable_during_test"); err != nil {
+				t.Fatal(err)
+			}
+			h.failLookupTwice(t, primary)
+			h.sendLookupEvent(t, `{"type":"user.tool_confirmation","result":"allow","tool_use_id":"`+use.String()+`"}`)
+			if earlier == "lookup outage" {
+				h.failLookupTwice(t, use.String())
+			} else {
+				if _, err := h.pool.Exec(t.Context(), "ALTER TABLE unavailable_during_test RENAME TO vault_credentials"); err != nil {
+					t.Fatal(err)
+				}
+				h.exec.cfg.MCPPassTimeout = time.Nanosecond
+				h.stepOnce(t)
+				if got := h.mcpResults(t); len(got) != 1 || got[0]["mcp_tool_use_id"] != use.String() || got[0]["is_error"] == true {
+					t.Fatalf("earlier answer: %v", got)
+				}
+			}
+			if err := h.runMCPAttempt(t); err != nil {
+				t.Fatalf("last attempt: %v", err)
+			}
+			got := h.mcpResults(t)
+			if len(got) != 2 || got[0]["mcp_tool_use_id"] != use.String() || got[1]["mcp_tool_use_id"] != primary || got[1]["is_error"] != true || h.liveOf(t, queue.MCPExec) != 0 {
+				t.Fatalf("expected two answers without another retry, got %v", got)
+			}
+		})
+	}
+}
+
+// A ready sibling can start a call while the primary is waiting for
+// discovery. The third discovery attempt is still the last one.
+func TestMCPLookupDiscoverySurvivesSibling(t *testing.T) {
+	for _, outcome := range []string{"interrupt", "settle"} {
+		t.Run(outcome, func(t *testing.T) {
+			h := mcpHarness(t)
+			const url = "http://127.0.0.1:1/mcp"
+			h.attachVaultWithMCPCredential(t, url, "unused")
+			h.declareMCPServers(t, [2]string{"docs", url})
+			child := h.lookupChild(t, url)
+			h.setThread(t, child, "running", "")
+			h.enqueueMCP(t)
+			h.breakTheCredentialQuery(t)
+			h.failLookupTwice(t, discoveryLookup)
+			use := h.appendOn(t, child, domain.EventAgentMCPToolUse, withPerm(`{"name":"ask","mcp_server_name":"down","input":{}}`, "allow"))
+			h.failLookupTwice(t, use.String())
+			if outcome == "interrupt" {
+				h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`)
+			} else if err := h.runMCPAttempt(t); err != nil {
+				t.Fatalf("settle sibling: %v", err)
+			}
+			if err := h.runMCPAttempt(t); err != nil {
+				t.Fatalf("last discovery attempt: %v", err)
+			}
+			if row := h.catalog(t)["docs"]; row.status != "failed" || h.liveOf(t, queue.MCPExec) != 0 {
+				t.Fatalf("discovery did not settle: %+v", row)
+			}
+		})
+	}
+}
+
+func (h *harness) lookupChild(t *testing.T, url string) domain.ID {
+	t.Helper()
+	child := pgtest.NewChildThreadWithAgent(t, h.pool, h.sid, strings.ReplaceAll(lookupThreadAgent, "http://127.0.0.1:1/mcp", url))
+	if _, err := h.pool.Exec(t.Context(), `INSERT INTO mcp_catalogs (session_id,thread_id,server_name,url,status) VALUES ($1,$2,'down',$3,'ready')`, h.sid, child, url); err != nil {
+		t.Fatal(err)
+	}
+	return child
+}
+
+func (h *harness) failLookupTwice(t *testing.T, operation string) {
+	t.Helper()
+	for range 2 {
+		var fault *mcpLookupFault
+		if err := h.runMCPAttempt(t); !errors.As(err, &fault) || fault.operation != operation {
+			t.Fatalf("lookup %s: %v", operation, err)
+		}
+		h.expireMCPAttempt(t)
+	}
+}
+
+func (h *harness) sendLookupEvent(t *testing.T, event string) {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/sessions/"+h.sid.String()+"/events", strings.NewReader(`{"events":[`+event+`]}`))
+	req.Header.Set("x-api-key", apitest.OwnedKey(t, h.pool))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	api.NewHandler(h.pool, h.blobs, h.cipher, nil).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send event: %d %s", rec.Code, rec.Body.String())
 	}
 }

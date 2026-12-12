@@ -136,6 +136,7 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 	if err != nil {
 		return err
 	}
+	item.MCPLookup = pendingMCPLookups(item.MCPLookup, calls)
 	if len(calls) > 0 {
 		return e.answerMCPCalls(ctx, item, sess, calls)
 	}
@@ -194,6 +195,7 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 	if runErr != nil {
 		return e.recordMCPLookup(ctx, item, runErr)
 	}
+	delete(item.MCPLookup, discoveryLookup)
 	return e.settleMCP(ctx, item, rows)
 }
 

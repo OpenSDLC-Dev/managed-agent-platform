@@ -3,6 +3,7 @@ package queue_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -18,18 +19,18 @@ func TestMCPLookupFaultBelongsToTheClaimAndOperation(t *testing.T) {
 	if _, err := q.Enqueue(ctx, pool, envID, sid, queue.MCPExec); err != nil {
 		t.Fatal(err)
 	}
-	claim := func(op string, faults int) *queue.Item {
+	claim := func(want queue.MCPLookupRetry) *queue.Item {
 		t.Helper()
 		item, err := q.Claim(ctx, queue.MCPExec, time.Minute)
 		if err != nil || item == nil {
 			t.Fatalf("claim: %+v %v", item, err)
 		}
-		if got := item.MCPLookup; got.Operation != op || got.Faults != faults {
-			t.Fatalf("lookup: %+v, want %s/%d", got, op, faults)
+		if got := item.MCPLookup; !maps.Equal(got, want) {
+			t.Fatalf("lookup: %+v, want %+v", got, want)
 		}
 		return item
 	}
-	first := claim("", 0)
+	first := claim(nil)
 	other := *first
 	other.WorkspaceID = "different"
 	if err := q.RequeueMCPLookup(ctx, pool, &other, "wrong-workspace", time.Minute); !errors.Is(err, queue.ErrLeaseLost) {
@@ -42,7 +43,7 @@ func TestMCPLookupFaultBelongsToTheClaimAndOperation(t *testing.T) {
 		t.Fatalf("bypassed retry delay: %v %v", early, err)
 	}
 	lapseLease(t, pool, first.ID)
-	second := claim("first", 1)
+	second := claim(queue.MCPLookupRetry{"first": 1})
 	// Even matching the new expiry must not let the old generation write.
 	first.Lease = second.Lease
 	if err := q.RequeueMCPLookup(ctx, pool, first, "stale", time.Minute); !errors.Is(err, queue.ErrLeaseLost) {
@@ -52,11 +53,17 @@ func TestMCPLookupFaultBelongsToTheClaimAndOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	lapseLease(t, pool, second.ID)
-	third := claim("second", 1)
+	third := claim(queue.MCPLookupRetry{"first": 1, "second": 1})
+	delete(third.MCPLookup, "second")
 	if err := q.Requeue(ctx, pool, third); err != nil {
 		t.Fatal(err)
 	}
-	claim("", 0)
+	fourth := claim(queue.MCPLookupRetry{"first": 1})
+	delete(fourth.MCPLookup, "first")
+	if err := q.Requeue(ctx, pool, fourth); err != nil {
+		t.Fatal(err)
+	}
+	claim(nil)
 }
 
 // A lookup retry may settle behind another writer. The backoff must
