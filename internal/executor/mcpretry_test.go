@@ -16,6 +16,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
+	"github.com/jackc/pgx/v5"
 )
 
 // Give every claim to a new executor. No timer or process-local counter can
@@ -452,6 +453,42 @@ func TestMCPLookupWatchdog(t *testing.T) {
 	}
 }
 
+// Run a claim until the lookup blocks on tx, change the session, then
+// let the lookup finish before the executor can settle.
+func (h *harness) blockedLookup(t *testing.T, ctx context.Context, tx pgx.Tx, change func()) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pid := int(tx.Conn().PgConn().PID())
+	item, err := h.queue.Claim(ctx, queue.MCPExec, time.Minute)
+	if err != nil || item == nil {
+		t.Fatalf("claim %v %v", item, err)
+	}
+	done := make(chan error, 1)
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); done <- h.exec.processMCP(workspace.WithID(ctx, item.WorkspaceID), item) }()
+	defer func() { cancel(); <-stopped }()
+	for {
+		var blocked bool
+		if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("not blocked: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	change()
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return <-done
+}
+
 // A thread-scoped interrupt can answer the failed use between the last
 // watcher tick and the session lock. Another thread is ready immediately.
 func TestMCPLookupInterruptedUseDoesNotDelaySibling(t *testing.T) {
@@ -471,10 +508,6 @@ func TestMCPLookupInterruptedUseDoesNotDelaySibling(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer tx.Rollback(t.Context())
-			var pid int
-			if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-				t.Fatal(err)
-			}
 			block := func() {
 				if _, err := tx.Exec(ctx, "ALTER TABLE vault_credentials RENAME TO unavailable_during_test"); err != nil {
 					t.Error(err)
@@ -493,33 +526,10 @@ func TestMCPLookupInterruptedUseDoesNotDelaySibling(t *testing.T) {
 			use := h.appendOn(t, child, domain.EventAgentMCPToolUse, withPerm(`{"name":"ask","mcp_server_name":"down","input":{}}`, "allow"))
 			h.appendMCPToolUse(t, "down", "ask", `{}`)
 			h.enqueueMCP(t)
-			item, err := h.queue.Claim(ctx, queue.MCPExec, time.Minute)
-			if err != nil || item == nil {
-				t.Fatalf("claim %v %v", item, err)
-			}
-			done := make(chan error, 1)
-			stopped := make(chan struct{})
-			go func() { defer close(stopped); done <- h.exec.processMCP(workspace.WithID(ctx, item.WorkspaceID), item) }()
-			defer func() { cancel(); <-stopped }()
-			for {
-				var blocked bool
-				if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked); err != nil {
-					t.Fatal(err)
-				}
-				if blocked {
-					break
-				}
-				select {
-				case err := <-done:
-					t.Fatalf("not blocked: %v", err)
-				case <-time.After(10 * time.Millisecond):
-				}
-			}
-			h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`)
-			if err := tx.Commit(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := <-done; err != nil {
+			err = h.blockedLookup(t, ctx, tx, func() {
+				h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`)
+			})
+			if err != nil {
 				var f *mcpLookupFault
 				if !errors.As(err, &f) || f.operation != use.String() {
 					t.Fatal(err)
@@ -564,5 +574,111 @@ func TestMCPLookupChildWakeKeepsPrimaryBudget(t *testing.T) {
 	}
 	if events := h.sessionErrors(t); len(events) != 2 || events[1].ThreadID != child || h.liveOf(t, queue.MCPExec) != 0 {
 		t.Fatalf("the child must settle separately: %v", events)
+	}
+}
+
+// Keep the original test data across a temporary lookup outage.
+func (h *harness) setLookupAvailable(t *testing.T, available bool) {
+	t.Helper()
+	query := "ALTER TABLE vault_credentials RENAME TO unavailable_during_test"
+	if available {
+		query = "ALTER TABLE unavailable_during_test RENAME TO vault_credentials"
+	}
+	if _, err := h.pool.Exec(t.Context(), query); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPLookupInterruptDuringBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		attempts  int
+		unrelated bool
+	}{
+		{"first", 1, false}, {"second", 2, false}, {"unrelated", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := mcpHarness(t)
+			url, seen := serveRequiringBearer(t, "local", mcptest.Tool{Name: "ask", Result: "done"})
+			h.attachVaultWithMCPCredential(t, url, "local")
+			h.declareListedMCPServers(t, [2]string{"down", url})
+			child := h.lookupChild(t, url)
+			h.setThread(t, child, "running", "")
+			if tc.unrelated {
+				h.appendMCPToolUse(t, "down", "ask", `{}`)
+			}
+			id := h.appendOn(t, child, domain.EventAgentMCPToolUse, withPerm(`{"name":"ask","mcp_server_name":"down","input":{}}`, "allow"))
+			if !tc.unrelated {
+				h.appendMCPToolUse(t, "down", "ask", `{}`)
+			}
+			h.enqueueMCP(t)
+			h.setLookupAvailable(t, false)
+			for i := 1; i <= tc.attempts; i++ {
+				var fault *mcpLookupFault
+				if err := h.runMCPAttempt(t); !errors.As(err, &fault) || (fault.operation == id.String()) == tc.unrelated {
+					t.Fatalf("attempt %d: %v", i, err)
+				}
+				h.checkLookupDelay(t, i)
+				if i < tc.attempts {
+					h.expireMCPAttempt(t)
+				}
+			}
+			h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`)
+			if tc.unrelated {
+				// The primary's own backoff is still in force.
+				h.checkLookupDelay(t, tc.attempts)
+				h.expireMCPAttempt(t)
+			}
+			h.setLookupAvailable(t, true)
+			if err := h.runMCPAttempt(t); err != nil {
+				t.Fatal(err)
+			}
+			got := h.mcpResults(t)
+			if _, sent := seen(); !sent || len(got) != 2 || got[0]["mcp_tool_use_id"] != id.String() || got[0]["is_error"] != true || got[1]["is_error"] == true || h.liveOf(t, queue.MCPExec) != 0 {
+				t.Fatalf("sent=%v results=%v", sent, got)
+			}
+		})
+	}
+}
+
+// Discovery finishes its third attempt while a child adds work to the same
+// item. Even if that work disappears before the next claim, the failed
+// listing cannot get a fourth attempt in the same generation.
+func TestMCPLookupCompletedDiscoveryStaysSettled(t *testing.T) {
+	h := mcpHarnessWith(t, Config{LeaseTTL: time.Minute})
+	url, seen := serveRequiringBearer(t, "local", mcptest.Tool{Name: "ask", Result: "done"})
+	h.attachVaultWithMCPCredential(t, url, "local")
+	h.declareMCPServers(t, [2]string{"down", url})
+	child := h.lookupChild(t, url)
+	h.setThread(t, child, "running", "")
+	h.enqueueMCP(t)
+	h.setLookupAvailable(t, false)
+	h.failLookupTwice(t, discoveryLookup)
+	h.setLookupAvailable(t, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(t.Context())
+	if _, err := tx.Exec(ctx, "ALTER TABLE vault_credentials RENAME TO unavailable_during_test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.blockedLookup(t, ctx, tx, func() {
+		h.appendOn(t, child, domain.EventAgentMCPToolUse, withPerm(`{"name":"ask","mcp_server_name":"down","input":{}}`, "allow"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if h.catalog(t)["down"].reason != mcpLookupUnavailable || h.liveOf(t, queue.MCPExec) != 1 {
+		t.Fatal("missing completed discovery or pending sibling")
+	}
+	h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`)
+	h.setLookupAvailable(t, true)
+	if err := h.runMCPAttempt(t); err != nil {
+		t.Fatal(err)
+	}
+	if _, sent := seen(); sent || h.catalog(t)["down"].reason != mcpLookupUnavailable || len(h.sessionErrors(t)) != 1 || h.liveOf(t, queue.MCPExec) != 0 {
+		t.Fatalf("settled discovery ran again: contacted=%v row=%+v", sent, h.catalog(t)["down"])
 	}
 }

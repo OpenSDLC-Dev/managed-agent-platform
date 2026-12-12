@@ -211,9 +211,8 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 			return runErr
 		}
 	}
-	if !hasPendingDiscovery(item.MCPLookup) {
-		item.MCPLookup = nil
-	}
+	// Keep settled generations until completion. A sibling may have
+	// added work while we listed, then disappear before the next claim.
 	return errors.Join(runErr, e.settleMCP(ctx, item, rows))
 }
 

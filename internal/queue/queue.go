@@ -35,6 +35,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/inferencetoken"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/telemetry"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -649,14 +650,14 @@ func (q *Queue) extend(ctx context.Context, item *Item, ttl time.Duration, requi
 // (input that arrived mid-turn) and chains it under the item's existing
 // live slot — an Enqueue would be suppressed by it. Requires the lease.
 func (q *Queue) Requeue(ctx context.Context, db DB, item *Item) error {
-	return q.requeue(ctx, db, item, 0, 0, item.MCPLookup)
+	return q.requeue(ctx, db, item, 0, 0, item.MCPLookup, "")
 }
 
 // RequeueAfter hands a claimed item back with a retry delay. The existing lease
 // column holds its earliest next claim, so all replicas skip the deferred item
 // while remaining free to serve other sessions. Requires the current lease.
 func (q *Queue) RequeueAfter(ctx context.Context, db DB, item *Item, delay time.Duration) error {
-	return q.requeue(ctx, db, item, 0, delay, item.MCPLookup)
+	return q.requeue(ctx, db, item, 0, delay, item.MCPLookup, "")
 }
 
 // RequeueSettlement is Requeue for the one chain nobody feeds. A delegated
@@ -675,7 +676,7 @@ func (q *Queue) RequeueAfter(ctx context.Context, db DB, item *Item, delay time.
 // starts a fresh run, deliberately, because a message from another agent is
 // input like any other. Requires the lease, exactly as Requeue does.
 func (q *Queue) RequeueSettlement(ctx context.Context, db DB, item *Item, chain int) error {
-	return q.requeue(ctx, db, item, chain, 0, nil)
+	return q.requeue(ctx, db, item, chain, 0, nil, "")
 }
 
 // RequeueAsGrading hands a claimed outputs_harvest item back as a grading
@@ -702,7 +703,7 @@ func (q *Queue) RequeueAsGrading(ctx context.Context, db DB, item *Item) error {
 	return nil
 }
 
-// MCPLookupRetry counts faults by discovery or tool use ID. A newly
+// MCPLookupRetry tracks discovery generations and tool use IDs. A newly
 // approved call can precede another call that has already spent attempts.
 // Never record an endpoint, credential or error in this metadata.
 type MCPLookupRetry map[string]int
@@ -716,7 +717,31 @@ func (q *Queue) RequeueMCPLookup(ctx context.Context, db DB, item *Item, operati
 	retry := make(MCPLookupRetry, len(item.MCPLookup)+1)
 	maps.Copy(retry, item.MCPLookup)
 	retry[operation]++
-	return q.requeue(ctx, db, item, 0, delay, retry)
+	return q.requeue(ctx, db, item, 0, delay, retry, operation)
+}
+
+// ReleaseMCPLookup clears a queued delay only when its own call was
+// closed under the session lock. The item can carry other retry counts
+// and serve runnable siblings. Never shorten an active holder's lease.
+func ReleaseMCPLookup(ctx context.Context, tx pgx.Tx, sid domain.ID, closed []events.ToolUseRef) error {
+	var ids []string
+	for _, use := range closed {
+		if use.Type == domain.EventAgentMCPToolUse {
+			ids = append(ids, use.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE work_items
+     SET lease_expires_at=NULL, updated_at=clock_timestamp(),
+         metadata=jsonb_set(metadata - 'mcp_wait_for', '{mcp_lookup}', (metadata->'mcp_lookup') - $3::text[])
+     WHERE session_id=$1 AND workspace_id=$2 AND kind='mcp_exec' AND state='queued'
+       AND metadata->>'mcp_wait_for'=ANY($3::text[])`, sid.String(), workspace.ID(ctx), ids)
+	if err != nil {
+		return fmt.Errorf("queue: release interrupted mcp lookup: %w", err)
+	}
+	return nil
 }
 
 // requeue is the shared body of the requeue variants: the lease proof is written
@@ -731,7 +756,7 @@ func (q *Queue) RequeueMCPLookup(ctx context.Context, db DB, item *Item, operati
 // and since only the delegation settlement passes a positive count, and it
 // only ever holds a model_turn item, the key cannot reach the wire work
 // object either way (workAPIScope is tool_exec only).
-func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay time.Duration, lookup MCPLookupRetry) error {
+func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay time.Duration, lookup MCPLookupRetry, waitFor string) error {
 	// PostgreSQL can evaluate the UPDATE's timestamps before waiting
 	// on its target row. Take that lock first so a blocked settlement
 	// still gets the full backoff, even inside an older transaction.
@@ -751,11 +776,11 @@ func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay
 		     metadata = CASE WHEN $5::int > 0
 		                     THEN jsonb_set(metadata, '{settlement_chain}', to_jsonb($5::int), true)
 		                     WHEN kind='mcp_exec' AND $7::jsonb <> '{}'::jsonb
-		                     THEN jsonb_set(metadata, '{mcp_lookup}', $7::jsonb, true)
-		                     WHEN kind='mcp_exec' THEN metadata - 'mcp_lookup'
+		                     THEN metadata || jsonb_build_object('mcp_lookup', $7::jsonb, 'mcp_wait_for', $9::text)
+		                     WHEN kind='mcp_exec' THEN metadata - 'mcp_lookup' - 'mcp_wait_for'
 		                     ELSE metadata - 'settlement_chain' END
 		 FROM retry WHERE work_items.id = retry.id AND work_items.workspace_id = $8`,
-		item.ID, item.Lease, item.claimGeneration, item.leaseState(), chain, delay.Seconds(), lookup, item.WorkspaceID)
+		item.ID, item.Lease, item.claimGeneration, item.leaseState(), chain, delay.Seconds(), lookup, item.WorkspaceID, waitFor)
 	if err != nil {
 		return fmt.Errorf("queue: requeue %s: %w", item.ID, err)
 	}

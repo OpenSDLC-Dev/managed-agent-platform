@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 func TestMCPLookupFaultBelongsToTheClaimAndOperation(t *testing.T) {
@@ -123,5 +126,65 @@ func TestMCPLookupDelayStartsAfterLock(t *testing.T) {
 	}
 	if retry.Before(held.Add(delay)) {
 		t.Fatalf("backoff while still locked: %v left, want at least %v", retry.Sub(held), delay)
+	}
+}
+
+// A queued delay belongs to one call even when the item remembers two.
+// Closing an earlier use must not shorten the later one's wait, and
+// closing a use on an active item must not alter the current claim.
+func TestMCPLookupReleaseIsScopedToTheDelayedUse(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.NewPool(t)
+	sid, env := pgtest.NewSession(t, pool, "cloud")
+	q := queue.New(pool)
+	if _, err := q.Enqueue(ctx, pool, env, sid, queue.MCPExec); err != nil {
+		t.Fatal(err)
+	}
+	claim := func() *queue.Item {
+		t.Helper()
+		item, err := q.Claim(ctx, queue.MCPExec, time.Minute)
+		if err != nil || item == nil {
+			t.Fatalf("claim: %v, %v", item, err)
+		}
+		return item
+	}
+	item := claim()
+	release := func(workspaceID, id string) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		closed := []events.ToolUseRef{{Type: domain.EventAgentMCPToolUse, ID: id}}
+		if err := queue.ReleaseMCPLookup(workspace.WithID(ctx, workspaceID), tx, sid, closed); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	item.MCPLookup = queue.MCPLookupRetry{"first": 1}
+	if err := q.RequeueMCPLookup(ctx, pool, item, "second", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	release("other", "second")
+	release(item.WorkspaceID, "first")
+	if early, err := q.Claim(ctx, queue.MCPExec, time.Minute); err != nil || early != nil {
+		t.Fatalf("unrelated release: %v %v", early, err)
+	}
+	release(item.WorkspaceID, "second")
+	item = claim()
+	if !maps.Equal(item.MCPLookup, queue.MCPLookupRetry{"first": 1}) {
+		t.Fatalf("lookup: %v", item.MCPLookup)
+	}
+	if err := q.RequeueMCPLookup(ctx, pool, item, "first", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	lapseLease(t, pool, item.ID)
+	item = claim()
+	release(item.WorkspaceID, "first")
+	if err := q.Assert(ctx, pool, item); err != nil {
+		t.Fatalf("active lease changed: %v", err)
 	}
 }
