@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -74,12 +75,24 @@ func (h *harness) checkLostMCP(t *testing.T, id string) {
 func TestMCPLostReplyKeepsPrefixAndStopsTheTurn(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		lose func(http.ResponseWriter)
+		lose func(http.ResponseWriter, json.RawMessage)
 	}{
-		{"gateway failure", func(w http.ResponseWriter) { http.Error(w, "gateway-detail", http.StatusBadGateway) }},
-		{"rate limited", func(w http.ResponseWriter) { http.Error(w, "gateway-detail", http.StatusTooManyRequests) }},
-		{"connection lost", func(http.ResponseWriter) { panic(http.ErrAbortHandler) }},
-		{"incomplete response", func(w http.ResponseWriter) {
+		{"gateway failure", func(w http.ResponseWriter, _ json.RawMessage) { http.Error(w, "gateway-detail", http.StatusBadGateway) }},
+		{"rate limited", func(w http.ResponseWriter, _ json.RawMessage) {
+			http.Error(w, "gateway-detail", http.StatusTooManyRequests)
+		}},
+		{"missing outcome", func(w http.ResponseWriter, id json.RawMessage) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":null}`, id)
+		}},
+		{"invalid stream outcome", func(w http.ResponseWriter, id json.RawMessage) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			// Non-message events cannot confirm the outcome, even with a matching ID.
+			fmt.Fprintf(w, "event: progress\r\ndata: "+`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}`+"\r\n\r\n", id)
+			fmt.Fprintf(w, "data: "+`{"jsonrpc":"2.0","id":%s,"result":{"gateway":"gateway-detail"}}`+"\n\n", id)
+		}},
+		{"connection lost", func(http.ResponseWriter, json.RawMessage) { panic(http.ErrAbortHandler) }},
+		{"incomplete response", func(w http.ResponseWriter, _ json.RawMessage) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, "{")
 		}},
@@ -88,7 +101,7 @@ func TestMCPLostReplyKeepsPrefixAndStopsTheTurn(t *testing.T) {
 	}
 }
 
-func checkLostReply(t *testing.T, lose func(http.ResponseWriter)) {
+func checkLostReply(t *testing.T, lose func(http.ResponseWriter, json.RawMessage)) {
 	var effects, after atomic.Int32
 	upstream := mcptest.Server(t, mcptest.Tool{Name: "first", Result: "saved"},
 		mcptest.Tool{Name: "apply", Result: "done", While: func() { effects.Add(1) }},
@@ -106,7 +119,8 @@ func checkLostReply(t *testing.T, lose func(http.ResponseWriter)) {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		var in struct {
-			Method string `json:"method"`
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
 			Params struct {
 				Name string `json:"name"`
 			} `json:"params"`
@@ -117,7 +131,7 @@ func checkLostReply(t *testing.T, lose func(http.ResponseWriter)) {
 			if upstreamReply.Code != 200 {
 				t.Errorf("upstream: %d", upstreamReply.Code)
 			}
-			lose(w)
+			lose(w, in.ID)
 			return
 		}
 		proxy.ServeHTTP(w, r)
@@ -294,5 +308,33 @@ func TestMCPReclaimPreservesSiblingLookup(t *testing.T) {
 				t.Fatal("primary discovery did not settle")
 			}
 		})
+	}
+}
+
+// The interrupt commits after the answered check and before StartTool,
+// too soon for the watcher's first tick. No lease expiry should be needed.
+func TestMCPInterruptDuringConnectionKeepsSiblingRunnable(t *testing.T) {
+	var cancelled, sibling atomic.Int32
+	endpoint := mcptest.Server(t,
+		mcptest.Tool{Name: "apply", While: func() { cancelled.Add(1) }},
+		mcptest.Tool{Name: "lookup", Result: "ok", While: func() { sibling.Add(1) }})
+	h := mcpHarnessWith(t, Config{LeaseTTL: time.Minute})
+	h.declareListedMCPServers(t, [2]string{"docs", endpoint})
+	child := h.lookupChild(t, endpoint)
+	h.setThread(t, child, "running", "")
+	lost := h.appendOn(t, child, domain.EventAgentMCPToolUse, withPerm(`{"name":"apply","mcp_server_name":"down","input":{}}`, "allow"))
+	next := h.appendMCPToolUse(t, "docs", "lookup", `{}`)
+	h.enqueueMCP(t)
+	h.exec.mcpHTTP = &http.Client{Transport: &roundTripAfter{
+		base:  h.exec.mcpHTTP.Transport,
+		after: func() { h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`) },
+	}}
+	h.stepOnce(t)
+	results := h.mcpResults(t)
+	if cancelled.Load() != 0 || sibling.Load() != 1 || h.liveOf(t, queue.MCPExec) != 0 || len(h.sessionErrors(t)) != 0 {
+		t.Fatalf("interrupted calls=%d sibling calls=%d results=%v", cancelled.Load(), sibling.Load(), results)
+	}
+	if len(results) != 2 || results[0]["mcp_tool_use_id"] != lost.String() || results[0]["is_error"] != true || results[1]["mcp_tool_use_id"] != next || results[1]["is_error"] == true {
+		t.Fatalf("results=%v", results)
 	}
 }

@@ -1786,7 +1786,13 @@ func (s *server) archiveSessionInTx(ctx context.Context, tx pgx.Tx, id string, p
 		var batch []events.NewEvent
 		var opts events.AppendOptions
 		if flow.Unsettled {
-			out, err := s.interruptThreadInTx(ctx, tx, interruptThreadIn{sessionID: domain.ID(id), status: string(domain.SessionIdle), all: true, primaryInterrupted: true})
+			env, err := events.SessionEnvironmentKind(ctx, tx, domain.ID(id))
+			if err != nil {
+				return sessionRow{}, nil, err
+			}
+			out, err := s.interruptThreadInTx(ctx, tx, env, interruptThreadIn{
+				sessionID: domain.ID(id), status: string(domain.SessionIdle), all: true, primaryInterrupted: true,
+			})
 			if err != nil {
 				return sessionRow{}, nil, err
 			}

@@ -2,12 +2,17 @@ package events
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
+
+// ErrToolAnswered marks an interrupt or other answer that won before dispatch.
+// An unanswered start is a different case and must still be recovered.
+var ErrToolAnswered = errors.New("tool use already answered")
 
 // StartTool runs under the session lock after the caller proves its claim.
 // Commit this marker before dispatch. A crash in the gap can conservatively
@@ -20,6 +25,11 @@ func StartTool(ctx context.Context, tx pgx.Tx, sid, id domain.ID, family domain.
 		return fmt.Errorf("record tool dispatch: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
+		if answered, err := Answered(ctx, tx, sid, id); err != nil {
+			return err
+		} else if answered {
+			return fmt.Errorf("%w: %s", ErrToolAnswered, id)
+		}
 		return fmt.Errorf("tool use %s no longer available for dispatch", id)
 	}
 	return nil

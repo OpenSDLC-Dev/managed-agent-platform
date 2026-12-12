@@ -36,7 +36,7 @@ func TestSDKReconnectSkipsInterruptedSelfHostedCall(t *testing.T) {
 	sid := selfHostedSession(t, s)
 	id := suspendedOnTool(t, s, sid, domain.EventAgentToolUse)
 	sendEvents(t, s, sid, map[string]any{"type": "user.interrupt"})
-	wantClosedOnReconnect(t, s, sid, id)
+	wantClosedOnReconnect(t, s, sid, id, "lookup")
 }
 
 // An MCP call can be followed by a worker tool in the same turn. Closing
@@ -116,10 +116,10 @@ func wantOnlyFreshOnReconnect(t *testing.T, s *tserver, sid string, tid domain.I
 
 // A fresh SDK runner reconciles from the public log. Its idle result proves
 // the complete history was read and left no dispatch outstanding.
-func wantClosedOnReconnect(t *testing.T, s *tserver, sid, id string) {
+func wantClosedOnReconnect(t *testing.T, s *tserver, sid, id, name string) {
 	t.Helper()
 	client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(testKey), option.WithMaxRetries(0))
-	probe := &reconnectTool{name: "lookup"}
+	probe := &reconnectTool{name: name}
 	idle := 80 * time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
@@ -170,6 +170,42 @@ func TestSelfHostedChildClosesBuiltinsOnBothViews(t *testing.T) {
 				return
 			}
 			t.Fatal("missing closed call result on child view")
+		})
+	}
+}
+
+func TestSessionArchiveClosesPrimaryBuiltinsForEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		session func(*testing.T, *tserver) string
+		want    string
+	}{
+		{"worker", selfHostedSession, "user.tool_result"},
+		{"awaiting confirmation", nil, "user.tool_result"},
+		{"cloud", eventsFixture, "agent.tool_result"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			var sid, id string
+			if tc.session == nil {
+				sid, id = suspendViaBrain(t, s)
+			} else {
+				sid = tc.session(t, s)
+				id = appendOn(t, s, sid, "", false, domain.EventAgentToolUse, allowBashCall)
+			}
+			client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(testKey), option.WithMaxRetries(0))
+			if _, err := client.Beta.Sessions.Archive(t.Context(), sid, sdk.BetaSessionArchiveParams{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "user.tool_result" {
+				wantClosedOnReconnect(t, s, sid, id, "bash")
+			} else {
+				wantOneAnswer(t, s, sid, id, tc.want)
+			}
+			result := lastEventOfType(t, s, sid, tc.want)
+			if result["tool_use_id"] != id || result["processed_at"] == nil || result["is_error"] != true {
+				t.Fatalf("result=%v", result)
+			}
 		})
 	}
 }

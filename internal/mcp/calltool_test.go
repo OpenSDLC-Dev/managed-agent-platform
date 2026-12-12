@@ -804,3 +804,33 @@ func TestRequestsWithoutATraceCarryNoTraceparent(t *testing.T) {
 		}
 	}
 }
+
+// Empty success, a structured answer and an explicit failure all carry a
+// verdict. A proxy substituting a null or unrelated object does not.
+func TestCallToolRequiresAnOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		result  map[string]any
+		unknown bool
+	}{
+		{"null", nil, true},
+		{"empty object", map[string]any{}, true},
+		{"null content", map[string]any{"content": nil}, true},
+		{"unrelated", map[string]any{"status": "upstream unavailable"}, true},
+		{"empty content", map[string]any{"content": []any{}}, false},
+		{"structured", map[string]any{"structuredContent": map[string]any{"saved": true}}, false},
+		{"failure", map[string]any{"isError": true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, _ := serveToolCall(t, func(json.RawMessage) map[string]any { return tc.result })
+			res, err := connect(t, url).CallTool(t.Context(), "echo", nil)
+			if tc.unknown {
+				if err == nil || errors.Is(err, mcp.ErrServerAnswered) || res != nil {
+					t.Fatalf("want unconfirmed result, got %+v err=%v", res, err)
+				}
+			} else if err != nil || res == nil || res.IsError != (tc.result["isError"] == true) {
+				t.Fatalf("answer=%+v err=%v", res, err)
+			}
+		})
+	}
+}

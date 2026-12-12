@@ -62,6 +62,9 @@ func serveLegacySSE(t *testing.T, probe http.HandlerFunc) (url string, seen func
 			if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
 				return nil, err
 			}
+			if args.Q == "empty" {
+				return &sdk.CallToolResult{Content: []sdk.Content{}}, nil
+			}
 			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "legacy:" + args.Q}}}, nil
 		})
 	inner := sdk.NewSSEHandler(func(*http.Request) *sdk.Server { return server }, nil)
@@ -757,5 +760,29 @@ func TestTheLegacyOriginComparison(t *testing.T) {
 		if got := mcp.LegacyRequestAllowedForTest(row.endpoint, row.target); got != row.allowed {
 			t.Errorf("endpoint %s, request %s: allowed = %v, want %v", row.endpoint, row.target, got, row.allowed)
 		}
+	}
+}
+
+// The deprecated transport receives both replies on the original GET.
+// Streamable HTTP can answer each POST with a separate stream.
+func TestCallToolConfirmsEmptyStreamedResults(t *testing.T) {
+	for _, legacy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			var url string
+			if legacy {
+				url, _ = serveLegacySSE(t, nil)
+			} else {
+				url = serveTool(t, func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+					return &sdk.CallToolResult{Content: []sdk.Content{}}, nil
+				})
+			}
+			conn := connect(t, url)
+			for i := 0; i < 2; i++ {
+				result, err := conn.CallTool(t.Context(), "echo", json.RawMessage(`{"q":"empty"}`))
+				if err != nil || result == nil || result.IsError || len(result.Content) != 0 {
+					t.Fatalf("call %d: %+v %v", i, result, err)
+				}
+			}
+		})
 	}
 }

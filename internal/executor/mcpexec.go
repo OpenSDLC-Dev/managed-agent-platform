@@ -156,7 +156,7 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 			var runErr error
 			cctx, stop := e.answeredWatch(ctx, spill.sid, u.id, e.cfg.LeaseTTL/3)
 			res, failure, runErr = e.runMCPTool(cctx, cfg, vaultIDs, endpoint, u, item)
-			if stop() {
+			if stop() || errors.Is(runErr, events.ErrToolAnswered) {
 				toolset.RecordRun(ctx, mcpToolMetricName, time.Since(start),
 					toolset.Result{IsError: true}, context.Canceled)
 				continue

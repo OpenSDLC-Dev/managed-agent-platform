@@ -167,6 +167,9 @@ func (c *Conn) CallTool(ctx context.Context, name string, arguments json.RawMess
 	ctx, cancel := context.WithTimeout(ctx, CallTimeout)
 	defer cancel()
 	c.auth.reset()
+	if c.replies != nil {
+		defer c.replies.clear()
+	}
 
 	var args any
 	if len(arguments) > 0 {
@@ -192,6 +195,9 @@ func (c *Conn) CallTool(ctx context.Context, name string, arguments json.RawMess
 	if res.NeedsInput() {
 		return nil, fmt.Errorf("mcp: call tool %q: %w: the server asked for further input, "+
 			"which this platform has no surface to supply", name, ErrServerAnswered)
+	}
+	if !res.IsError && len(res.Content) == 0 && res.StructuredContent == nil && !c.replies.confirmedEmpty() {
+		return nil, fmt.Errorf("mcp: call tool %q: missing tool outcome", name)
 	}
 	out := &CallResult{IsError: res.IsError, Content: convertContent(res.Content)}
 	// A tool that declares an outputSchema answers with structuredContent, and

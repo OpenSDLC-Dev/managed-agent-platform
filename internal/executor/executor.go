@@ -981,7 +981,13 @@ func (e *Executor) runTools(ctx context.Context, sb sandbox.Sandbox, item *queue
 			// skill, so the reads after it list their directories again.
 			nested.forgetListings()
 		}
-		if stop() {
+		interrupted := stop()
+		if errors.Is(err, events.ErrToolAnswered) {
+			// The start was refused, so this call never changed the sandbox.
+			progress()
+			continue
+		}
+		if interrupted {
 			progress()
 			// An interrupt can win after the effect but before the
 			// transport returns. As when it wins during readback, do

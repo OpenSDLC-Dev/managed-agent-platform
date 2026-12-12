@@ -578,8 +578,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 			// is consumed first, so its result, not the interrupt's, answers
 			// the call. A denial received after it finds the call answered.
 			answered := append(events.ToolResultRefs(newEvents), events.DeniedRefs(newEvents[:interruptAt(tid)])...)
-			out, err := s.interruptThreadInTx(ctx, tx, interruptThreadIn{
-				env:       domain.EnvironmentKind(envKind),
+			out, err := s.interruptThreadInTx(ctx, tx, domain.EnvironmentKind(envKind), interruptThreadIn{
 				sessionID: domain.ID(id), threadID: tid, agentName: th.agentName,
 				status: status, answered: answered,
 				all: interruptAll, primaryInterrupted: primaryInterrupted,
@@ -982,7 +981,6 @@ func sendCheckError(err error) error {
 // interruptThreadIn is one thread's slice of an interrupt: the thread itself
 // and the four facts the arm reads from the send (or the runner) around it.
 type interruptThreadIn struct {
-	env       domain.EnvironmentKind
 	sessionID domain.ID
 	threadID  domain.ID
 	agentName string
@@ -1033,7 +1031,7 @@ type interruptThreadOut struct {
 // to flip. It is a helper rather than a case body because the dream runner
 // interrupts the session it owns from outside any request
 // (interruptSessionInTx), where an appended event alone would stop nothing.
-func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, in interruptThreadIn) (interruptThreadOut, error) {
+func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, env domain.EnvironmentKind, in interruptThreadIn) (interruptThreadOut, error) {
 	var out interruptThreadOut
 	isPrimary := in.threadID == ""
 	// transition moves one thread under the caller's lock and keeps the pair it
@@ -1080,7 +1078,7 @@ func (s *server) interruptThreadInTx(ctx context.Context, tx pgx.Tx, in interrup
 	}
 	settling := interruptible && (in.status == string(domain.SessionRunning) || flow.Unsettled)
 	if settling {
-		results, err := events.InterruptResults(abandoned, in.env)
+		results, err := events.InterruptResults(abandoned, env)
 		if err != nil {
 			return out, err
 		}
@@ -1487,8 +1485,7 @@ func (s *server) interruptSessionInTx(ctx context.Context, tx pgx.Tx, sessionID 
 	layout := newSendLayout(interrupt)
 	var cancelSession, outcomeFlip bool
 	for _, th := range threads {
-		out, err := s.interruptThreadInTx(ctx, tx, interruptThreadIn{
-			env:       domain.EnvironmentKind(envKind),
+		out, err := s.interruptThreadInTx(ctx, tx, domain.EnvironmentKind(envKind), interruptThreadIn{
 			sessionID: domain.ID(sessionID), threadID: th.id, agentName: th.agentName,
 			status: th.status, all: true, primaryInterrupted: true,
 		})
