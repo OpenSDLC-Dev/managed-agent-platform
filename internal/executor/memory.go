@@ -349,6 +349,8 @@ type storeSync struct {
 	// unlink.
 	removals []string
 	next     memsync.Baseline
+	encoded  []byte
+	revision string
 	counts   memorySyncCounts
 }
 
@@ -534,19 +536,23 @@ func (e *Executor) settleMemory(ctx context.Context, tx pgx.Tx, ms *memorySync) 
 func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st *storeSync) error {
 	id := st.ref.MemoryStoreID
 	var archivedAt *time.Time
+	var previous refreshPaths
 	// Both settlement paths hold the session row. Closing an in-place
 	// dream takes that same lock before it releases its target. Check the
 	// hold here, after any sandbox reads. Taking a dream lock here would
 	// reverse the runner's dream-then-session lock order.
 	err := tx.QueryRow(ctx, `
-		SELECT archived_at FROM memory_stores
+		SELECT archived_at,
+              (SELECT paths FROM session_memory_refreshes
+                WHERE memory_store_id=$1 AND workspace_id=$2 AND session_id=$3)
+            FROM memory_stores
 		 WHERE id = $1 AND workspace_id = $2
 		   AND NOT EXISTS (
 			   SELECT 1 FROM dreams
 			    WHERE workspace_id = $2 AND session_id = $3
 			      AND target_memory_store_id = $1 AND closed_at IS NOT NULL
 		   )
-		 FOR UPDATE`, id, workspace.ID(ctx), sid.String()).Scan(&archivedAt)
+		 FOR UPDATE`, id, workspace.ID(ctx), sid.String()).Scan(&archivedAt, &previous)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Deleted since attachment, or the dream released its target.
 		st.skipped = true
@@ -590,7 +596,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 	// marker is the directory's. Any of the three makes this sync pull-only.
 	st.pullOnly = st.ref.Access == "read_only" || archivedAt != nil || !st.markerOK
 	plan := memsync.Plan(memsync.Input{
-		Local: st.local, Baseline: st.baseline, Remote: remote,
+		Local: st.local, Baseline: previous.reconcile(st), Remote: remote,
 		PullOnly: st.pullOnly,
 		Unmarked: st.markerAbsent,
 	})
@@ -700,7 +706,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 			}
 		}
 	}
-	return nil
+	return st.stageRefresh(ctx, tx, sid, previous)
 }
 
 const (
@@ -800,17 +806,9 @@ func insertSessionVersion(ctx context.Context, tx pgx.Tx, versionID, storeID, me
 	return err
 }
 
-// applyMemory is the apply phase, after the commit: the store's deletions are
-// removed from the directory (and their emptied directories with them), then
-// its changes, the marker if the directory was rebuilt, and the new baseline
-// are written in one batch — in that order, because a baseline that no
-// longer names a file still present would push it back as new on the next
-// sync. A write that fails leaves the old baseline, and the next sync
-// re-derives what this one could not land: a push already committed then
-// reads as agreement, a pull as still pending. What the settlement committed
-// is counted before the sandbox is touched, so a failed apply never hides it.
-// Return the mounts whose remote contents could not be applied. A
-// baseline-only failure leaves the actual files available to the tools.
+// Remove deleted files before landing updates, with the baseline last.
+// A failed batch may leave a prefix on disk. Keep its refresh record,
+// even if only the baseline failed, until the sandbox acknowledges it.
 func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) []memoryRef {
 	if ms == nil {
 		return nil
@@ -846,10 +844,7 @@ func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) []memoryRef 
 			pending = append(pending, st.ref)
 			continue
 		}
-		// A sync that moved nothing and agrees with the baseline it read has
-		// nothing to write: the common run costs the directory one listing.
-		next := st.next.Encode()
-		if len(st.writes) == 0 && !st.restamp && bytes.Equal(next, st.raw) {
+		if st.revision == "" {
 			continue
 		}
 		writes := st.writes
@@ -859,13 +854,14 @@ func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) []memoryRef 
 			// the sandbox's life, the agent's every later write withheld.
 			writes = append(writes, sandbox.FileWrite{Path: path.Join(st.ref.MountPath, memsync.MarkerName), Data: memsync.MarkerBytes(id)})
 		}
-		writes = append(writes, sandbox.FileWrite{Path: baselinePath(id), Data: next})
-		if err := ms.sb.WriteFiles(ctx, writes); err != nil {
-			if len(st.writes) > 0 || st.restamp {
-				pending = append(pending, st.ref)
-			}
-			slog.WarnContext(ctx, "memory changes not applied; the baseline is kept for the next sync",
-				"session_id", ms.sid, "memory_store_id", id, "err", err)
+		writes = append(writes, sandbox.FileWrite{Path: baselinePath(id), Data: st.encoded})
+		err := ms.sb.WriteFiles(ctx, writes)
+		if err == nil {
+			err = e.finishRefresh(ctx, ms.sid, st)
+		}
+		if err != nil {
+			pending = append(pending, st.ref)
+			slog.WarnContext(ctx, "memory refresh not acknowledged", "session_id", ms.sid, "memory_store_id", id, "err", err)
 		}
 	}
 	return pending
@@ -926,32 +922,28 @@ func (e *Executor) syncMemoryStandalone(ctx context.Context, sb sandbox.Sandbox,
 // after (scope decision 7), and a run that faulted before its sync pushes
 // what it wrote at the next.
 func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) error {
-	_, err := e.syncMemoryPass(ctx, sb, sid, refs, progress)
-	return err
-}
-
-func (e *Executor) syncMemoryPass(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) ([]memoryRef, error) {
 	ms := e.readMemory(ctx, sb, sid, refs, progress)
 	if ms == nil {
-		return nil, nil
+		return nil
 	}
 	defer ms.end(ctx)
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	// A concurrent delete clears dreams.session_id. A read made before
 	// deletion grants no right to write after the session has disappeared.
 	tag, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 AND workspace_id = $2 FOR UPDATE`, sid.String(), workspace.ID(ctx))
 	if err != nil || tag.RowsAffected() == 0 {
-		return nil, err
+		return err
 	}
 	if err := e.settleMemory(ctx, tx, ms); err != nil {
-		return nil, err
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return err
 	}
-	return e.applyMemory(ctx, ms), nil
+	e.applyMemory(ctx, ms)
+	return nil
 }

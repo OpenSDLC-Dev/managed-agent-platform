@@ -14,7 +14,9 @@ with the store, including deletions.
 Commit the versions and result with the lease check. If confirmation
 fails, answer that call once with a tool error and keep earlier answers.
 Keep the claim while applying the resulting changes to the prepared
-sandbox. If a pull fails, resync those mounts once. On repeated failure
+sandbox. The transaction records affected paths and accepted digests until
+the sandbox acknowledges its new baseline. After a partial pull or takeover,
+follow later changes to those paths. Retry a failed sync once. On repeated failure
 answer the remaining calls as unexecuted. A later sync can still recover
 unconfirmed bytes.
 

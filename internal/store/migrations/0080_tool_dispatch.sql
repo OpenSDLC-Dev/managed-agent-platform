@@ -9,3 +9,15 @@ ALTER TABLE session_threads ADD COLUMN awaiting_tool_message boolean NOT NULL DE
 -- A listing started before a work-cycle reset must not repopulate
 -- the catalog or publish an error after the thread resumes.
 ALTER TABLE session_threads ADD COLUMN mcp_discovery_generation bigint NOT NULL DEFAULT 0;
+
+-- Until the sandbox acknowledges its new baseline, a later claimant
+-- must distinguish a partially applied pull from a fresh local edit.
+CREATE TABLE session_memory_refreshes (
+    session_id text NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    memory_store_id text NOT NULL REFERENCES memory_stores(id) ON DELETE CASCADE,
+    workspace_id text NOT NULL,
+    revision uuid NOT NULL DEFAULT gen_random_uuid(),
+    paths jsonb NOT NULL,
+    PRIMARY KEY (session_id, memory_store_id)
+);
+CREATE INDEX session_memory_refreshes_store_idx ON session_memory_refreshes(memory_store_id);

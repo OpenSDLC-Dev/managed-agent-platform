@@ -397,6 +397,7 @@ func TestMemoryVersionsAndAnswerRollBackTogetherOnLostLease(t *testing.T) {
 	if n := len(h.toolResults(t)); n != 0 {
 		t.Errorf("stale claimant published %d answers", n)
 	}
+	assertRefreshCount(t, h, 0)
 	if n := len(h.versionsOf(t, memStoreID, "/new.md")); n != 0 {
 		t.Errorf("stale claimant published %d versions", n)
 	}

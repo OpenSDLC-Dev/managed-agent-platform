@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 )
@@ -14,6 +15,8 @@ type refreshSandbox struct {
 	*memoryWriteSandbox
 	failures, attempts, reads int
 	beforeApply               func()
+	readFailure               string
+	partial, baselineOnly     bool
 }
 
 func (s *refreshSandbox) failRefresh() bool {
@@ -26,7 +29,18 @@ func (s *refreshSandbox) failRefresh() bool {
 }
 func (s *refreshSandbox) WriteFiles(ctx context.Context, writes []sandbox.FileWrite) error {
 	for _, w := range writes {
-		if w.Path == memMount+"/other.md" && string(w.Data) == "new" && s.failRefresh() {
+		if s.baselineOnly && len(writes) == 1 && w.Path == baselinePath(memStoreID) && s.failRefresh() {
+			return errors.New("baseline failed")
+		}
+		if w.Path == memMount+"/other.md" && string(w.Data) == "new" {
+			if s.partial && s.attempts == 0 {
+				if err := s.fakeSandbox.WriteFiles(ctx, []sandbox.FileWrite{w}); err != nil {
+					return err
+				}
+			}
+			if !s.failRefresh() {
+				continue
+			}
 			return errors.New("pull failed")
 		}
 	}
@@ -39,6 +53,9 @@ func (s *refreshSandbox) Exec(ctx context.Context, req sandbox.ExecRequest) (san
 	return s.fakeSandbox.Exec(ctx, req)
 }
 func (s *refreshSandbox) ReadFile(ctx context.Context, p string) ([]byte, error) {
+	if p == s.readFailure {
+		return nil, &sandbox.StartupExitError{What: "refresh metadata"}
+	}
 	if p == memMount+"/other.md" {
 		s.reads++
 	}
@@ -52,9 +69,13 @@ func TestMemoryRefreshBeforeTail(t *testing.T) {
 		name             string
 		deleted, reclaim bool
 		failures         int
+		unreadable       string
 	}{
-		{"pull once", false, false, 1}, {"remove once", true, false, 1}, {"pull twice", false, false, 2}, {"remove twice", true, false, 2},
-		{"reclaimed and refreshed", false, true, 1}, {"reclaimed and still stale", false, true, 3},
+		{"pull once", false, false, 1, ""}, {"remove once", true, false, 1, ""},
+		{"pull twice", false, false, 2, ""}, {"remove twice", true, false, 2, ""},
+		{"reclaimed and refreshed", false, true, 1, ""}, {"reclaimed and still stale", false, true, 3, ""},
+		{"reclaimed without baseline", false, true, 1, baselinePath(memStoreID)},
+		{"reclaimed without marker", false, true, 1, memMount + "/" + memsync.MarkerName},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sb := &refreshSandbox{memoryWriteSandbox: &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}, failures: tc.failures}
@@ -77,6 +98,7 @@ func TestMemoryRefreshBeforeTail(t *testing.T) {
 					t.Fatal("missing committed prefix before pull")
 				}
 				if tc.reclaim {
+					sb.readFailure = tc.unreadable
 					tag, err := h.pool.Exec(t.Context(), `UPDATE work_items SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1 AND kind='tool_exec' AND state='active'`, h.sid.String())
 					if err != nil || tag.RowsAffected() != 1 {
 						t.Fatalf("moving lease: %v %v", tag, err)
@@ -95,10 +117,14 @@ func TestMemoryRefreshBeforeTail(t *testing.T) {
 			if sb.writes != 1 || len(h.versionsOf(t, memStoreID, "/new.md")) != 1 || len(results) != 3 || results[0].IsError || results[0].ToolUseID != uses[0].ID.String() {
 				t.Fatalf("writes=%d results=%+v", sb.writes, results)
 			}
-			if sb.attempts != max(tc.failures, 2) || h.liveOf(t, queue.ToolExec) != 0 || h.liveOf(t, queue.ModelTurn) != 1 {
+			wantAttempts := max(tc.failures, 2)
+			if tc.unreadable != "" {
+				wantAttempts = 1
+			}
+			if sb.attempts != wantAttempts || h.liveOf(t, queue.ToolExec) != 0 || h.liveOf(t, queue.ModelTurn) != 1 {
 				t.Fatalf("apply attempts=%d results=%+v", sb.attempts, results)
 			}
-			if tc.failures >= 2 {
+			if tc.failures >= 2 || tc.unreadable != "" {
 				if sb.reads != 0 || sb.files["/workspace/tail.txt"] != "" {
 					t.Fatal("ran the tail on stale memory")
 				}
@@ -153,5 +179,150 @@ func TestMemoryFileCheckpointsSkipUnrelatedMounts(t *testing.T) {
 	// Only the shell and the final sync require the second store.
 	if scans[memMount] != 4 || scans["/mnt/memory/other"] != 2 {
 		t.Fatalf("tree scans by mount: %v", scans)
+	}
+}
+
+// A failed batch may have written only a prefix. The next sync must
+// follow a later deletion or revert of those bytes without re-publishing
+// either the accepted tool write or part of the interrupted pull.
+func TestMemoryRefreshRespectsNewerHeads(t *testing.T) {
+	for _, tc := range []struct {
+		name                                   string
+		baselineOnly, partial, revert, reclaim bool
+	}{
+		{"confirmed write deleted", false, false, false, false},
+		{"only baseline failed", true, false, false, false},
+		{"partial pull deleted", false, true, false, false},
+		{"partial pull reverted", false, true, true, false},
+		{"reclaimed partial pull", false, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &refreshSandbox{memoryWriteSandbox: &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}, failures: 1, partial: tc.partial, baselineOnly: tc.baselineOnly}
+			h := newHarness(t, sb.fakeSandbox)
+			h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+			h.seedMemoryStore(t, memStoreID, "Notes")
+			h.refMemory(t, memStoreID, memMount, "read_write")
+			other := h.seedMemory(t, memStoreID, "/other.md", "old")
+			move := func(content string) {
+				t.Helper()
+				tag, err := h.pool.Exec(t.Context(), `UPDATE memories SET content=$2,content_sha256=$3 WHERE id=$1`, other, content, sha256hex([]byte(content)))
+				if err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("move head: %v %v", tag, err)
+				}
+			}
+			if !tc.baselineOnly {
+				sb.afterWrite = func() { move("new") }
+			}
+			path := "/new.md"
+			if tc.partial {
+				path = "/other.md"
+			}
+			sb.beforeApply = func() {
+				if r := h.toolResults(t); len(r) != 1 || r[0].IsError {
+					t.Fatalf("unconfirmed prefix: %+v", r)
+				}
+				if tc.revert {
+					move("old")
+				} else {
+					tag, err := h.pool.Exec(t.Context(), `DELETE FROM memories WHERE memory_store_id=$1 AND path=$2`, memStoreID, path)
+					if err != nil || tag.RowsAffected() != 1 {
+						t.Fatalf("remove head: %v %v", tag, err)
+					}
+				}
+				if tc.reclaim {
+					tag, err := h.pool.Exec(t.Context(), `UPDATE work_items SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1 AND kind='tool_exec' AND state='active'`, h.sid.String())
+					if err != nil || tag.RowsAffected() != 1 {
+						t.Fatalf("expire: %v %v", tag, err)
+					}
+				}
+			}
+			h.suspend(t, writeUse(memMount+"/new.md", "first"), readUse(memMount+path))
+			h.stepOnce(t)
+			if tc.reclaim {
+				if len(h.toolResults(t)) != 1 {
+					t.Fatal("old claimant ran the tail")
+				}
+				h.stepOnce(t)
+			}
+			results := h.toolResults(t)
+			if sb.beforeApply != nil || sb.writes != 1 || len(results) != 2 || results[0].IsError {
+				t.Fatalf("writes=%d results=%+v", sb.writes, results)
+			}
+			got, present := h.memoryContent(t, memStoreID, path)
+			if present != tc.revert || len(h.versionsOf(t, memStoreID, path)) != 1 {
+				t.Fatalf("published stale bytes: %s=%q, versions %v", path, got, h.versionsOf(t, memStoreID, path))
+			}
+			want := "no such file"
+			if tc.revert {
+				want = "old"
+				if got != want {
+					t.Fatalf("reverted content %q", got)
+				}
+			}
+			if results[1].IsError == tc.revert || !strings.Contains(resultText(results[1]), want) {
+				t.Fatalf("stale tail: %+v", results[1])
+			}
+		})
+	}
+}
+
+func TestMemoryRefreshRejectsLateAck(t *testing.T) {
+	ctx := t.Context()
+	h, sb := materialized(t, "read_write")
+	// Lose the baseline twice, both times with the same bytes in flight.
+	sb.failPath = memStoreID
+	sb.files[memMount+"/added.md"] = "acknowledged"
+	sync := func() {
+		t.Helper()
+		if err := h.exec.syncMemoryStandalone(ctx, sb, h.sid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revision := func() string {
+		t.Helper()
+		var id string
+		if err := h.pool.QueryRow(ctx, `SELECT revision::text FROM session_memory_refreshes WHERE session_id=$1 AND memory_store_id=$2`, h.sid.String(), memStoreID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	sync()
+	old := &storeSync{ref: memoryRef{MemoryStoreID: memStoreID}, revision: revision()}
+	sync()
+	current := revision()
+	if current == old.revision {
+		t.Fatal("applies shared one revision")
+	}
+	if err := h.exec.finishRefresh(ctx, h.sid, old); err == nil || revision() != current {
+		t.Fatal("late acknowledgement cleared newer work")
+	}
+	if tag, err := h.pool.Exec(ctx, `DELETE FROM memories WHERE memory_store_id=$1 AND path='/added.md'`, memStoreID); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("delete: %v %v", tag, err)
+	}
+	sb.failPath = ""
+	sb.files[memMount+"/notes.md"] = "later independent edit"
+	sync()
+	if got, _ := h.memoryContent(t, memStoreID, "/notes.md"); got != "later independent edit" {
+		t.Fatalf("lost independent edit %q", got)
+	}
+	if _, ok := sb.files[memMount+"/added.md"]; ok || len(h.versionsOf(t, memStoreID, "/added.md")) != 1 {
+		t.Fatal("a later sync recreated a deleted memory")
+	}
+	assertRefreshCount(t, h, 0)
+	sb.failPath = memStoreID
+	sb.files[memMount+"/cleanup.md"] = "pending"
+	sync()
+	assertRefreshCount(t, h, 1)
+	if _, err := h.pool.Exec(ctx, `DELETE FROM sessions WHERE id=$1`, h.sid.String()); err != nil {
+		t.Fatal(err)
+	}
+	assertRefreshCount(t, h, 0)
+}
+
+func assertRefreshCount(t *testing.T, h *harness, want int) {
+	t.Helper()
+	var n int
+	if err := h.pool.QueryRow(t.Context(), `SELECT count(*) FROM session_memory_refreshes WHERE session_id=$1`, h.sid.String()).Scan(&n); err != nil || n != want {
+		t.Fatalf("pending refreshes = %d, want %d: %v", n, want, err)
 	}
 }

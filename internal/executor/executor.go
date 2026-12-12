@@ -596,9 +596,8 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	synced := withoutStores(sess.memories, unanswered)
 	var pending []memoryRef
 	if existing > 0 {
-		pending, err = e.syncMemoryPass(ctx, sb, item.SessionID, synced, progress)
-		if err != nil {
-			pending = synced
+		if err := e.syncMemoryNow(ctx, sb, item.SessionID, synced, progress); err != nil {
+			pending = memoryMounts(sess.memories)
 			slog.WarnContext(ctx, "memory stores not refreshed before the run, retrying before tools",
 				"session_id", item.SessionID, "err", err)
 		}
@@ -619,6 +618,12 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	uses = slices.DeleteFunc(uses, func(u toolUse) bool {
 		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
 	})
+	if len(uses) > 0 && len(pending) == 0 {
+		pending, err = e.pendingRefresh(ctx, item.SessionID, sess.memories)
+		if err != nil {
+			return toolRun{}, nil, err
+		}
+	}
 	nested := newNestedSkills(sb, item.SessionID, present, countRepoSkills(sess.repoSkills)+countRepoSkills(repoSkills))
 	for {
 		if len(pending) > 0 && len(uses) > 0 {
