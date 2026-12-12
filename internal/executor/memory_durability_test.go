@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api/apitest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
@@ -443,6 +447,81 @@ func TestInterruptedMemoryResultDoesNotSettleLate(t *testing.T) {
 	}
 	if _, ok := h.memoryContent(t, memStoreID, "/notes.md"); ok {
 		t.Error("committed the interrupted tool's bytes with a dropped answer")
+	}
+}
+
+// A thread interrupt can settle the checked write during memory readback.
+// A pending tail must not start a second sync in that same pass, even if
+// every remaining call has already received an interrupt result.
+func TestInterruptedMemoryStopsPreparedBatch(t *testing.T) {
+	for _, tail := range []string{"same thread", "sibling"} {
+		t.Run(tail, func(t *testing.T) {
+			sb := &memoryHandoffSandbox{fakeSandbox: &fakeSandbox{}}
+			h := newHarness(t, sb.fakeSandbox)
+			h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+			h.seedMemoryStore(t, memStoreID, "Notes")
+			h.refMemory(t, memStoreID, memMount, "read_write")
+			child := h.childThread(t, "running")
+			first := h.appendOn(t, child, domain.EventAgentToolUse, writeUse(memMount+"/notes.md", "late"))
+			other := child
+			if tail == "sibling" {
+				other = h.childThread(t, "running")
+			}
+			last := h.appendOn(t, other, domain.EventAgentToolUse, writeUse("tail.txt", "done"))
+			h.enqueueToolExec(t)
+
+			handler := api.NewHandler(h.pool, h.blobs, h.cipher, nil)
+			key := apitest.OwnedKey(t, h.pool)
+			sb.afterRead = func() {
+				body := `{"events":[{"type":"user.interrupt","session_thread_id":"` + child.String() + `"}]}`
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/sessions/"+h.sid.String()+"/events", strings.NewReader(body))
+				req.Header.Set("x-api-key", key)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("interrupt: %d %s", rec.Code, rec.Body.String())
+				}
+			}
+			h.stepOnce(t)
+			results := h.toolResults(t)
+			if sb.afterRead != nil || len(results) == 0 || results[0].ToolUseID != first.String() ||
+				!results[0].IsError || resultText(results[0]) != events.InterruptResultText {
+				t.Fatalf("expected the interrupt to answer the write: %+v", results)
+			}
+			if _, ok := h.memoryContent(t, memStoreID, "/notes.md"); ok {
+				t.Error("the interrupted pass published the dropped write")
+			}
+			if sb.files[memMount+"/notes.md"] != "late" || sb.files["/workspace/tail.txt"] != "" {
+				t.Fatalf("unexpected sandbox contents at interrupt: %v", sb.files)
+			}
+
+			// A later run or reap still reconciles the live sandbox. Change
+			// its contents first so that replaying the old write is visible.
+			sb.files[memMount+"/notes.md"] = "newer"
+			if other == child {
+				if len(results) != 2 || results[1].ToolUseID != last.String() || !results[1].IsError ||
+					resultText(results[1]) != events.InterruptResultText || h.liveOf(t, queue.ToolExec) != 0 {
+					t.Fatalf("interrupted tail: %+v", results)
+				}
+				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if len(results) != 1 || h.liveOf(t, queue.ToolExec) != 1 {
+					t.Fatalf("sibling was not requeued: %+v", results)
+				}
+				h.stepOnce(t)
+				results = h.toolResults(t)
+				if len(results) != 2 || results[1].ToolUseID != last.String() || results[1].IsError ||
+					sb.files["/workspace/tail.txt"] != "done" {
+					t.Fatalf("sibling did not finish: %+v", results)
+				}
+			}
+			if got, ok := h.memoryContent(t, memStoreID, "/notes.md"); !ok || got != "newer" {
+				t.Fatalf("later sync got %q, want current sandbox content", got)
+			}
+		})
 	}
 }
 

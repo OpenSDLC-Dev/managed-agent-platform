@@ -239,7 +239,12 @@ func (e *Executor) commitRun(ctx context.Context, item *queue.Item, run *toolRun
 	// Resolve persistence before serializing the corresponding answer.
 	// Lease validation, memory versions and results share this transaction.
 	if run.check != nil && answered[run.check.use] {
+		// The interrupt won during readback. End this pass here, as
+		// when the watcher sees it. A second pass through even an
+		// already answered tail would sync the dropped write again.
+		// The final drain requeues any runnable sibling.
 		run.memory = nil
+		run.tail = nil
 	} else {
 		if err := e.settleMemory(ctx, tx, run.memory); err != nil {
 			return err
