@@ -79,6 +79,11 @@ func gateRows(t *testing.T, newHarness func(t *testing.T) Harness) {
 						t.Fatalf("effective uid = %+v, %v, want 2048", res, err)
 					}
 				}
+				if tc.user == "sandboxuser" {
+					t.Run("Cancel", func(t *testing.T) {
+						execCancellation(attached).check(t, attached)
+					})
+				}
 			})
 		}
 	})

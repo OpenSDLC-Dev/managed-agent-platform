@@ -375,6 +375,10 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
+	t.Run("CancelRunningCommand", func(t *testing.T) {
+		cancelRunningCommand(t, newHarness(t))
+	})
+
 	// Killing the command's shell is not killing the command: its children
 	// keep running, and they hold the pipes the sandbox is reading.
 	t.Run("ExecTimeoutKillsTheWholeProcessTree", func(t *testing.T) {
@@ -465,8 +469,8 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 
 	// The crown-jewel invariant, stated so every backend is bound to it however
 	// it enforces the deadline: a command cannot both outlive its deadline and
-	// be reported as finished on time. It may leave an orphan behind — that is
-	// the container's to reap — but it may not hide that it ran long.
+	// be reported as finished on time. A defeated watchdog can leave an
+	// orphan. CancelRunningCommand covers the separate caller cancellation path.
 	//
 	// Each case attacks the deadline the way a past backend was actually
 	// defeated, then holds a uniquely named marker alive far past the deadline.

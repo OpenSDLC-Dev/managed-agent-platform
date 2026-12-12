@@ -740,8 +740,7 @@ func TestRepoInterruptedExtractMidTarLeavesNoTree(t *testing.T) {
 // into whatever `-C` names and then exits non-zero. It reads `-C` from the
 // argument list rather than a fixed position so it fails the same way for any
 // extraction command, not just the one this package happens to build today.
-// WriteFile lands the bytes over Docker's archive API, so installing the fake
-// does not itself depend on the binary being replaced.
+// WriteFile uses a single-file transfer and does not itself call tar.
 func installFailingTar(t *testing.T, sb sandbox.Sandbox) {
 	t.Helper()
 	const script = `#!/bin/sh
@@ -755,6 +754,11 @@ echo partial > "$d/.git/HEAD"
 echo 'tar: unexpected end of file' >&2
 exit 2
 `
+	installShadowTar(t, sb, script)
+}
+
+func installShadowTar(t *testing.T, sb sandbox.Sandbox, script string) {
+	t.Helper()
 	ctx := context.Background()
 	if err := sb.WriteFile(ctx, "/usr/local/bin/tar", []byte(script)); err != nil {
 		t.Fatalf("install the failing tar: %v", err)
@@ -1661,6 +1665,53 @@ func TestRepoRefusesADirectoryHoldingTheWorkdir(t *testing.T) {
 	}
 	if fx.clones.Load() != 0 {
 		t.Error("the repository was cloned before its mount path was judged")
+	}
+}
+
+// Hold the extraction after it has created its staging directory. The
+// detached sweep must not race a tar that is still writing into that tree.
+func TestRepoCancellationStopsExtractionBeforeSweep(t *testing.T) {
+	fx := newGitFixture(t, map[string]string{"README.md": "x\n"})
+	h, provider := dockerRepoHarness(t)
+	const id = "sesrsc_midcancel"
+	h.seedRepoResource(t, id, fx.url(), repoMount, "ghp_fixture", nil)
+	sb := adopt(t, provider, h)
+	installShadowTar(t, sb, "#!/bin/sh\nexec sleep 987655\n")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.exec.materializeRepo(ctx, sb, h.sid, repoRef{
+			ID: id, Type: "github_repository", URL: fx.url(), MountPath: repoMount,
+		}, "", func() {})
+		done <- err
+	}()
+	for sandboxtest.CountProcesses(t, sb, "sleep 987655") == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("clone stopped before extraction: %v", err)
+		case <-ctx.Done():
+			t.Fatal("extraction did not start")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled extraction: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("cancelled clone did not return")
+	}
+	if n := sandboxtest.CountProcesses(t, sb, "sleep 987655"); n != 0 {
+		t.Errorf("sweep returned with %d live extractors", n)
+	}
+	res, err := sb.Exec(t.Context(), sandbox.ExecRequest{
+		Command: "test ! -e " + shellQuote(repoStagingRoot+"/repo-"+id+".tar") + " && test ! -e " + shellQuote(stagingPath(repoMount)) + " && test ! -e " + shellQuote(repoMount),
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Errorf("clone residue: %+v, %v", res, err)
 	}
 }
 

@@ -454,17 +454,31 @@ func TestCappedBuffer(t *testing.T) {
 	c.limit = 4
 	_, _ = c.Write([]byte("ab"))   // within
 	_, _ = c.Write([]byte("cdef")) // straddles the cap: keeps "cd"
-	if c.String() != "abcd" || !c.truncated {
-		t.Errorf("after straddle: buf=%q truncated=%v, want abcd/true", c.String(), c.truncated)
+	if got, cut := c.finish(); string(got) != "abcd" || !cut {
+		t.Errorf("after straddle: buf=%q truncated=%v, want abcd/true", got, cut)
 	}
-	_, _ = c.Write([]byte("more")) // already full
-	if c.String() != "abcd" {
-		t.Errorf("wrote past the cap: %q", c.String())
+	_, _ = c.Write([]byte("more"))
+	if got, _ := c.finish(); string(got) != "abcd" {
+		t.Errorf("wrote past the cap: %q", got)
 	}
 	var empty cappedBuffer
 	empty.limit = 2
 	if n, _ := empty.Write(nil); n != 0 || empty.truncated {
 		t.Error("empty write should be a no-op")
+	}
+}
+
+func TestFinishedExecDiscardsLateOutput(t *testing.T) {
+	out, msg := &cappedBuffer{limit: 8}, &cappedBuffer{limit: 8}
+	_, _ = out.Write([]byte("first"))
+	before := streams(out, msg, 137)
+	for _, dst := range []*cappedBuffer{out, msg} {
+		if n, err := dst.Write([]byte("late output")); err != nil || n != 11 {
+			t.Fatalf("late write: %d, %v", n, err)
+		}
+	}
+	if got := streams(out, msg, 137); got != before || got.Stdout != "first" || got.Stderr != "" || got.StdoutTruncated || got.StderrTruncated {
+		t.Errorf("output changed after return: %+v -> %+v", before, got)
 	}
 }
 
@@ -3326,7 +3340,14 @@ func execsAsked(t *testing.T) (*pod, func() []string) {
 		if strings.HasSuffix(r.URL.Path, "/exec") {
 			mu.Lock()
 			argv := r.URL.Query()["command"]
-			asked = append(asked, argv[3]+" stdin="+r.URL.Query().Get("stdin"))
+			if len(argv) >= 6 && argv[4] == "map-start" && strings.HasPrefix(argv[5], "/tmp/.map-exec-") {
+				argv = argv[6:]
+			}
+			if len(argv) < 4 {
+				t.Errorf("short command: %q", argv)
+			} else {
+				asked = append(asked, argv[3]+" stdin="+r.URL.Query().Get("stdin"))
+			}
 			mu.Unlock()
 		}
 		w.WriteHeader(http.StatusInternalServerError)

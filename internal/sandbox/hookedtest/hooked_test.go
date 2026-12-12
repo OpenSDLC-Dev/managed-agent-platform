@@ -528,3 +528,55 @@ func TestPlatformWritesAnswerThroughAStdoutFlood(t *testing.T) {
 		})
 	}
 }
+
+// A cancellable exec has a short launcher in front of the actual command.
+// Compare against a direct exec in the same image, including file transfers.
+func TestCancellationPreservesImageShellStartup(t *testing.T) {
+	const hook = `
+printf '%s\n' "${__map_options-absent}" >> /tmp/image-startups
+export IMAGE_HOOK=loaded
+`
+	for _, options := range []string{"unset", "", "nounset:pipefail:notify:monitor"} {
+		env := []string{"__map_options=preserve-this-value=sentinel"}
+		if options != "unset" {
+			env = append(env, "SHELLOPTS="+options, "BASHOPTS=dotglob")
+		}
+		for _, b := range hookedtest.BackendsFor(t, hook, env...) {
+			t.Run(b.Name+"/shellopts="+options, func(t *testing.T) {
+				sb, _ := b.Provision(t, sandbox.Hardening{})
+				script := `printf '%s %s %s %s %s\n' "${IMAGE_HOOK-absent}" "$-" "$SHELLOPTS" "$BASHOPTS" "${__map_options-absent}"`
+				run := func(ctx context.Context, cmd string) string {
+					t.Helper()
+					result, err := sb.Exec(ctx, sandbox.ExecRequest{Command: cmd, Timeout: 15 * time.Second})
+					if err != nil || result.ExitCode != 0 {
+						t.Fatalf("exec: %+v, %v", result, err)
+					}
+					return result.Stdout
+				}
+				direct := run(context.Background(), script)
+				if !strings.HasPrefix(direct, "loaded ") || !strings.Contains(direct, "preserve-this-value=sentinel") ||
+					(options != "unset" && !strings.Contains(direct, "dotglob")) {
+					t.Fatalf("unexpected image defaults: %q", direct)
+				}
+				if got := run(t.Context(), script); got != direct {
+					t.Errorf("cancellable command: %q, direct: %q", got, direct)
+				}
+				transfers := func(ctx context.Context) string {
+					t.Helper()
+					run(context.Background(), ": > /tmp/image-startups")
+					if err := sb.WriteFile(ctx, "/tmp/from-host", []byte("payload")); err != nil {
+						t.Fatal(err)
+					}
+					data, err := sb.ReadFile(ctx, "/tmp/from-host")
+					if err != nil || string(data) != "payload" {
+						t.Fatalf("round trip: %q, %v", data, err)
+					}
+					return run(context.Background(), "cat /tmp/image-startups")
+				}
+				if want, got := transfers(context.Background()), transfers(t.Context()); want != got {
+					t.Errorf("file transfer startups: %q, direct: %q", got, want)
+				}
+			})
+		}
+	}
+}

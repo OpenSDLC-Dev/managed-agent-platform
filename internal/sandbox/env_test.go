@@ -48,6 +48,7 @@ func TestReservedEnvName(t *testing.T) {
 	// process-injection hook (the loader/shell variables), or diverts/cuts the
 	// sandbox's route to its gate (the egress-proxy variables, both cases).
 	reserved := []string{
+		"__map_exec_group",
 		"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "BASH_ENV", "ENV", "IFS",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 	}

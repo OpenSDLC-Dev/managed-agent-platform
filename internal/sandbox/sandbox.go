@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/internal/execgroup"
 )
 
 // DefaultWorkdir is where a sandbox runs commands and where the toolset's
@@ -401,7 +402,8 @@ func ValidateEnv(env map[string]string) error {
 // they are reserved here so a vault credential's secret_name cannot shadow them
 // and divert or cut the sandbox's route to its gate.
 var reservedEnvNames = map[string]struct{}{
-	"PATH": {}, "LD_PRELOAD": {}, "LD_LIBRARY_PATH": {}, "LD_AUDIT": {},
+	execgroup.Name: {},
+	"PATH":         {}, "LD_PRELOAD": {}, "LD_LIBRARY_PATH": {}, "LD_AUDIT": {},
 	"BASH_ENV": {}, "ENV": {}, "IFS": {},
 	"HTTP_PROXY": {}, "HTTPS_PROXY": {}, "NO_PROXY": {},
 	"http_proxy": {}, "https_proxy": {}, "no_proxy": {},
@@ -661,6 +663,12 @@ type Sandbox interface {
 	// carries up as a backend fault rather than folding into a tool result;
 	// and a Command past MaxCommandBytes, refused before anything runs with a
 	// *CommandTooLongError, which the toolset answers as a tool error.
+	//
+	// When caller cancellation interrupts a command, Exec returns ctx.Err()
+	// with TimedOut false. Before returning, both backends make a bounded,
+	// best-effort attempt to stop the command's process group. The same
+	// cleanup applies to commands used for file transfers. A disconnected
+	// sandbox or a child in another session may keep running.
 	Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	// ReadFile returns a file's bytes verbatim, binary included.
 	ReadFile(ctx context.Context, path string) ([]byte, error)

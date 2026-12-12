@@ -29,6 +29,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun/uidguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/internal/execgroup"
 )
 
 // sessionLabel tags every pod we own, so an operator (and Provision's adoption
@@ -490,27 +491,37 @@ func (p *Provider) Export(ctx context.Context, sessionID domain.ID, root string)
 	clean := gopath.Clean(root)
 	exportCtx, cancelExport := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		errOut := &cappedBuffer{limit: 4096}
-		res, err := client.exec(exportCtx, name, containerName,
+		res, err := client.execWork(exportCtx, name,
 			[]string{"tar", "-cf", "-", "-C", gopath.Dir(clean), gopath.Base(clean)}, nil, pw, errOut)
 		if err == nil && res.code != 0 {
+			msg, _ := errOut.finish()
 			err = fmt.Errorf("k8s: tar exited %d exporting %s from pod %s: %s",
-				res.code, root, name, strings.TrimSpace(errOut.buf.String()))
+				res.code, root, name, strings.TrimSpace(string(msg)))
 		}
 		pw.CloseWithError(err)
 	}()
-	return &cancelReadCloser{ReadCloser: pr, cancel: cancelExport}, nil
+	return &cancelReadCloser{ReadCloser: pr, cancel: cancelExport, done: done}, nil
 }
 
 type cancelReadCloser struct {
 	io.ReadCloser
 	cancel context.CancelFunc
+	done   <-chan struct{}
 }
 
 func (r *cancelReadCloser) Close() error {
 	r.cancel()
-	return r.ReadCloser.Close()
+	// Unblock any outstanding write before waiting for tar cleanup.
+	err := r.ReadCloser.Close()
+	select {
+	case <-r.done:
+	case <-time.After(execgroup.Budget + 500*time.Millisecond):
+	}
+	return err
 }
 
 // exportProbe answers Export's three-way question about $1: P present, M
@@ -1295,8 +1306,11 @@ func (pd *pod) execErr(ctx context.Context, err error) error {
 // learn the command finished. The wrapper records the exit code to a file
 // instead — the Kubernetes analogue of docker's exec-inspect — which the stream
 // close cannot delay.
-func (pd *pod) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
+func (pd *pod) Exec(ctx context.Context, req sandbox.ExecRequest) (result sandbox.ExecResult, err error) {
 	if err := sandbox.CheckCommand(req.Command); err != nil {
+		return sandbox.ExecResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return sandbox.ExecResult{}, err
 	}
 	deadline := watchdogDeadline(req.Timeout)
@@ -1310,6 +1324,7 @@ func (pd *pod) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecR
 	}
 
 	state := "/tmp/.map-exec-" + nonce()
+	defer pd.client.cancelOnError(ctx, pd.name, state, &err)
 	argv := []string{"/bin/bash", "-c", execWrapper, "map-exec", req.Command, strconv.Itoa(seconds), state}
 
 	var stdout, stderr cappedBuffer
@@ -1361,11 +1376,9 @@ func (pd *pod) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecR
 		// with the pod. This path skips readExit, so this exec's state files are
 		// not cleaned — but only an overrunning command reaches it, and its pod is
 		// being abandoned, so the residue dies with the pod rather than accruing.
-		return sandbox.ExecResult{
-			Stdout: stdout.String(), Stderr: stderr.String(),
-			ExitCode: sigkillExit, TimedOut: true,
-			StdoutTruncated: stdout.truncated, StderrTruncated: stderr.truncated,
-		}, nil
+		result = streams(&stdout, &stderr, sigkillExit)
+		result.TimedOut = true
+		return result, nil
 	}
 	// The stream closed on its own. A non-nil error that is not our own deadline
 	// is a real failure (a vanished pod), not a finished command.
@@ -1378,15 +1391,9 @@ func (pd *pod) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecR
 		return sandbox.ExecResult{}, pd.execErr(ctx, err)
 	}
 
-	timedOut := pd.classifyTimeout(req.Timeout, code, watchdogFired, rec, v)
-	return sandbox.ExecResult{
-		Stdout:          stdout.String(),
-		Stderr:          stderr.String(),
-		ExitCode:        code,
-		TimedOut:        timedOut,
-		StdoutTruncated: stdout.truncated,
-		StderrTruncated: stderr.truncated,
-	}, nil
+	result = streams(&stdout, &stderr, code)
+	result.TimedOut = pd.classifyTimeout(req.Timeout, code, watchdogFired, rec, v)
+	return result, nil
 }
 
 // watchdogDeadline is the deadline the watchdog enforces for a requested
@@ -1511,7 +1518,8 @@ func (pd *pod) readExit(ctx context.Context, state string) (int, bool, runRecord
 	if err != nil {
 		return 0, false, runRecord{}, err
 	}
-	return readExitRecord(f, out.String(), msg.String(), out.truncated, msg.truncated, res.code)
+	record := streams(&out, &msg, res.code)
+	return readExitRecord(f, record.Stdout, record.Stderr, record.StdoutTruncated, record.StderrTruncated, res.code)
 }
 
 // readExitRecord reads exitScript's answer from inside its frame (f), so what
@@ -1670,7 +1678,7 @@ func (pd *pod) readFileMax(ctx context.Context, path string, maxBytes int64) ([]
 	// the cap then makes of a stream is readStdout's to read.
 	out := cappedBuffer{limit: int(maxBytes) + readRoom}
 	msg := cappedBuffer{limit: sandbox.MaxOutputBytes}
-	res, err := pd.client.exec(ctx, pd.name, containerName, readArgv(f, path, maxBytes), nil, &out, &msg)
+	res, err := pd.client.execWork(ctx, pd.name, readArgv(f, path, maxBytes), nil, &out, &msg)
 	if err != nil {
 		return nil, pd.execErr(ctx, err)
 	}
@@ -1688,7 +1696,8 @@ func (pd *pod) readFileMax(ctx context.Context, path string, maxBytes int64) ([]
 // own (#942) — read as missing, a present .git was cloned over (#941) — or a
 // stream lost on its way (#105).
 func readAnswer(path string, f sandbox.Frame, maxBytes int64, code int, out, msg *cappedBuffer) ([]byte, error) {
-	b, framed, short := f.CutBytesWithin(out.Bytes(), out.truncated, readRoom)
+	data, cut := out.finish()
+	b, framed, short := f.CutBytesWithin(data, cut, readRoom)
 	// A refusal prints nothing but the frame, so one whose stdout the cap cut
 	// before the end line shows the script began, not that it chose the status:
 	// it answers as an unframed one does, through stderr's whole frame.
@@ -1782,10 +1791,34 @@ func (pd *pod) fileWriter() sandbox.ExecFileWriter {
 	return sandbox.ExecFileWriter{Backend: "k8s", StallTimeout: pd.client.stallTimeout, TempDir: pd.workdir, Exec: pd.fileExec}
 }
 
+// execWork includes the file transport's actual commands, which may outlive
+// stdin or the API connection. Probes and cancellation itself use exec directly.
+func (c *client) execWork(ctx context.Context, pod string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (res streamResult, err error) {
+	if err := ctx.Err(); err != nil {
+		return streamResult{}, err
+	}
+	if ctx.Done() != nil {
+		state := "/tmp/.map-exec-" + nonce()
+		argv = execgroup.Label(state, argv)
+		defer c.cancelOnError(ctx, pod, state, &err)
+	}
+	return c.exec(ctx, pod, containerName, argv, stdin, stdout, stderr)
+}
+
+func (c *client) cancelOnError(ctx context.Context, pod, state string, err *error) {
+	if *err == nil || ctx.Err() == nil {
+		return
+	}
+	*err = ctx.Err()
+	execgroup.Cancel(ctx, state, func(cleanup context.Context, argv []string) {
+		_, _ = c.exec(cleanup, pod, containerName, argv, nil, io.Discard, io.Discard)
+	})
+}
+
 func (pd *pod) fileExec(ctx context.Context, argv []string, stdin io.Reader) (sandbox.ExecResult, error) {
 	out := &cappedBuffer{limit: sandbox.MaxOutputBytes}
 	msg := &cappedBuffer{limit: sandbox.MaxOutputBytes}
-	res, err := pd.client.exec(ctx, pd.name, containerName, argv, stdin, out, msg)
+	res, err := pd.client.execWork(ctx, pd.name, argv, stdin, out, msg)
 	if err != nil {
 		return sandbox.ExecResult{}, pd.execErr(ctx, err)
 	}
@@ -1869,23 +1902,30 @@ if [ "$sz" -gt "$2" ]; then exit 13; fi
 cat "$f" || exit 1
 `
 
-// cappedBuffer keeps at most limit bytes and records whether more arrived. A
-// command that writes past the cap still runs to completion — the tail is
-// discarded, never blocked on a full pipe.
-// streams is what an exec printed into out and msg, beside the status it
-// exited with, as Exec answers them.
 func streams(out, msg *cappedBuffer, code int) sandbox.ExecResult {
-	return sandbox.ExecResult{Stdout: out.String(), Stderr: msg.String(), ExitCode: code,
-		StdoutTruncated: out.truncated, StderrTruncated: msg.truncated}
+	stdout, outCut := out.finish()
+	stderr, errCut := msg.finish()
+	return sandbox.ExecResult{Stdout: string(stdout), Stderr: string(stderr), ExitCode: code,
+		StdoutTruncated: outCut, StderrTruncated: errCut}
 }
 
+// client-go can return on cancellation while its stream copier is still
+// writing. Finish the bytes and the truncation flag together. Late writes
+// are consumed without changing the result or waiting for a remote EOF.
 type cappedBuffer struct {
+	mu        sync.Mutex
+	finished  bool
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finished {
+		return len(p), nil
+	}
 	if room := c.limit - c.buf.Len(); room > 0 {
 		if len(p) <= room {
 			return c.buf.Write(p)
@@ -1900,5 +1940,9 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *cappedBuffer) String() string { return c.buf.String() }
-func (c *cappedBuffer) Bytes() []byte  { return c.buf.Bytes() }
+func (c *cappedBuffer) finish() ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.finished = true
+	return c.buf.Bytes(), c.truncated
+}
