@@ -112,6 +112,8 @@ type Item struct {
 	// by a different brain. Zero on a fresh item and on every kind but
 	// model_turn; the cap that reads it is internal/brain/delegate.go's.
 	Chain int
+	// MCPLookup counts consecutive pre-dispatch lookup failures across reclaims.
+	MCPLookup MCPLookupRetry
 	// ChainGrading marks the harvest a grading cycle scheduled — the one whose
 	// settlement chains the grading turn — apart from the one a session's idle
 	// scheduled, which publishes and stops (docs/plan/38). It rides on the item
@@ -357,10 +359,11 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) 
 		           w.lease_expires_at, w.claim_generation, p.reclaimed, w.trace_context,
 		           CASE WHEN jsonb_typeof(w.metadata->'settlement_chain') = 'number'
 		                THEN (w.metadata->>'settlement_chain')::int ELSE 0 END,
-		           COALESCE((w.metadata->>'chain_grading')::bool, false),
+		           CASE WHEN w.kind='mcp_exec' THEN COALESCE(w.metadata->'mcp_lookup', '{}'::jsonb) ELSE '{}'::jsonb END,
+                   COALESCE((w.metadata->>'chain_grading')::bool, false),
 		           COALESCE(w.metadata @> '{"archive_harvest":true}', false), w.inference_generation, w.workspace_id`,
 		kind, ttl.Seconds()).Scan(&it.ID, &it.EnvironmentID, &it.SessionID, &it.ThreadID, &it.Lease,
-		&it.claimGeneration, &it.Reclaimed, &it.TraceContext, &it.Chain, &it.ChainGrading, &it.ArchiveHarvest, &generation, &it.WorkspaceID)
+		&it.claimGeneration, &it.Reclaimed, &it.TraceContext, &it.Chain, &it.MCPLookup, &it.ChainGrading, &it.ArchiveHarvest, &generation, &it.WorkspaceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -645,14 +648,14 @@ func (q *Queue) extend(ctx context.Context, item *Item, ttl time.Duration, requi
 // (input that arrived mid-turn) and chains it under the item's existing
 // live slot — an Enqueue would be suppressed by it. Requires the lease.
 func (q *Queue) Requeue(ctx context.Context, db DB, item *Item) error {
-	return q.requeue(ctx, db, item, 0, 0)
+	return q.requeue(ctx, db, item, 0, 0, nil)
 }
 
 // RequeueAfter hands a claimed item back with a retry delay. The existing lease
 // column holds its earliest next claim, so all replicas skip the deferred item
 // while remaining free to serve other sessions. Requires the current lease.
 func (q *Queue) RequeueAfter(ctx context.Context, db DB, item *Item, delay time.Duration) error {
-	return q.requeue(ctx, db, item, 0, delay)
+	return q.requeue(ctx, db, item, 0, delay, nil)
 }
 
 // RequeueSettlement is Requeue for the one chain nobody feeds. A delegated
@@ -671,7 +674,7 @@ func (q *Queue) RequeueAfter(ctx context.Context, db DB, item *Item, delay time.
 // starts a fresh run, deliberately, because a message from another agent is
 // input like any other. Requires the lease, exactly as Requeue does.
 func (q *Queue) RequeueSettlement(ctx context.Context, db DB, item *Item, chain int) error {
-	return q.requeue(ctx, db, item, chain, 0)
+	return q.requeue(ctx, db, item, chain, 0, nil)
 }
 
 // RequeueAsGrading hands a claimed outputs_harvest item back as a grading
@@ -698,6 +701,26 @@ func (q *Queue) RequeueAsGrading(ctx context.Context, db DB, item *Item) error {
 	return nil
 }
 
+// MCPLookupRetry belongs to one discovery pass or one tool use. It is
+// internal queue state and never includes the endpoint, credentials or error.
+type MCPLookupRetry struct {
+	Operation string `json:"operation"`
+	Faults    int    `json:"faults"`
+}
+
+// RequeueMCPLookup carries this pre-dispatch failure across executors.
+// A normal requeue after progress clears it. The same lease fence applies.
+func (q *Queue) RequeueMCPLookup(ctx context.Context, db DB, item *Item, operation string, delay time.Duration) error {
+	if item.Kind != MCPExec || operation == "" {
+		return errors.New("queue: invalid MCP lookup retry")
+	}
+	retry := MCPLookupRetry{Operation: operation, Faults: 1}
+	if item.MCPLookup.Operation == operation {
+		retry.Faults += item.MCPLookup.Faults
+	}
+	return q.requeue(ctx, db, item, 0, delay, &retry)
+}
+
 // requeue is the shared body of the requeue variants: the lease proof is written
 // once, because a claim's ownership rule must not be able to differ between
 // two paths that both hand an item back.
@@ -710,17 +733,31 @@ func (q *Queue) RequeueAsGrading(ctx context.Context, db DB, item *Item) error {
 // and since only the delegation settlement passes a positive count, and it
 // only ever holds a model_turn item, the key cannot reach the wire work
 // object either way (workAPIScope is tool_exec only).
-func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay time.Duration) error {
+func (q *Queue) requeue(ctx context.Context, db DB, item *Item, chain int, delay time.Duration, lookup *MCPLookupRetry) error {
+	// PostgreSQL can evaluate the UPDATE's timestamps before waiting
+	// on its target row. Take that lock first so a blocked settlement
+	// still gets the full backoff, even inside an older transaction.
 	tag, err := db.Exec(ctx,
-		`UPDATE work_items
-		 SET state = 'queued', updated_at = now(),
+		`WITH held AS (
+		     SELECT id FROM work_items
+		     WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2
+		       AND workspace_id = $8
+		     FOR NO KEY UPDATE
+		 ), retry AS MATERIALIZED (
+		     SELECT id, clock_timestamp() AS stamp FROM held
+		 )
+		 UPDATE work_items
+		 SET state = 'queued', updated_at = retry.stamp,
 		     lease_expires_at = CASE WHEN $6::double precision > 0
-		                            THEN now() + make_interval(secs => $6) ELSE NULL END,
+		                            THEN retry.stamp + make_interval(secs => $6) ELSE NULL END,
 		     metadata = CASE WHEN $5::int > 0
 		                     THEN jsonb_set(metadata, '{settlement_chain}', to_jsonb($5::int), true)
+		                     WHEN kind='mcp_exec' AND $7::jsonb IS NOT NULL
+		                     THEN jsonb_set(metadata, '{mcp_lookup}', $7::jsonb, true)
+		                     WHEN kind='mcp_exec' THEN metadata - 'mcp_lookup'
 		                     ELSE metadata - 'settlement_chain' END
-		 WHERE id = $1 AND claim_generation = $3 AND state = $4 AND lease_expires_at = $2`,
-		item.ID, item.Lease, item.claimGeneration, item.leaseState(), chain, delay.Seconds())
+		 FROM retry WHERE work_items.id = retry.id AND work_items.workspace_id = $8`,
+		item.ID, item.Lease, item.claimGeneration, item.leaseState(), chain, delay.Seconds(), lookup, item.WorkspaceID)
 	if err != nil {
 		return fmt.Errorf("queue: requeue %s: %w", item.ID, err)
 	}

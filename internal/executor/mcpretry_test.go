@@ -1,0 +1,247 @@
+package executor
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp/mcptest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
+)
+
+// Give every claim to a new executor. No timer or process-local counter can
+// make a persistent lookup outage visible across this handoff.
+func (h *harness) runMCPAttempt(t *testing.T) error {
+	t.Helper()
+	q := queue.New(h.pool)
+	item, err := q.Claim(t.Context(), queue.MCPExec, time.Minute)
+	if err != nil || item == nil {
+		t.Fatalf("claim: %v %v", item, err)
+	}
+	e := New(h.pool, h.log, q, h.prov, h.blobs, h.cipher, Config{})
+	e.mcpHTTP = mcptest.Client()
+	return e.processMCP(workspace.WithID(t.Context(), item.WorkspaceID), item)
+}
+
+func (h *harness) expireMCPAttempt(t *testing.T) {
+	t.Helper()
+	tag, err := h.pool.Exec(t.Context(), `UPDATE work_items SET lease_expires_at=now()-interval '1 second'
+		WHERE session_id=$1 AND kind='mcp_exec' AND state='queued' AND lease_expires_at IS NOT NULL`, h.sid.String())
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("failed to expire the claim: %v %v", tag, err)
+	}
+}
+
+func TestMCPLookupOutageIsBoundedAcrossExecutors(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		call, recover bool
+	}{
+		{"discovery", false, false}, {"call", true, false},
+		{"discovery recovery", false, true}, {"call recovery", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := mcpHarness(t)
+			url, seen := serveRequiringBearer(t, "only-for-local-server", mcptest.Tool{Name: "ask", Blocks: []mcptest.Block{{Type: "text", Text: "ok"}}})
+			h.attachVaultWithMCPCredential(t, url, "only-for-local-server")
+			var id string
+			if tc.call {
+				h.declareListedMCPServers(t, [2]string{"docs", url})
+				id = h.appendMCPToolUse(t, "docs", "ask", `{}`)
+			} else {
+				h.declareMCPServers(t, [2]string{"docs", url})
+			}
+			h.enqueueMCP(t)
+			if _, err := h.pool.Exec(t.Context(), `ALTER TABLE vault_credentials RENAME TO unavailable_during_test`); err != nil {
+				t.Fatal(err)
+			}
+			for attempt := 1; attempt < 3; attempt++ {
+				if err := h.runMCPAttempt(t); err == nil || !strings.Contains(err.Error(), "mcp credential") {
+					t.Fatalf("attempt %d: %v", attempt, err)
+				}
+				if len(h.sessionErrors(t)) != 0 || len(h.mcpResults(t)) != 0 || (!tc.call && len(h.catalog(t)) != 0) || h.liveOf(t, queue.ModelTurn) != 0 {
+					t.Fatalf("settled early on attempt %d", attempt)
+				}
+				h.expireMCPAttempt(t)
+			}
+			if tc.recover {
+				if _, err := h.pool.Exec(t.Context(), `ALTER TABLE unavailable_during_test RENAME TO vault_credentials`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.runMCPAttempt(t); err != nil {
+				t.Fatalf("the third attempt must settle: %v", err)
+			}
+			if h.liveOf(t, queue.MCPExec) != 0 || h.liveOf(t, queue.ModelTurn) != 1 {
+				t.Fatal("the suspended turn did not resume exactly once")
+			}
+			if _, reached := seen(); reached != tc.recover {
+				t.Fatalf("reached=%v, recovered=%v", reached, tc.recover)
+			}
+			if tc.call {
+				results := h.mcpResults(t)
+				if len(results) != 1 || results[0]["mcp_tool_use_id"] != id || (results[0]["is_error"] == true) == tc.recover {
+					t.Fatalf("answers: %+v", results)
+				}
+			} else if row := h.catalog(t)["docs"]; tc.recover && row.status != "ready" || !tc.recover && (row.status != "failed" || !strings.Contains(row.reason, "unavailable")) {
+				t.Fatalf("catalog: %+v", row)
+			}
+			if tc.recover {
+				if len(h.sessionErrors(t)) != 0 {
+					t.Fatal("transient outage announced")
+				}
+				return
+			}
+			if got := mcpErrorType(t, h); got != "mcp_connection_failed_error" {
+				t.Fatalf("error type: %s", got)
+			}
+			body := string(h.sessionErrors(t)[0].Body)
+			if !strings.Contains(body, "unavailable") || strings.Contains(body, "vault_credentials") || strings.Contains(body, "only-for-local-server") {
+				t.Fatalf("session error: %s", body)
+			}
+		})
+	}
+}
+
+const lookupThreadAgent = `{"type":"agent","id":"agent_worker","version":1,"name":"worker","model":{"id":"fixture-model"},"system":"","description":"","tools":[],"skills":[],"mcp_servers":[{"type":"url","name":"down","url":"http://127.0.0.1:1/mcp"}]}`
+
+// Both threads suspend on one discovery item. A failed pass owes each
+// affected thread its own incident. Existing good listings stay available.
+func TestMCPLookupOutageAnnouncesEachWaitingThread(t *testing.T) {
+	h := mcpHarness(t)
+	const url = "http://127.0.0.1:1/mcp"
+	h.attachVaultWithMCPCredential(t, url, "unused")
+	h.declareListedMCPServers(t, [2]string{"ready", "http://127.0.0.1:2/mcp"})
+	a := pgtest.NewChildThreadWithAgent(t, h.pool, h.sid, lookupThreadAgent)
+	b := pgtest.NewChildThreadWithAgent(t, h.pool, h.sid, lookupThreadAgent)
+	h.setThread(t, a, "running", "")
+	h.setThread(t, b, "running", "")
+	h.enqueueMCP(t)
+	h.breakTheCredentialQuery(t)
+	for range 2 {
+		if err := h.runMCPAttempt(t); err == nil {
+			t.Fatal("expected a retry")
+		}
+		h.expireMCPAttempt(t)
+	}
+	if err := h.runMCPAttempt(t); err != nil {
+		t.Fatal(err)
+	}
+	told := map[string]int{}
+	for _, ev := range h.sessionErrors(t) {
+		told[ev.ThreadID.String()]++
+	}
+	if told[a.String()] != 1 || told[b.String()] != 1 || len(told) != 2 {
+		t.Fatalf("announcements: %v", told)
+	}
+	if got := h.catalog(t)["ready"]; got.status != "ready" {
+		t.Fatalf("unaffected listing: %+v", got)
+	}
+}
+
+func TestMCPLookupBudgetDoesNotFollowADifferentCall(t *testing.T) {
+	h := mcpHarness(t)
+	const url = "http://127.0.0.1:1/mcp"
+	h.attachVaultWithMCPCredential(t, url, "unused")
+	h.declareMCPServers(t, [2]string{"docs", url})
+	h.enqueueMCP(t)
+	h.breakTheCredentialQuery(t)
+	for range 2 {
+		if err := h.runMCPAttempt(t); err == nil {
+			t.Fatal("expected a discovery retry")
+		}
+		h.expireMCPAttempt(t)
+	}
+	// A runnable call appears before the next attempt. Priority switches
+	// from discovery to this call, whose own first failure is retryable.
+	h.listMCPServer(t, "docs", url)
+	first := h.appendMCPToolUse(t, "docs", "ask", `{}`)
+	second := h.appendMCPToolUse(t, "docs", "ask", `{}`)
+	for n, id := range []string{first, second} {
+		// The second lookup has already been attempted in the pass that
+		// settled the first call. Committing that result must keep its count.
+		if n == 1 {
+			h.expireMCPAttempt(t)
+		}
+		for range 2 - n {
+			if err := h.runMCPAttempt(t); err == nil {
+				t.Fatalf("expected call %d to get a fresh lookup budget", n)
+			}
+			if len(h.mcpResults(t)) != n {
+				t.Fatal("changed the completed prefix")
+			}
+			h.expireMCPAttempt(t)
+		}
+		if err := h.runMCPAttempt(t); err != nil {
+			t.Fatal(err)
+		}
+		results := h.mcpResults(t)
+		if len(results) != n+1 || results[n]["mcp_tool_use_id"] != id || results[n]["is_error"] != true {
+			t.Fatalf("results: %v", results)
+		}
+	}
+}
+
+// The pass clock can run out while resolving a credential, before a socket
+// is even opened. The remaining threads still need rows, and a wakeup.
+func TestMCPLookupPassDeadlineSettlesRemainingThreads(t *testing.T) {
+	h := mcpHarnessWith(t, Config{MCPPassTimeout: 250 * time.Millisecond})
+	const url = "http://127.0.0.1:1/mcp"
+	h.attachVaultWithMCPCredential(t, url, "unused")
+	h.declareMCPServers(t, [2]string{"docs", url})
+	tid := pgtest.NewChildThreadWithAgent(t, h.pool, h.sid, lookupThreadAgent)
+	h.setThread(t, tid, "running", "")
+	h.enqueueMCP(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(t.Context()) }()
+	if _, err := tx.Exec(ctx, "LOCK TABLE vault_credentials IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := h.exec.step(ctx); !worked || err != nil {
+		t.Fatalf("deadline: worked=%v err=%v", worked, err)
+	}
+	var count int
+	err = h.pool.QueryRow(ctx, `SELECT count(*) FROM mcp_catalogs WHERE session_id=$1 AND status='failed' AND error=$2`, h.sid.String(), passRanOutOfTime).Scan(&count)
+	if err != nil || count != 2 || h.liveOf(t, queue.MCPExec) != 0 || h.liveOf(t, queue.ModelTurn) != 2 || len(h.sessionErrors(t)) != 0 {
+		t.Fatalf("pass deadline should wake both threads without blaming the endpoints: %d rows, err=%v, wakes=%d", count, err, h.liveOf(t, queue.ModelTurn))
+	}
+}
+
+// A catalog read held by another transaction must finish on the pass
+// deadline, without waiting for the caller or the stall watchdog.
+func TestMCPLookupPassDeadlineBoundsCatalog(t *testing.T) {
+	h := mcpHarnessWith(t, Config{MCPPassTimeout: 250 * time.Millisecond})
+	h.declareMCPServers(t, [2]string{"docs", "http://127.0.0.1:1/mcp"})
+	h.enqueueMCP(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(t.Context()) }()
+	if _, err := tx.Exec(ctx, "LOCK TABLE mcp_catalogs IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	item, err := h.queue.Claim(ctx, queue.MCPExec, time.Minute)
+	if err != nil || item == nil {
+		t.Fatalf("claim: %v %v", item, err)
+	}
+	err = h.exec.processMCP(workspace.WithID(ctx, item.WorkspaceID), item)
+	if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "read mcp catalog") {
+		t.Fatalf("catalog deadline: %v, caller: %v", err, ctx.Err())
+	}
+	if h.liveOf(t, queue.MCPExec) != 1 || h.liveOf(t, queue.ModelTurn) != 0 || len(h.sessionErrors(t)) != 0 {
+		t.Fatal("failed catalog read settled discovery or reported an endpoint error")
+	}
+}

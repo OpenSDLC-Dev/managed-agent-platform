@@ -130,7 +130,7 @@ func (e *Executor) threadMCPFor(ctx context.Context, sid domain.ID, primary []mc
 // all-or-nothing whichever death it was.
 func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig,
 	vaultIDs []string, threads map[domain.ID]threadMCP, spill *mcpSpiller,
-	uses []mcpToolUse, progress func()) ([]events.NewEvent, error, error) {
+	uses []mcpToolUse, retry queue.MCPLookupRetry, progress func()) ([]events.NewEvent, error, error) {
 
 	var out []events.NewEvent
 	deadline := time.Now().Add(e.cfg.MCPPassTimeout)
@@ -176,18 +176,13 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 					toolset.Result{IsError: true}, context.Canceled)
 				continue
 			}
-			if runErr != nil {
-				// A call this pass could not even attempt, for a reason that is
-				// not the server's. If earlier calls in the pass were answered,
-				// this leaves like a spent budget rather than like a fault: their
-				// answers are committed and the item comes back for the rest,
-				// because faulting would drop those answers on the floor and a
-				// tool with a side effect would run a second time. With nothing
-				// answered there is nothing to protect, so it faults — which
-				// retries at the lease's pace rather than immediately, and is the
-				// arm a persistently failing lookup settles into.
-				if len(out) == 0 {
-					return nil, runErr, nil
+			var lookup *mcpLookupFault
+			if errors.As(runErr, &lookup) && lastMCPLookup(retry, lookup.operation) {
+				res = mcpFailed("MCP tool was not called. %s", mcpLookupUnavailable)
+				failure = mcpFailure{message: mcpLookupUnavailable}
+			} else if runErr != nil {
+				if len(out) == 0 || lookup != nil {
+					return out, runErr, nil
 				}
 				slog.ErrorContext(ctx, "executor: mcp pass cut short, its answers committed",
 					"tool_use", u.id, "tool", u.name, "error", runErr)
@@ -272,7 +267,7 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
 	spill := &mcpSpiller{exec: e, sid: item.SessionID, sess: sess}
 	results, faultErr, runErr := e.runMCPTools(
-		kctx, sess.envConfig, sess.vaultIDs, threads, spill, calls, keeper.Progress)
+		kctx, sess.envConfig, sess.vaultIDs, threads, spill, calls, item.MCPLookup, keeper.Progress)
 	kerr := keeper.Close()
 	// A stall commits what answered, for the reason the tool_exec lane does: an
 	// MCP call that returned ran in *someone else's system*, and discarding its
@@ -288,8 +283,9 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	if runErr != nil {
 		return runErr
 	}
-	if faultErr != nil && !stalled {
-		return faultErr
+	var retry *mcpLookupFault
+	if faultErr != nil && !stalled && (len(results) == 0 || !errors.As(faultErr, &retry)) {
+		return e.recordMCPLookup(ctx, item, faultErr)
 	}
 	if stalled && len(results) == 0 {
 		// Nothing to commit, but the fault still names the call the stall cut
@@ -311,7 +307,7 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	// queued); the other kinds enqueue and complete; each thread whose calls
 	// are all answered is woken.
 	if err := e.commitResults(ctx, item, results, func(ctx context.Context, tx pgx.Tx) error {
-		return e.settleDrain(ctx, tx, item, drainOptions{})
+		return e.settleDrain(ctx, tx, item, drainOptions{retry: retry})
 	}); err != nil {
 		// The stall rides along, as it does in the tool_exec lane: the answers
 		// are lost and the item is left to the lease, and the append error alone
@@ -412,11 +408,8 @@ func (e *Executor) runMCPTool(ctx context.Context, cfg domain.EnvironmentConfig,
 	token, err := e.mcpBearer(ctx, vaultIDs, endpoint)
 	if err != nil {
 		if !credentialUnusable(err) {
-			// The lookup failed, not the credential. Answering the call would
-			// settle a transient failure permanently — the result event commits
-			// and nothing re-runs it — and would tell the operator to look at a
-			// credential that is fine. Faulting the item retries the whole call.
-			return mcpAnswer{}, mcpFailure{}, fmt.Errorf("mcp credential for %q: %w", u.server, err)
+			// No tool call has been sent. Only this lookup is retryable.
+			return mcpAnswer{}, mcpFailure{}, &mcpLookupFault{operation: u.id.String(), cause: fmt.Errorf("mcp credential for %q: %w", u.server, err)}
 		}
 		msg := storableReason(err.Error(), endpoint)
 		return mcpFailed("MCP server %q could not be reached: %s", u.server, msg),

@@ -213,9 +213,8 @@ internal/queue/queue.go.FinalizeAbandoned	b646d99810e53154	The authenticated wor
 internal/queue/queue.go.ListAbandoned	3872b9f1458423d3	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/queue.go.PollOn	689b3f2765a00980	Claim discovery selects live work and locks its owner workspace.
 internal/queue/queue.go.RequeueAsGrading	d4c92175fdf45d03	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.
-internal/queue/queue.go.claim	bd8ea2461ffe84c5 d440bdb2a3b0c637	Claim discovery selects live work and locks its owner workspace.
+internal/queue/queue.go.claim	020803c1e8672574 d440bdb2a3b0c637	Claim discovery selects live work and locks its owner workspace.
 internal/queue/queue.go.extend	e462aa50dc593f67	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.
-internal/queue/queue.go.requeue	fdcfff584886a264	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.
 internal/queue/stats.go.RecordPoll	b53f1043be3660da	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/stats.go.Stats	19586d6345822788	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/sessioncost/account.go.Current	9c69973abef8e047	All callers supply a session authorized by a scoped session lookup, event append or live workspace-bound inference claim.

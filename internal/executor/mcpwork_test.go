@@ -478,7 +478,7 @@ func TestASessionEndedMidPassGetsNoRowsAndNoTurn(t *testing.T) {
 			// (#383).
 			var reports int
 			rows, err := h.exec.discoverServers(
-				context.Background(), sess.envConfig, sess.vaultIDs, sess.mcpServers,
+				context.Background(), sess.envConfig, sess.vaultIDs, sess.mcpServers, false,
 				func() { reports++ })
 			if err != nil {
 				t.Fatalf("discoverServers: %v", err)

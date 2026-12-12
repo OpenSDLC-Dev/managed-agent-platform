@@ -1250,7 +1250,7 @@ func TestMCPCallPassReportsProgressPerCall(t *testing.T) {
 	results, faultErr, runErr := h.exec.runMCPTools(context.Background(), sess.envConfig,
 		sess.vaultIDs, threads,
 		&mcpSpiller{exec: h.exec, sid: item.SessionID, sess: sess},
-		calls, func() { reports++ })
+		calls, queue.MCPLookupRetry{}, func() { reports++ })
 	if faultErr != nil || runErr != nil {
 		t.Fatalf("runMCPTools: fault=%v run=%v", faultErr, runErr)
 	}

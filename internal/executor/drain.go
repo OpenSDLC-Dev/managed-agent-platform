@@ -42,6 +42,8 @@ type drainOptions struct {
 	dispatch  domain.EventType
 	unknown   events.UnknownTool
 	leaveLive bool
+	// A delayed retry commits with any earlier answers in this pass.
+	retry *mcpLookupFault
 }
 
 // settleDrain schedules what follows a driver's pass, inside the settlement's
@@ -134,6 +136,8 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 		// The reclaim's pass answers what it can; its complete settlement
 		// chains whatever else is left.
 		return e.queue.Assert(ctx, tx, item)
+	case kind == own && opts.retry != nil:
+		return e.requeueMCPLookup(ctx, tx, item, opts.retry)
 	case kind == own:
 		return e.queue.Requeue(ctx, tx, item)
 	default:

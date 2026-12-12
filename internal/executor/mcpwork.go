@@ -152,16 +152,13 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 	// Progress is one server reached, not one pass finished — answerMCPCalls says
 	// why the pass being bounded whole is not enough on its own (#383).
 	kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
-	// One budget for the pass, whatever the thread count: the bound is the
-	// item's, not each thread's, or a coordinator's threads would multiply it.
-	// The catalog reads between dials run under it too — on the parent ctx a
-	// blocked read would outlive both the budget and the keeper's stall
-	// cancel, and the funnel below would never reach keeper.Close.
-	budget, cancel := context.WithTimeout(kctx, e.cfg.MCPPassTimeout)
+	// Share a single discovery deadline across all threads.
+	budget, cancel := context.WithTimeoutCause(kctx, e.cfg.MCPPassTimeout, errDiscoveryBudget)
 	defer cancel()
-	var rows []catalogRow
-	var runErr error
-	for _, th := range threads {
+	// Read every thread's catalog under the shared deadline before
+	// spending it on a dial. Then an exhausted pass can report every
+	// unreached server without starting another database read.
+	for i, th := range threads {
 		pending, err := e.undiscoveredServers(budget, item.SessionID, th.id, th.servers)
 		if err != nil {
 			if kerr := keeper.Close(); kerr != nil {
@@ -169,11 +166,16 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 			}
 			return err
 		}
-		if len(pending) == 0 {
+		threads[i].servers = pending
+	}
+	var rows []catalogRow
+	var runErr error
+	for _, th := range threads {
+		if len(th.servers) == 0 {
 			continue
 		}
 		var found []catalogRow
-		if found, runErr = e.discoverServers(budget, sess.envConfig, sess.vaultIDs, pending, keeper.Progress); runErr != nil {
+		if found, runErr = e.discoverServers(budget, sess.envConfig, sess.vaultIDs, th.servers, lastMCPLookup(item.MCPLookup, discoveryLookup), keeper.Progress); runErr != nil {
 			break
 		}
 		for i := range found {
@@ -190,7 +192,7 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 	// same all-or-nothing processWeb settles an interrupted run to. Discovery
 	// is idempotent, so re-running costs round trips and nothing else.
 	if runErr != nil {
-		return runErr
+		return e.recordMCPLookup(ctx, item, runErr)
 	}
 	return e.settleMCP(ctx, item, rows)
 }
@@ -325,8 +327,7 @@ func (e *Executor) undiscoveredServers(ctx context.Context, sid, threadID domain
 // discoverServers gives every declared server a row. A server that cannot be
 // reached is a fact about that server, not a fault of the work item, and
 // faulting the item would reclaim-loop it against an endpoint that is simply
-// down. The error return is the dead context alone — the item's own, not the
-// pass's budget.
+// down. A preparation outage can fault a limited number of attempts.
 //
 // The pass runs in two phases, and the split is the point of it.
 //
@@ -357,18 +358,10 @@ func (e *Executor) undiscoveredServers(ctx context.Context, sid, threadID domain
 // it: each goroutine fills its own declaration's slot, so the rows the settlement
 // walks are in declaration order however the dials interleave.
 //
-// The pass is still bounded as a whole (Config.MCPPassTimeout, on the context
-// processMCP hands in — one budget across every thread's servers), because this
-// process runs one work item at a time and a tarpit server would otherwise hold
-// every other session on the host — the lease keeper renews throughout, so
-// nothing reclaims the item and cuts it short. What the fan-out changed is the
-// size of that hold: one server's dial-and-list rather than the sum of every
-// declared server's. It bounds the work rather than the wall clock; a call in
-// flight when the budget expires takes as long as the client's own cancellation
-// does to unwind (see mcp.DialTimeout on why that is seconds rather than
-// immediate).
+// In-flight calls can outlive the shared deadline while cancellation
+// propagates through the transport.
 func (e *Executor) discoverServers(ctx context.Context, cfg domain.EnvironmentConfig,
-	vaultIDs []string, servers []mcpServerRef, progress func()) ([]catalogRow, error) {
+	vaultIDs []string, servers []mcpServerRef, lastAttempt bool, progress func()) ([]catalogRow, error) {
 	budget, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -400,6 +393,13 @@ func (e *Executor) discoverServers(ctx context.Context, cfg domain.EnvironmentCo
 		// healthy credential would earn an authentication failure.
 		sem <- struct{}{}
 		row, token, dial, err := e.prepareServer(budget, cfg, vaultIDs, s)
+		var lookup *mcpLookupFault
+		if lastAttempt && errors.As(err, &lookup) {
+			// Keep the other listings. Only this server failed to prepare.
+			<-sem
+			rows[i] = catalogRow{name: s.Name, url: s.URL, status: "failed", reason: mcpLookupUnavailable}
+			continue
+		}
 		if err != nil {
 			<-sem
 			// The dials already in flight have nowhere to put their rows —
@@ -421,7 +421,9 @@ func (e *Executor) discoverServers(ctx context.Context, cfg domain.EnvironmentCo
 		}()
 	}
 
-	if ctx.Err() != nil {
+	// Pass expiry produces scheduling rows. Losing the lease or the
+	// caller still discards the entire pass.
+	if ctx.Err() != nil && !errors.Is(context.Cause(ctx), errDiscoveryBudget) {
 		return nil, fmt.Errorf("discover mcp servers: %w", ctx.Err())
 	}
 	// The loop reports as it launches each server's dial, so the last launch and
@@ -460,6 +462,8 @@ const maxConcurrentDials = 8
 // keeps a reason an earlier pass earned, because "ran out of time" says what
 // this pass did and would otherwise make a policy refusal read as a scheduling
 // artifact.
+var errDiscoveryBudget = errors.New("MCP discovery pass expired")
+
 const passRanOutOfTime = "this discovery pass ran out of time before reaching the server"
 
 // prepareServer is the serial half of one server's discovery: everything
@@ -507,6 +511,10 @@ func (e *Executor) prepareServer(ctx context.Context, cfg domain.EnvironmentConf
 		return row, "", false, nil
 	}
 
+	if ctx.Err() != nil {
+		row.reason, row.notReached = passRanOutOfTime, true
+		return row, "", false, nil
+	}
 	bearer, cerr := e.mcpBearer(ctx, vaultIDs, s.URL)
 	// The clock is read first, and whether or not the credential produced a
 	// verdict of its own. Resolving one can include an OAuth refresh, which is
@@ -535,9 +543,8 @@ func (e *Executor) prepareServer(ctx context.Context, cfg domain.EnvironmentConf
 			row.reason, row.authentication = mcpDialReason(cerr), true
 			return row, "", false, nil
 		}
-		// The lookup failed, not the credential. A failed row would blame the
-		// credential for a pool that blinked; faulting the item retries the pass.
-		return catalogRow{}, "", false, fmt.Errorf("mcp credential: %w", cerr)
+		// A transient outage can recover before discovery's final attempt.
+		return catalogRow{}, "", false, &mcpLookupFault{operation: discoveryLookup, cause: fmt.Errorf("mcp credential: %w", cerr)}
 	}
 	return row, bearer, true, nil
 }
