@@ -3240,7 +3240,7 @@ func TestPendingInputRunsTheTurnInsteadOfRefusing(t *testing.T) {
 // The refused child's cascade, end to end: a child at the bound owes its
 // coordinator the ending notice every other ending owes it (the W1 wedge), the
 // coordinator is woken and handed an item, and that item's own claim is refused
-// in turn — two hops and no more, because childEndedNotice returns nil for the
+// in turn — two hops and no more, because events.ChildEndedNotice returns nil for the
 // primary so there is no third. Nothing reaches the model at any point.
 func TestARefusedChildTellsItsCoordinatorAndTheCascadeStops(t *testing.T) {
 	h := newHarness(t, nil, nil) // no scripts at all: any model call panics

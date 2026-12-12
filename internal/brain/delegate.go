@@ -877,7 +877,7 @@ func (b *Brain) commitDelegatedTurn(ctx context.Context, sid domain.ID, item *qu
 			// merely going idle is not something anyone else watches. That is
 			// the W1 wedge. The wake, then the notice (processing order, #793),
 			// then the idle below, so the session never folds idle in between.
-			notice, nerr := childEndedNotice(ctx, tx, sid, item.ThreadID, func(agentName string) string {
+			notice, nerr := events.ChildEndedNotice(ctx, tx, sid, item.ThreadID, func(agentName string) string {
 				return fmt.Sprintf("[agent %s stopped: %d consecutive turns resolved entirely by "+
 					"settlement-owned answers — delegation calls, names it was never offered, calls the output "+
 					"cap cut off — with "+
@@ -1190,7 +1190,7 @@ func (b *Brain) cutExhaustedRun(ctx context.Context, sid domain.ID, item *queue.
 	// notice every other ending owes it — the same W1 wedge chainCapped's cut
 	// closes. The wake, then the notice (processing order, #793), then the
 	// idle, so the session never folds idle in between.
-	notice, err := childEndedNotice(ctx, tx, sid, item.ThreadID, func(agentName string) string {
+	notice, err := events.ChildEndedNotice(ctx, tx, sid, item.ThreadID, func(agentName string) string {
 		return fmt.Sprintf("[agent %s stopped: the session spent its delegation budget of %d "+
 			"turns]\n\nNothing was reported on them; anything it reported earlier stands. The "+
 			"whole session is idle until somebody messages it.", agentName, maxSessionDelegationTurns)
@@ -1237,7 +1237,7 @@ func (b *Brain) cutExhaustedRun(ctx context.Context, sid domain.ID, item *queue.
 		}
 		// A woken parent needs an item like any other wake, or it ends up
 		// running with nothing queued. Its own claim is then refused too —
-		// and because childEndedNotice returns nil for the primary, there is
+		// and because events.ChildEndedNotice returns nil for the primary, there is
 		// no third hop.
 		if wokeParent {
 			if _, err := b.queue.EnqueueThread(ctx, tx, item.EnvironmentID, sid, "", queue.ModelTurn); err != nil {

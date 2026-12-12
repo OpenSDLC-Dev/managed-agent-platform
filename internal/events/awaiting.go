@@ -100,7 +100,7 @@ func CheckWhileAwaiting(awaited []AwaitedResponse, posted []NewEvent, reachesPri
 				awaited = nil
 			}
 		case domain.EventUserMessage, domain.EventUserDefineOutcome:
-			if first < 0 {
+			if ev.ThreadID == "" && first < 0 {
 				first = i
 			}
 		}

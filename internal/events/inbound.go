@@ -18,7 +18,7 @@ import (
 // kept as the client's raw bytes after validation, so they round-trip
 // byte-for-byte.
 //
-// An interrupt's explicit session_thread_id is validated for shape here and
+// A message or interrupt's session_thread_id is validated for shape here and
 // resolved against the log by RouteInbound (route.go); an answer's is checked
 // for its type and dropped (answerClaim). Tool-result references are
 // cross-checked against the log by ValidateToolResults (toolflow.go) — that
@@ -107,6 +107,9 @@ func normalizeBatch(envKind string, cred Credential, raws []json.RawMessage, ref
 		}
 		if err != nil {
 			return nil, fmt.Errorf("events[%d]: %w", i, err)
+		}
+		if !reference && ev.Type == domain.EventUserMessage && ev.ThreadID != "" {
+			return nil, fmt.Errorf("events[%d]: session_thread_id cannot address an initial message", i)
 		}
 		if ev.Type == domain.EventSystemMessage {
 			if i != len(raws)-1 {
@@ -197,7 +200,14 @@ func normalizeOne(envKind string, cred Credential, i int, raw json.RawMessage) (
 		}
 		switch et {
 		case domain.EventUserMessage:
-			return normalizeUserMessage(obj, i)
+			ev, err := normalizeUserMessage(obj, i)
+			if _, supplied := obj["session_thread_id"]; err == nil && supplied {
+				ev.ThreadID, err = threadClaim(obj)
+				if err == nil && ev.ThreadID == "" {
+					return NewEvent{}, errors.New("session_thread_id must name a paused child thread")
+				}
+			}
+			return ev, err
 		case domain.EventUserInterrupt:
 			return normalizeUserInterrupt(obj)
 		case domain.EventUserToolConfirm:
@@ -235,7 +245,7 @@ func normalizeOne(envKind string, cred Credential, i int, raw json.RawMessage) (
 
 // normalizeUserMessage validates the batch's event i, a user.message.
 func normalizeUserMessage(obj map[string]json.RawMessage, i int) (NewEvent, error) {
-	if err := allowKeys(obj, "type", "content"); err != nil {
+	if err := allowKeys(obj, "type", "content", "session_thread_id"); err != nil {
 		return NewEvent{}, err
 	}
 	// A plain string is accepted alongside the block array and stored verbatim
@@ -555,7 +565,7 @@ func readClaim(obj map[string]json.RawMessage) (claim string, set bool, err erro
 	return claim, true, nil
 }
 
-// threadClaim reads an interrupt's session_thread_id (plan 35 decision 9): a
+// threadClaim reads the target of an interrupt or a recovery message. A
 // string must be a well-formed thread id by domain.WellFormedID — a malformed
 // one is refused in the reference's words (2026-09-02 batch2
 // `sessK.send.interrupt.sth_-prefix` and `.unknown-thread`, #540), while a

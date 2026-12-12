@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 
@@ -187,10 +187,9 @@ func TestMaterializesMemoryStore(t *testing.T) {
 	if b.Synced["/notes.md"] != sha256hex([]byte("hello")) || b.Synced["/a/b.md"] != sha256hex([]byte("deep")) || len(b.Synced) != 2 {
 		t.Errorf("baseline = %+v", b)
 	}
-	// The claim (an empty baseline, then the marker), then two memories and
-	// the baseline in one batch.
-	if !slices.Equal(sb.bulkSizes, []int{2, 3}) {
-		t.Errorf("batches = %v, want the claim's two and then one of three members", sb.bulkSizes)
+	// The claim, then two memories with their receipts and the baseline in one batch.
+	if !slices.Equal(sb.bulkSizes, []int{2, 5}) {
+		t.Errorf("batches = %v, want the claim's two and then one of five members", sb.bulkSizes)
 	}
 	// Every memory file is 0666 (decision 10); the marker and the baseline
 	// take the default.
@@ -267,12 +266,8 @@ func TestMemoryMountsOrderByStore(t *testing.T) {
 	}
 }
 
-// TestMemorySettleFailureSkipsTheStore: a store whose settlement fails — here
-// a version row the database refuses — is skipped for the run, its baseline
-// kept and its sync retried next time, while the run's own result commits:
-// the tools do not re-run for a memory they never depended on.
-func TestMemorySettleFailureSkipsTheStore(t *testing.T) {
-	h, sb := materialized(t, "read_write")
+func refuseTestMemoryVersions(t *testing.T, h *harness) func() {
+	t.Helper()
 	ctx := workspace.WithID(context.Background(), workspace.Default)
 	if _, err := h.pool.Exec(ctx, `
 		CREATE OR REPLACE FUNCTION map_test_refuse_version() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -283,6 +278,16 @@ func TestMemorySettleFailureSkipsTheStore(t *testing.T) {
 	}
 	dropTrigger := func() { _, _ = h.pool.Exec(ctx, `DROP TRIGGER IF EXISTS map_test_refuse_version ON memory_versions`) }
 	t.Cleanup(dropTrigger)
+	return dropTrigger
+}
+
+// TestMemorySettleFailureSkipsTheStore: a store whose settlement fails — here
+// a version row the database refuses — is skipped for the run, its baseline
+// kept and its sync retried next time, while the run's own result commits:
+// the tools do not re-run for a memory they never depended on.
+func TestMemorySettleFailureSkipsTheStore(t *testing.T) {
+	h, sb := materialized(t, "read_write")
+	dropTrigger := refuseTestMemoryVersions(t, h)
 	before := sb.files[baselinePath(memStoreID)]
 	sb.files[memMount+"/new.md"] = "fresh"
 	h.step(t)
@@ -753,8 +758,8 @@ func TestMemorySyncCapRefusesTheCreate(t *testing.T) {
 	}
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	h.step(t)
-	if !slices.Contains(sb.bulkSizes, memsync.MaxMemoriesPerStore+1) {
-		t.Fatalf("batches = %v, want the full store and its baseline in one", sb.bulkSizes)
+	if !slices.Contains(sb.bulkSizes, 2*memsync.MaxMemoriesPerStore+1) {
+		t.Fatalf("batches = %v, want the full store, receipts and baseline in one", sb.bulkSizes)
 	}
 	sb.files[memMount+"/one-more.md"] = "over the cap"
 	h.step(t)
@@ -828,6 +833,9 @@ func TestAStoreWhoseListingLostItsFrameLandsNextRun(t *testing.T) {
 	h.seedMemory(t, memStoreID, "/notes.md", "hello")
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	h.step(t)
+	if results := h.toolResults(t); len(results) != 1 || !results[0].IsError || !strings.Contains(resultText(results[0]), "did not run") {
+		t.Fatalf("unconfirmed mount exposed to tools: %+v", results)
+	}
 	for _, p := range []string{memMount + "/.anthropic-memory-store", memMount + "/notes.md", baselinePath(memStoreID)} {
 		if _, ok := sb.files[p]; ok {
 			t.Errorf("%s was written in the run whose listing did not answer", p)
@@ -1115,6 +1123,14 @@ func TestMemoryStoreMissingOrUntrusted(t *testing.T) {
 // not sync — the sandbox is not one to wait on, and the next run does.
 func TestMemorySyncSkipsAFaultedRun(t *testing.T) {
 	h, sb := materialized(t, "read_write")
+	// Complete the turn queued by the initial materialization.
+	turn, err := h.queue.Claim(t.Context(), queue.ModelTurn, time.Minute)
+	if err != nil || turn == nil {
+		t.Fatalf("claim first turn: %v, %v", turn, err)
+	}
+	if err := h.queue.Complete(t.Context(), h.pool, turn); err != nil {
+		t.Fatal(err)
+	}
 	// The change lands mid-run: planted before the run, the sync an existing
 	// mount opens with would push it before the fault.
 	sb.failPath = "faulty.txt"
@@ -1123,23 +1139,14 @@ func TestMemorySyncSkipsAFaultedRun(t *testing.T) {
 	if _, err := h.exec.step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)
 	}
-	// step reports a fault from inside its span, not as its error: the run
-	// faulted if the tool it ran stays unanswered for the lease's reclaim.
-	if answered, err := events.Answered(context.Background(), h.pool, h.sid, uses[0].ID); err != nil || answered {
-		t.Fatalf("answered = %v, %v; the write was meant to fault", answered, err)
-	}
+	h.checkUnknown(t, "", uses[0].ID)
 	if _, ok := h.memoryContent(t, memStoreID, "/new.md"); ok {
 		t.Error("a faulted run synced")
 	}
-	// The faulted item stays leased for the reclaim; lapse the lease so the
-	// next step reclaims it, now against a sandbox that answers.
+	// A later healthy sync recovers the file without repeating the write.
 	sb.failPath = ""
-	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE work_items SET lease_expires_at = now() - interval '1 second' WHERE session_id = $1`, h.sid.String()); err != nil {
+	if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := h.exec.step(context.Background()); err != nil {
-		t.Fatalf("step: %v", err)
 	}
 	if _, ok := h.memoryContent(t, memStoreID, "/new.md"); !ok {
 		t.Error("the next healthy run did not sync")

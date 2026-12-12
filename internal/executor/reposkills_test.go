@@ -191,10 +191,7 @@ func TestRepoSkillsScannedWhenTheCloneLands(t *testing.T) {
 	}
 }
 
-// TestRepoSkillsRecordedOnAFaultedRun: a run whose tool hit a backend fault
-// settles down the fault path, which commits the results that did run and
-// leaves the item live; the scan it took before the tools commits there too,
-// so the turn the brain held finds the list when it next runs.
+// The scan taken before a lost shell reply survives the thread pause.
 func TestRepoSkillsRecordedOnAFaultedRun(t *testing.T) {
 	fx := newGitFixture(t, map[string]string{
 		".claude/skills/alpha/SKILL.md": "---\ndescription: Alpha marker.\n---\n",
@@ -205,7 +202,7 @@ func TestRepoSkillsRecordedOnAFaultedRun(t *testing.T) {
 	h.seedRepoResource(t, "sesrsc_skills", fx.url(), repoMount, "ghp_fixture", nil)
 
 	use, _ := json.Marshal(map[string]any{"name": "bash", "input": map[string]string{"command": "true"}})
-	h.suspend(t, string(use))
+	calls := h.suspend(t, string(use))
 	h.stepOnce(t)
 
 	got, _ := h.repoSkillsRecord(t)
@@ -215,8 +212,9 @@ func TestRepoSkillsRecordedOnAFaultedRun(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("after a faulted run repo_skills = %+v\nwant %+v", got, want)
 	}
-	if n := h.liveOf(t, queue.ToolExec); n != 1 {
-		t.Errorf("live tool_exec items = %d, want 1: a faulted run leaves its item for the retry", n)
+	h.checkUnknown(t, "", calls[0].ID)
+	if n := h.liveOf(t, queue.ToolExec); n != 0 {
+		t.Errorf("live tool_exec items = %d, want 0 after a lost shell reply", n)
 	}
 }
 

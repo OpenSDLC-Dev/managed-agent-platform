@@ -903,10 +903,10 @@ func TestBackendFaultLeavesItemForReclaim(t *testing.T) {
 	// the model's: the tool stays unanswered, no resume is scheduled, and the
 	// tool_exec item is not completed so a reclaim retries it.
 	boom := errors.New("connection refused")
-	h := newHarness(t, &fakeSandbox{writeErr: boom})
+	h := newHarness(t, &fakeSandbox{readErr: boom})
 	var faults int
 	h.exec.onFault = func(*queue.Item, error) { faults++ }
-	h.suspend(t, writeUse("out.txt", "hi"))
+	h.suspend(t, readUse("out.txt"))
 
 	if _, err := h.exec.step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)
@@ -971,7 +971,7 @@ func TestAStartupFloodIsOneToolErrorNotAReclaim(t *testing.T) {
 	var faults int
 	h.exec.onFault = func(*queue.Item, error) { faults++ }
 	bash, _ := json.Marshal(map[string]any{"name": "bash", "input": map[string]string{"command": "make deploy"}})
-	h.suspend(t, string(bash))
+	calls := h.suspend(t, string(bash))
 	h.stepOnce(t)
 
 	if faults != 0 {
@@ -995,9 +995,7 @@ func TestAStartupFloodIsOneToolErrorNotAReclaim(t *testing.T) {
 	if got := h.liveOf(t, queue.ToolExec); got != 0 {
 		t.Errorf("tool_exec live = %d, want 0: nothing left to reclaim", got)
 	}
-	if got := h.liveOf(t, queue.ModelTurn); got != 1 {
-		t.Errorf("model_turn = %d, want 1: the model reads the error", got)
-	}
+	h.checkUnknown(t, "", calls[0].ID)
 }
 
 func TestProvisionFaultLeavesItemForReclaim(t *testing.T) {
@@ -1160,13 +1158,9 @@ func TestLeaseRenewedWhileToolRuns(t *testing.T) {
 	}
 }
 
-func TestStalledToolReleasesTheItemForReclaim(t *testing.T) {
-	// The wedge #383 is about: a sandbox call that never returns leaves this
-	// executor blocked, the row untouched and the lease renewing forever, so the
-	// documented recovery — the lease lapses, another executor reclaims — never
-	// fires, because nothing crashed. A run that reports no progress for its
-	// stall budget is cancelled and its lease left to lapse: nothing commits, and
-	// the item stays live for the reclaim.
+func TestStalledWritePausesWithoutReplay(t *testing.T) {
+	// A sandbox write may have taken effect before its reply was lost.
+	// A stall releases the claim without making that write runnable.
 	sb := &fakeSandbox{entered: make(chan struct{}, 1), gate: make(chan struct{})}
 	// A second of budget, not a few hundred milliseconds: the clock starts before
 	// the session load and the provision, so a tight budget could cancel the run
@@ -1177,7 +1171,7 @@ func TestStalledToolReleasesTheItemForReclaim(t *testing.T) {
 		Config{LeaseTTL: 1500 * time.Millisecond, StallTimeout: time.Second})
 	var faultErr error
 	h.exec.onFault = func(_ *queue.Item, err error) { faultErr = err }
-	h.suspend(t, writeUse("out.txt", "hi"))
+	uses := h.suspend(t, writeUse("out.txt", "hi"))
 
 	done := make(chan struct{})
 	go func() { _, _ = h.exec.step(context.Background()); close(done) }()
@@ -1203,16 +1197,14 @@ func TestStalledToolReleasesTheItemForReclaim(t *testing.T) {
 	if faultErr == nil || !strings.Contains(faultErr.Error(), "tool write") {
 		t.Errorf("fault = %v, want the wedged tool named alongside the stall", faultErr)
 	}
-	if got := len(h.types(t, "agent.tool_result")); got != 0 {
-		t.Errorf("results = %d, want 0 (the wedged tool never answered)", got)
+	h.checkUnknown(t, "", uses[0].ID)
+	if got := h.toolResults(t); len(got) != 1 || !got[0].IsError || got[0].ToolUseID != uses[0].ID.String() {
+		t.Fatalf("answers: %+v", got)
 	}
-	if got := h.liveOf(t, queue.ToolExec); got != 1 {
-		t.Errorf("tool_exec live = %d, want 1 (a stalled item is left for reclaim, not completed)", got)
+	if h.liveOf(t, queue.ToolExec) != 0 {
+		t.Fatal("stalled write still runnable")
 	}
-	if got := h.liveOf(t, queue.ModelTurn); got != 0 {
-		t.Errorf("model_turn = %d, want 0 (a stalled run resumes nothing)", got)
-	}
-	close(sb.gate) // release, though the tool already returned via cancellation
+	close(sb.gate)
 }
 
 func TestLongButMovingToolRunKeepsItsItem(t *testing.T) {
@@ -1287,21 +1279,13 @@ func TestStallFaultKeepsBothTheSentinelAndTheCause(t *testing.T) {
 }
 
 func TestStalledRunCommitsTheToolsThatAlreadyAnswered(t *testing.T) {
-	// Containment must not cost more than the wedge did. A stalled item is
-	// released for reclaim, so anything this pass ran and did not commit would be
-	// run a second time by the reclaiming pass — and a tool's side effects are
-	// already spent the moment it returns (a push, a POST, a file appended). So a
-	// stall commits the results that did answer, down the same partial-commit
-	// path a backend fault uses: the item stays live, no turn is enqueued while
-	// uses are unanswered, and only the wedged tool and the ones behind it are
-	// re-derived. A lost lease still commits nothing — there the row belongs to
-	// someone else (#383).
+	// The first write is confirmed. Only the stalled write is uncertain.
 	sb := &fakeSandbox{entered: make(chan struct{}, 1), gate: make(chan struct{}), gateFrom: 2}
 	h := newHarnessWith(t, &fakeProvider{sb: sb},
 		Config{LeaseTTL: 1500 * time.Millisecond, StallTimeout: time.Second})
 	var faultErr error
 	h.exec.onFault = func(_ *queue.Item, err error) { faultErr = err }
-	h.suspend(t, writeUse("first.txt", "one"), writeUse("second.txt", "two"))
+	uses := h.suspend(t, writeUse("first.txt", "one"), writeUse("second.txt", "two"))
 
 	done := make(chan struct{})
 	go func() { _, _ = h.exec.step(context.Background()); close(done) }()
@@ -1321,16 +1305,14 @@ func TestStalledRunCommitsTheToolsThatAlreadyAnswered(t *testing.T) {
 	if !errors.Is(faultErr, queue.ErrWorkStalled) {
 		t.Errorf("fault = %v, want ErrWorkStalled", faultErr)
 	}
-	if got := len(h.types(t, "agent.tool_result")); got != 1 {
-		t.Errorf("results = %d, want 1 (the tool that answered before the stall must not be re-run)", got)
+	h.checkUnknown(t, "", uses[1].ID)
+	if got := h.toolResults(t); len(got) != 2 || got[0].IsError || got[0].ToolUseID != uses[0].ID.String() || !got[1].IsError || got[1].ToolUseID != uses[1].ID.String() {
+		t.Fatalf("answers: %+v", got)
 	}
-	if got := h.liveOf(t, queue.ToolExec); got != 1 {
-		t.Errorf("tool_exec live = %d, want 1 (a stalled item is left for reclaim)", got)
+	if h.liveOf(t, queue.ToolExec) != 0 {
+		t.Fatal("stalled write still runnable")
 	}
-	if got := h.liveOf(t, queue.ModelTurn); got != 0 {
-		t.Errorf("model_turn = %d, want 0 (a tool is still unanswered)", got)
-	}
-	close(sb.gate) // release, though the tool already returned via cancellation
+	close(sb.gate)
 }
 
 func TestMaterializationReportsProgressPerItem(t *testing.T) {
@@ -1522,11 +1504,11 @@ func TestPartialFaultCommitsRanResultsLeavesItemLive(t *testing.T) {
 	// Two tools where the first succeeds and the second backend-faults: the
 	// first result commits (so a reclaim skips it) but the set is incomplete, so
 	// no resume is scheduled and the item stays live for reclaim.
-	sb := &fakeSandbox{failPath: "b.txt"}
+	sb := &fakeSandbox{readErrOn: "b.txt"}
 	h := newHarnessWith(t, &fakeProvider{sb: sb}, Config{})
 	var faults int
 	h.exec.onFault = func(*queue.Item, error) { faults++ }
-	uses := h.suspend(t, writeUse("a.txt", "one"), writeUse("b.txt", "two"))
+	uses := h.suspend(t, writeUse("a.txt", "one"), readUse("b.txt"))
 
 	if _, err := h.exec.step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)

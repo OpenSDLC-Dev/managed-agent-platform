@@ -64,8 +64,9 @@ type mcpServerRef struct {
 
 // catalogRow is one server's discovery outcome on its way to mcp_catalogs.
 type catalogRow struct {
-	name string
-	url  string
+	generation int64
+	name       string
+	url        string
 	// thread is the thread whose agent declared the server (empty for the
 	// primary): the catalog key is per thread (decision 14).
 	thread domain.ID
@@ -142,7 +143,7 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 	// Discovery is per thread (plan 35 decision 14): each live thread's agent
 	// declares its own servers, listed under its own key — a server two
 	// threads both declare is dialled once per thread.
-	threads, err := liveThreadMCPServers(ctx, e.pool, item.SessionID, sess.mcpServers)
+	threads, err := liveThreadMCPServers(ctx, e.pool, item, sess.mcpServers)
 	if err != nil {
 		return err
 	}
@@ -177,6 +178,7 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 		}
 		for i := range found {
 			found[i].thread = th.id
+			found[i].generation = th.generation
 		}
 		rows = append(rows, found...)
 	}
@@ -217,19 +219,20 @@ func (e *Executor) threadMCPServers(ctx context.Context, sid, threadID domain.ID
 
 // threadServers is one live thread with the servers its agent declares.
 type threadServers struct {
-	id      domain.ID // empty for the primary
-	servers []mcpServerRef
+	generation int64
+	id         domain.ID // empty for the primary
+	servers    []mcpServerRef
 }
 
 // liveThreadMCPServers lists every live thread of the session with its
 // declared servers, the primary first — the units discovery runs for. A
 // session from before the thread resource, with no rows, is its primary
 // alone.
-func liveThreadMCPServers(ctx context.Context, q events.Querier, sid domain.ID, primary []mcpServerRef) ([]threadServers, error) {
+func liveThreadMCPServers(ctx context.Context, q events.Querier, item *queue.Item, primary []mcpServerRef) ([]threadServers, error) {
 	rows, err := q.Query(ctx,
-		`SELECT CASE WHEN parent_thread_id IS NULL THEN '' ELSE id END, agent->'mcp_servers'
-		   FROM session_threads WHERE session_id = $1 AND archived_at IS NULL
-		  ORDER BY parent_thread_id IS NOT NULL, created_at, id`, sid.String())
+		`SELECT CASE WHEN parent_thread_id IS NULL THEN '' ELSE id END, agent->'mcp_servers', mcp_discovery_generation
+		   FROM session_threads WHERE session_id = $1 AND workspace_id = $2 AND archived_at IS NULL
+		  ORDER BY parent_thread_id IS NOT NULL, created_at, id`, item.SessionID.String(), item.WorkspaceID)
 	if err != nil {
 		return nil, fmt.Errorf("read session threads: %w", err)
 	}
@@ -238,10 +241,11 @@ func liveThreadMCPServers(ctx context.Context, q events.Querier, sid domain.ID, 
 	for rows.Next() {
 		var id string
 		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
+		var generation int64
+		if err := rows.Scan(&id, &raw, &generation); err != nil {
 			return nil, fmt.Errorf("read session threads: %w", err)
 		}
-		th := threadServers{id: domain.ID(id), servers: primary}
+		th := threadServers{id: domain.ID(id), servers: primary, generation: generation}
 		if th.id != "" {
 			th.servers = nil
 			if len(raw) > 0 {
@@ -978,8 +982,8 @@ func (e *Executor) settleMCP(ctx context.Context, item *queue.Item, rows []catal
 	var status string
 	var archivedAt *time.Time
 	if err := tx.QueryRow(ctx,
-		`SELECT resolved_agent, status, archived_at FROM sessions WHERE id = $1 FOR UPDATE`,
-		item.SessionID.String()).Scan(&agentJSON, &status, &archivedAt); err != nil {
+		`SELECT resolved_agent, status, archived_at FROM sessions WHERE id = $1 AND workspace_id=$2 FOR UPDATE`,
+		item.SessionID.String(), item.WorkspaceID).Scan(&agentJSON, &status, &archivedAt); err != nil {
 		return fmt.Errorf("read session agent: %w", err)
 	}
 	if status != string(domain.SessionRunning) || archivedAt != nil {
@@ -996,19 +1000,28 @@ func (e *Executor) settleMCP(ctx context.Context, item *queue.Item, rows []catal
 	}
 	// What each thread declares, re-read under the lock (a child's snapshot
 	// never changes; the primary's resolved agent can).
-	threads, err := liveThreadMCPServers(ctx, tx, item.SessionID, agent.MCPServers)
+	threads, err := liveThreadMCPServers(ctx, tx, item, agent.MCPServers)
 	if err != nil {
 		return err
 	}
-	declaredBy := make(map[domain.ID]map[string]string, len(threads))
-	for _, th := range threads {
-		m := make(map[string]string, len(th.servers))
-		for _, s := range th.servers {
-			m[s.Name] = s.URL
-		}
-		declaredBy[th.id] = m
+	// A wake while the pass was dialing starts a new cycle, even
+	// when the agent still declares the same URL. The session lock
+	// orders the check and upsert with the API's reset.
+	type listing struct {
+		thread     domain.ID
+		generation int64
+		name       string
 	}
-	declared := func(r catalogRow) bool { return declaredBy[r.thread][r.name] == r.url }
+	endpoints := make(map[listing]string)
+	for _, th := range threads {
+		for _, s := range th.servers {
+			endpoints[listing{th.id, th.generation, s.Name}] = s.URL
+		}
+	}
+	declared := func(r catalogRow) bool {
+		endpoint, ok := endpoints[listing{r.thread, r.generation, r.name}]
+		return ok && endpoint == r.url
+	}
 	// Which servers this session has already been told about, read under the
 	// session row lock this transaction already holds so no other pass can be
 	// between the read and the upsert. Only consulted when there is something to
@@ -1105,7 +1118,7 @@ func (e *Executor) settleMCP(ctx context.Context, item *queue.Item, rows []catal
 	// with an agent.tool_use still unanswered is a request the Messages API
 	// rejects. Whichever settlement finishes last finds the thread's set
 	// answered and wakes it, so the gate costs no wakeup.
-	if err := e.settleDrain(ctx, tx, item, queue.MCPExec, false); err != nil {
+	if err := e.settleDrain(ctx, tx, item, drainOptions{}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

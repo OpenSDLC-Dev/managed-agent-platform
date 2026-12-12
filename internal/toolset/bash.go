@@ -3,6 +3,7 @@ package toolset
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -40,8 +41,11 @@ func (r Runner) bash(ctx context.Context, id domain.ID, raw json.RawMessage) (Re
 	}
 
 	res, err := shell.Run(ctx, r.Sandbox, r.Session, id, shell.Request{
-		Command: in.Command, Restart: in.Restart, Timeout: timeout,
+		Command: in.Command, Restart: in.Restart, Timeout: timeout, BeforeEffect: r.BeforeEffect,
 	})
+	if errors.Is(err, shell.ErrStateUnconfirmed) {
+		return unconfirmedWrite("bash", err)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -68,9 +72,24 @@ func (r Runner) bash(ctx context.Context, id domain.ID, raw json.RawMessage) (Re
 		// call resumes from the last completed one, not from this command's
 		// mutations.
 		trailer := fmt.Sprintf("\ncommand timed out after %s; this call's shell state changes were dropped", timeout)
-		return Result{Content: capWithTrailer(out, trailer, r.spill(ctx, id, out)), IsError: true}, nil
+		return r.failedCommand(ctx, id, out, trailer), nil
 	case res.ExitCode != 0:
-		return Result{Content: capWithTrailer(out, fmt.Sprintf("\nexit code: %d", res.ExitCode), r.spill(ctx, id, out)), IsError: true}, nil
+		return r.failedCommand(ctx, id, out, fmt.Sprintf("\nexit code: %d", res.ExitCode)), nil
 	}
 	return succeed(out)
+}
+
+// ShellFailure keeps the status and any spill path separate from the
+// command output so neither diagnostic is lost when the preview shrinks.
+type ShellFailure struct {
+	preview, status, spill string
+}
+
+func (r Runner) failedCommand(ctx context.Context, id domain.ID, out, status string) Result {
+	f := &ShellFailure{preview: TruncateRunes(out, MaxOutputBytes), status: status, spill: r.spill(ctx, id, out)}
+	return Result{Content: capWithTrailer(out, status, f.spill), IsError: true, ShellFailure: f}
+}
+
+func (f *ShellFailure) WithNote(note string) string {
+	return capWithTrailer(f.preview, f.status+"\n"+note, f.spill)
 }

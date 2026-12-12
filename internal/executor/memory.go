@@ -23,6 +23,7 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
@@ -106,23 +107,18 @@ func (e *Executor) archivedStores(ctx context.Context, mounts []memoryRef) (map[
 // pull-only (decision 12); a fresh directory gets the marker first (the
 // claim, materializeStore), then the store's memories and a baseline that
 // says they agree. A missing store row is a logged, counted miss the brain's
-// block hedges; a failed write is logged and tolerated, never fatal to the
-// run, and its store stays in the run's syncs, which land it. It answers how
-// many stores the sandbox already held, for the caller to reconcile before
-// the tools read them.
+// block hedges. A failed landing stays pending for a retry before tools.
+// Only existing mounts need pre-run reconciliation. Including
+// failed new mounts there would give them an extra attempt whenever a
+// second store was already present.
 //
-// unanswered names the stores whose directory's listing, or marker's read,
-// did not answer (errListingUnanswered, errMarkerUnanswered): nothing is known
-// of such a directory, so it is
-// neither held nor landed, and the caller leaves it out of this run's syncs,
-// so the next run's materialization asks again. Since #867 a sync no longer
-// fills an empty unmarked directory without its marker, so this is no longer
-// what keeps one trusted (#860 added it as that); it stays because a listing
-// that just failed to answer is no ground for a sync either.
-func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) (existing int, unanswered map[string]bool) {
+// An unanswered marker or listing cannot authorize a fresh landing.
+// Only reconcile it if the retry establishes the mount's identity.
+func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, keeper *queue.LeaseKeeper) (existing []memoryRef, unanswered map[string]bool, failed []memoryRef) {
+	progress := keeper.Progress
 	mounts := memoryMounts(refs)
 	if len(mounts) == 0 {
-		return 0, nil
+		return nil, nil, nil
 	}
 	ctx, span := otel.GetTracerProvider().Tracer(tracerName).Start(ctx, "memory_materialize")
 	defer span.End()
@@ -135,7 +131,7 @@ func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, si
 		// Reported per store for materializeFiles's reason: a store can be
 		// 2,000 files, and the pass has moved whether it landed or was skipped.
 		progress()
-		outcome, err := e.materializeStore(ctx, sb, sid, m)
+		outcome, err := e.materializeStore(ctx, sb, sid, m, keeper)
 		recordMemoryMaterialized(ctx, outcome)
 		switch {
 		case errors.Is(err, errListingUnanswered), errors.Is(err, errMarkerUnanswered):
@@ -143,13 +139,17 @@ func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, si
 				unanswered = map[string]bool{}
 			}
 			unanswered[m.MemoryStoreID] = true
-			why := "memory store not materialized: its directory's listing did not answer; not synced this run, and asked again the next"
+			failed = append(failed, m)
+			why := "memory store not materialized: its directory's listing did not answer"
 			if errors.Is(err, errMarkerUnanswered) {
-				why = "memory store not materialized: its marker's read did not answer; not synced this run, and asked again the next"
+				why = "memory store not materialized: its marker's read did not answer"
 			}
 			slog.WarnContext(ctx, why,
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath, "err", err)
 		case err != nil:
+			if outcome == memoryOutcomeFailed {
+				failed = append(failed, m)
+			}
 			slog.WarnContext(ctx, "memory store not materialized",
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath,
 				"outcome", outcome, "err", err)
@@ -158,30 +158,27 @@ func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, si
 			slog.InfoContext(ctx, "memory store materialized",
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath)
 		case outcome == memoryOutcomeUnchanged:
-			existing++
+			existing = append(existing, m)
 		case outcome == memoryOutcomeUntrusted:
 			// Held all the same: the sync before the tools pulls into it
 			// (readMemory judges the marker and makes it pull-only), so
 			// the view the tools get is current, not a run stale.
-			existing++
+			existing = append(existing, m)
 			slog.WarnContext(ctx, "memory store directory holds files but no trusted marker; not re-materialized, and pull-only until the sandbox is replaced",
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath)
 		}
 	}
 	progress()
 	span.SetAttributes(attribute.Int("memory.materialized", landed))
-	return existing, unanswered
+	return existing, unanswered, failed
 }
 
-// errListingUnanswered is a store directory's listing that did not reach the
-// output whole (sandbox.Frame): a shell that died before it, a startup that
-// filled the output cap. It says nothing of the directory (materializeMemory).
-var errListingUnanswered = errors.New("its listing did not reach the output whole")
-
-// errMarkerUnanswered is a store directory's marker read that the image's
-// startup kept from answering (sandbox.ErrImageStartup). It says nothing of
-// the directory either, and is answered as errListingUnanswered is.
-var errMarkerUnanswered = errors.New("its marker's read did not answer")
+// Neither a transport failure nor an incomplete reply establishes that
+// a mount is empty. Retry only against a marker we can verify.
+var (
+	errListingUnanswered = errors.New("its listing did not reach the output whole")
+	errMarkerUnanswered  = errors.New("its marker's read did not answer")
+)
 
 // withoutStores is refs less the stores named in skip.
 func withoutStores(refs []memoryRef, skip map[string]bool) []memoryRef {
@@ -192,112 +189,101 @@ func withoutStores(refs []memoryRef, skip map[string]bool) []memoryRef {
 }
 
 // materializeStore lands one store, answering with its outcome.
-func (e *Executor) materializeStore(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, m memoryRef) (string, error) {
+func (e *Executor) materializeStore(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, m memoryRef, keeper *queue.LeaseKeeper) (string, error) {
 	marker := path.Join(m.MountPath, memsync.MarkerName)
 	want := memsync.MarkerBytes(m.MemoryStoreID)
 	// The marker's bytes, not its presence: the directory is agent-writable,
 	// and a marker rewritten to name another store is the altered marker
 	// decision 12 stops trusting.
 	prev, err := sb.ReadFile(ctx, marker)
-	if err == nil && bytes.Equal(prev, want) {
+	switch {
+	case err == nil && bytes.Equal(prev, want):
 		return memoryOutcomeUnchanged, nil
-	}
-	if errors.Is(err, sandbox.ErrImageStartup) {
-		// The image's startup kept the read from answering (#942): the
-		// directory may be this store's, landed and synced, and a listing that
-		// reads it empty is then no ground for a claim, whose empty baseline
-		// and pull would undo the agent's deletions. As a listing that did
-		// not answer: not landed, not held, and not synced this run.
+	case err == nil:
+		// The listing excludes the marker itself. An otherwise empty
+		// directory still belongs to the store named by its marker.
+		return memoryOutcomeUntrusted, nil
+	case !errors.Is(err, sandbox.ErrFileNotExist):
 		return memoryOutcomeFailed, fmt.Errorf("%w: %w", errMarkerUnanswered, err)
 	}
 	res, framed, err := sandbox.ExecFramed(ctx, sb, "memsync", sandbox.ExecRequest{Command: memsync.HashTreeCommand(m.MountPath)})
 	if err != nil {
-		return memoryOutcomeFailed, err
+		return memoryOutcomeFailed, fmt.Errorf("%w: %w", errListingUnanswered, err)
 	}
-	// A listing with anything in it — or one too long to capture, or one
-	// that failed — is a directory nothing vouches for: files with no marker,
-	// files the listing could not read, or a path that is no longer the
-	// directory. An absent directory lists nothing and exits 0, which is the
-	// fresh case.
-	if !framed {
-		// A listing that did not answer says nothing of the directory: not
-		// landed, not held, and not synced this run (materializeMemory).
+	if !framed || res.Truncated() || res.ExitCode != 0 {
 		return memoryOutcomeFailed, fmt.Errorf("%w (exit %d)", errListingUnanswered, res.ExitCode)
 	}
-	if len(res.Stdout) > 0 || res.Truncated() || res.ExitCode != 0 {
+	if len(res.Stdout) > 0 {
 		return memoryOutcomeUntrusted, nil
 	}
 
-	var exists bool
-	err = e.pool.QueryRow(ctx, `SELECT true FROM memory_stores WHERE id = $1 AND workspace_id = $2`, m.MemoryStoreID, workspace.ID(ctx)).Scan(&exists)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return memoryOutcomeNotFound, errors.New("memory store row missing")
-	}
+	conn, err := e.lockSandbox(ctx, sid)
 	if err != nil {
 		return memoryOutcomeFailed, err
 	}
-	// The claim (#867): the marker lands before the read and the batch that
-	// can fail, so a landing that fails after it leaves a directory the
-	// platform vouches for rather than an empty one with no marker — which a
-	// file the agent writes there would turn into a directory holding files no
-	// marker vouches for, untrusted and pull-only for the sandbox's life, every
-	// edit withheld. Its store stays in the run's syncs, and the next sync lands
-	// the store against an empty baseline: the store's memories pulled, what
-	// the agent wrote pushed, the store winning a path both hold. The row read
-	// above comes first so a store that is gone gets no directory.
-	//
-	// An empty baseline lands with the marker, and before it — a batch lands
-	// in order and stops at its first failure — so the marker never sits
-	// beside the baseline of an earlier landing (a mount removed, its baseline
-	// left in .sync): trusting the marker, the next sync would read that
-	// baseline's memories, absent from the directory, as the agent's deletions
-	// and delete them from the store.
-	//
-	// A directory the claim never reached — the row read above or the claim's
-	// own write failing, a listing that did not answer, among others — is not
-	// covered: a sync that finds it still empty lands it, marker and all
-	// (memsync.Plan's Unmarked), but a file the agent writes there first leaves
-	// it untrusted for the sandbox's life.
-	if err := sb.WriteFiles(ctx, []sandbox.FileWrite{
-		{Path: baselinePath(m.MemoryStoreID), Data: memsync.Baseline{}.Encode()},
-		{Path: marker, Data: want},
-	}); err != nil {
-		return memoryOutcomeFailed, err
-	}
-	rows, err := e.pool.Query(ctx,
-		`SELECT path, content, content_sha256 FROM memories WHERE memory_store_id = $1 ORDER BY path`,
-		m.MemoryStoreID)
-	if err != nil {
-		return memoryOutcomeFailed, err
-	}
-	defer rows.Close()
-	// One batch for the whole store, bounded by the store's own caps (2,000
-	// memories of 100 kB): the members, and the baseline saying the directory
-	// and the store agree on every one of them.
-	var writes []sandbox.FileWrite
-	baseline := memsync.Baseline{Synced: map[string]string{}}
-	for rows.Next() {
-		var p, content, sha string
-		if err := rows.Scan(&p, &content, &sha); err != nil {
-			return memoryOutcomeFailed, err
+	defer conn.Release()
+	defer unlockSession(conn, sid)
+	st := storeSync{ref: m, restamp: true, markerAbsent: true}
+	if err := st.beginLanding(ctx, conn, sid, keeper); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return memoryOutcomeNotFound, errors.New("memory store row missing")
 		}
-		// Landed after the claim it would land over the marker, and under the
-		// marker's name it would fail the whole batch.
-		if memsync.ShadowsMarker(p) {
-			memsync.WarnShadowedMemory(ctx, sid.String(), m.MemoryStoreID, p)
-			continue
-		}
-		writes = append(writes, sandbox.FileWrite{Path: m.MountPath + p, Data: []byte(content), Mode: memoryFileMode})
-		baseline.Synced[p] = sha
-	}
-	if err := rows.Err(); err != nil {
 		return memoryOutcomeFailed, err
 	}
-	writes = append(writes, sandbox.FileWrite{Path: baselinePath(m.MemoryStoreID), Data: baseline.Encode()})
-	if err := sb.WriteFiles(ctx, writes); err != nil {
+	if err := st.writeRefresh(ctx, conn, sb, sid); err != nil {
 		return memoryOutcomeFailed, err
 	}
 	return memoryOutcomeOK, nil
+}
+
+// A new mount has no agreed files, even when another sandbox left a
+// pending refresh. Record the intended pulls before the first write.
+// A prefix that lands is now distinguishable from a new local edit if
+// a remote deletion races the rest of the batch.
+func (st *storeSync) beginLanding(ctx context.Context, db runDB, sid domain.ID, keeper *queue.LeaseKeeper) error {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	id := st.ref.MemoryStoreID
+	if err := tx.QueryRow(ctx, `SELECT true FROM sessions s JOIN memory_stores m ON m.workspace_id=s.workspace_id
+         WHERE s.id=$1 AND m.id=$2 AND s.workspace_id=$3
+         FOR UPDATE OF s FOR KEY SHARE OF m`, sid.String(), id, workspace.ID(ctx)).Scan(new(bool)); err != nil {
+		return err
+	}
+
+	// Fetch the bounded store in one query. The transaction ends before sandbox I/O.
+	rows, err := tx.Query(ctx, `SELECT f.path,f.content,f.content_sha256 FROM memories f
+         JOIN memory_stores m ON m.id=f.memory_store_id
+         WHERE m.id=$1 AND m.workspace_id=$2 ORDER BY f.path`, id, workspace.ID(ctx))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	st.next.Synced = map[string]string{}
+	for rows.Next() {
+		var p, content, sha string
+		if err := rows.Scan(&p, &content, &sha); err != nil {
+			return err
+		}
+		if memsync.ShadowsMarker(p) {
+			memsync.WarnShadowedMemory(ctx, sid.String(), id, p)
+			continue
+		}
+		st.writes = append(st.writes, sandbox.FileWrite{Path: st.ref.MountPath + p, Data: []byte(content), Mode: memoryFileMode})
+		st.next.Synced[p] = sha
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := st.stageRefresh(ctx, tx, sid); err != nil {
+		return err
+	}
+	if err := keeper.AssertLive(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // memorySync is one sync of a session's stores, carried across its three
@@ -319,8 +305,11 @@ type memorySync struct {
 // storeSync is one store's sync: what the read phase saw, and what the
 // settlement decided the sandbox should get.
 type storeSync struct {
-	ref      memoryRef
-	markerOK bool
+	disk         map[string]string
+	readRevision string
+	ref          memoryRef
+	markerOK     bool
+	pullOnly     bool // includes a store archived while the tool was running
 	// markerAbsent is a marker read that found no file at all — not one
 	// that names another store, nor one that could not be read: only an
 	// empty directory with no marker is the fresh case a sync lands
@@ -340,6 +329,9 @@ type storeSync struct {
 	// be read or trusted, a settlement that failed, or a store whose row is
 	// gone.
 	skipped bool
+	// A failed read or savepoint can leave no journal entry. Assume
+	// a pull may be needed until we know the store and its plan.
+	retryPull bool
 	// restamp marks a rebuilt directory: the marker goes back with the files.
 	restamp bool
 
@@ -348,6 +340,8 @@ type storeSync struct {
 	// unlink.
 	removals []string
 	next     memsync.Baseline
+	encoded  []byte
+	revision string
 	counts   memorySyncCounts
 }
 
@@ -370,9 +364,9 @@ func (e *Executor) readMemory(ctx context.Context, sb sandbox.Sandbox, sid domai
 	span.SetAttributes(attribute.Int("memory.stores", len(mounts)))
 	for _, m := range mounts {
 		progress()
-		st := &storeSync{ref: m}
+		st := &storeSync{ref: m, retryPull: true}
 		ms.stores = append(ms.stores, st)
-		if err := e.readStore(ctx, sb, st); err != nil {
+		if err := e.readStore(ctx, sb, sid, st); err != nil {
 			st.skipped = true
 			slog.WarnContext(ctx, "memory store not synced: its directory could not be read",
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath, "err", err)
@@ -382,7 +376,32 @@ func (e *Executor) readMemory(ctx context.Context, sb sandbox.Sandbox, sid domai
 	return ms
 }
 
-func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, st *storeSync) error {
+func memoryTree(ctx context.Context, sb sandbox.Sandbox, mount string) (map[string]string, error) {
+	// Framed, so what an image's startup prints around the listing is no
+	// record of it (#860); one that did not reach the output whole skips the
+	// store's sync, as one that failed does.
+	res, framed, err := sandbox.ExecFramed(ctx, sb, "memsync", sandbox.ExecRequest{Command: memsync.HashTreeCommand(mount)})
+	if err != nil {
+		return nil, err
+	}
+	if !framed {
+		return nil, fmt.Errorf("the listing did not reach the output whole (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	if res.Truncated() {
+		return nil, errors.New("the listing overflows the exec output cap")
+	}
+	// A non-zero exit is a listing not to act on — under the command's
+	// pipefail, a stage that failed: a directory find could not enter, whose
+	// files would otherwise read as deleted; or a mount that is no longer the
+	// directory the store was landed in. An absent directory is an empty
+	// listing that exits 0 — the empty tree the wipe guard then judges.
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("the listing exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return memsync.ParseHashTree([]byte(res.Stdout))
+}
+
+func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
 	mount, id := st.ref.MountPath, st.ref.MemoryStoreID
 	marker, err := sb.ReadFile(ctx, path.Join(mount, memsync.MarkerName))
 	if errors.Is(err, sandbox.ErrImageStartup) {
@@ -396,28 +415,7 @@ func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, st *storeS
 	st.markerOK = err == nil && bytes.Equal(marker, memsync.MarkerBytes(id))
 	st.markerAbsent = errors.Is(err, sandbox.ErrFileNotExist)
 
-	// Framed, so what an image's startup prints around the listing is no
-	// record of it (#860); one that did not reach the output whole skips the
-	// store's sync, as one that failed does.
-	res, framed, err := sandbox.ExecFramed(ctx, sb, "memsync", sandbox.ExecRequest{Command: memsync.HashTreeCommand(mount)})
-	if err != nil {
-		return err
-	}
-	if !framed {
-		return fmt.Errorf("the listing did not reach the output whole (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-	if res.Truncated() {
-		return errors.New("the listing overflows the exec output cap")
-	}
-	// A non-zero exit is a listing not to act on — under the command's
-	// pipefail, a stage that failed: a directory find could not enter, whose
-	// files would otherwise read as deleted; or a mount that is no longer the
-	// directory the store was landed in. An absent directory is an empty
-	// listing that exits 0 — the empty tree the wipe guard then judges.
-	if res.ExitCode != 0 {
-		return fmt.Errorf("the listing exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-	st.local, err = memsync.ParseHashTree([]byte(res.Stdout))
+	st.local, err = memoryTree(ctx, sb, mount)
 	if err != nil {
 		return err
 	}
@@ -434,6 +432,9 @@ func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, st *storeS
 		slog.WarnContext(ctx, "memory baseline unreadable; treated as empty",
 			"memory_store_id", id, "err", err)
 		st.baseline, _ = memsync.DecodeBaseline(nil)
+	}
+	if err := e.recoverBaseline(ctx, sb, sid, st); err != nil {
+		return fmt.Errorf("recover memory baseline: %w", err)
 	}
 	st.contents = map[string][]byte{}
 	changed := 0
@@ -519,7 +520,7 @@ func (e *Executor) settleMemory(ctx context.Context, tx pgx.Tx, ms *memorySync) 
 		if err := e.settleStore(ctx, sp, ms.sid, st); err != nil {
 			_ = sp.Rollback(ctx)
 			st.skipped = true
-			slog.WarnContext(ctx, "memory store not synced: its settlement failed; retried at the next run",
+			slog.WarnContext(ctx, "memory store not synced: its settlement failed",
 				"session_id", ms.sid, "memory_store_id", st.ref.MemoryStoreID, "err", err)
 			continue
 		}
@@ -533,17 +534,36 @@ func (e *Executor) settleMemory(ctx context.Context, tx pgx.Tx, ms *memorySync) 
 func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st *storeSync) error {
 	id := st.ref.MemoryStoreID
 	var archivedAt *time.Time
-	err := tx.QueryRow(ctx, `SELECT archived_at FROM memory_stores WHERE id = $1 AND workspace_id = $2 FOR UPDATE`, id, workspace.ID(ctx)).Scan(&archivedAt)
+	var revision string
+	// Both settlement paths hold the session row. Closing an in-place
+	// dream takes that same lock before it releases its target. Check the
+	// hold here, after any sandbox reads. Taking a dream lock here would
+	// reverse the runner's dream-then-session lock order.
+	err := tx.QueryRow(ctx, `
+		SELECT archived_at,
+              COALESCE((SELECT revision::text FROM session_memory_refreshes
+                WHERE memory_store_id=$1 AND workspace_id=$2 AND session_id=$3), '')
+            FROM memory_stores
+		 WHERE id = $1 AND workspace_id = $2
+		   AND NOT EXISTS (
+			   SELECT 1 FROM dreams
+			    WHERE workspace_id = $2 AND session_id = $3
+			      AND target_memory_store_id = $1 AND closed_at IS NOT NULL
+		   )
+		 FOR UPDATE`, id, workspace.ID(ctx), sid.String()).Scan(&archivedAt, &revision)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Deleted since the attachment (decision 7 keeps the element): the
-		// directory stays as the agent left it, and nothing is written.
+		// Deleted since attachment, or the dream released its target.
 		st.skipped = true
-		slog.InfoContext(ctx, "memory store not synced: the store no longer exists",
+		st.retryPull = false
+		slog.InfoContext(ctx, "memory store no longer available to this session",
 			"session_id", sid, "memory_store_id", id)
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if revision != st.readRevision {
+		return errors.New("memory refresh changed during sandbox read")
 	}
 	rows, err := tx.Query(ctx, `SELECT id, path, content_sha256 FROM memories WHERE memory_store_id = $1`, id)
 	if err != nil {
@@ -576,15 +596,21 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 
 	// read_only is the attachment's; archived is the store's; an untrusted
 	// marker is the directory's. Any of the three makes this sync pull-only.
+	st.pullOnly = st.ref.Access == "read_only" || archivedAt != nil || !st.markerOK
 	plan := memsync.Plan(memsync.Input{
 		Local: st.local, Baseline: st.baseline, Remote: remote,
-		PullOnly: st.ref.Access == "read_only" || archivedAt != nil || !st.markerOK,
+		PullOnly: st.pullOnly,
 		Unmarked: st.markerAbsent,
 	})
 	st.next = plan.Next
 	st.counts.refused += len(plan.Skipped)
 	st.counts.withheld = plan.Withheld
-	st.restamp = plan.Rebuild
+	// The wipe guard also rebuilds a pull-only tree. It cannot turn a
+	// foreign or unreadable marker into a trusted one.
+	st.restamp = plan.Rebuild && (st.markerOK || st.markerAbsent)
+	st.retryPull = st.readRevision != "" || st.restamp || slices.ContainsFunc(plan.Actions, func(a memsync.Action) bool {
+		return a.Kind == memsync.Pull || a.Kind == memsync.RemoveLocal
+	})
 	switch {
 	case plan.Rebuild && st.markerAbsent:
 		slog.WarnContext(ctx, "memory store directory is empty and has no marker; landed from the store, marker and all",
@@ -687,7 +713,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 			}
 		}
 	}
-	return nil
+	return st.stageRefresh(ctx, tx, sid)
 }
 
 const (
@@ -787,22 +813,20 @@ func insertSessionVersion(ctx context.Context, tx pgx.Tx, versionID, storeID, me
 	return err
 }
 
-// applyMemory is the apply phase, after the commit: the store's deletions are
-// removed from the directory (and their emptied directories with them), then
-// its changes, the marker if the directory was rebuilt, and the new baseline
-// are written in one batch — in that order, because a baseline that no
-// longer names a file still present would push it back as new on the next
-// sync. A write that fails leaves the old baseline, and the next sync
-// re-derives what this one could not land: a push already committed then
-// reads as agreement, a pull as still pending. What the settlement committed
-// is counted before the sandbox is touched, so a failed apply never hides it.
-func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) {
+// Remove deleted files before landing updates, with the baseline last.
+// A failed batch may leave a prefix on disk. Keep its refresh record,
+// even if only the baseline failed, until the sandbox acknowledges it.
+func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) []memoryRef {
 	if ms == nil {
-		return
+		return nil
 	}
+	var pending []memoryRef
 	defer ms.end(ctx)
 	for _, st := range ms.stores {
 		if st.skipped {
+			if st.retryPull || len(st.removals) != 0 {
+				pending = append(pending, st.ref)
+			}
 			continue
 		}
 		id := st.ref.MemoryStoreID
@@ -827,27 +851,45 @@ func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) {
 			}
 		}
 		if !removed {
+			if err := st.recordPartial(ctx, db, ms.sb, ms.sid); err != nil {
+				slog.WarnContext(ctx, "memory deletion progress not recorded", "session_id", ms.sid, "memory_store_id", id, "err", err)
+			}
+			pending = append(pending, st.ref)
 			continue
 		}
-		// A sync that moved nothing and agrees with the baseline it read has
-		// nothing to write: the common run costs the directory one listing.
-		next := st.next.Encode()
-		if len(st.writes) == 0 && !st.restamp && bytes.Equal(next, st.raw) {
+		if st.revision == "" {
 			continue
 		}
-		writes := st.writes
-		if st.restamp {
-			// A rebuilt directory gets its marker back with its files — the
-			// reference worker's stampAndPull — or it would stay pull-only for
-			// the sandbox's life, the agent's every later write withheld.
-			writes = append(writes, sandbox.FileWrite{Path: path.Join(st.ref.MountPath, memsync.MarkerName), Data: memsync.MarkerBytes(id)})
-		}
-		writes = append(writes, sandbox.FileWrite{Path: baselinePath(id), Data: next})
-		if err := ms.sb.WriteFiles(ctx, writes); err != nil {
-			slog.WarnContext(ctx, "memory changes not applied; the baseline is kept for the next sync",
-				"session_id", ms.sid, "memory_store_id", id, "err", err)
+		if err := st.writeRefresh(ctx, db, ms.sb, ms.sid); err != nil {
+			pending = append(pending, st.ref)
+			slog.WarnContext(ctx, "memory refresh not acknowledged", "session_id", ms.sid, "memory_store_id", id, "err", err)
 		}
 	}
+	return pending
+}
+
+func (st *storeSync) writeRefresh(ctx context.Context, db queue.DB, sb sandbox.Sandbox, sid domain.ID) error {
+	id := st.ref.MemoryStoreID
+	writes := st.withReceipts()
+	if st.restamp {
+		marker := sandbox.FileWrite{Path: path.Join(st.ref.MountPath, memsync.MarkerName), Data: memsync.MarkerBytes(id)}
+		if st.markerAbsent {
+			// Claim an empty directory before a partial landing can leave
+			// unmarked files. An old baseline must never meet this marker.
+			if err := sb.WriteFiles(ctx, []sandbox.FileWrite{
+				{Path: baselinePath(id), Data: memsync.Baseline{}.Encode()}, marker,
+			}); err != nil {
+				return err
+			}
+		} else {
+			writes = append(writes, marker)
+		}
+	}
+	writes = append(writes, sandbox.FileWrite{Path: baselinePath(id), Data: st.encoded})
+	if err := sb.WriteFiles(ctx, writes); err != nil {
+		return errors.Join(err, st.recordPartial(ctx, db, sb, sid))
+	}
+	return finishRefresh(ctx, db, sid, st)
 }
 
 // end closes the sync's span and records its duration, once, whichever phase
@@ -898,12 +940,8 @@ func (e *Executor) syncMemoryStandalone(ctx context.Context, sb sandbox.Sandbox,
 	return e.syncMemoryNow(workspace.WithID(ctx, space), sb, sid, refs, func() {})
 }
 
-// syncMemoryNow runs the three phases in their own transaction, which takes
-// the session row lock the run's commit would: the reaper's sync, and the
-// run's own before its tools read a mount the sandbox already held — so a
-// store's change reaches a session at its next run rather than the one
-// after (scope decision 7), and a run that faulted before its sync pushes
-// what it wrote at the next.
+// Reaping and sandbox replacement already hold the session lock.
+// Only the database settlement holds a row lock.
 func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) error {
 	ms := e.readMemory(ctx, sb, sid, refs, progress)
 	if ms == nil {
@@ -915,7 +953,10 @@ func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid do
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE`, sid.String()); err != nil {
+	// A concurrent delete clears dreams.session_id. A read made before
+	// deletion grants no right to write after the session has disappeared.
+	tag, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 AND workspace_id = $2 FOR UPDATE`, sid.String(), workspace.ID(ctx))
+	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
 	if err := e.settleMemory(ctx, tx, ms); err != nil {
@@ -924,6 +965,6 @@ func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid do
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	e.applyMemory(ctx, ms)
+	applyMemory(ctx, e.pool, ms)
 	return nil
 }

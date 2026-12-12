@@ -1779,6 +1779,10 @@ func (pd *pod) WriteFile(ctx context.Context, path string, data []byte) error {
 	return pd.WriteFileStream(ctx, path, bytes.NewReader(data), int64(len(data)))
 }
 
+func (pd *pod) WriteFileResolved(ctx context.Context, path string, data []byte) (string, error) {
+	return pd.fileWriter().WriteFileResolved(ctx, path, data)
+}
+
 func (pd *pod) WriteFileStream(ctx context.Context, path string, src io.Reader, size int64) error {
 	return pd.fileWriter().WriteFileStream(ctx, path, src, size)
 }

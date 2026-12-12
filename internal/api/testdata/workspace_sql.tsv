@@ -28,7 +28,7 @@ internal/api/dreamstart.go.writeDreamStart	3c25a1b1e7a39335 ccd7977535be16c2 e6a
 internal/api/envauth.go.authenticateEnvironmentKey	e4c7bca8f256bc8f	Secret digest resolves the live credential, its principal and its workspace.
 internal/api/envkeys.go.ListEnvironmentKeys	677e8eb6f1ae1597 e3da37c6b2daede9	The credential API checks the owning environment before listing or revoking its keys.
 internal/api/envkeys.go.RevokeEnvironmentKey	0aa628c5ba2d37a2	The credential API checks the owning environment before listing or revoking its keys.
-internal/api/events.go.sendSessionEvents	0e9c3b1e2b7095d8 17f56cc170339e72 eca99a7d213d1d9f	Session event admission or replay follows a scoped session lookup.
+internal/api/events.go.sendSessionEvents	0e9c3b1e2b7095d8 17f56cc170339e72	Session event admission or replay follows a scoped session lookup.
 internal/api/events.go.streamEvents	154c4dd34869b8a0	Session event admission or replay follows a scoped session lookup.
 internal/api/fileretention.go.purgeExpiredFiles	be66ec256cc45b7e	Installation-wide expiry job deletes retired objects or versions.
 internal/api/gateconfig.go.emitUnreachableCredentials	065a82cb2a7b0320	Gate token binds the session and its live workspace before configuration or advisory emission.
@@ -58,7 +58,6 @@ internal/api/skills.go.listSkillVersions	f4654388691643ea	Version belongs to the
 internal/api/skillsimport.go.importSkillDir	00dbefe1351795b2 487383455a9a9d27 70774af569089494 e874384f00abb44b	The operator imports the reserved global Anthropic catalog and its versions.
 internal/api/threads.go.listThreads	f1046363e14718e7	The scoped, authorized session fixes the owning thread set.
 internal/api/threads.go.terminateThread	834e10a0aebdace1 dc66bd274ae22b68	The scoped, authorized session fixes the owning thread set.
-internal/api/threadstate.go.liveThreads	e0011af1edf0c7ad	The scoped, authorized session fixes the owning thread set.
 internal/api/vaultcredentials.go.createVaultCredential	b78f90098480c922 d424562f2f7f1636	Child access follows the authorized vault or the locked credential's scoped parent.
 internal/api/vaultcredentials.go.listVaultCredentials	b82c220dd64e47c0	Child access follows the authorized vault or the locked credential's scoped parent.
 internal/api/vaultcredentials.go.updateVaultCredential	17ba47c3475f5f24	Child access follows the authorized vault or the locked credential's scoped parent.
@@ -80,7 +79,6 @@ internal/brain/delegate.go.createAgent	1b8946e3b286dd4f	Claimed model turn suppl
 internal/brain/delegate.go.cutExhaustedRun	3355675f4e9ef205 38ec8c99af7127e4	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.liveChildren	2c6bba2cd7378d10	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/delegate.go.sessionStatusNow	1f0e46b08445adec	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
-internal/brain/grader.go.childEndedNotice	4e48f8a3391bb9e2	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/grader.go.gradingHistory	154c4dd34869b8a0	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/grader.go.liveChildMessage	d034d3c11ae67b0b	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/grader.go.settleEndTurn	d3200ad6575230ab	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
@@ -112,7 +110,6 @@ internal/events/orderedtools.go.threadCallsOf	4f33f311085ff00c	Internal event-lo
 internal/events/outcomes.go.BeginOutcomeWork	6bef7fe8eaf16bf0	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/outcomes.go.InterruptOutcomes	1c7c121805c39c81 a1ffeb0caf579942	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/outcomes.go.ValidateDefineOutcomes	a1ffeb0caf579942	Internal event-log operation for the authorized session or its locked worker claim.
-internal/events/route.go.RouteInbound	3a213cc80a6f615b 4afd089a09d7fa40	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/status.go.AppendTransition	1f0e46b08445adec a3a74328c37891d9	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/status.go.TransitionThread	1f0e46b08445adec 21617878e7381faf 282a5aec04850963	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/status.go.foldSession	aa6f9693f5843d12	Internal event-log operation for the authorized session or its locked worker claim.
@@ -122,6 +119,7 @@ internal/events/thinking.go.DropThinking	1ee0bf4ce34025fa	Internal event-log ope
 internal/events/thinking.go.ThinkingBlocks	3e16d25bbbb7b857	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/thinking.go.insertThinking	f863b374ccae1a7f	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/threadmsg.go.BusyChild	93da3125ff7ff7b0	Internal event-log operation for the authorized session or its locked worker claim.
+internal/events/threadmsg.go.ChildEndedNotice	4e48f8a3391bb9e2	Thread identity is read under the authorized session lock for a child-stop notice.
 internal/events/threadmsg.go.wakeOnThreadEnded	0775a155a0b30f6d	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/threadmsg.go.wakeThread	16a242d6e0f80de2	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/toolflow.go	5ca40c6faf31b2ac 969a7b2cd85f2975 a3e4b28d3447801d	Internal event-log operation for the authorized session or its locked worker claim.
@@ -143,20 +141,16 @@ internal/events/toolflow.go.toolUsesByID	5cbc6b7d74b081aa	Internal event-log ope
 internal/events/toolflow.go.unconfirmedAskEvents	de55cbc3bfb96280	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/usage.go.writeSessionClock	acb74d4f3cc3f6ac	Internal event-log operation for the authorized session or its locked worker claim.
 internal/executor/checkpoint.go.captureCheckpoint	19a0e8064e462ffd	The executor claim fixes the session and environment for its output, events and resource credentials.
-internal/executor/drain.go.commitResults	38ec8c99af7127e4 9a37412bf8dd4668	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/drain.go.settleDrain	c33104a1158159c6	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/executor.go.sessionForRun	15429254c2597fdc 6a2cbd191ae573d8 bbe4455f6d75de33	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/harvest.go.settleHarvest	23c47036b52e7936	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.announcedServers	908c86618eb77c2f	The executor claim fixes the session and environment for its output, events and resource credentials.
-internal/executor/mcpwork.go.liveThreadMCPServers	2364c00463a33b31	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.readyEndpoints	4d1e7bbeec979650	The executor claim fixes the session and environment for its output, events and resource credentials.
-internal/executor/mcpwork.go.settleMCP	370b6b39630f2448 8c62bef9d732ced2	The executor claim fixes the session and environment for its output, events and resource credentials.
+internal/executor/mcpwork.go.settleMCP	370b6b39630f2448	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.threadMCPServers	2303938d9235db32	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/memory.go.insertSessionVersion	0dcf95786a7aa0d2	Store writes follow the scoped store lock; reads materialize the store resolved for the claimed session.
-internal/executor/memory.go.materializeStore	5537e6f1bd6cf04a	Store writes follow the scoped store lock; reads materialize the store resolved for the claimed session.
 internal/executor/memory.go.pushMemory	b1f09a646f371082 baddef3145fe6d59 f52450e213350a9d	Store writes follow the scoped store lock; reads materialize the store resolved for the claimed session.
 internal/executor/memory.go.settleStore	6e882a0b30a93a44 96c0936cca05e8a8 aaf6086b2aa3a4ac	Store writes follow the scoped store lock; reads materialize the store resolved for the claimed session.
-internal/executor/memory.go.syncMemoryNow	38ec8c99af7127e4	Store writes follow the scoped store lock; reads materialize the store resolved for the claimed session.
 internal/executor/memory.go.syncMemoryStandalone	854b4bf7476e46ba	The reaper recovers the workspace from the sandbox session before syncing its stores.
 internal/executor/nestedskills.go.recordNestedSkills	cc93097dd8dac118	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/nestedskills.go.toldNestedSkills	28e391ae1f50e202	The executor claim fixes the session and environment for its output, events and resource credentials.

@@ -105,9 +105,12 @@ const snapPrefix = "snap"
 
 // Request is one bash tool call.
 type Request struct {
-	Command string        // user command bytes, run verbatim
-	Restart bool          // reset the shell (cwd/env/functions/aliases/options) first
-	Timeout time.Duration // per-command; 0 means only the context bounds it
+	// BeforeEffect runs once, just before a reset or the command itself.
+	// Staging the script alone is safe to repeat.
+	BeforeEffect func(context.Context, domain.ID) error
+	Command      string        // user command bytes, run verbatim
+	Restart      bool          // reset the shell (cwd/env/functions/aliases/options) first
+	Timeout      time.Duration // per-command; 0 means only the context bounds it
 }
 
 // Result is the command's sandbox.ExecResult, with the restart flag the tool
@@ -117,12 +120,33 @@ type Result struct {
 	Restarted bool
 }
 
+// ErrStateUnconfirmed means a shell state change might have landed even
+// though the sandbox returned no receipt. Staging the command has no such effect.
+var ErrStateUnconfirmed = errors.New("shell state write not confirmed")
+
+func setHead(ctx context.Context, sb sandbox.Sandbox, state string, head []byte) error {
+	err := sb.WriteFile(ctx, state+"/head", head)
+	if errors.Is(err, sandbox.ErrImageStartup) {
+		return errors.Join(ErrStateUnconfirmed, err)
+	}
+	return err
+}
+
 // Run executes one bash tool call against sb, carrying the shell's state in the
 // container between calls. session scopes the state; id names this call's command
 // file.
 func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Request) (Result, error) {
 	state := stateRoot + "/" + session.String()
 	var res Result
+
+	start := func() error {
+		if req.BeforeEffect == nil {
+			return nil
+		}
+		f := req.BeforeEffect
+		req.BeforeEffect = nil
+		return f(ctx, id)
+	}
 
 	if req.Restart {
 		// Emptying the head pointer is the whole reset: the restore reads head with
@@ -139,7 +163,10 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 		// resolves `mv` against the container's PATH, and an agent that plants one
 		// can fool its own restart the same way. Closing that would take a file API
 		// that never shells out at all, which neither backend has.
-		if err := sb.WriteFile(ctx, state+"/head", nil); err != nil {
+		if err := start(); err != nil {
+			return Result{}, err
+		}
+		if err := setHead(ctx, sb, state, nil); err != nil {
 			return Result{}, err
 		}
 		res.Restarted = true
@@ -164,6 +191,9 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 		"__SNAP__", shellSingleQuote(snap),
 	).Replace(templateScript)
 
+	if err := start(); err != nil {
+		return Result{}, err
+	}
 	er, err := sb.Exec(ctx, sandbox.ExecRequest{Command: script, Timeout: req.Timeout})
 	if err != nil {
 		return Result{}, err
@@ -205,7 +235,7 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 		}
 		return Result{}, err
 	}
-	if err := sb.WriteFile(ctx, state+"/head", []byte(path.Base(snap))); err != nil {
+	if err := setHead(ctx, sb, state, []byte(path.Base(snap))); err != nil {
 		return Result{}, err
 	}
 	return res, nil

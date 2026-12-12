@@ -203,6 +203,20 @@ func (k *LeaseKeeper) Renew(ctx context.Context) error {
 	return nil
 }
 
+// AssertLive pins a running claim for a partial result commit. Serialize
+// the lease comparison with heartbeat updates and bound any lock wait by
+// the current renewal deadline. The caller commits before doing more I/O.
+func (k *LeaseKeeper) AssertLive(ctx context.Context, tx pgx.Tx) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	ctx, cancel := context.WithDeadline(ctx, k.deadline)
+	defer cancel()
+	if err := k.q.Assert(ctx, tx, k.item); err != nil {
+		return err
+	}
+	return checkDispatchLease(ctx, tx, k.item.ID)
+}
+
 // Progress reports that the work has moved: another tool answered, another mount
 // landed. It is what keeps a long but healthy item alive, so it belongs at the
 // steps a wedge would stop — never on a timer, which would report progress a

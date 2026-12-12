@@ -1481,6 +1481,10 @@ func (c *container) WriteFile(ctx context.Context, path string, data []byte) err
 	return c.WriteFileStream(ctx, path, bytes.NewReader(data), int64(len(data)))
 }
 
+func (c *container) WriteFileResolved(ctx context.Context, path string, data []byte) (string, error) {
+	return c.fileWriter().WriteFileResolved(ctx, path, data)
+}
+
 func (c *container) WriteFileStream(ctx context.Context, path string, src io.Reader, size int64) error {
 	return c.fileWriter().WriteFileStream(ctx, path, src, size)
 }
