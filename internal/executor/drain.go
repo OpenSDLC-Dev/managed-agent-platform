@@ -194,14 +194,14 @@ func (e *Executor) answeredWatch(ctx context.Context, sid, useID domain.ID, beat
 // it — goes with it. One query for the whole batch, so the lock is held for
 // two round trips however large it is. An emptied batch still settles.
 func (e *Executor) commitResults(ctx context.Context, item *queue.Item, results []events.NewEvent, settle func(context.Context, pgx.Tx) error) error {
-	return e.commitRun(ctx, item, &toolRun{results: results}, settle)
+	return e.commitRun(ctx, e.pool, item, &toolRun{results: results}, settle)
 }
 
-func (e *Executor) commitRun(ctx context.Context, item *queue.Item, run *toolRun, settle func(context.Context, pgx.Tx) error) error {
+func (e *Executor) commitRun(ctx context.Context, db runDB, item *queue.Item, run *toolRun, settle func(context.Context, pgx.Tx) error) error {
 	ctx = workspace.WithID(ctx, item.WorkspaceID)
 	sid := item.SessionID
 	results := run.results
-	tx, err := e.pool.Begin(ctx)
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}

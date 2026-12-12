@@ -877,6 +877,13 @@ func TestMemoryApplyHoldsClaimUntilPullLands(t *testing.T) {
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	sb.afterWrite = func() { h.seedMemory(t, memStoreID, "/other.md", "remote") }
 	sb.atPull = func() {
+		// A replacement may own an expired lease. It must wait at
+		// provisioning until the old filesystem write has returned.
+		var same, other bool
+		key := sessionLockKey(h.sid)
+		if err := h.pool.QueryRow(t.Context(), `SELECT pg_try_advisory_xact_lock($1), pg_try_advisory_xact_lock($2)`, key, key^1).Scan(&same, &other); err != nil || same || !other {
+			t.Fatalf("sandbox apply locks: same=%v other=%v err=%v", same, other, err)
+		}
 		if got, _ := h.memoryContent(t, memStoreID, "/new.md"); got != "first" || len(h.toolResults(t)) != 1 {
 			t.Fatal("write and result not committed before apply")
 		}

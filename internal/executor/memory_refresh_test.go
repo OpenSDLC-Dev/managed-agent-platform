@@ -9,6 +9,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 type refreshSandbox struct {
@@ -267,7 +268,7 @@ func TestMemoryRefreshRespectsNewerHeads(t *testing.T) {
 }
 
 func TestMemoryRefreshRejectsLateAck(t *testing.T) {
-	ctx := t.Context()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	h, sb := materialized(t, "read_write")
 	// Lose the baseline twice, both times with the same bytes in flight.
 	sb.failPath = memStoreID
@@ -293,7 +294,7 @@ func TestMemoryRefreshRejectsLateAck(t *testing.T) {
 	if current == old.revision {
 		t.Fatal("applies shared one revision")
 	}
-	if err := h.exec.finishRefresh(ctx, h.sid, old); err == nil || revision() != current {
+	if err := finishRefresh(ctx, h.pool, h.sid, old); err == nil || revision() != current {
 		t.Fatal("late acknowledgement cleared newer work")
 	}
 	if tag, err := h.pool.Exec(ctx, `DELETE FROM memories WHERE memory_store_id=$1 AND path='/added.md'`, memStoreID); err != nil || tag.RowsAffected() != 1 {
@@ -324,5 +325,84 @@ func assertRefreshCount(t *testing.T, h *harness, want int) {
 	var n int
 	if err := h.pool.QueryRow(t.Context(), `SELECT count(*) FROM session_memory_refreshes WHERE session_id=$1`, h.sid.String()).Scan(&n); err != nil || n != want {
 		t.Fatalf("pending refreshes = %d, want %d: %v", n, want, err)
+	}
+}
+
+// An acknowledged local change is the third side of the next comparison,
+// even when its baseline file never reached the sandbox.
+func TestMemoryRefreshUsesAcceptedBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name, local, remote, want string
+	}{
+		{"later edit", "second", "", "second"},
+		{"back to old bytes", "hello", "", "hello"},
+		{"later removal", "", "", ""},
+		{"remote conflict", "second", "elsewhere", "elsewhere"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			const file = memMount + "/notes.md"
+			sb.failPath = memStoreID
+			h.suspend(t, writeUse(file, "first"))
+			h.stepOnce(t)
+			if r := h.toolResults(t); len(r) != 2 || r[1].IsError {
+				t.Fatalf("missing confirmed result: %+v", r)
+			}
+			assertRefreshCount(t, h, 1)
+			sb.failPath = ""
+			if tc.local == "" {
+				delete(sb.files, file)
+			} else {
+				sb.files[file] = tc.local
+			}
+			if tc.remote != "" {
+				if _, err := h.pool.Exec(t.Context(), `UPDATE memories SET content=$1,content_sha256=$2 WHERE memory_store_id=$3 AND path='/notes.md'`, tc.remote, sha256hex([]byte(tc.remote)), memStoreID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.suspend(t, readUse(file))
+			h.stepOnce(t)
+			r := h.toolResults(t)
+			got, present := h.memoryContent(t, memStoreID, "/notes.md")
+			if len(r) != 3 || r[2].IsError != (tc.want == "") || !strings.Contains(resultText(r[2]), tc.want) || got != tc.want || present != (tc.want != "") || sb.files[file] != tc.want {
+				t.Fatalf("head=%q present=%v local=%q results=%+v", got, present, sb.files[file], r)
+			}
+			assertRefreshCount(t, h, 0)
+		})
+	}
+}
+
+func TestMemoryRefreshPreservesRecreation(t *testing.T) {
+	for _, where := range []string{"store", "sandbox"} {
+		t.Run(where, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			sync := func() {
+				t.Helper()
+				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const file = memMount + "/notes.md"
+			delete(sb.files, file)
+			sb.failPath = memStoreID
+			sync()
+			sync() // the same pending deletion must survive another failure
+			if _, ok := h.memoryContent(t, memStoreID, "/notes.md"); ok {
+				t.Fatal("deletion did not reach the store")
+			}
+			assertRefreshCount(t, h, 1)
+			if where == "store" {
+				h.seedMemory(t, memStoreID, "/notes.md", "hello")
+			} else {
+				sb.files[file] = "hello"
+			}
+			sb.failPath = ""
+			sync()
+			got, ok := h.memoryContent(t, memStoreID, "/notes.md")
+			if !ok || got != "hello" || sb.files[file] != "hello" || len(h.versionsOf(t, memStoreID, "/notes.md")) != 3 {
+				t.Fatalf("recreation lost: head=%q local=%q versions=%v", got, sb.files[file], h.versionsOf(t, memStoreID, "/notes.md"))
+			}
+			assertRefreshCount(t, h, 0)
+		})
 	}
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
@@ -319,9 +320,11 @@ type memorySync struct {
 // storeSync is one store's sync: what the read phase saw, and what the
 // settlement decided the sandbox should get.
 type storeSync struct {
-	ref      memoryRef
-	markerOK bool
-	pullOnly bool // includes a store archived while the tool was running
+	disk         map[string]string
+	readRevision string
+	ref          memoryRef
+	markerOK     bool
+	pullOnly     bool // includes a store archived while the tool was running
 	// markerAbsent is a marker read that found no file at all — not one
 	// that names another store, nor one that could not be read: only an
 	// empty directory with no marker is the fresh case a sync lands
@@ -375,7 +378,7 @@ func (e *Executor) readMemory(ctx context.Context, sb sandbox.Sandbox, sid domai
 		progress()
 		st := &storeSync{ref: m}
 		ms.stores = append(ms.stores, st)
-		if err := e.readStore(ctx, sb, st); err != nil {
+		if err := e.readStore(ctx, sb, sid, st); err != nil {
 			st.skipped = true
 			slog.WarnContext(ctx, "memory store not synced: its directory could not be read",
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath, "err", err)
@@ -385,7 +388,7 @@ func (e *Executor) readMemory(ctx context.Context, sb sandbox.Sandbox, sid domai
 	return ms
 }
 
-func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, st *storeSync) error {
+func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
 	mount, id := st.ref.MountPath, st.ref.MemoryStoreID
 	marker, err := sb.ReadFile(ctx, path.Join(mount, memsync.MarkerName))
 	if errors.Is(err, sandbox.ErrImageStartup) {
@@ -437,6 +440,9 @@ func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, st *storeS
 		slog.WarnContext(ctx, "memory baseline unreadable; treated as empty",
 			"memory_store_id", id, "err", err)
 		st.baseline, _ = memsync.DecodeBaseline(nil)
+	}
+	if err := e.recoverBaseline(ctx, sid, st); err != nil {
+		return fmt.Errorf("recover memory baseline: %w", err)
 	}
 	st.contents = map[string][]byte{}
 	changed := 0
@@ -536,15 +542,15 @@ func (e *Executor) settleMemory(ctx context.Context, tx pgx.Tx, ms *memorySync) 
 func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st *storeSync) error {
 	id := st.ref.MemoryStoreID
 	var archivedAt *time.Time
-	var previous refreshPaths
+	var revision string
 	// Both settlement paths hold the session row. Closing an in-place
 	// dream takes that same lock before it releases its target. Check the
 	// hold here, after any sandbox reads. Taking a dream lock here would
 	// reverse the runner's dream-then-session lock order.
 	err := tx.QueryRow(ctx, `
 		SELECT archived_at,
-              (SELECT paths FROM session_memory_refreshes
-                WHERE memory_store_id=$1 AND workspace_id=$2 AND session_id=$3)
+              COALESCE((SELECT revision::text FROM session_memory_refreshes
+                WHERE memory_store_id=$1 AND workspace_id=$2 AND session_id=$3), '')
             FROM memory_stores
 		 WHERE id = $1 AND workspace_id = $2
 		   AND NOT EXISTS (
@@ -552,7 +558,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 			    WHERE workspace_id = $2 AND session_id = $3
 			      AND target_memory_store_id = $1 AND closed_at IS NOT NULL
 		   )
-		 FOR UPDATE`, id, workspace.ID(ctx), sid.String()).Scan(&archivedAt, &previous)
+		 FOR UPDATE`, id, workspace.ID(ctx), sid.String()).Scan(&archivedAt, &revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Deleted since attachment, or the dream released its target.
 		st.skipped = true
@@ -562,6 +568,9 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 	}
 	if err != nil {
 		return err
+	}
+	if revision != st.readRevision {
+		return errors.New("memory refresh changed during sandbox read")
 	}
 	rows, err := tx.Query(ctx, `SELECT id, path, content_sha256 FROM memories WHERE memory_store_id = $1`, id)
 	if err != nil {
@@ -596,7 +605,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 	// marker is the directory's. Any of the three makes this sync pull-only.
 	st.pullOnly = st.ref.Access == "read_only" || archivedAt != nil || !st.markerOK
 	plan := memsync.Plan(memsync.Input{
-		Local: st.local, Baseline: previous.reconcile(st), Remote: remote,
+		Local: st.local, Baseline: st.baseline, Remote: remote,
 		PullOnly: st.pullOnly,
 		Unmarked: st.markerAbsent,
 	})
@@ -706,7 +715,7 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 			}
 		}
 	}
-	return st.stageRefresh(ctx, tx, sid, previous)
+	return st.stageRefresh(ctx, tx, sid)
 }
 
 const (
@@ -809,7 +818,7 @@ func insertSessionVersion(ctx context.Context, tx pgx.Tx, versionID, storeID, me
 // Remove deleted files before landing updates, with the baseline last.
 // A failed batch may leave a prefix on disk. Keep its refresh record,
 // even if only the baseline failed, until the sandbox acknowledges it.
-func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) []memoryRef {
+func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) []memoryRef {
 	if ms == nil {
 		return nil
 	}
@@ -857,7 +866,7 @@ func (e *Executor) applyMemory(ctx context.Context, ms *memorySync) []memoryRef 
 		writes = append(writes, sandbox.FileWrite{Path: baselinePath(id), Data: st.encoded})
 		err := ms.sb.WriteFiles(ctx, writes)
 		if err == nil {
-			err = e.finishRefresh(ctx, ms.sid, st)
+			err = finishRefresh(ctx, db, ms.sid, st)
 		}
 		if err != nil {
 			pending = append(pending, st.ref)
@@ -915,12 +924,8 @@ func (e *Executor) syncMemoryStandalone(ctx context.Context, sb sandbox.Sandbox,
 	return e.syncMemoryNow(workspace.WithID(ctx, space), sb, sid, refs, func() {})
 }
 
-// syncMemoryNow runs the three phases in their own transaction, which takes
-// the session row lock the run's commit would: the reaper's sync, and the
-// run's own before its tools read a mount the sandbox already held — so a
-// store's change reaches a session at its next run rather than the one
-// after (scope decision 7), and a run that faulted before its sync pushes
-// what it wrote at the next.
+// Reaping and sandbox replacement already hold the session lock.
+// Only the database settlement holds a row lock.
 func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) error {
 	ms := e.readMemory(ctx, sb, sid, refs, progress)
 	if ms == nil {
@@ -944,6 +949,6 @@ func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid do
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	e.applyMemory(ctx, ms)
+	applyMemory(ctx, e.pool, ms)
 	return nil
 }

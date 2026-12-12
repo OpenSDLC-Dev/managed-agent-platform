@@ -118,12 +118,30 @@ func (r *toolRun) memoryScope(synced []memoryRef) []memoryRef {
 	})
 }
 
+type runDB interface {
+	queue.DB
+	Begin(context.Context) (pgx.Tx, error)
+}
+
 // Commit the prefix with its memory versions but leave the item active.
 // The keeper protects the sandbox pulls and baseline updates that follow.
 // After a crash, a new owner skips the answered prefix in the event log.
 func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper *queue.LeaseKeeper, run *toolRun) ([]memoryRef, error) {
 	defer run.memory.end(ctx)
-	if err := e.commitRun(ctx, item, run, func(ctx context.Context, tx pgx.Tx) error {
+	var db runDB = e.pool
+	if run.memory != nil {
+		// Acquire before validating the lease. A stale claimant waiting
+		// behind a newer provision cannot commit or touch its files.
+		// Reuse the connection to avoid waiting for a second pool slot.
+		conn, err := e.lockSandbox(ctx, item.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Release()
+		defer unlockSession(conn, item.SessionID)
+		db = conn
+	}
+	if err := e.commitRun(ctx, db, item, run, func(ctx context.Context, tx pgx.Tx) error {
 		if err := run.skills.record(ctx, tx, item.SessionID); err != nil {
 			return err
 		}
@@ -132,7 +150,7 @@ func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper
 		return nil, err
 	}
 	keeper.Progress()
-	pending := e.applyMemory(ctx, run.memory)
+	pending := applyMemory(ctx, db, run.memory)
 	keeper.Progress()
 	return pending, ctx.Err()
 }

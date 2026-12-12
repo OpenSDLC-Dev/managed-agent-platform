@@ -490,7 +490,7 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 
 	// Result, memory, skill and thread changes all roll back if the
 	// lease changed hands while we waited for the session lock.
-	if err := e.commitRun(ctx, item, &run, func(ctx context.Context, tx pgx.Tx) error {
+	if err := e.commitRun(ctx, e.pool, item, &run, func(ctx context.Context, tx pgx.Tx) error {
 		opts := drainOptions{leaveLive: faultErr != nil, unknown: run.unknown}
 		if faultErr != nil || run.unknown.ID != "" {
 			opts.dispatch = domain.EventAgentToolUse
@@ -596,7 +596,8 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	synced := withoutStores(sess.memories, unanswered)
 	var pending []memoryRef
 	if existing > 0 {
-		if err := e.syncMemoryNow(ctx, sb, item.SessionID, synced, progress); err != nil {
+		before := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, synced, progress)}
+		if _, err := e.commitMemoryRun(ctx, item, keeper, &before); err != nil {
 			pending = memoryMounts(sess.memories)
 			slog.WarnContext(ctx, "memory stores not refreshed before the run, retrying before tools",
 				"session_id", item.SessionID, "err", err)
@@ -676,6 +677,22 @@ func (r skillRecords) record(ctx context.Context, tx pgx.Tx, sid domain.ID) erro
 	return recordNestedSkills(ctx, tx, sid, r.nested)
 }
 
+// Hold the same session lock while provisioning, reaping and applying
+// memory. A replacement cannot start its scan inside an older batch.
+func (e *Executor) lockSandbox(ctx context.Context, sid domain.ID) (*pgxpool.Conn, error) {
+	conn, err := e.pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquire session lock connection: %w", err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, sessionLockKey(sid)); err != nil {
+		// A cancelled query can lose its reply after acquiring the lock.
+		unlockSession(conn, sid)
+		conn.Release()
+		return nil, fmt.Errorf("acquire session lock: %w", err)
+	}
+	return conn, nil
+}
+
 // provisionSandbox resolves the session's credential env and gate spec and
 // provisions (or adopts) its sandbox — the front half of provisionAndRun,
 // shared with the outputs harvest, which reads the sandbox but runs no tools.
@@ -690,22 +707,12 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		return nil, fmt.Errorf("resolve vault credentials: %w", err)
 	}
 	progress()
-	// The session advisory lock serializes the one pair that must not
-	// interleave: this provision against the reaper's checkpoint+destroy
-	// (plan 24 D4). Blocking, unlike the reaper's try-lock — work proceeds
-	// the moment a reap finishes, on a fresh sandbox. Slice 4's restore
-	// slots inside this same hold.
-	conn, err := e.pool.Acquire(ctx)
+	conn, err := e.lockSandbox(ctx, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("acquire session lock connection: %w", err)
+		return nil, err
 	}
 	defer conn.Release()
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, sessionLockKey(sessionID)); err != nil {
-		return nil, fmt.Errorf("acquire session lock: %w", err)
-	}
 	defer unlockSession(conn, sessionID)
-	// The lock is held by the reaper's checkpoint capture of this same session,
-	// so the wait above is bounded by a capture, not by anything this run does.
 	progress()
 	// Restore fires on the D6 marker, never on "the container is fresh": a
 	// ready marker means a checkpointed reap happened and nothing consumed it
