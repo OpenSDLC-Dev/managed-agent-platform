@@ -882,3 +882,28 @@ func TestSpillWriteFailureFallsBackToPlainTruncation(t *testing.T) {
 		t.Errorf("a failed spill still named a file: %s", tail(res.Content))
 	}
 }
+
+func TestUnknownFileEffectStartsAfterTheEditRead(t *testing.T) {
+	for _, fault := range []error{&sandbox.StartupExitError{What: "file"}, &sandbox.StartupOutputError{What: "file"}} {
+		for _, preparing := range []bool{true, false} {
+			sb := &fakeSandbox{files: map[string]string{"/workspace/a": "old"}, writeErr: fault}
+			if preparing {
+				sb.readErr = fault
+			}
+			got, err := run(t, sb, "edit", `{"file_path":"a","old_string":"old","new_string":"changed"}`)
+			if err != nil || !got.IsError || got.OutcomeUnknown == preparing || strings.Contains(got.Content, "unknown") == preparing {
+				t.Errorf("read failure=%v, fault %T: %+v, %v", preparing, fault, got, err)
+			}
+		}
+	}
+}
+
+func TestUnknownShellStateWriteExcludesCommandStaging(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		sb := &fakeSandbox{writeErr: &sandbox.StartupExitError{What: "the shell file"}}
+		got, err := run(t, sb, "bash", fmt.Sprintf(`{"restart":%t,"command":"true"}`, restart))
+		if err != nil || !got.IsError || got.OutcomeUnknown != restart {
+			t.Fatalf("restart=%v: %+v, %v", restart, got, err)
+		}
+	}
+}

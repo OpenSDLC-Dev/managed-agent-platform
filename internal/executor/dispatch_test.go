@@ -254,3 +254,104 @@ func TestShellResetAndCommandUseOneDispatch(t *testing.T) {
 		t.Fatalf("results: %+v", got)
 	}
 }
+
+func TestUnknownWriteWithoutReceipt(t *testing.T) {
+	for _, kind := range []string{"write", "edit"} {
+		t.Run(kind, func(t *testing.T) {
+			h, p := dockerRepoHarness(t)
+			ctx := t.Context()
+			sb, err := p.Provision(ctx, sandbox.Spec{SessionID: h.sid, Image: testImage, Env: map[string]string{"BASH_ENV": "/tmp/startup"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.WriteFile(ctx, "/workspace/note.txt", []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			// Silence only the write's receipt. The rename still happens.
+			if err := sb.WriteFile(ctx, "/tmp/startup", []byte("if [[ $0 == map-write && $1 == /workspace/note.txt ]]; then exec >/dev/null 2>&1; fi\n")); err != nil {
+				t.Fatal(err)
+			}
+			use := writeUse("note.txt", "changed")
+			if kind == "edit" {
+				use = `{"name":"edit","input":{"file_path":"note.txt","old_string":"old","new_string":"changed"}}`
+			}
+			calls := h.suspend(t, use, writeUse("after.txt", "unexpected"))
+			h.stepOnce(t)
+			if got := readSandboxFile(t, sb, "/workspace/note.txt"); got != "changed" {
+				t.Fatalf("lost write never landed: %q", got)
+			}
+			if got, err := sb.ReadFile(ctx, "/workspace/after.txt"); !errors.Is(err, sandbox.ErrFileNotExist) {
+				t.Fatalf("ran after lost receipt: %q, %v", got, err)
+			}
+			h.checkUnknown(t, "", calls[0].ID)
+			answers := h.toolResults(t)
+			if len(answers) != 2 || !answers[0].IsError || answers[0].ToolUseID != calls[0].ID.String() || !strings.Contains(resultText(answers[0]), "unknown") || !answers[1].IsError || answers[1].ToolUseID != calls[1].ID.String() {
+				t.Fatalf("answers: %+v", answers)
+			}
+		})
+	}
+}
+
+func TestDispatchExpiresWhileBlocked(t *testing.T) {
+	for _, target := range []string{"work", "event"} {
+		t.Run(target, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(workspace.WithID(t.Context(), workspace.Default), 20*time.Second)
+			defer cancel()
+			h := newHarness(t, &fakeSandbox{})
+			id := h.suspend(t, writeUse("note.txt", "once"))[0].ID
+			item, err := h.queue.Claim(ctx, queue.ToolExec, 2*time.Second)
+			if err != nil || item == nil {
+				t.Fatalf("claim: %v, %v", item, err)
+			}
+			holder, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback(ctx) }()
+			var pid int
+			if target == "work" {
+				err = holder.QueryRow(ctx, `SELECT pg_backend_pid() FROM work_items WHERE id=$1 FOR UPDATE`, item.ID).Scan(&pid)
+			} else {
+				err = holder.QueryRow(ctx, `SELECT pg_backend_pid() FROM events WHERE id=$1 FOR UPDATE`, id).Scan(&pid)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- h.queue.StartTool(ctx, item, id) }()
+			// Observe a live claim waiting for this transaction. Releasing an
+			// unchanged row must still cause expiry to be checked after the wait.
+			for {
+				var waiting, expired bool
+				if err := h.pool.QueryRow(ctx, `SELECT EXISTS(
+            SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))
+        ),lease_expires_at<=clock_timestamp() FROM work_items WHERE id=$2`, pid, item.ID).Scan(&waiting, &expired); err != nil {
+					t.Fatal(err)
+				}
+				if expired {
+					t.Fatal("dispatch did not wait while the claim was live")
+				}
+				if waiting {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("early dispatch: %v", err)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			if _, err := holder.Exec(ctx, `SELECT pg_sleep(GREATEST(0,EXTRACT(epoch FROM lease_expires_at-clock_timestamp()))+0.01)
+       FROM work_items WHERE id=$1`, item.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			marked, readErr := events.DispatchedTools(ctx, h.pool, h.sid, domain.EventAgentToolUse)
+			if !errors.Is(err, queue.ErrLeaseLost) || readErr != nil || len(marked) != 0 {
+				t.Fatalf("dispatch: %v, markers: %v, %v", err, marked, readErr)
+			}
+		})
+	}
+}

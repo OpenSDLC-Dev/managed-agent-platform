@@ -120,6 +120,18 @@ type Result struct {
 	Restarted bool
 }
 
+// ErrStateUnconfirmed means a shell state change might have landed even
+// though the sandbox returned no receipt. Staging the command has no such effect.
+var ErrStateUnconfirmed = errors.New("shell state write not confirmed")
+
+func setHead(ctx context.Context, sb sandbox.Sandbox, state string, head []byte) error {
+	err := sb.WriteFile(ctx, state+"/head", head)
+	if errors.Is(err, sandbox.ErrImageStartup) {
+		return errors.Join(ErrStateUnconfirmed, err)
+	}
+	return err
+}
+
 // Run executes one bash tool call against sb, carrying the shell's state in the
 // container between calls. session scopes the state; id names this call's command
 // file.
@@ -154,7 +166,7 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 		if err := start(); err != nil {
 			return Result{}, err
 		}
-		if err := sb.WriteFile(ctx, state+"/head", nil); err != nil {
+		if err := setHead(ctx, sb, state, nil); err != nil {
 			return Result{}, err
 		}
 		res.Restarted = true
@@ -223,7 +235,7 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 		}
 		return Result{}, err
 	}
-	if err := sb.WriteFile(ctx, state+"/head", []byte(path.Base(snap))); err != nil {
+	if err := setHead(ctx, sb, state, []byte(path.Base(snap))); err != nil {
 		return Result{}, err
 	}
 	return res, nil

@@ -155,6 +155,11 @@ func (r Runner) writeData(ctx context.Context, id domain.ID, verb, display, p st
 	} else {
 		err = r.Sandbox.WriteFile(ctx, p, data)
 	}
+	// A startup hook can silence the receipt without preventing the
+	// rename. Only a failed write has this ambiguity, not an edit's read.
+	if errors.Is(err, sandbox.ErrImageStartup) {
+		return unconfirmedWrite(verb, err)
+	}
 	if err != nil {
 		return fileFault(verb, display, err)
 	}
@@ -164,6 +169,12 @@ func (r Runner) writeData(ctx context.Context, id domain.ID, verb, display, p st
 		result.MemoryWrite = &MemoryWrite{Path: p, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
 	}
 	return result, nil
+}
+
+func unconfirmedWrite(verb string, err error) (Result, error) {
+	res, _ := failf("%s: the outcome of the write is unknown. Check its effect before trying again. %v", verb, err)
+	res.OutcomeUnknown = true
+	return res, nil
 }
 
 // Linux's NAME_MAX is the longest name a directory entry can hold.
