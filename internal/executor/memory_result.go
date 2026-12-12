@@ -2,6 +2,8 @@ package executor
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -173,9 +175,17 @@ func (e *Executor) retryMemoryPull(ctx context.Context, sb sandbox.Sandbox, item
 	}
 	pending, err := e.commitMemoryRun(ctx, item, keeper, &retry)
 	if err != nil {
-		return false, err
+		if ctx.Err() != nil || errors.Is(err, queue.ErrLeaseLost) {
+			return false, err
+		}
+		// The retry itself may have timed out acquiring the sandbox lock.
+		// Settle the untouched tail separately under a live claim.
+		slog.WarnContext(ctx, "memory refresh retry failed", "session_id", item.SessionID, "err", err)
+		return false, nil
 	}
-	return len(pending) == 0 && !slices.ContainsFunc(retry.memory.stores, func(s *storeSync) bool { return s.skipped }), nil
+	// applyMemory distinguishes an unknown or failed pull from a local
+	// push that rolled back without affecting the sandbox view.
+	return len(pending) == 0, nil
 }
 
 // Only unanswered calls get this error. commitRun still filters any

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
@@ -750,9 +751,7 @@ func TestMemoryRefreshBeforeToolsNeedsDurableState(t *testing.T) {
 	}
 }
 
-// Return a release hook so a one-off lock timeout ends exactly when the
-// second read starts, regardless of how long the host takes to schedule it.
-func holdRefreshLock(t *testing.T, h *harness, fault string) func() {
+func refreshLockTimeout(t *testing.T, h *harness) {
 	t.Helper()
 	ctx := t.Context()
 	cfg := h.pool.Config()
@@ -763,12 +762,21 @@ func holdRefreshLock(t *testing.T, h *harness, fault string) func() {
 	}
 	t.Cleanup(pool.Close)
 	h.exec.pool = pool
+}
+
+// Return a release hook so a one-off lock timeout ends exactly when the
+// second read starts, regardless of how long the host takes to schedule it.
+func holdRefreshLock(t *testing.T, h *harness, fault string) func() {
+	t.Helper()
+	ctx := t.Context()
 	tx, err := h.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 	switch fault {
+	case "sandbox lock":
+		_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", sessionLockKey(h.sid))
 	case "store lock":
 		_, err = tx.Exec(ctx, "SELECT id FROM memory_stores WHERE id=$1 FOR UPDATE", memStoreID)
 	case "heads lock":
@@ -789,7 +797,7 @@ func holdRefreshLock(t *testing.T, h *harness, fault string) func() {
 }
 
 func TestMemoryRefreshBeforePlan(t *testing.T) {
-	for _, fault := range []string{"store lock", "heads lock", "journal lock", "baseline", "listing", "marker"} {
+	for _, fault := range []string{"sandbox lock", "store lock", "heads lock", "journal lock", "baseline", "listing", "marker", "marker transport"} {
 		for _, once := range []bool{false, true} {
 			name := "persistent"
 			if once {
@@ -812,6 +820,12 @@ func TestMemoryRefreshBeforePlan(t *testing.T) {
 				probe := baselinePath(memStoreID)
 				var release func()
 				switch fault {
+				case "sandbox lock":
+					refreshLockTimeout(t, h) // Acquire only after provisioning releases this lock.
+				case "marker transport":
+					probe = memMount + "/" + memsync.MarkerName
+					sb.readErrOn = probe
+					release = func() { sb.readErrOn = "" }
 				case "baseline", "marker":
 					if fault == "marker" {
 						probe = memMount + "/" + memsync.MarkerName
@@ -825,12 +839,16 @@ func TestMemoryRefreshBeforePlan(t *testing.T) {
 						sb.listExit = 1
 					}
 				default:
+					refreshLockTimeout(t, h)
 					release = holdRefreshLock(t, h, fault)
 				}
 				attempts := 0
 				sb.beforeRead = func(p string) {
 					if p == probe {
 						attempts++
+						if attempts == 1 && fault == "sandbox lock" {
+							release = holdRefreshLock(t, h, fault)
+						}
 						if once && attempts == 2 && release != nil {
 							release()
 						}
@@ -855,7 +873,7 @@ func TestMemoryRefreshBeforePlan(t *testing.T) {
 					}
 					return
 				}
-				if sb.reads != 0 || dispatched || sb.files["/workspace/tail.txt"] != "" {
+				if sb.reads != 0 || dispatched || sb.files["/workspace/tail.txt"] != "" || h.liveOf(t, queue.ToolExec) != 0 {
 					t.Fatalf("ran on stale data: %+v", results)
 				}
 				for _, r := range results[1:] {
@@ -865,5 +883,171 @@ func TestMemoryRefreshBeforePlan(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The first answer is already durable when the pull fails. A timeout on
+// the second attempt must not leave the tail runnable on reclaim.
+func TestMemoryRefreshLockAfterWrite(t *testing.T) {
+	t.Run("live", func(t *testing.T) { checkRefreshLockAfterWrite(t, false) })
+	t.Run("expired", func(t *testing.T) { checkRefreshLockAfterWrite(t, true) })
+}
+
+func checkRefreshLockAfterWrite(t *testing.T, expire bool) {
+	t.Helper()
+	sb := &refreshSandbox{memoryWriteSandbox: &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}, failures: 1}
+	h := newHarness(t, sb.fakeSandbox)
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, memStoreID, memMount, "read_write")
+	id := h.seedMemory(t, memStoreID, "/other.md", "old")
+	refreshLockTimeout(t, h)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sb.afterWrite = func() {
+		if _, err := h.pool.Exec(t.Context(), "UPDATE memories SET content='new',content_sha256=$2 WHERE id=$1", id, sha256hex([]byte("new"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var release func()
+	sb.beforeApply = func() {
+		if r := h.toolResults(t); len(r) != 1 || r[0].IsError {
+			t.Fatalf("missing confirmed prefix: %+v", r)
+		}
+		sb.beforeRead = func(p string) {
+			if p != baselinePath(memStoreID) || release != nil {
+				return
+			}
+			release = holdRefreshLock(t, h, "sandbox lock")
+			if expire {
+				// Leave the row and claim generation unchanged. Matching the
+				// recorded timestamp alone must not authorize a late answer.
+				if _, err := h.pool.Exec(ctx, "SELECT pg_sleep_until(lease_expires_at) FROM work_items WHERE session_id=$1 AND kind='tool_exec' AND state='active'", h.sid.String()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	uses := h.suspend(t, writeUse(memMount+"/new.md", "first"), readUse(memMount+"/other.md"), writeUse("tail.txt", "done"))
+	if expire {
+		// The claim expires before the keeper's first renewal.
+		h.exec.cfg.LeaseTTL = time.Minute
+		item, err := h.queue.Claim(ctx, queue.ToolExec, 2*time.Second)
+		if err != nil || item == nil {
+			t.Fatalf("claim: %v %v", item, err)
+		}
+		if err := h.exec.process(workspace.WithID(ctx, item.WorkspaceID), item); !errors.Is(err, queue.ErrLeaseLost) {
+			t.Fatalf("expired refresh: %v", err)
+		}
+	} else {
+		h.stepOnce(t)
+	}
+	r := h.toolResults(t)
+	if release == nil || sb.reads != 0 || sb.writes != 1 || sb.attempts != 1 || sb.files["/workspace/tail.txt"] != "" || len(h.versionsOf(t, memStoreID, "/new.md")) != 1 || len(r) == 0 || r[0].IsError {
+		t.Fatalf("writes=%d reads=%d attempts=%d answers=%+v", sb.writes, sb.reads, sb.attempts, r)
+	}
+	release()
+	if expire {
+		if len(r) != 1 || h.liveOf(t, queue.ToolExec) != 1 {
+			t.Fatalf("old claim settled after expiry: %+v", r)
+		}
+		h.stepOnce(t)
+		r = h.toolResults(t)
+		if len(r) != 3 || r[1].IsError || !strings.Contains(resultText(r[1]), "new") || r[2].IsError || sb.files["/workspace/tail.txt"] != "done" || sb.writes != 1 || sb.reads != 1 || h.liveOf(t, queue.ToolExec) != 0 {
+			t.Fatalf("takeover: %+v", r)
+		}
+		return
+	}
+	if len(r) != 3 || h.liveOf(t, queue.ToolExec) != 0 {
+		t.Fatalf("unsettled tail: %+v", r)
+	}
+	for i, u := range uses {
+		if r[i].ToolUseID != u.ID.String() || (i > 0 && (!r[i].IsError || !strings.Contains(resultText(r[i]), "did not run"))) {
+			t.Fatalf("answer %d: %+v", i, r[i])
+		}
+	}
+}
+
+// A failed identity check cannot authorize a fresh landing, even if
+// the next inspection reveals an empty directory.
+func TestMemoryRefreshUnansweredMount(t *testing.T) {
+	for _, fault := range []string{"marker", "listing"} {
+		t.Run(fault, func(t *testing.T) {
+			sb := &refreshSandbox{memoryWriteSandbox: &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}}
+			h := newHarness(t, sb.fakeSandbox)
+			h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+			h.seedMemoryStore(t, memStoreID, "Notes")
+			h.refMemory(t, memStoreID, memMount, "read_write")
+			h.seedMemory(t, memStoreID, "/other.md", "current")
+			marker := memMount + "/" + memsync.MarkerName
+			probes := 0
+			sb.beforeRead = func(p string) {
+				if p != marker {
+					return
+				}
+				probes++
+				sb.readErrOn = ""
+				sb.execErr = nil
+				if probes == 1 {
+					if fault == "marker" {
+						sb.readErrOn = marker
+					} else {
+						sb.execErrOn = memMount
+						sb.execErr = errors.New("listing interrupted")
+					}
+				}
+			}
+			h.suspend(t, writeUse(memMount+"/new.md", "local"), writeUse("tail.txt", "done"))
+			h.stepOnce(t)
+			results := h.toolResults(t)
+			if _, stamped := sb.files[marker]; stamped || probes != 2 || len(results) != 2 || sb.writes != 0 || sb.files["/workspace/tail.txt"] != "" {
+				t.Fatalf("probes=%d files=%v results=%+v", probes, sb.files, results)
+			}
+			for _, r := range results {
+				if !r.IsError || !strings.Contains(resultText(r), "did not run") {
+					t.Fatalf("answer: %+v", r)
+				}
+			}
+			h.suspend(t, readUse(memMount+"/other.md"))
+			h.stepOnce(t)
+			if r := h.toolResults(t); len(r) != 3 || r[2].IsError || !strings.Contains(resultText(r[2]), "current") {
+				t.Fatalf("next run: %+v", r)
+			}
+		})
+	}
+}
+
+func TestMemoryRefreshForeignMarkerAfterWipe(t *testing.T) {
+	for _, mode := range []string{"run", "standalone", "unreadable"} {
+		t.Run(mode, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			marker := memMount + "/" + memsync.MarkerName
+			const foreign = "version 1\nmemstore_01ARZ3NDEKTSV4RRFFQ69G5FAY"
+			delete(sb.files, memMount+"/notes.md")
+			delete(sb.files, memMount+"/a/b.md")
+			sb.files[marker] = foreign
+			if mode == "unreadable" {
+				sb.readErrOn = marker
+			}
+			if mode == "run" {
+				h.suspend(t, writeUse(memMount+"/mine.md", "local"))
+				h.stepOnce(t)
+			} else {
+				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+					t.Fatal(err)
+				}
+				sb.readErrOn = ""
+				sb.files[memMount+"/mine.md"] = "local"
+				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if sb.files[marker] != foreign || sb.files[memMount+"/notes.md"] != "hello" || sb.files[memMount+"/a/b.md"] != "deep" {
+				t.Fatalf("pull-only rebuild: %v", sb.files)
+			}
+			if _, ok := h.memoryContent(t, memStoreID, "/mine.md"); ok {
+				t.Fatal("pushed under an untrusted marker")
+			}
+		})
 	}
 }

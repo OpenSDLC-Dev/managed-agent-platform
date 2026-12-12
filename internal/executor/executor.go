@@ -628,7 +628,13 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 			}
 			if !ready {
 				stopped, err := unrefreshedTools(uses, skillRecords{repo: repoSkills, nested: nested.found})
-				return stopped, nil, err
+				if err != nil {
+					return toolRun{}, nil, err
+				}
+				// No sandbox lock or memory I/O is needed for these answers.
+				// Pin the live lease before letting the final drain proceed.
+				_, err = e.commitMemoryRun(ctx, item, keeper, &stopped)
+				return toolRun{}, nil, err
 			}
 			synced = sess.memories
 			unanswered = nil

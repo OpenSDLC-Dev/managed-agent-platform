@@ -173,15 +173,12 @@ func (e *Executor) materializeMemory(ctx context.Context, sb sandbox.Sandbox, si
 	return existing, unanswered, failed
 }
 
-// errListingUnanswered is a store directory's listing that did not reach the
-// output whole (sandbox.Frame): a shell that died before it, a startup that
-// filled the output cap. It says nothing of the directory (materializeMemory).
-var errListingUnanswered = errors.New("its listing did not reach the output whole")
-
-// errMarkerUnanswered is a store directory's marker read that the image's
-// startup kept from answering (sandbox.ErrImageStartup). It says nothing of
-// the directory either, and is answered as errListingUnanswered is.
-var errMarkerUnanswered = errors.New("its marker's read did not answer")
+// Neither a transport failure nor an incomplete reply establishes that
+// a mount is empty. Retry only against a marker we can verify.
+var (
+	errListingUnanswered = errors.New("its listing did not reach the output whole")
+	errMarkerUnanswered  = errors.New("its marker's read did not answer")
+)
 
 // withoutStores is refs less the stores named in skip.
 func withoutStores(refs []memoryRef, skip map[string]bool) []memoryRef {
@@ -199,32 +196,24 @@ func (e *Executor) materializeStore(ctx context.Context, sb sandbox.Sandbox, sid
 	// and a marker rewritten to name another store is the altered marker
 	// decision 12 stops trusting.
 	prev, err := sb.ReadFile(ctx, marker)
-	if err == nil && bytes.Equal(prev, want) {
+	switch {
+	case err == nil && bytes.Equal(prev, want):
 		return memoryOutcomeUnchanged, nil
-	}
-	if errors.Is(err, sandbox.ErrImageStartup) {
-		// The image's startup kept the read from answering (#942): the
-		// directory may be this store's, landed and synced, and a listing that
-		// reads it empty is then no ground for a claim, whose empty baseline
-		// and pull would undo the agent's deletions. As a listing that did
-		// not answer: not landed, not held, and not synced this run.
+	case err == nil:
+		// The listing excludes the marker itself. An otherwise empty
+		// directory still belongs to the store named by its marker.
+		return memoryOutcomeUntrusted, nil
+	case !errors.Is(err, sandbox.ErrFileNotExist):
 		return memoryOutcomeFailed, fmt.Errorf("%w: %w", errMarkerUnanswered, err)
 	}
 	res, framed, err := sandbox.ExecFramed(ctx, sb, "memsync", sandbox.ExecRequest{Command: memsync.HashTreeCommand(m.MountPath)})
 	if err != nil {
-		return memoryOutcomeFailed, err
+		return memoryOutcomeFailed, fmt.Errorf("%w: %w", errListingUnanswered, err)
 	}
-	// A listing with anything in it — or one too long to capture, or one
-	// that failed — is a directory nothing vouches for: files with no marker,
-	// files the listing could not read, or a path that is no longer the
-	// directory. An absent directory lists nothing and exits 0, which is the
-	// fresh case.
-	if !framed {
-		// A listing that did not answer says nothing of the directory: not
-		// landed, not held, and not synced this run (materializeMemory).
+	if !framed || res.Truncated() || res.ExitCode != 0 {
 		return memoryOutcomeFailed, fmt.Errorf("%w (exit %d)", errListingUnanswered, res.ExitCode)
 	}
-	if len(res.Stdout) > 0 || res.Truncated() || res.ExitCode != 0 {
+	if len(res.Stdout) > 0 {
 		return memoryOutcomeUntrusted, nil
 	}
 
@@ -616,7 +605,9 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 	st.next = plan.Next
 	st.counts.refused += len(plan.Skipped)
 	st.counts.withheld = plan.Withheld
-	st.restamp = plan.Rebuild
+	// The wipe guard also rebuilds a pull-only tree. It cannot turn a
+	// foreign or unreadable marker into a trusted one.
+	st.restamp = plan.Rebuild && (st.markerOK || st.markerAbsent)
 	st.retryPull = st.readRevision != "" || st.restamp || slices.ContainsFunc(plan.Actions, func(a memsync.Action) bool {
 		return a.Kind == memsync.Pull || a.Kind == memsync.RemoveLocal
 	})

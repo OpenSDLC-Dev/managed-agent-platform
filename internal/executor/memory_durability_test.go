@@ -414,7 +414,31 @@ func TestMemoryVersionsAndAnswerRollBackTogetherOnLostLease(t *testing.T) {
 }
 
 func TestMemoryFailureIsScopedToTheWrite(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) { checkScopedFailure(t, false) })
+	t.Run("after retry", func(t *testing.T) { checkScopedFailure(t, true) })
+}
+func checkScopedFailure(t *testing.T, retry bool) {
+	t.Helper()
 	h, sb := materialized(t, "read_write")
+	if retry {
+		// Only the first store needs another listing. Its failed local
+		// upload does not leave a remote pull outstanding.
+		calls := 0
+		sb.execHook = func(req sandbox.ExecRequest) *sandbox.ExecResult {
+			if mount, ok := hashTreeMount(req.Command); ok && mount == memMount {
+				calls++
+				if calls == 1 {
+					return &sandbox.ExecResult{ExitCode: 1}
+				}
+			}
+			return nil
+		}
+		t.Cleanup(func() {
+			if calls < 2 {
+				t.Errorf("listings=%d, expected a retry", calls)
+			}
+		})
+	}
 	const other = "memstore_01ARZ3NDEKTSV4RRFFQ69G5FAY"
 	h.seedMemoryStore(t, other, "Other")
 	if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resources=resources||jsonb_build_array(
