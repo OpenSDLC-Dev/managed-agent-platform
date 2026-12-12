@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 79
+const wantMigrations = 80
 
 func TestSessionBudgetUpgradePreservesExistingSessions(t *testing.T) {
 	ctx := t.Context()
@@ -1725,4 +1725,37 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+func TestToolDispatchUpgradePreservesPendingUses(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, pgtest.FreshDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := store.MigrateThrough(ctx, pool, "0079_claim_generation.sql"); err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := pgtest.NewSession(t, pool, "cloud")
+	if _, err := pool.Exec(ctx, `INSERT INTO events (id,session_id,seq,type,payload)
+  VALUES ('sevt_before_dispatch',$1,1,'agent.tool_use','{"name":"write"}')`, sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var dispatched, paused bool
+	var name string
+	if err := pool.QueryRow(ctx, `SELECT ev.tool_dispatched, th.awaiting_tool_message, ev.payload->>'name'
+  FROM events ev JOIN session_threads th ON th.session_id=ev.session_id
+  WHERE ev.id='sevt_before_dispatch'`).Scan(&dispatched, &paused, &name); err != nil {
+		t.Fatal(err)
+	}
+	if dispatched || paused || name != "write" {
+		t.Fatalf("migrated use: %v %v %q", dispatched, paused, name)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE session_threads SET status='running',awaiting_tool_message=true WHERE session_id=$1`, sid); err == nil || !strings.Contains(err.Error(), "awaiting_tool_message_is_idle") {
+		t.Fatalf("running while paused: %v", err)
+	}
 }

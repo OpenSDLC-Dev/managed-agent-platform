@@ -236,6 +236,31 @@ func ThreadEnded(sessionID, child domain.ID, agentName, text string) (NewEvent, 
 	return received, err
 }
 
+// ChildEndedNotice looks up the sender for a platform notice under the
+// session lock. A primary or absent thread has no coordinator to notify.
+func ChildEndedNotice(ctx context.Context, tx pgx.Tx, sid, threadID domain.ID,
+	text func(agentName string) string) (*NewEvent, error) {
+	if threadID == "" {
+		return nil, nil
+	}
+	var agentName string
+	var child bool
+	err := tx.QueryRow(ctx,
+		`SELECT agent_name, parent_thread_id IS NOT NULL FROM session_threads WHERE id = $1 AND session_id = $2`,
+		threadID.String(), sid.String()).Scan(&agentName, &child)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !child) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	notice, err := ThreadEnded(sid, threadID, agentName, text(agentName))
+	if err != nil {
+		return nil, err
+	}
+	return &notice, nil
+}
+
 // busyChild is "a child that is still going to report": running, or idle only
 // until its human answers (domain.StopRequiresAction — a gated child resumes
 // and reports when its verdict lands). Not rescheduling, though that status

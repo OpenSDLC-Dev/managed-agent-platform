@@ -321,6 +321,7 @@ type memorySync struct {
 type storeSync struct {
 	ref      memoryRef
 	markerOK bool
+	pullOnly bool // includes a store archived while the tool was running
 	// markerAbsent is a marker read that found no file at all — not one
 	// that names another store, nor one that could not be read: only an
 	// empty directory with no marker is the fresh case a sync lands
@@ -533,12 +534,23 @@ func (e *Executor) settleMemory(ctx context.Context, tx pgx.Tx, ms *memorySync) 
 func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st *storeSync) error {
 	id := st.ref.MemoryStoreID
 	var archivedAt *time.Time
-	err := tx.QueryRow(ctx, `SELECT archived_at FROM memory_stores WHERE id = $1 AND workspace_id = $2 FOR UPDATE`, id, workspace.ID(ctx)).Scan(&archivedAt)
+	// Both settlement paths hold the session row. Closing an in-place
+	// dream takes that same lock before it releases its target. Check the
+	// hold here, after any sandbox reads. Taking a dream lock here would
+	// reverse the runner's dream-then-session lock order.
+	err := tx.QueryRow(ctx, `
+		SELECT archived_at FROM memory_stores
+		 WHERE id = $1 AND workspace_id = $2
+		   AND NOT EXISTS (
+			   SELECT 1 FROM dreams
+			    WHERE workspace_id = $2 AND session_id = $3
+			      AND target_memory_store_id = $1 AND closed_at IS NOT NULL
+		   )
+		 FOR UPDATE`, id, workspace.ID(ctx), sid.String()).Scan(&archivedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Deleted since the attachment (decision 7 keeps the element): the
-		// directory stays as the agent left it, and nothing is written.
+		// Deleted since attachment, or the dream released its target.
 		st.skipped = true
-		slog.InfoContext(ctx, "memory store not synced: the store no longer exists",
+		slog.InfoContext(ctx, "memory store no longer available to this session",
 			"session_id", sid, "memory_store_id", id)
 		return nil
 	}
@@ -576,9 +588,10 @@ func (e *Executor) settleStore(ctx context.Context, tx pgx.Tx, sid domain.ID, st
 
 	// read_only is the attachment's; archived is the store's; an untrusted
 	// marker is the directory's. Any of the three makes this sync pull-only.
+	st.pullOnly = st.ref.Access == "read_only" || archivedAt != nil || !st.markerOK
 	plan := memsync.Plan(memsync.Input{
 		Local: st.local, Baseline: st.baseline, Remote: remote,
-		PullOnly: st.ref.Access == "read_only" || archivedAt != nil || !st.markerOK,
+		PullOnly: st.pullOnly,
 		Unmarked: st.markerAbsent,
 	})
 	st.next = plan.Next
@@ -915,7 +928,10 @@ func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid do
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE`, sid.String()); err != nil {
+	// A concurrent delete clears dreams.session_id. A read made before
+	// deletion grants no right to write after the session has disappeared.
+	tag, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 AND workspace_id = $2 FOR UPDATE`, sid.String(), workspace.ID(ctx))
+	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
 	if err := e.settleMemory(ctx, tx, ms); err != nil {

@@ -36,6 +36,24 @@ const ExitWriteSize = 14
 const fileCleanupBudget = 10 * time.Second
 
 func (w ExecFileWriter) WriteFileStream(ctx context.Context, target string, src io.Reader, size int64) error {
+	return w.writeFileStream(ctx, target, src, size, nil)
+}
+
+// ResolvedFileWriter reports where a file backend's atomic rename
+// landed. A lexical path outside /mnt/memory may still reach a mount.
+type ResolvedFileWriter interface {
+	WriteFileResolved(context.Context, string, []byte) (string, error)
+}
+
+// WriteFileResolved returns the physical destination of the rename. An
+// empty path means the bytes landed but their destination is unconfirmed.
+func (w ExecFileWriter) WriteFileResolved(ctx context.Context, target string, data []byte) (string, error) {
+	var landed string
+	err := w.writeFileStream(ctx, target, bytes.NewReader(data), int64(len(data)), &landed)
+	return landed, err
+}
+
+func (w ExecFileWriter) writeFileStream(ctx context.Context, target string, src io.Reader, size int64, landed *string) error {
 	if err := CheckWriteSize(size); err != nil {
 		return fmt.Errorf("%s: write %s: %w", w.Backend, target, err)
 	}
@@ -64,6 +82,9 @@ func (w ExecFileWriter) WriteFileStream(ctx context.Context, target string, src 
 	}
 	dir := path.Dir(tmp)
 	args := []string{"map-write", target, dir, strconv.FormatInt(size, 10), tmp}
+	if landed != nil {
+		args = append(args, "resolve")
+	}
 	res, err := w.run(ctx, "write", "the write of "+target, WriteFileShell, args, stdin)
 	if err != nil {
 		// Closing the exec socket cannot release an uploader blocked in the
@@ -80,6 +101,12 @@ func (w ExecFileWriter) WriteFileStream(ctx context.Context, target string, src 
 	}
 	switch res.ExitCode {
 	case 0:
+		if landed != nil && !res.StdoutTruncated {
+			// Strip only pwd's own newline. File names can end in one.
+			if dir, ok := strings.CutSuffix(res.Stdout, "\n"); ok && path.IsAbs(dir) {
+				*landed = path.Join(dir, path.Base(target))
+			}
+		}
 		return nil
 	case ExitWriteSize:
 		return mismatch
@@ -249,12 +276,18 @@ func (w ExecFileWriter) bulk(ctx context.Context, b *BulkWrite, label, what, scr
 
 // WriteFileShell stages one file beside its target, checks the delivered size and
 // preserves the original permissions on replacement. Args are target, directory,
-// expected size and temporary path. A refusal drains stdin before replying.
+// expected size, temporary path and optionally "resolve". In that mode pin
+// the physical parent before staging. A link may be retargeted during the
+// upload. The final component is replaced, never followed.
 const WriteFileShell = PathFaultShell + PreserveModeShell + UnreplaceableShell + `
 export LC_ALL=C
 msg=$(mkdir -p "$2" 2>&1) || { ( __map_path_fault "$2" ); pf=$?; cat >/dev/null; [ "$pf" -eq 0 ] && { printf '%s' "${msg##*: }"; exit 20; }; exit "$pf"; }
 if [ -d "$1" ]; then cat >/dev/null; exit 16; fi
 if __map_unreplaceable "$1"; then cat >/dev/null; exit 19; fi
+if [ "${5-}" = resolve ]; then
+  builtin cd -P -- "$2" >/dev/null || { cat >/dev/null; exit 1; }
+  set -- "./${1##*/}" "$2" "$3" "./${4##*/}" resolve
+fi
 umask 022
 msg=$({ : > "$4"; } 2>&1) || { cat >/dev/null; printf '%s' "${msg##*: }"; exit 20; }
 chmod 0644 "$4" 2>/dev/null
@@ -265,6 +298,7 @@ if __map_unreplaceable "$1"; then rm -f "$4"; exit 19; fi
 __map_preserve_mode "$1" "$4"
 mv -f "$4" "$1" || { rm -f "$4"; exit 1; }
 if [ -d "$1" ]; then rm -f "$1/${4##*/}"; exit 16; fi
+if [ "${5-}" = resolve ]; then builtin pwd -P || :; fi
 `
 
 const exitBulkWorkdir = 21

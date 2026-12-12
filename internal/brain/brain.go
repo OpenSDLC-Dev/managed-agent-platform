@@ -1202,7 +1202,7 @@ func (b *Brain) settle(ctx context.Context, sid domain.ID, item *queue.Item, wat
 		wakeParent := false
 		var wokeTo *domain.SessionStatus
 		if item.ThreadID != "" && final.Stop != nil && final.Stop.Type == domain.StopRetriesExhausted {
-			notice, err := childEndedNotice(ctx, tx, sid, item.ThreadID, func(agentName string) string {
+			notice, err := events.ChildEndedNotice(ctx, tx, sid, item.ThreadID, func(agentName string) string {
 				return fmt.Sprintf("[agent %s stopped: its turn exhausted its retries]\n\n"+
 					"Archive it to free the slot, or spawn a replacement.", agentName)
 			})

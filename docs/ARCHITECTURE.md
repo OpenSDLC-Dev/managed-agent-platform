@@ -30,6 +30,8 @@ A client message queues a model turn. The claiming brain checks the session init
 
 During a rolling upgrade across migration 0078, keep an executor that understands idle output harvests. After a rollback, bringing one compatible executor back drains pending snapshots and lets waiting grading cycles resume. When upgrading an older fleet for ordered external waits, roll out the worker that accepts both running and idle sessions first. [Harvest upgrade contract](../internal/store/harvest_upgrade_test.go) · [external-wait rollout](./plan/52_external-tool-waits.md)
 
+For migration 0080, drain in-flight calls and stop all old writers before migrating. Start the upgraded control plane before the brain, executors and workers. Older executors can repeat a dispatched call. Before rolling back, use the new release to reconcile unanswered starts and resolve paused threads. Older clients of the database cannot clear those pauses.
+
 ## Wire-compatibility model
 
 Anthropic Claude Managed Agents defines the public wire contract. Use the public documentation, the SDK pinned in `go.mod`, and observed `ant` behavior to resolve questions. Record intentional differences and unconfirmed inferences in the compatibility register. [Reference authority](./REFERENCE_PROJECTS.md) · [divergence register](./DIVERGENCES.md) · [wire differential tests](../acceptance/wire_differential_test.go)

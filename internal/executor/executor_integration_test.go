@@ -87,8 +87,7 @@ func TestClosedLoopRealSandbox(t *testing.T) {
 // real Kubernetes pod whose image's startup file prints 1.2 MB in every shell,
 // past the output cap: the command runs, its exit record is pushed out of the
 // output (sandbox.StartupOutputError), and the item commits one tool error
-// saying so and schedules the model — no fault, so no reclaim to run the
-// command again, forever (#860). A missing cluster is a hard failure.
+// and pauses that thread without rescheduling the command (#860, #396).
 func TestAStartupFloodIsOneToolErrorRealSandbox(t *testing.T) {
 	provider, err := k8s.New(k8s.Config{Context: os.Getenv("MAP_K8S_CONTEXT"), Namespace: os.Getenv("MAP_K8S_NAMESPACE")})
 	if err != nil {
@@ -107,7 +106,7 @@ func TestAStartupFloodIsOneToolErrorRealSandbox(t *testing.T) {
 	bash, _ := json.Marshal(map[string]any{
 		"name": "bash", "input": map[string]string{"command": "echo ran > /tmp/ran"},
 	})
-	h.suspend(t, string(bash))
+	calls := h.suspend(t, string(bash))
 
 	if worked, err := h.exec.step(context.Background()); err != nil || !worked {
 		t.Fatalf("step = %v, %v; want one item worked", worked, err)
@@ -133,11 +132,14 @@ func TestAStartupFloodIsOneToolErrorRealSandbox(t *testing.T) {
 	if got := h.liveOf(t, queue.ToolExec); got != 0 {
 		t.Errorf("tool_exec live = %d, want 0: nothing left to reclaim", got)
 	}
-	if got := h.liveOf(t, queue.ModelTurn); got != 1 {
-		t.Errorf("model_turn = %d, want 1 (resume)", got)
+	h.checkUnknown(t, "", calls[0].ID)
+	h.stepOnce(t) // Idle output harvest.
+	h.checkUnknown(t, "", calls[0].ID)
+	if got := len(h.types(t, "agent.tool_result")); got != 1 {
+		t.Fatalf("after harvest: got %d answers, want one", got)
 	}
-	if worked, err := h.exec.step(context.Background()); err != nil || worked {
-		t.Errorf("a second step = %v, %v; want no work", worked, err)
+	if worked, err := h.exec.step(t.Context()); err != nil || worked {
+		t.Errorf("step after harvest = %v, %v; want no work", worked, err)
 	}
 }
 
