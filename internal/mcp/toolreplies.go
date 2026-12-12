@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
 // The SDK decodes null, {}, and {"content":[]} identically
@@ -17,15 +20,29 @@ import (
 type toolReplies struct {
 	base   http.RoundTripper
 	mu     sync.Mutex // a legacy SSE reader can outlive several sequential calls
-	id     string
+	id     jsonrpc.ID
 	body   []byte
 	source *replyBody
+}
+
+// Compare JSON-RPC IDs by value, preserving the difference between
+// numbers and strings. The SDK converts numbers to int64, so reject
+// a fractional ID before it can be truncated to the current call.
+func toolCallID(raw any) jsonrpc.ID {
+	if n, ok := raw.(float64); ok && n != math.Trunc(n) {
+		return jsonrpc.ID{}
+	}
+	id, err := jsonrpc.MakeID(raw)
+	if err != nil {
+		return jsonrpc.ID{}
+	}
+	return id
 }
 
 func (w *toolReplies) clear() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.id = ""
+	w.id = jsonrpc.ID{}
 	w.body = nil
 	w.source = nil
 }
@@ -37,13 +54,13 @@ func (w *toolReplies) RoundTrip(req *http.Request) (*http.Response, error) {
 		if body, err := req.GetBody(); err == nil {
 			var call struct {
 				Method string
-				ID     json.RawMessage
+				ID     any
 			}
 			err = json.NewDecoder(body).Decode(&call)
 			body.Close()
 			if err == nil && call.Method == "tools/call" {
 				w.mu.Lock()
-				w.id = string(call.ID)
+				w.id = toolCallID(call.ID)
 				w.body = nil
 				w.mu.Unlock()
 			}
@@ -70,7 +87,7 @@ func (b *replyBody) Read(p []byte) (int, error) {
 	if n > 0 {
 		w := b.replies
 		w.mu.Lock()
-		if w.id != "" {
+		if w.id.IsValid() {
 			// A resumed SSE response starts a new event stream.
 			if w.source != b {
 				w.body = nil
@@ -93,13 +110,13 @@ func (w *toolReplies) confirmedEmpty() bool {
 	defer w.mu.Unlock()
 	check := func(data []byte) (matches, empty bool) {
 		var response struct {
-			ID     json.RawMessage
+			ID     any
 			Method string
 			Result struct {
 				Content []json.RawMessage `json:"content"`
 			} `json:"result"`
 		}
-		if json.Unmarshal(data, &response) != nil || response.Method != "" || w.id == "" || string(response.ID) != w.id {
+		if json.Unmarshal(data, &response) != nil || response.Method != "" || !w.id.IsValid() || toolCallID(response.ID) != w.id {
 			return false, false
 		}
 		content := response.Result.Content

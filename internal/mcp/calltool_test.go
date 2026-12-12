@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -53,6 +54,19 @@ func serveToolCall(t *testing.T, result func(params json.RawMessage) map[string]
 func serveToolCallWithHeaders(t *testing.T, result func(params json.RawMessage) map[string]any) (
 	url string, seen *atomic.Pointer[json.RawMessage], headers func() map[string]string) {
 	t.Helper()
+	return serveCallReply(t, func(w http.ResponseWriter, id, params json.RawMessage) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  result(params),
+		})
+	})
+}
+
+func serveCallReply(t *testing.T, reply func(http.ResponseWriter, json.RawMessage, json.RawMessage)) (
+	url string, seen *atomic.Pointer[json.RawMessage], headers func() map[string]string) {
+	t.Helper()
 	seen = &atomic.Pointer[json.RawMessage]{}
 	var mu sync.Mutex
 	seenHeaders := map[string]string{}
@@ -85,12 +99,7 @@ func serveToolCallWithHeaders(t *testing.T, result func(params json.RawMessage) 
 		seenHeaders[req.Method] = r.Header.Get("traceparent")
 		mu.Unlock()
 		seen.Store(&params)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"result":  result(req.Params),
-		})
+		reply(w, req.ID, params)
 	}))
 	t.Cleanup(ts.Close)
 	return ts.URL, seen, func() map[string]string {
@@ -830,6 +839,33 @@ func TestCallToolRequiresAnOutcome(t *testing.T) {
 				}
 			} else if err != nil || res == nil || res.IsError != (tc.result["isError"] == true) {
 				t.Fatalf("answer=%+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestCallToolMatchesEmptyResultsByIDValue(t *testing.T) {
+	for _, suffix := range []string{".0", "e0", ".75"} {
+		t.Run(suffix, func(t *testing.T) {
+			url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				// A string ID with the same spelling belongs to a different call.
+				fmt.Fprintf(w, "data: "+`{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}`+"\n\n", id)
+				fmt.Fprintf(w, `event: message
+data: {"jsonrpc":"2.0","id":%s%s,
+data: "result":{"content":[]}}
+
+`, id, suffix)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result, err := connect(t, url).CallTool(ctx, "echo", nil)
+			if suffix == ".75" {
+				if err == nil || errors.Is(err, mcp.ErrServerAnswered) || result != nil {
+					t.Fatalf("fractional ID accepted: %+v %v", result, err)
+				}
+			} else if err != nil || result == nil || result.IsError || len(result.Content) > 0 {
+				t.Fatalf("empty result: %+v %v", result, err)
 			}
 		})
 	}
