@@ -97,6 +97,14 @@ func RunnableWorkerEffects(ctx context.Context, q Querier, sid domain.ID) ([]Too
 type ToolPause struct {
 	Paused          bool
 	WokeCoordinator bool
+	Moves           []domain.SessionStatus
+}
+
+// RecordMoves counts the API's session transitions in order, after commit.
+func (p ToolPause) RecordMoves(ctx context.Context) {
+	for _, st := range p.Moves {
+		RecordSessionStatus(ctx, st)
+	}
 }
 
 // PauseWorkerTools writes the same answers the SDK uses to reconcile
@@ -229,11 +237,14 @@ func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending 
 				if err != nil {
 					return ToolPause{}, err
 				}
+				if told.Moved != nil {
+					result.Moves = append(result.Moves, *told.Moved)
+				}
 				batch = append(batch, told.Events()...)
 				result.WokeCoordinator = result.WokeCoordinator || told.Woke()
 			}
 		}
-		status, _, err := TransitionThread(ctx, tx, sid, ThreadTransition{ThreadID: tid, Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted}, Reemit: true})
+		status, moved, err := TransitionThread(ctx, tx, sid, ThreadTransition{ThreadID: tid, Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted}, Reemit: true})
 		if err != nil {
 			return ToolPause{}, err
 		}
@@ -242,6 +253,9 @@ func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending 
 		}
 		if _, err := l.AppendInTx(ctx, tx, sid, append(batch, status...), AppendOptions{}); err != nil {
 			return ToolPause{}, err
+		}
+		if moved != nil {
+			result.Moves = append(result.Moves, *moved)
 		}
 		result.Paused = true
 	}

@@ -353,7 +353,8 @@ func TestWorkerForceStopIgnoresAnOlderServersConflict(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is held open, mid-run
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	// The claim beat first: a force stop leaves a still-starting item stopped,
 	// and a claim on stopped work is refused (an inference docs/DIVERGENCES.md
 	// registers), which the worker reads as a lost lease, sending no stop at all.
@@ -658,7 +659,8 @@ func TestWorkerHeartbeatClaimsLease(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is now running, held open by the gate
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	// The first heartbeat claims the lease (queued → starting → active) shortly
 	// after the run begins; the item being briefly starting is still safe (Poll
 	// only reclaims queued items), so wait for the claim rather than racing it.
@@ -978,7 +980,8 @@ func TestWorkerControlPlaneStopWindsDown(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is held open, mid-run
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	// Wait for the claim beat before stopping, so the stop reaches a worker that
 	// holds the lease and is told by an echo beat — the channel this test is
 	// about. A stop landing on a still-starting item is told by the claim
@@ -1177,7 +1180,8 @@ func TestWorkerLeaseLossDoesNotStopTheItem(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is held open, mid-run
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	waitForState(t, h, "active")
 	// Move last_heartbeat out from under the worker, which is exactly what a
 	// reclaim does: its next beat echoes a value the row no longer carries, and
@@ -1288,6 +1292,15 @@ func (o *beatOverride) wrap(next http.Handler) http.Handler {
 	})
 }
 
+func waitForHeldTool(t *testing.T, sb *fakeSandbox) {
+	t.Helper()
+	select {
+	case <-sb.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the held tool was never entered")
+	}
+}
+
 // heldRun stages one tool on a harness behind wrap and starts a worker on it,
 // its client retrying nothing so each answer a test stages reaches the
 // heartbeat as it is. It returns once the claim has reached the control plane
@@ -1305,11 +1318,7 @@ func heldRun(t *testing.T, wrap func(http.Handler) http.Handler) (h *harness, sb
 	w, done = h.newWorker(Config{})
 	cancel, errc = runWorker(w)
 	t.Cleanup(cancel) // so a failure below still unblocks the held tool via ctx
-	select {
-	case <-sb.entered:
-	case <-time.After(15 * time.Second):
-		t.Fatal("the held tool was never entered")
-	}
+	waitForHeldTool(t, sb)
 	waitForState(t, h, "active")
 	return h, sb, done, cancel, errc
 }

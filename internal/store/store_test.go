@@ -1772,16 +1772,17 @@ func TestWorkerDispatchUpgradePreservesActiveLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid, env := pgtest.NewSession(t, db, "self_hosted")
-	if _, err := db.Exec(ctx, `INSERT INTO work_items(id,environment_id,session_id,kind,state,acknowledged_at,lease_expires_at)
-        VALUES('work_pre_dispatch',$1,$2,'tool_exec','active',now(),now()+interval '1 minute')`, env, sid); err != nil {
+	var expiry time.Time
+	if err := db.QueryRow(ctx, `INSERT INTO work_items(id,environment_id,session_id,kind,state,acknowledged_at,lease_expires_at)
+        VALUES('work_pre_dispatch',$1,$2,'tool_exec','active',now(),now()+interval '1 minute') RETURNING lease_expires_at`, env, sid).Scan(&expiry); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	var stock bool
-	if err := db.QueryRow(ctx, `SELECT state='active' AND acknowledged_at IS NOT NULL AND dispatch_work_id IS NULL AND recovery_deferred_at IS NULL
-        FROM work_items WHERE id='work_pre_dispatch'`).Scan(&stock); err != nil || !stock {
+	if err := db.QueryRow(ctx, `SELECT state='active' AND acknowledged_at IS NOT NULL AND dispatch_work_id IS NULL AND recovery_deferred_at IS NULL AND lease_expires_at IS NOT DISTINCT FROM $1
+        FROM work_items WHERE id='work_pre_dispatch'`, expiry).Scan(&stock); err != nil || !stock {
 		t.Fatalf("legacy work: %v %v", stock, err)
 	}
 }

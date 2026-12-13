@@ -105,46 +105,46 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 	// Limit work per poll. After a failed recovery, try a different
 	// session. If none can be delivered, report the first failure.
 	var failed []string
-	// A full page of persistent failures must not hide later
-	// recoveries on every poll. Only queue order changes after rollback.
+	var handedOut bool
 	defer func() {
 		if len(failed) > 0 {
-			if err := s.queue.YieldRecoveries(ctx, envID, failed); err != nil {
-				slog.WarnContext(ctx, "could not rotate failed recoveries", "environment", envID, "error", err)
-			}
+			s.rotateFailedClaims(ctx, envID, failed, handedOut)
 		}
 	}()
 	var firstErr error
 	for range 50 {
 		var item *queue.Work
+		var claim *queue.WorkerClaim
 		var secret *string
 		var offer bool
+		var pause events.ToolPause
 		var recoveryErr error
 		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 			var err error
-			item, err = s.queue.PollOn(ctx, tx, envID, reclaim, failed...)
-			if err != nil || item == nil {
+			claim, err = s.queue.PollOn(ctx, tx, envID, failed...)
+			if err != nil || claim == nil {
 				return err
 			}
-			offer, recoveryErr = s.recoverPolledWork(ctx, tx, item)
+			offer, pause, recoveryErr = s.recoverPolledWork(ctx, tx, claim, reclaim)
 			if recoveryErr != nil || !offer {
 				return recoveryErr
 			}
 
 			var withStore bool
 			if err := tx.QueryRow(ctx, `SELECT resources @> '[{"type":"memory_store"}]'::jsonb
-                FROM sessions WHERE id=$1 AND workspace_id=$2`, item.SessionID, workspace.ID(ctx)).Scan(&withStore); err != nil {
+                FROM sessions WHERE id=$1 AND workspace_id=$2`, claim.SessionID, workspace.ID(ctx)).Scan(&withStore); err != nil {
 				return err
 			}
 			if withStore {
-				token, err := worktoken.Mint(ctx, tx, item.ID.String(), item.SessionID.String())
+				token, err := worktoken.Mint(ctx, tx, claim.ID.String(), claim.SessionID.String())
 				if err != nil {
 					return err
 				}
 				rendered := worktoken.Secret(token)
 				secret = &rendered
 			}
-			return nil
+			item, err = claim.Reserve(ctx, reclaim)
+			return err
 		})
 		if err != nil {
 			if recoveryErr == nil || ctx.Err() != nil || !errors.Is(err, recoveryErr) {
@@ -153,46 +153,75 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 			if firstErr == nil {
 				firstErr = err
 			}
-			slog.WarnContext(ctx, "worker recovery rolled back", "session", item.SessionID, "error", err)
-			failed = append(failed, item.Previous.ID.String())
+			slog.WarnContext(ctx, "worker recovery rolled back", "session", claim.SessionID, "error", err)
+			failed = append(failed, claim.OriginalID.String())
 			continue
 		}
-		if item == nil {
+		if claim == nil {
 			break
 		}
+		pause.RecordMoves(ctx)
 		if offer {
+			handedOut = true
 			return item, secret, nil
 		}
 	}
 	return nil, nil, firstErr
 }
 
+// An empty poll rotates failed claims before the next attempt. A committed
+// offer must not wait for another pool connection. Only queue order is at
+// stake, so coalesce overlapping background work for the same environment.
+func (s *server) rotateFailedClaims(ctx context.Context, envID domain.ID, failed []string, handedOut bool) {
+	rotate := func(ctx context.Context) {
+		if err := s.queue.YieldRecoveries(ctx, envID, failed); err != nil {
+			slog.WarnContext(ctx, "could not rotate failed recoveries", "environment", envID, "error", err)
+		}
+	}
+	if !handedOut {
+		rotate(ctx)
+		return
+	}
+	if _, busy := s.rotating.LoadOrStore(envID, struct{}{}); busy {
+		return
+	}
+	go func() {
+		defer s.rotating.Delete(envID)
+		rotate(context.WithoutCancel(ctx))
+	}()
+}
+
 // PollOn has already locked the session for acknowledged work.
-func (s *server) recoverPolledWork(ctx context.Context, tx pgx.Tx, item *queue.Work) (bool, error) {
-	if item.Previous == nil {
-		return true, nil
+func (s *server) recoverPolledWork(ctx context.Context, tx pgx.Tx, claim *queue.WorkerClaim, reclaim time.Duration) (bool, events.ToolPause, error) {
+	if !claim.Acknowledged {
+		return true, events.ToolPause{}, nil
 	}
-	paused, err := s.recoverWorker(ctx, tx, item.EnvironmentID, item.SessionID, item.Previous.ReportsDispatch)
+	pause, err := s.recoverWorker(ctx, tx, claim.EnvironmentID, claim.SessionID, claim.ReportsDispatch)
 	if err != nil {
-		return false, err
+		return false, pause, err
 	}
-	if !paused {
-		return true, nil
+	if !pause.Paused {
+		return true, pause, nil
 	}
-	kind, err := execKindFor(ctx, tx, item.SessionID, nil, nil)
+	kind, err := execKindFor(ctx, tx, claim.SessionID, nil, nil)
 	if err != nil {
-		return false, err
+		return false, pause, err
 	}
 	if kind == queue.ToolExec {
-		return true, nil
+		return true, pause, nil
 	}
-	if _, _, err = s.queue.StopWith(ctx, tx, item.EnvironmentID, item.ID, true); err != nil {
-		return false, err
+	// Invalidate the previous handout and its token even when no
+	// worker call remains. Recovery already holds the session lock.
+	if _, err = claim.Reserve(ctx, reclaim); err != nil {
+		return false, pause, err
+	}
+	if _, _, err = s.queue.StopWith(ctx, tx, claim.EnvironmentID, claim.ID, true); err != nil {
+		return false, pause, err
 	}
 	if kind != "" {
-		_, err = s.queue.Enqueue(ctx, tx, item.EnvironmentID, item.SessionID, kind)
+		_, err = s.queue.Enqueue(ctx, tx, claim.EnvironmentID, claim.SessionID, kind)
 	}
-	return false, err
+	return false, pause, err
 }
 
 // pollWork is the wire work API's long poll (GET .../work/poll). It hands the
@@ -720,14 +749,16 @@ func (s *server) stopWork(r *http.Request) (any, error) {
 	// which lands here again once its heartbeat or its claim has told it, or,
 	// for a wind-down nobody finishes, the poll that finalizes it past its
 	// lease and WindDown (finalizeAbandoned), in the same transaction.
+	var pause events.ToolPause
 	if moved && w.State == "stopped" {
-		if err := s.rearm(ctx, tx, envID, cur.SessionID, workID); err != nil {
+		if pause, err = s.rearm(ctx, tx, envID, cur.SessionID, workID); err != nil {
 			return nil, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	pause.RecordMoves(ctx)
 	return toWire(w), nil
 }
 
@@ -737,29 +768,31 @@ func (s *server) stopWork(r *http.Request) (any, error) {
 // one; the runnable set, so an ask-gated sibling call never loops stop →
 // re-arm → nothing runnable → stop. Under the session row lock the caller
 // holds, serialized with every settlement and trigger that appends calls.
-func (s *server) rearm(ctx context.Context, tx pgx.Tx, envID, sessionID, workID domain.ID) error {
+func (s *server) rearm(ctx context.Context, tx pgx.Tx, envID, sessionID, workID domain.ID) (events.ToolPause, error) {
+	var pause events.ToolPause
 	var acked, reports bool
 	if err := tx.QueryRow(ctx, `SELECT acknowledged_at IS NOT NULL, dispatch_work_id IS NOT DISTINCT FROM id FROM work_items
         WHERE id=$1 AND session_id=$2 AND environment_id=$3 AND workspace_id=$4`, workID, sessionID, envID, workspace.ID(ctx)).Scan(&acked, &reports); err != nil {
-		return err
+		return pause, err
 	}
 	if acked {
-		if _, err := s.recoverWorker(ctx, tx, envID, sessionID, reports); err != nil {
-			return err
+		var err error
+		if pause, err = s.recoverWorker(ctx, tx, envID, sessionID, reports); err != nil {
+			return pause, err
 		}
 	}
 	kind, err := execKindFor(ctx, tx, sessionID, nil, nil)
 	if err != nil {
-		return err
+		return pause, err
 	}
 	if kind == "" {
 		if acked {
-			return s.queue.RetirePendingWorker(ctx, tx, envID, sessionID)
+			return pause, s.queue.RetirePendingWorker(ctx, tx, envID, sessionID)
 		}
-		return nil
+		return pause, nil
 	}
 	_, err = s.queue.Enqueue(ctx, tx, envID, sessionID, kind)
-	return err
+	return pause, err
 }
 
 // finalizeAbandoned finalizes the environment's abandoned wind-downs, each
@@ -804,10 +837,15 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 			if !done {
 				return nil
 			}
-			if err := s.rearm(ctx, tx, envID, it.SessionID, it.ID); err != nil {
+			pause, err := s.rearm(ctx, tx, envID, it.SessionID, it.ID)
+			if err != nil {
 				return err
 			}
-			return tx.Commit(ctx)
+			if err := tx.Commit(ctx); err != nil {
+				return err
+			}
+			pause.RecordMoves(ctx)
+			return nil
 		}()
 		if err != nil {
 			deferred = append(deferred, it.ID.String())

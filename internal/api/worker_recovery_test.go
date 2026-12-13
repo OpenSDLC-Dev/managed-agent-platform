@@ -167,6 +167,9 @@ func TestWorkerDispatchMixedCalls(t *testing.T) {
 func TestWorkerDispatchRecoveryFailureDoesNotBlockOtherSessions(t *testing.T) {
 	l := dispatchFixture(t)
 	ctx := t.Context()
+	pgtest.SetSessionStatus(t, l.s.pool, domain.ID(l.sid), "running")
+	collect := collectMetrics(t)
+	before := statusCounts(t, collect())
 	use := l.add(t, allowBashCall)
 	l.reserve(t)
 	l.ack(t, "")
@@ -177,12 +180,14 @@ func TestWorkerDispatchRecoveryFailureDoesNotBlockOtherSessions(t *testing.T) {
 	// must roll back together and the unrelated item must remain reachable.
 	refusePause(t, l)
 	l.poll(t, other.String())
-	if res, _ := l.s.poll(t, l.env, asBearer(l.key)); res.StatusCode != 500 {
+	waitForRotation(t, l)
+	if res, _ := l.pollResponse(t); res.StatusCode != 500 {
 		t.Fatalf("recovery failure hidden: %d", res.StatusCode)
 	}
 	if countEventType(t, l.s, l.sid, "user.tool_result") != 0 {
 		t.Fatal("partially settled a failed recovery")
 	}
+	wantStatusDeltas(t, before, statusCounts(t, collect()), nil)
 	var yielded bool
 	if err := l.s.pool.QueryRow(ctx, `SELECT recovery_deferred_at IS NOT NULL AND acknowledged_at IS NOT NULL
         AND lease_expires_at < now() AND state='starting' FROM work_items WHERE id=$1`, l.id).Scan(&yielded); err != nil || !yielded {
@@ -193,6 +198,7 @@ func TestWorkerDispatchRecoveryFailureDoesNotBlockOtherSessions(t *testing.T) {
 	}
 	l.poll(t, "")
 	l.checkLost(t, use)
+	wantStatusDeltas(t, before, statusCounts(t, collect()), map[string]int64{"idle": 1})
 }
 
 func TestWorkerDispatchPollPassesFailedBacklog(t *testing.T) {
@@ -243,7 +249,7 @@ func TestWorkerDispatchPollPassesFailedBacklog(t *testing.T) {
 			}
 			l.poll(t, l.sid)
 			for range 2 {
-				res, raw := l.s.poll(t, l.env, asBearer(l.key))
+				res, raw := l.pollResponse(t)
 				if (tc.hold == "" && res.StatusCode == http.StatusInternalServerError) ||
 					(state == "stopping" && res.StatusCode == http.StatusOK && strings.TrimSpace(raw) == "null") {
 					continue
@@ -321,4 +327,116 @@ func TestWorkerDispatchLeaseStartsAfterLock(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkerDispatchReservationAfterRecovery(t *testing.T) {
+	for _, mode := range []string{"pause", "memory token"} {
+		t.Run(mode, func(t *testing.T) {
+			l := dispatchFixture(t)
+			ctx := t.Context()
+			hold := "LOCK TABLE events IN SHARE MODE"
+			if mode == "pause" {
+				l.add(t, allowBashCall)
+				child := insertChild(t, l.s, l.sid, "running")
+				appendOn(t, l.s, l.sid, domain.ID(child), true, domain.EventAgentToolUse, strings.Replace(allowBashCall, "bash", "read", 1))
+				l.reserve(t)
+				l.ack(t, "")
+				l.expire(t)
+			} else {
+				attachStoreBySeam(t, l.s, l.sid, "Notes")
+				enqueueOn(t, l.s, l.env, l.sid)
+				hold = "LOCK TABLE work_session_tokens IN SHARE MODE"
+			}
+			blocker, err := l.s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = blocker.Rollback(ctx) }()
+			if _, err := blocker.Exec(ctx, hold); err != nil {
+				t.Fatal(err)
+			}
+			done := l.s.sendAsync(http.MethodGet, "/v1/environments/"+l.env+"/work/poll?reclaim_older_than_ms=1500", nil, asBearer(l.key))
+			waitUntilBlockedOnALock(t, l.s.pool, int(blocker.Conn().PgConn().PID()), done)
+			var before time.Time
+			if err := blocker.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			if err := blocker.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if r := awaitReply(t, done); r.err != nil || r.code != http.StatusOK || !strings.Contains(r.body, l.sid) {
+				t.Fatalf("poll: %d %v", r.code, r.err)
+			}
+			var until time.Time
+			if err := l.s.pool.QueryRow(ctx, `SELECT lease_expires_at FROM work_items
+        WHERE session_id=$1 AND state='queued' AND kind='tool_exec'`, l.sid).Scan(&until); err != nil || until.Before(before.Add(1500*time.Millisecond)) {
+				t.Fatalf("reservation consumed by %s: %v after release, %v", mode, until.Sub(before), err)
+			}
+		})
+	}
+}
+
+func TestWorkerDispatchOfferDoesNotWaitForRotation(t *testing.T) {
+	l := dispatchFixture(t)
+	ctx, pool := t.Context(), l.s.pool
+	l.add(t, allowBashCall)
+	l.reserve(t)
+	l.ack(t, "")
+	l.expire(t)
+	other := pgtest.NewSessionInEnv(t, pool, domain.ID(l.env))
+	enqueueOn(t, l.s, l.env, other.String())
+	refusePause(t, l)
+	if _, err := pool.Exec(ctx, `CREATE FUNCTION hold_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN PERFORM pg_advisory_xact_lock(1143); RETURN NEW; END $$;
+ CREATE TRIGGER hold_rotation BEFORE UPDATE OF recovery_deferred_at ON work_items FOR EACH ROW
+ WHEN (NEW.recovery_deferred_at IS NOT NULL) EXECUTE FUNCTION hold_rotation()`); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	if _, err := blocker.Exec(ctx, "SELECT pg_advisory_xact_lock(1143)"); err != nil {
+		t.Fatal(err)
+	}
+	done := l.s.sendAsync(http.MethodGet, "/v1/environments/"+l.env+"/work/poll", nil, asBearer(l.key))
+	// The handout can arrive before rotation even starts.
+	waiter := waitUntilBlockedOnALock(t, pool, int(blocker.Conn().PgConn().PID()), nil)
+	select {
+	case r := <-done:
+		if r.err != nil || r.code != http.StatusOK || !strings.Contains(r.body, other.String()) {
+			t.Fatalf("fresh poll: %d %v", r.code, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handout waited on rotation")
+	}
+	var waiting bool
+	if err := blocker.QueryRow(ctx, "SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))", waiter).Scan(&waiting); err != nil || !waiting {
+		t.Fatalf("rotation already ended before response: %v %v", waiting, err)
+	}
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForRotation(t, l)
+}
+
+func waitForRotation(t *testing.T, l workerLease) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		var rotated bool
+		if err := l.s.pool.QueryRow(ctx, `SELECT recovery_deferred_at IS NOT NULL FROM work_items WHERE id=$1`, l.id).Scan(&rotated); err != nil {
+			t.Fatal(err)
+		}
+		if rotated {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("failed handout never rotated")
 }

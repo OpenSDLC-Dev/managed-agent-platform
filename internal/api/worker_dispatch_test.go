@@ -1,10 +1,13 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
@@ -60,9 +63,26 @@ func (l workerLease) expire(t *testing.T) {
 	}
 }
 
+func (l workerLease) pollResponse(t *testing.T) (*http.Response, string) {
+	t.Helper()
+	// A test may hold the very lock that the poll must skip.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	res, err := l.s.roundTrip(ctx, http.MethodGet, "/v1/environments/"+l.env+"/work/poll", nil, asBearer(l.key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, string(raw)
+}
+
 func (l workerLease) poll(t *testing.T, wantSession string) string {
 	t.Helper()
-	res, raw := l.s.poll(t, l.env, asBearer(l.key))
+	res, raw := l.pollResponse(t)
 	if res.StatusCode != 200 {
 		t.Fatalf("poll: %d %s", res.StatusCode, raw)
 	}
@@ -122,6 +142,9 @@ func TestWorkerDispatchLostStockClaim(t *testing.T) {
 				}
 			}
 			sendEventsAs(t, l.s, asBearer(l.key), l.sid, workerAnswer(first))
+			pgtest.SetSessionStatus(t, l.s.pool, domain.ID(l.sid), "running")
+			collect := collectMetrics(t)
+			before := statusCounts(t, collect())
 			if mode == "force" || mode == "wind-down" {
 				wantStopped(t, l.s, l.path(), l.key, map[string]any{"force": mode == "force"})
 			}
@@ -131,6 +154,7 @@ func TestWorkerDispatchLostStockClaim(t *testing.T) {
 			l.poll(t, "")
 			l.poll(t, "")
 			l.checkLost(t, use)
+			wantStatusDeltas(t, before, statusCounts(t, collect()), map[string]int64{"idle": 1})
 			if l.s.liveWork(l.sid, queue.ToolExec) != 0 || l.s.liveWork(l.sid, queue.ModelTurn) != 0 || l.s.sessionStatus(l.sid) != "idle" || countEventType(t, l.s, l.sid, "user.tool_result") != 2 {
 				t.Fatalf("unexpected recovery: %v", l.s.eventTypes(l.sid))
 			}
@@ -298,6 +322,8 @@ func TestWorkerDispatchWakesParkedCoordinator(t *testing.T) {
 			} else {
 				l.ack(t, "")
 			}
+			collect := collectMetrics(t)
+			before := statusCounts(t, collect())
 			if mode == "forced" {
 				wantStopped(t, l.s, l.path(), l.key, map[string]any{"force": true})
 			} else {
@@ -305,6 +331,7 @@ func TestWorkerDispatchWakesParkedCoordinator(t *testing.T) {
 			}
 			l.poll(t, "")
 			l.checkLost(t, lost)
+			wantStatusDeltas(t, before, statusCounts(t, collect()), map[string]int64{"running": 1})
 			turns := l.s.liveTurns(t, l.sid)
 			if len(turns) != 1 || turns[0] != "" || l.s.threadStatus(t, child) != "idle" || countEventType(t, l.s, l.sid, "agent.thread_message_received") != 1 {
 				t.Fatalf("turns=%q events=%v", turns, l.s.eventTypes(l.sid))

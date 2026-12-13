@@ -44,6 +44,8 @@ type server struct {
 	// in flight, so a gate fetching faster than the emission drains cannot
 	// stack detached goroutines (startEmission).
 	emitting sync.Map
+	// At most one detached recovery rotation per environment.
+	rotating sync.Map
 	// objectDeletes is this process's sweeper wake (plan 50): a delete enqueues
 	// the object keys it orphans and then asks the sweeper to look now. Nil
 	// where no sweeper runs beside the handler, which is every test that does

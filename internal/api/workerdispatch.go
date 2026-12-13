@@ -79,7 +79,7 @@ func (s *server) startWorkerTool(r *http.Request) (any, error) {
 	return domain.WorkToolStart{ToolUseID: domain.ID(id)}, nil
 }
 
-func (s *server) recoverWorker(ctx context.Context, tx pgx.Tx, envID, sid domain.ID, reports bool) (bool, error) {
+func (s *server) recoverWorker(ctx context.Context, tx pgx.Tx, envID, sid domain.ID, reports bool) (events.ToolPause, error) {
 	var pending []events.ToolUseRef
 	var err error
 	if reports {
@@ -88,14 +88,14 @@ func (s *server) recoverWorker(ctx context.Context, tx pgx.Tx, envID, sid domain
 		pending, err = events.RunnableWorkerEffects(ctx, tx, sid)
 	}
 	if err != nil {
-		return false, err
+		return events.ToolPause{}, err
 	}
 	result, err := s.log.PauseWorkerTools(ctx, tx, sid, pending)
 	if err != nil {
-		return false, err
+		return events.ToolPause{}, err
 	}
 	if result.WokeCoordinator {
 		_, err = s.queue.Enqueue(ctx, tx, envID, sid, queue.ModelTurn)
 	}
-	return result.Paused, err
+	return result, err
 }
