@@ -48,6 +48,25 @@ func assertConnClosed(t *testing.T, c net.Conn, br *bufio.Reader, label string) 
 	}
 }
 
+// Wait for the read following the held chunk. A competing POST can
+// consume the body budget first and cause the held request to fail.
+func heldChunkServer(t *testing.T, handler http.Handler, size int) (*httptest.Server, func()) {
+	t.Helper()
+	ready := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = &heldUploadBody{ReadCloser: r.Body, remaining: size, ready: ready}
+		handler.ServeHTTP(w, r)
+	}))
+	return server, func() {
+		t.Helper()
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gate did not finish reading the held chunk")
+		}
+	}
+}
+
 func TestGatePlainHTTPWithdrawnBeforeOutboundCannotDial(t *testing.T) {
 	var hits atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,7 +83,8 @@ func TestGatePlainHTTPWithdrawnBeforeOutboundCannotDial(t *testing.T) {
 		MaxTotalBodyBytes:     1500,
 		MaxConcurrentRequests: 4,
 	})
-	gsrv := httptest.NewServer(g)
+	payload := strings.Repeat("A", 1024)
+	gsrv, waitForChunk := heldChunkServer(t, g, len(payload))
 	defer gsrv.Close()
 
 	// Begin a chunked POST under Policy v1 (origin allowed) and pause after
@@ -74,35 +94,21 @@ func TestGatePlainHTTPWithdrawnBeforeOutboundCannotDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Fprintf(conn, "POST %s/work HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n%s\r\n",
-		origin.URL, host, strings.Repeat("A", 1024))
-
-	// Wait until the gate has buffered the 1024-byte chunk (observed when a
-	// second 1024-byte POST hits the 1500-byte aggregate budget with 503).
-	client := proxyClient(t, gsrv.URL, nil)
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		probe, err := client.Post(origin.URL+"/probe", "text/plain", strings.NewReader(strings.Repeat("B", 1024)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		probe.Body.Close()
-		if probe.StatusCode == http.StatusServiceUnavailable {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("gate never buffered first chunk; last probe status = %d", probe.StatusCode)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if _, err := fmt.Fprintf(conn, "POST %s/work HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
+		origin.URL, host, len(payload), payload); err != nil {
+		t.Fatal(err)
 	}
-	hitsBefore := hits.Load()
+
+	waitForChunk()
 
 	// Withdraw the host while the request is mid-body.
 	g.Update(gate.Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"other.invalid"}}})
 
 	// Complete the body: the handler must apply the current policy at outbound
 	// admission, refuse with 403, and never dial origin.
-	_, _ = io.WriteString(conn, "0\r\n\r\n")
+	if _, err := io.WriteString(conn, "0\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
 	if err != nil {
@@ -113,17 +119,24 @@ func TestGatePlainHTTPWithdrawnBeforeOutboundCannotDial(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("withdrawn mid-body status = %d, want 403", resp.StatusCode)
 	}
-	if got := hits.Load() - hitsBefore; got != 0 {
+	if got := hits.Load(); got != 0 {
 		t.Fatalf("origin received %d requests after policy withdrawal, want 0", got)
 	}
 }
 
 func TestGatePlainHTTPCredentialWithdrawnBeforeOutboundNotSubstituted(t *testing.T) {
-	var gotHeader, gotBody string
+	type received struct{ header, body string }
+	seen := make(chan received, 1)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotHeader = r.Header.Get("X-Token")
-		b, _ := io.ReadAll(r.Body)
-		gotBody = string(b)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upload: %v", err)
+		}
+		select {
+		case seen <- received{r.Header.Get("X-Token"), string(b)}:
+		default:
+			t.Error("unexpected second upload")
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer origin.Close()
@@ -146,36 +159,23 @@ func TestGatePlainHTTPCredentialWithdrawnBeforeOutboundNotSubstituted(t *testing
 			Body:        true,
 		}},
 	})
-	gsrv := httptest.NewServer(g)
+	payload := placeholder + strings.Repeat("x", 1024-len(placeholder))
+	gsrv, waitForChunk := heldChunkServer(t, g, len(payload))
 	defer gsrv.Close()
 
 	// Begin a chunked POST carrying the placeholder in both header and body,
 	// pausing mid-body after buffering 1024 bytes.
-	payload := placeholder + strings.Repeat("x", 1024-len(placeholder))
 	conn, err := net.DialTimeout("tcp", gsrv.Listener.Addr().String(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	fmt.Fprintf(conn, "POST %s/cred HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n%s\r\n",
-		origin.URL, host, placeholder, payload)
-
-	client := proxyClient(t, gsrv.URL, nil)
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		probe, err := client.Post(origin.URL+"/probe", "text/plain", strings.NewReader(strings.Repeat("B", 1024)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		probe.Body.Close()
-		if probe.StatusCode == http.StatusServiceUnavailable {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("gate never buffered first chunk; last probe status = %d", probe.StatusCode)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if _, err := fmt.Fprintf(conn, "POST %s/cred HTTP/1.1\r\nHost: %s\r\nX-Token: %s\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
+		origin.URL, host, placeholder, len(payload), payload); err != nil {
+		t.Fatal(err)
 	}
+
+	waitForChunk()
 
 	// Keep the host allowed, but withdraw the credential before the body finishes.
 	g.Update(gate.Config{
@@ -183,7 +183,9 @@ func TestGatePlainHTTPCredentialWithdrawnBeforeOutboundNotSubstituted(t *testing
 		Credentials: nil,
 	})
 
-	_, _ = io.WriteString(conn, "0\r\n\r\n")
+	if _, err := io.WriteString(conn, "0\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
 	if err != nil {
@@ -194,11 +196,17 @@ func TestGatePlainHTTPCredentialWithdrawnBeforeOutboundNotSubstituted(t *testing
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	if gotHeader != placeholder || strings.Contains(gotHeader, secret) {
-		t.Fatalf("header = %q, want literal placeholder (secret withdrawn)", gotHeader)
+	var got received
+	select {
+	case got = <-seen:
+	default:
+		t.Fatal("no upload reached the origin")
 	}
-	if !strings.HasPrefix(gotBody, placeholder) || strings.Contains(gotBody, secret) {
-		t.Fatalf("body leaked withdrawn secret or missed literal placeholder: %q", gotBody[:min(64, len(gotBody))])
+	if got.header != placeholder {
+		t.Fatalf("header = %q, want literal placeholder (secret withdrawn)", got.header)
+	}
+	if got.body != payload {
+		t.Fatalf("body changed after withdrawal (first 64 bytes) = %q", got.body[:min(64, len(got.body))])
 	}
 }
 
