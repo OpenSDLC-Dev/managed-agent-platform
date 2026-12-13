@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
@@ -18,6 +19,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/worktoken"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // defaultReclaimMs is the wire default for reclaim_older_than_ms: a work item
@@ -118,16 +120,15 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 		var secret *string
 		var offer bool
 		var pause events.ToolPause
-		var recoveryErr error
-		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rolledBack, err := s.runWorkerClaim(ctx, func(tx pgx.Tx) error {
 			var err error
 			claim, err = s.queue.PollOn(ctx, tx, envID, failed...)
 			if err != nil || claim == nil {
 				return err
 			}
-			offer, pause, recoveryErr = s.recoverPolledWork(ctx, tx, claim, reclaim)
-			if recoveryErr != nil || !offer {
-				return recoveryErr
+			offer, pause, err = s.recoverPolledWork(ctx, tx, claim, reclaim)
+			if err != nil || !offer {
+				return err
 			}
 
 			var withStore bool
@@ -147,13 +148,13 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 			return err
 		})
 		if err != nil {
-			if recoveryErr == nil || ctx.Err() != nil || !errors.Is(err, recoveryErr) {
+			if claim == nil || !rolledBack || ctx.Err() != nil {
 				return nil, nil, err
 			}
 			if firstErr == nil {
 				firstErr = err
 			}
-			slog.WarnContext(ctx, "worker recovery rolled back", "session", claim.SessionID, "error", err)
+			slog.WarnContext(ctx, "worker claim rolled back", "session", claim.SessionID, "error", err)
 			failed = append(failed, claim.OriginalID.String())
 			continue
 		}
@@ -167,6 +168,33 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 		}
 	}
 	return nil, nil, firstErr
+}
+
+// runWorkerClaim reports whether it is safe to move on to a different
+// candidate. BeginFunc does not report whether a rollback succeeded.
+// Never infer failure to commit from a lost connection or an ambiguous reply.
+func (s *server) runWorkerClaim(ctx context.Context, claim func(pgx.Tx) error) (rolledBack bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err = claim(tx); err != nil {
+		return tx.Rollback(ctx) == nil, err
+	}
+	err = tx.Commit(ctx)
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, pgx.ErrTxCommitRollback) {
+		return true, err
+	}
+	// Deferred constraints can reject COMMIT. Exclude connection exceptions
+	// (class 08) and statement_completion_unknown, even on a server reply.
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	rejected := ok && pgErr.SeverityUnlocalized == "ERROR" &&
+		!strings.HasPrefix(pgErr.Code, "08") && pgErr.Code != "40003"
+	return rejected, err
 }
 
 // An empty poll rotates failed claims before the next attempt. A committed
@@ -836,6 +864,18 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 			}
 			if !done {
 				return nil
+			}
+			// Retirement may need the unreserved follow-up queued during
+			// wind-down. A concurrent metadata update must not stall this poll.
+			// If busy, roll back both the stop and its settlement and yield.
+			if _, err := tx.Exec(ctx, `SELECT id FROM work_items
+       WHERE environment_id=$1 AND session_id=$2 AND workspace_id=$3 AND kind='tool_exec'
+         AND state='queued' AND lease_expires_at IS NULL FOR UPDATE NOWAIT`, envID, it.SessionID, workspace.ID(ctx)); err != nil {
+				if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "55P03" {
+					deferred = append(deferred, it.ID.String())
+					return nil
+				}
+				return err
 			}
 			pause, err := s.rearm(ctx, tx, envID, it.SessionID, it.ID)
 			if err != nil {

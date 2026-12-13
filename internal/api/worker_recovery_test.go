@@ -440,3 +440,146 @@ func waitForRotation(t *testing.T, l workerLease) {
 	}
 	t.Fatal("failed handout never rotated")
 }
+
+// A sibling read makes recovery issue a replacement. A failed token,
+// reservation or deferred write must roll back the entire candidate.
+func TestWorkerDispatchClaimRollback(t *testing.T) {
+	const atCommit = `CREATE CONSTRAINT TRIGGER reject_offer AFTER INSERT ON events
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.type='session.error')`
+	for _, tc := range []struct{ name, trigger, table, code string }{
+		{"token", "CREATE TRIGGER reject_offer BEFORE INSERT ON work_session_tokens FOR EACH ROW", "work_session_tokens", "P0001"},
+		{"reserve", "CREATE TRIGGER reject_offer BEFORE UPDATE ON work_items FOR EACH ROW WHEN (OLD.state='starting' AND NEW.state='queued')", "work_items", "P0001"},
+		{"deferred", atCommit, "events", "P0001"},
+		{"unknown statement", atCommit, "events", "40003"},
+		{"unknown transaction", atCommit, "events", "08007"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := dispatchFixture(t)
+			ctx, pool := t.Context(), l.s.pool
+			attachStoreBySeam(t, l.s, l.sid, "Notes")
+			write := l.add(t, allowBashCall)
+			child := insertChild(t, l.s, l.sid, "running")
+			appendOn(t, l.s, l.sid, domain.ID(child), true, domain.EventAgentToolUse, retryableReadCall)
+			l.reserve(t)
+			l.ack(t, "")
+			l.expire(t)
+			other := pgtest.NewSessionInEnv(t, pool, domain.ID(l.env))
+			enqueueOn(t, l.s, l.env, other.String())
+			if _, err := pool.Exec(ctx, `CREATE FUNCTION reject_offer() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'rejected offer' USING ERRCODE='`+tc.code+`'; END $$; `+tc.trigger+" EXECUTE FUNCTION reject_offer()"); err != nil {
+				t.Fatal(err)
+			}
+			unknown := tc.code != "P0001"
+			if unknown {
+				if r, _ := l.pollResponse(t); r.StatusCode != http.StatusInternalServerError {
+					t.Fatalf("ambiguous commit returned %d", r.StatusCode)
+				}
+			} else {
+				l.poll(t, other.String())
+				waitForRotation(t, l)
+			}
+			var intact bool
+			if err := pool.QueryRow(ctx, `SELECT state='starting' AND lease_expires_at<now()
+       AND (recovery_deferred_at IS NULL)=$3
+       AND (SELECT count(*) FROM work_session_tokens WHERE session_id=$2)=1
+       FROM work_items WHERE id=$1`, l.id, l.sid, unknown).Scan(&intact); err != nil || !intact ||
+				countEventType(t, l.s, l.sid, "user.tool_result") != 0 || countEventType(t, l.s, l.sid, "session.error") != 0 {
+				t.Fatalf("failed claim changed handout, token or results: %v", err)
+			}
+			if _, err := pool.Exec(ctx, "DROP TRIGGER reject_offer ON "+tc.table); err != nil {
+				t.Fatal(err)
+			}
+			l.poll(t, l.sid)
+			l.checkLost(t, write)
+			if unknown {
+				l.poll(t, other.String())
+			}
+			l.poll(t, "")
+		})
+	}
+}
+
+func TestWorkerDispatchQueuedFailuresYield(t *testing.T) {
+	l := dispatchFixture(t)
+	ctx, pool, env := t.Context(), l.s.pool, domain.ID(l.env)
+	attachStoreBySeam(t, l.s, l.sid, "Notes")
+	// More than one page of queued items. Include both new work and
+	// expired, unacknowledged offers. Neither may starve an expired read.
+	for i := range 51 {
+		id := pgtest.NewSessionInEnv(t, pool, env)
+		if _, err := pool.Exec(ctx, "UPDATE sessions SET resources=(SELECT resources FROM sessions WHERE id=$1) WHERE id=$2", l.sid, id); err != nil {
+			t.Fatal(err)
+		}
+		enqueueOn(t, l.s, l.env, id.String())
+		if i%2 == 1 {
+			if _, err := pool.Exec(ctx, "UPDATE work_items SET lease_expires_at=now()-interval '1 minute' WHERE session_id=$1", id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	other := pgtest.NewSessionInEnv(t, pool, env)
+	appendOn(t, l.s, other.String(), "", false, domain.EventAgentToolUse, retryableReadCall)
+	enqueueOn(t, l.s, l.env, other.String())
+	if _, err := pool.Exec(ctx, `UPDATE work_items SET state='starting', acknowledged_at=now()-interval '2 minutes',
+         lease_expires_at=now()-interval '1 minute' WHERE session_id=$1`, other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE FUNCTION refuse_token() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'token unavailable'; END $$;
+ CREATE TRIGGER refuse_token BEFORE INSERT ON work_session_tokens FOR EACH ROW EXECUTE FUNCTION refuse_token()`); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := l.pollResponse(t); res.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("first page: %d", res.StatusCode)
+	}
+	var fresh, expired int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE lease_expires_at IS NULL),
+        count(*) FILTER (WHERE lease_expires_at < now())
+      FROM work_items WHERE environment_id=$1 AND state='queued' AND recovery_deferred_at IS NOT NULL`, env).Scan(&fresh, &expired); err != nil || fresh == 0 || expired == 0 || fresh+expired != 50 {
+		t.Fatalf("yielded fresh=%d expired=%d: %v", fresh, expired, err)
+	}
+	// The last candidate fails in the second poll. Wait for its
+	// background rotation before closing the test pool.
+	if err := pool.QueryRow(ctx, `SELECT id FROM work_items WHERE environment_id=$1
+      AND state='queued' AND recovery_deferred_at IS NULL`, env).Scan(&l.id); err != nil {
+		t.Fatal(err)
+	}
+	l.poll(t, other.String())
+	waitForRotation(t, l)
+}
+
+func TestWorkerDispatchBusyFollowup(t *testing.T) {
+	l := dispatchFixture(t)
+	ctx, pool := t.Context(), l.s.pool
+	write := l.add(t, allowBashCall)
+	l.reserve(t)
+	l.ack(t, "")
+	wantStopped(t, l.s, l.path(), l.key, map[string]any{})
+	enqueueOn(t, l.s, l.env, l.sid)
+	l.expire(t)
+	other := pgtest.NewSessionInEnv(t, pool, domain.ID(l.env))
+	enqueueOn(t, l.s, l.env, other.String())
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var follow string
+	if err := tx.QueryRow(ctx, `SELECT id FROM work_items WHERE session_id=$1 AND state='queued' FOR UPDATE`, l.sid).Scan(&follow); err != nil {
+		t.Fatal(err)
+	}
+	l.poll(t, other.String())
+	waitForRotation(t, l)
+	if countEventType(t, l.s, l.sid, "user.tool_result") != 0 {
+		t.Fatal("partially settled a busy wind-down")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	l.poll(t, "")
+	l.checkLost(t, write)
+	var retired bool
+	if err := pool.QueryRow(ctx, "SELECT state='stopped' FROM work_items WHERE id=$1", follow).Scan(&retired); err != nil || !retired {
+		t.Fatalf("follow-up left live: %v", err)
+	}
+}

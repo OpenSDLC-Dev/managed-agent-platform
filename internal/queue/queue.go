@@ -482,7 +482,9 @@ type WorkerClaim struct {
 }
 
 // PollOn selects the oldest available item, preferring fresh work after
-// a recovery failure. Only acknowledged work requires a session lock.
+// a failed attempt. A queued item that already failed must take its
+// turn with the recoveries, or a page of failed mints can hide a read.
+// Only acknowledged work requires a session lock.
 // Never wait for the session while holding the work row (#643).
 func (q *Queue) PollOn(ctx context.Context, tx pgx.Tx, envID domain.ID, failed ...string) (*WorkerClaim, error) {
 	c := WorkerClaim{tx: tx, EnvironmentID: envID}
@@ -505,7 +507,7 @@ func (q *Queue) PollOn(ctx context.Context, tx pgx.Tx, envID domain.ID, failed .
 		            (w.state = 'queued' AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
 		         OR (w.state IN ('starting', 'active') AND w.lease_expires_at < now())
 		      )
-		    ORDER BY (cardinality($2::text[])>0 AND w.state<>'queued'),
+		    ORDER BY (cardinality($2::text[])>0 AND (w.state<>'queued' OR w.recovery_deferred_at IS NOT NULL)),
                      COALESCE(w.recovery_deferred_at,w.created_at)
 		    FOR SHARE OF ws SKIP LOCKED FOR UPDATE OF w SKIP LOCKED
 		 )
@@ -920,9 +922,8 @@ func (q *Queue) Complete(ctx context.Context, db DB, item *Item) error {
 	return nil
 }
 
-// YieldRecoveries moves failed settlements behind work already waiting.
-// The claim was rolled back. Match only those original expired handouts,
-// skipping any since renewed, replaced or already being recovered.
+// YieldRecoveries moves failed claims and settlements behind waiting work.
+// Only move the original item if it remains eligible. Never change a lease.
 func (q *Queue) YieldRecoveries(ctx context.Context, envID domain.ID, ids []string) error {
 	// Rotation only affects ordering. Bound pool and statement waits,
 	// including those detached from a successful poll.
@@ -932,7 +933,8 @@ func (q *Queue) YieldRecoveries(ctx context.Context, envID domain.ID, ids []stri
         WHERE id IN (SELECT id FROM work_items
           WHERE environment_id=$1 AND workspace_id=$2 AND id=ANY($3::text[])
             AND kind='tool_exec' AND (
-                (state IN ('starting','active') AND lease_expires_at<now())
+                (state='queued' AND (lease_expires_at IS NULL OR lease_expires_at<now()))
+             OR (state IN ('starting','active') AND lease_expires_at<now())
              OR (state='stopping' AND (lease_expires_at IS NULL
                    OR lease_expires_at<now() AND (stop_requested_at IS NULL
                      OR stop_requested_at<now()-make_interval(secs => $4)))))
