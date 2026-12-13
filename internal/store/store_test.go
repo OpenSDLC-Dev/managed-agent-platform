@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 80
+const wantMigrations = 81
 
 func TestSessionBudgetUpgradePreservesExistingSessions(t *testing.T) {
 	ctx := t.Context()
@@ -1758,5 +1758,31 @@ func TestToolDispatchUpgradePreservesPendingUses(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `UPDATE session_threads SET status='running',awaiting_tool_message=true WHERE session_id=$1`, sid); err == nil || !strings.Contains(err.Error(), "awaiting_tool_message_is_idle") {
 		t.Fatalf("running while paused: %v", err)
+	}
+}
+
+func TestWorkerDispatchUpgradePreservesActiveLease(t *testing.T) {
+	ctx := t.Context()
+	db, err := pgxpool.New(ctx, pgtest.FreshDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	if err := store.MigrateThrough(ctx, db, "0080_tool_dispatch.sql"); err != nil {
+		t.Fatal(err)
+	}
+	sid, env := pgtest.NewSession(t, db, "self_hosted")
+	var expiry time.Time
+	if err := db.QueryRow(ctx, `INSERT INTO work_items(id,environment_id,session_id,kind,state,acknowledged_at,lease_expires_at)
+        VALUES('work_pre_dispatch',$1,$2,'tool_exec','active',now(),now()+interval '1 minute') RETURNING lease_expires_at`, env, sid).Scan(&expiry); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var stock bool
+	if err := db.QueryRow(ctx, `SELECT state='active' AND acknowledged_at IS NOT NULL AND dispatch_work_id IS NULL AND recovery_deferred_at IS NULL AND lease_expires_at IS NOT DISTINCT FROM $1
+        FROM work_items WHERE id='work_pre_dispatch'`, expiry).Scan(&stock); err != nil || !stock {
+		t.Fatalf("legacy work: %v %v", stock, err)
 	}
 }

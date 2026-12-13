@@ -63,9 +63,6 @@ internal/api/vaultcredentials.go.listVaultCredentials	b82c220dd64e47c0	Child acc
 internal/api/vaultcredentials.go.updateVaultCredential	17ba47c3475f5f24	Child access follows the authorized vault or the locked credential's scoped parent.
 internal/api/vaults.go.archiveVault	1b309ac37113579f	Child access follows the authorized vault or the locked credential's scoped parent.
 internal/api/vaultvalidate.go.validateVaultCredential	0f55443396a02d16	Child access follows the authorized vault or the locked credential's scoped parent.
-internal/api/workapi.go.claimWork	50b8859f30a381bf	The worker credential or lease supplies the environment and session used for settlement.
-internal/api/workapi.go.finalizeAbandoned	1e1cd20d5ae48c51	The worker credential or lease supplies the environment and session used for settlement.
-internal/api/workapi.go.stopWork	38ec8c99af7127e4	The worker credential or lease supplies the environment and session used for settlement.
 internal/brain/brain.go.claimLiveSession	cea8ab14d5c19775	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/brain.go.commitUnderLock	38ec8c99af7127e4	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
 internal/brain/brain.go.pendingInput	fedb60f36a80f530	Claimed model turn supplies the session and its threads; stored events, tools and catalogs belong to that session.
@@ -196,12 +193,12 @@ internal/modelgateway/store/session_cost.go.recordBudgetRefusal	1a03da13285772a5
 internal/modelgateway/store/usage.go.ListDailyUsage	4512bf18712de4ab 4b5333eafe8de90c	Both rollup sources apply the selected workspace before ordering or limiting. An organization summary requires organization Billing or Admin.
 internal/modelgateway/store/usage.go.ListUsage	8203fe1c862fa513	The common ledger predicate checks the selected workspace for both the page and its cursor.
 internal/modelgateway/store/usage.go.SweepUsage	d65126a88c739203	Retention removes expired ledger rows across the organization after UTC rollup.
-internal/queue/lifecycle.go	46c3df1b8edc99b3	The internal caller supplies an authorized session, environment or lease.
-internal/queue/lifecycle.go.Ack	af223073056ad7ad	The authenticated worker fixes its environment; a work item must belong to that environment.
+internal/queue/lifecycle.go	46c3df1b8edc99b3 9b0707e42266126c	The internal caller supplies an authorized session, environment or lease.
+internal/queue/lifecycle.go.AckWorker	777d6c58850d921e	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/lifecycle.go.GetWork	a11d4c3c561c3b1b	The authenticated worker fixes its environment; a work item must belong to that environment.
-internal/queue/lifecycle.go.Heartbeat	0c03de55e5bee888 dd1cd8bd2d937cd3	The authenticated worker fixes its environment; a work item must belong to that environment.
+internal/queue/lifecycle.go.Heartbeat	255ee98e94ede502 b53f71241bd8977e	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/lifecycle.go.ListWork	eb8a8cb513d6966f	The authenticated worker fixes its environment; a work item must belong to that environment.
-internal/queue/lifecycle.go.StopWith	19f447399a9a4866 1c5e47cbace78d68 a11d4c3c561c3b1b	The authenticated worker fixes its environment; a work item must belong to that environment.
+internal/queue/lifecycle.go.StopWith	5d849c4cdc13c438 83b1487c099f0735 a11d4c3c561c3b1b	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/lifecycle.go.UpdateMetadata	756dec1e8988ba2b	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/metrics.go.selfHostedEnvIDs	9d448f8e2827614c	Installation-wide environment queue metrics.
 internal/queue/keeper.go.recoverExtend	4c6bf6d8c4aafeda	The keeper reads a later live expiry for the same work ID, held state, and claim generation.
@@ -209,9 +206,9 @@ internal/queue/queue.go.Assert	bd78fc253eba0207	The internal claimant supplies t
 internal/queue/queue.go.CancelSession	7b6c07eb05e8c133	The internal caller supplies an authorized session, environment or lease.
 internal/queue/queue.go.CancelThread	3ef6c39fbbf8d38b	The internal caller supplies an authorized session, environment or lease.
 internal/queue/queue.go.Complete	7916b7f8498400c2	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.
-internal/queue/queue.go.FinalizeAbandoned	b646d99810e53154	The authenticated worker fixes its environment; a work item must belong to that environment.
-internal/queue/queue.go.ListAbandoned	3872b9f1458423d3	The authenticated worker fixes its environment; a work item must belong to that environment.
-internal/queue/queue.go.PollOn	689b3f2765a00980	Claim discovery selects live work and locks its owner workspace.
+internal/queue/queue.go.FinalizeAbandoned	c9db827b527af744	The authenticated worker fixes its environment; a work item must belong to that environment.
+internal/queue/queue.go.ListAbandoned	c46f026fd5b4d15d	The authenticated worker fixes its environment; a work item must belong to that environment.
+internal/queue/queue.go.PollOn	7b80a3abb127605f	Claim discovery locks the owner workspace and recovers acknowledged work only in its session and environment.
 internal/queue/queue.go.RequeueAsGrading	d4c92175fdf45d03	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.
 internal/queue/queue.go.claim	d9b5af5470c5568e d440bdb2a3b0c637	Claim discovery selects live work and locks its owner workspace.
 internal/queue/queue.go.extend	e462aa50dc593f67	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.

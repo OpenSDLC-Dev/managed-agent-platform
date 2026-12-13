@@ -10,9 +10,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ErrToolUnavailable covers a lost race to either dispatch or answer.
+var ErrToolUnavailable = errors.New("tool use is no longer available for dispatch")
+
 // ErrToolAnswered marks an interrupt or other answer that won before dispatch.
 // An unanswered start is a different case and must still be recovered.
-var ErrToolAnswered = errors.New("tool use already answered")
+var ErrToolAnswered = fmt.Errorf("%w: tool use already answered", ErrToolUnavailable)
 
 // StartTool runs under the session lock after the caller proves its claim.
 // Commit this marker before dispatch. A crash in the gap can conservatively
@@ -30,7 +33,7 @@ func StartTool(ctx context.Context, tx pgx.Tx, sid, id domain.ID, family domain.
 		} else if answered {
 			return fmt.Errorf("%w: %s", ErrToolAnswered, id)
 		}
-		return fmt.Errorf("tool use %s no longer available for dispatch", id)
+		return fmt.Errorf("%w: %s", ErrToolUnavailable, id)
 	}
 	return nil
 }
@@ -46,7 +49,7 @@ func DispatchedTools(ctx context.Context, q Querier, sid domain.ID, family domai
 
 const (
 	unknownResult = "The outcome of this tool call is unknown. It may have taken effect. Check the outcome before deciding what to do next."
-	notRunResult  = "This tool call was closed because an earlier call had an unknown outcome."
+	notRunResult  = "This tool call was closed because another call had an unknown outcome."
 )
 
 // UnknownTool carries an optional diagnosis for a specific started call.
@@ -77,12 +80,86 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 	if err != nil {
 		return false, err
 	}
-	started := map[string]bool{}
+	result, err := l.pauseTools(ctx, tx, sid, pending, cause, env)
+	return result.Paused, err
+}
+
+// RunnableWorkerEffects lists permitted worker calls that may change state.
+// A self-hosted worker can execute approved calls before an earlier custom
+// response arrives. Only processing the results waits for their log order.
+func RunnableWorkerEffects(ctx context.Context, q Querier, sid domain.ID) ([]ToolUseRef, error) {
+	return scanToolUseRefs(q.Query(ctx, `SELECT tu.id,tu.type,COALESCE(tu.thread_id,''),tu.cross_posted FROM events tu
+        WHERE `+runnableToolUse+` AND tu.workspace_id=$6 AND tu.payload->>'name'=ANY($7) ORDER BY tu.seq`,
+		sid, []string{string(domain.EventAgentToolUse)}, toolResultTypes, []string{}, []string{}, workspace.ID(ctx), []string{"bash", "write", "edit"}))
+}
+
+// ToolPause describes the scheduling work left to a worker recovery.
+type ToolPause struct {
+	Paused          bool
+	WokeCoordinator bool
+	Moves           []domain.SessionStatus
+}
+
+// RecordMoves counts the API's session transitions in order, after commit.
+func (p ToolPause) RecordMoves(ctx context.Context) {
+	for _, st := range p.Moves {
+		RecordSessionStatus(ctx, st)
+	}
+}
+
+// PauseWorkerTools writes the same answers the SDK uses to reconcile
+// self-hosted work on reconnect, including for a lost stock-worker lease.
+func (l *Log) PauseWorkerTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending []ToolUseRef) (ToolPause, error) {
+	return l.pauseTools(ctx, tx, sid, pending, UnknownTool{}, domain.EnvSelfHosted)
+}
+
+// The other driver can have in-flight effects on the same thread. Their
+// outcomes are also unknown. Only the recovering driver's calls select
+// which threads pause.
+func otherDriverEffects(ctx context.Context, tx pgx.Tx, sid domain.ID, env domain.EnvironmentKind, driver domain.EventType) ([]ToolUseRef, error) {
+	if driver == domain.EventAgentToolUse {
+		return DispatchedTools(ctx, tx, sid, domain.EventAgentMCPToolUse)
+	}
+	if env == domain.EnvSelfHosted {
+		// Only queued work can still negotiate. Serialize that first ack
+		// with the pause without delaying heartbeats on active work. A
+		// separate read sees any acknowledgement committed while waiting.
+		if _, err := tx.Exec(ctx, `SELECT id FROM work_items
+            WHERE session_id=$1 AND workspace_id=$2 AND kind='tool_exec'
+              AND state='queued' FOR UPDATE`, sid, workspace.ID(ctx)); err != nil {
+			return nil, err
+		}
+		var stock bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_items
+            WHERE session_id=$1 AND workspace_id=$2 AND kind='tool_exec'
+              AND state IN ('starting','active','stopping') AND acknowledged_at IS NOT NULL
+              AND dispatch_work_id IS DISTINCT FROM id)`, sid, workspace.ID(ctx)).Scan(&stock); err != nil {
+			return nil, err
+		}
+		if stock {
+			return RunnableWorkerEffects(ctx, tx, sid)
+		}
+	}
+	return DispatchedTools(ctx, tx, sid, domain.EventAgentToolUse)
+}
+
+func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending []ToolUseRef, cause UnknownTool, env domain.EnvironmentKind) (ToolPause, error) {
+	if len(pending) == 0 {
+		return ToolPause{}, nil
+	}
+	others, err := otherDriverEffects(ctx, tx, sid, env, pending[0].Type)
+	if err != nil {
+		return ToolPause{}, err
+	}
+	started := make(map[string]bool, len(others)+len(pending))
+	for _, use := range others {
+		started[use.ID] = true
+	}
 	for _, use := range pending {
 		started[use.ID] = true
 	}
 	seen := map[domain.ID]bool{}
-	paused := false
+	var result ToolPause
 	for _, use := range pending {
 		tid := use.ThreadID
 		if seen[tid] {
@@ -91,7 +168,7 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 		seen[tid] = true
 		calls, err := UnansweredThreadToolUses(ctx, tx, sid, tid, nil)
 		if err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
 		answers, err := closeToolCalls(calls, env, func(id string) string {
 			if started[id] {
@@ -103,26 +180,26 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 			return notRunResult
 		})
 		if err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
 		if len(answers) == 0 {
 			continue
 		}
 		if err := StampSupersededAnswers(ctx, tx, sid, calls, *answers[0].ProcessedAt); err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
 		if _, err := l.AppendInTx(ctx, tx, sid, answers, AppendOptions{}); err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
 
 		// A result received out of order was already on the log. It keeps
 		// its payload and can now be processed behind the missing answer.
 		flow, err := l.AdvanceThreadTools(ctx, tx, sid, tid, func(string) bool { return false })
 		if err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
 		if flow.Unsettled {
-			return false, fmt.Errorf("unsettled tools after pausing thread %s", tid)
+			return ToolPause{}, fmt.Errorf("unsettled tools after pausing thread %s", tid)
 		}
 		instruction := "Send a new message to this thread to continue."
 		if tid != "" {
@@ -138,7 +215,7 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 			var server string
 			if err := tx.QueryRow(ctx, `SELECT COALESCE(payload->>'mcp_server_name','') FROM events
 				WHERE session_id=$1 AND id=$2 AND workspace_id=$3`, sid, use.ID, workspace.ID(ctx)).Scan(&server); err != nil {
-				return false, err
+				return ToolPause{}, err
 			}
 			detail["type"] = "mcp_connection_failed_error"
 			detail["mcp_server_name"] = server
@@ -151,31 +228,38 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 					"Only a new user message to this child can resume it. Do not repeat the call.", name, use.ID)
 			})
 			if err != nil {
-				return false, err
+				return ToolPause{}, err
 			}
 			if stopped != nil {
 				// Check for other busy children before idling this one. The
-				// drain enqueues the coordinator if delivery wakes it.
+				// caller enqueues the coordinator if delivery wakes it.
 				told, err := DeliverThreadEnded(ctx, tx, sid, tid, *stopped)
 				if err != nil {
-					return false, err
+					return ToolPause{}, err
+				}
+				if told.Moved != nil {
+					result.Moves = append(result.Moves, *told.Moved)
 				}
 				batch = append(batch, told.Events()...)
+				result.WokeCoordinator = result.WokeCoordinator || told.Woke()
 			}
 		}
-		status, _, err := TransitionThread(ctx, tx, sid, ThreadTransition{ThreadID: tid, Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted}, Reemit: true})
+		status, moved, err := TransitionThread(ctx, tx, sid, ThreadTransition{ThreadID: tid, Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted}, Reemit: true})
 		if err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
 		if err := setToolPause(ctx, tx, sid, tid, true); err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
 		if _, err := l.AppendInTx(ctx, tx, sid, append(batch, status...), AppendOptions{}); err != nil {
-			return false, err
+			return ToolPause{}, err
 		}
-		paused = true
+		if moved != nil {
+			result.Moves = append(result.Moves, *moved)
+		}
+		result.Paused = true
 	}
-	return paused, nil
+	return result, nil
 }
 
 // ClearToolPause releases a thread only in the transaction accepting its

@@ -161,18 +161,36 @@ func (q *Queue) ListWork(ctx context.Context, envID domain.ID, after bool, after
 // item not visible to the work API (missing, wrong environment, or not a
 // self_hosted tool_exec item) is ErrWorkNotFound.
 func (q *Queue) Ack(ctx context.Context, envID, workID domain.ID) (*Work, error) {
+	return q.AckWorker(ctx, envID, workID, false)
+}
+
+// Measure lease and stop timestamps after the work row is locked.
+// A blocked acknowledgement or heartbeat still gets the full interval.
+const workReceipt = `WITH locked AS (
+    SELECT id AS wid FROM work_items
+    WHERE id = $1 AND environment_id = $2` + workAPIScope + `
+    FOR UPDATE
+), receipt AS (
+    SELECT wid, clock_timestamp() AS accepted FROM locked
+) `
+
+// AckWorker binds the dispatch protocol on the first acknowledgement.
+// Retrying an acknowledgement never changes an existing worker's mode.
+func (q *Queue) AckWorker(ctx context.Context, envID, workID domain.ID, reports bool) (*Work, error) {
 	w, err := scanWork(q.pool.QueryRow(ctx,
-		`UPDATE work_items
+		workReceipt+`UPDATE work_items
 		 SET state            = CASE WHEN state = 'queued' THEN 'starting' ELSE state END,
-		     acknowledged_at  = CASE WHEN state = 'queued' THEN now() ELSE acknowledged_at END,
+		     acknowledged_at  = CASE WHEN state = 'queued' THEN receipt.accepted ELSE acknowledged_at END,
+		     dispatch_work_id = CASE WHEN state <> 'queued' THEN dispatch_work_id
+		                             WHEN $4 THEN id END,
 		     lease_expires_at = CASE WHEN state = 'queued'
-		                             THEN now() + make_interval(secs => ($3)::double precision)
+		                             THEN receipt.accepted + make_interval(secs => ($3)::double precision)
 		                             ELSE lease_expires_at END,
 		     started_at       = COALESCE(started_at, created_at),
-		     updated_at       = now()
-		 WHERE id = $1 AND environment_id = $2`+workAPIScope+`
+		     updated_at       = receipt.accepted
+		 FROM receipt WHERE id = receipt.wid
 		 RETURNING `+workColumns,
-		workID, envID, ackStartupLeaseSeconds))
+		workID, envID, ackStartupLeaseSeconds, reports))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrWorkNotFound
 	}
@@ -197,13 +215,13 @@ func (q *Queue) Heartbeat(ctx context.Context, envID, workID domain.ID, expected
 	var row pgx.Row
 	if expected == NoHeartbeat {
 		row = q.pool.QueryRow(ctx,
-			`UPDATE work_items
-			 SET last_heartbeat   = now(),
+			workReceipt+`UPDATE work_items
+			 SET last_heartbeat   = receipt.accepted,
 			     state            = 'active',
 			     started_at       = COALESCE(started_at, created_at),
-			     lease_expires_at = now() + make_interval(secs => ($3)::double precision),
-			     updated_at       = now()
-			 WHERE id = $1 AND environment_id = $2`+workAPIScope+`
+			     lease_expires_at = receipt.accepted + make_interval(secs => ($3)::double precision),
+			     updated_at       = receipt.accepted
+			 FROM receipt WHERE id = receipt.wid
 			   AND last_heartbeat IS NULL AND state = 'starting'
 			 RETURNING last_heartbeat, state, true`,
 			workID, envID, ttlSeconds)
@@ -216,13 +234,13 @@ func (q *Queue) Heartbeat(ctx context.Context, envID, workID domain.ID, expected
 		// nothing, and so takes the lookup below like any beat that updated
 		// nothing: a 404 for an absent item, a 412 for a present one.
 		row = q.pool.QueryRow(ctx,
-			`UPDATE work_items
-			 SET last_heartbeat   = CASE WHEN state = 'active' THEN now() ELSE last_heartbeat END,
+			workReceipt+`UPDATE work_items
+			 SET last_heartbeat   = CASE WHEN state = 'active' THEN receipt.accepted ELSE last_heartbeat END,
 			     lease_expires_at = CASE WHEN state = 'active'
-			                             THEN now() + make_interval(secs => ($3)::double precision)
+			                             THEN receipt.accepted + make_interval(secs => ($3)::double precision)
 			                             ELSE lease_expires_at END,
-			     updated_at       = now()
-			 WHERE id = $1 AND environment_id = $2`+workAPIScope+`
+			     updated_at       = receipt.accepted
+			 FROM receipt WHERE id = receipt.wid
 			   AND last_heartbeat = $4
 			 RETURNING last_heartbeat, state, (state = 'active')`,
 			workID, envID, ttlSeconds, ts)
@@ -298,13 +316,13 @@ func (q *Queue) Stop(ctx context.Context, envID, workID domain.ID, force bool) (
 func (q *Queue) StopWith(ctx context.Context, db DB, envID, workID domain.ID, force bool) (w *Work, moved bool, err error) {
 	var sql string
 	if force {
-		sql = `UPDATE work_items
+		sql = workReceipt + `UPDATE work_items
 		       SET state             = 'stopped',
-		           stop_requested_at = COALESCE(stop_requested_at, now()),
-		           stopped_at        = now(),
+		           stop_requested_at = COALESCE(stop_requested_at, receipt.accepted),
+		           stopped_at        = receipt.accepted,
 		           lease_expires_at  = NULL,
-		           updated_at        = now()
-		       WHERE id = $1 AND environment_id = $2` + workAPIScope + ` AND state <> 'stopped'
+		           updated_at        = receipt.accepted
+		       FROM receipt WHERE id = receipt.wid AND state <> 'stopped'
 		       RETURNING ` + workColumns
 	} else {
 		// Every CASE reads the row's pre-update state, so all four agree on which
@@ -314,13 +332,13 @@ func (q *Queue) StopWith(ctx context.Context, db DB, envID, workID domain.ID, fo
 		// abandoned (see Poll). A starting item's would not survive clearing: a
 		// null lease is the finalizer's legacy arm, which would settle the item
 		// at the next poll, before a claim as late as the recorded one.
-		sql = `UPDATE work_items
+		sql = workReceipt + `UPDATE work_items
 		       SET state             = CASE WHEN state IN ('starting', 'active') THEN 'stopping' ELSE 'stopped' END,
-		           stop_requested_at = COALESCE(stop_requested_at, now()),
-		           stopped_at        = CASE WHEN state IN ('starting', 'active') THEN stopped_at ELSE now() END,
+		           stop_requested_at = COALESCE(stop_requested_at, receipt.accepted),
+		           stopped_at        = CASE WHEN state IN ('starting', 'active') THEN stopped_at ELSE receipt.accepted END,
 		           lease_expires_at  = CASE WHEN state IN ('starting', 'active') THEN lease_expires_at ELSE NULL END,
-		           updated_at        = now()
-		       WHERE id = $1 AND environment_id = $2` + workAPIScope + `
+		           updated_at        = receipt.accepted
+		       FROM receipt WHERE id = receipt.wid
 		         AND state IN ('queued', 'starting', 'active')
 		       RETURNING ` + workColumns
 	}
@@ -380,4 +398,15 @@ func (q *Queue) UpdateMetadata(ctx context.Context, envID, workID domain.ID, ups
 		return nil, fmt.Errorf("queue: update metadata %s: %w", workID, err)
 	}
 	return w, nil
+}
+
+// RetirePendingWorker closes a follow-up queued during wind-down if the
+// final answers left nothing to run. Never touch a reserved handout.
+// The caller holds the session lock through settlement.
+func (q *Queue) RetirePendingWorker(ctx context.Context, tx pgx.Tx, envID, sid domain.ID) error {
+	_, err := tx.Exec(ctx, `UPDATE work_items SET state='stopped', stop_requested_at=clock_timestamp(),
+         stopped_at=clock_timestamp(), updated_at=clock_timestamp()
+       WHERE environment_id=$1 AND session_id=$2 AND workspace_id=$3 AND kind='tool_exec'
+         AND state='queued' AND lease_expires_at IS NULL`, envID, sid, workspace.ID(ctx))
+	return err
 }

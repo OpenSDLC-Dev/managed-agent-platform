@@ -50,6 +50,7 @@ func appendOn(t *testing.T, s *tserver, sessionID string, threadID domain.ID, cr
 }
 
 const allowBashCall = `{"name":"bash","input":{},"evaluated_permission":"allow","session_thread_id":null}`
+const retryableReadCall = `{"name":"read","input":{"file_path":"a"},"evaluated_permission":"allow","session_thread_id":null}`
 const askBashCall = `{"name":"bash","input":{},"evaluated_permission":"ask","session_thread_id":null}`
 
 // coordinatorFixture is a session whose primary is parked idle (end_turn, a
@@ -701,7 +702,7 @@ func TestThreadArchiveReadvertisesTheIdlePick(t *testing.T) {
 func TestWorkPollFinalizesAnAbandonedStopAndReArms(t *testing.T) {
 	s := newTestServer(t)
 	envID, sid, key := selfHostedWorker(t, s, "ek-abandon")
-	appendOn(t, s, sid, "", false, domain.EventAgentToolUse, allowBashCall)
+	appendOn(t, s, sid, "", false, domain.EventAgentToolUse, retryableReadCall)
 	workID := s.enqueueAndPoll(t, envID, sid, key)
 	get := "/v1/environments/" + envID + "/work/" + workID
 	if res, _, raw := s.workReq(t, http.MethodPost, get+"/ack", key, nil); res.StatusCode != http.StatusOK {
@@ -745,7 +746,7 @@ func TestWorkGracefulStopOfStartingWorkReArmsOnce(t *testing.T) {
 		t.Run(finish, func(t *testing.T) {
 			s := newTestServer(t)
 			envID, sid, key := selfHostedWorker(t, s, "ek-rearm-starting")
-			appendOn(t, s, sid, "", false, domain.EventAgentToolUse, allowBashCall)
+			appendOn(t, s, sid, "", false, domain.EventAgentToolUse, retryableReadCall)
 			workID := s.enqueueAndPoll(t, envID, sid, key)
 			get := "/v1/environments/" + envID + "/work/" + workID
 			bearer := map[string]string{"Authorization": "Bearer " + key}

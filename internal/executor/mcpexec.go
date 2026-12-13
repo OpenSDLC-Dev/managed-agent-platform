@@ -115,7 +115,7 @@ var errMCPOutcomeUnknown = errors.New("lost MCP tool reply")
 // changed the remote system, so it ends the pass even after a good prefix.
 func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig,
 	vaultIDs []string, threads map[domain.ID]threadMCP, spill *mcpSpiller,
-	uses []mcpToolUse, item *queue.Item, progress func()) ([]events.NewEvent, error, error) {
+	uses []mcpToolUse, item *queue.Item, progress func(), checkpoint func([]events.NewEvent) error) ([]events.NewEvent, error, error) {
 
 	var out []events.NewEvent
 	deadline := time.Now().Add(e.cfg.MCPPassTimeout)
@@ -198,6 +198,7 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 		if notice := spill.write(ctx, u.id, res.content, res.lost); notice != "" {
 			res.blocks = append(res.blocks, textBlock(notice))
 		}
+		startResult := len(out)
 		ev, err := mcpResultEvent(u.id, res)
 		if err != nil {
 			return out, nil, err
@@ -215,6 +216,16 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 			ev.ThreadID, ev.CrossPosted = u.thread, u.crossPosted
 			out = append(out, ev)
 		}
+		// Before starting another call, make this reply visible to a
+		// concurrent worker recovery. Keep the batch for final settlement,
+		// which deduplicates committed replies and their diagnostics.
+		if checkpoint != nil && i+1 < len(uses) && ctx.Err() == nil {
+			if err := checkpoint(out[startResult:]); err != nil {
+				// Retry only the result commit in the final drain.
+				slog.ErrorContext(ctx, "executor: ending MCP pass after reply checkpoint failed", "error", err)
+				break
+			}
+		}
 		// A racing stall does not erase a reply already received.
 		if ctx.Err() != nil {
 			return out, fmt.Errorf("mcp tool %s (%s): %w", u.name, u.id, ctx.Err()), nil
@@ -227,11 +238,9 @@ func (e *Executor) runMCPTools(ctx context.Context, cfg domain.EnvironmentConfig
 	return out, nil, nil
 }
 
-// answerMCPCalls runs this pass's calls and commits their answers, the follow-on
-// work and the item's fate in one transaction — the same settlement shape the
-// web driver and discovery use, and for the same reason: a pass that answered
-// calls and then failed to schedule what comes next would leave the session
-// waiting on a turn nothing enqueues.
+// answerMCPCalls commits the final answers, scheduling and item state
+// together. Self-hosted sessions publish earlier replies between calls
+// because worker recovery can close a thread during the next call.
 //
 // What comes next is the four-way chain, in the order the drivers can actually
 // satisfy: another mcp_exec while any MCP call is still outstanding (this pass
@@ -250,8 +259,14 @@ func (e *Executor) answerMCPCalls(ctx context.Context, item *queue.Item, sess se
 	}
 	kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
 	spill := &mcpSpiller{exec: e, sid: item.SessionID, sess: sess}
+	var checkpoint func([]events.NewEvent) error
+	if sess.envConfig.Type == domain.EnvSelfHosted {
+		checkpoint = func(reply []events.NewEvent) error {
+			return e.commitResults(kctx, item, reply, keeper.AssertLive)
+		}
+	}
 	results, faultErr, runErr := e.runMCPTools(
-		kctx, sess.envConfig, sess.vaultIDs, threads, spill, calls, item, keeper.Progress)
+		kctx, sess.envConfig, sess.vaultIDs, threads, spill, calls, item, keeper.Progress, checkpoint)
 	kerr := keeper.Close()
 	// A stall can settle the confirmed prefix. On lease loss, a new
 	// claimant resolves any unfinished dispatch from the event log.

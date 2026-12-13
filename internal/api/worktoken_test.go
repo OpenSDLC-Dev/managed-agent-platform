@@ -437,18 +437,23 @@ func TestSessionsTokenJoinConditions(t *testing.T) {
 // claim can reach stopping work past WindDown: the recorded one was answered
 // 60.06 s after its stop, and its force stop sent at 60.11 s (2026-09-19
 // custom-mixed-tools #23, #44 and #47). So the token lives while the item is
-// stopping, and that force stop settles it and re-arms once. Past WindDown the
+// stopping. Force stop settles the item and re-arms a read once. Past WindDown the
 // stop is all it has left to finish, so it reaches the item's heartbeat and
 // stop alone: an item nothing polls must not keep a decommissioned worker in
 // its session and memories. Once stopped, the token keeps only the minute from
 // the request, whoever stopped the item.
 func TestSessionsTokenOutlivesWindDownWhileStopping(t *testing.T) {
+	t.Run("read", func(t *testing.T) { checkWindDownSessionToken(t, retryableReadCall) })
+	t.Run("command", func(t *testing.T) { checkWindDownSessionToken(t, allowBashCall) })
+}
+
+func checkWindDownSessionToken(t *testing.T, call string) {
 	s := newTestServer(t)
 	ctx := context.Background()
 	envID, sessionID, key := selfHostedWorker(t, s, "late-claim")
 	memories := "/v1/memory_stores/" + attachStoreBySeam(t, s, sessionID, "Notes late-claim") + "/memories"
 	skill := "/v1/skills/" + s.createSkill(t)["id"].(string)
-	appendOn(t, s, sessionID, "", false, domain.EventAgentToolUse, allowBashCall)
+	use := appendOn(t, s, sessionID, "", false, domain.EventAgentToolUse, call)
 	enqueueOn(t, s, envID, sessionID)
 	workID, _, token := pollItem(t, s, envID, key)
 	if token == "" {
@@ -506,8 +511,12 @@ func TestSessionsTokenOutlivesWindDownWhileStopping(t *testing.T) {
 		`SELECT count(*) FROM work_items WHERE session_id = $1 AND id <> $2 AND kind <> 'model_turn'`, sessionID, workID).Scan(&others); err != nil {
 		t.Fatal(err)
 	}
-	if live := s.liveWork(sessionID, queue.ToolExec); others != 1 || live != 1 {
-		t.Errorf("after the force stop: %d other exec items, %d live; want exactly the one re-armed item", others, live)
+	want := 1
+	if call == allowBashCall {
+		want = 0
+	}
+	if live := s.liveWork(sessionID, queue.ToolExec); others != want || live != want {
+		t.Errorf("after force stop got %d other exec items and %d live, want %d of each", others, live, want)
 	}
 	for _, probe := range []struct{ method, path string }{
 		{http.MethodGet, session},
@@ -517,6 +526,16 @@ func TestSessionsTokenOutlivesWindDownWhileStopping(t *testing.T) {
 		if st := status(t, s, probe.method, probe.path, map[string]any{}, asBearer(token)); st != http.StatusUnauthorized {
 			t.Errorf("%s %s with the token once its item stopped past WindDown = %d, want 401", probe.method, probe.path, st)
 		}
+	}
+
+	if call == allowBashCall {
+		lease := workerLease{s: s, env: envID, sid: sessionID, key: key, id: workID}
+		lease.checkLost(t, use)
+		lease.poll(t, "")
+		if s.liveWork(sessionID, queue.ModelTurn) != 0 {
+			t.Fatal("a late stop must leave the uncertain command paused")
+		}
+		return
 	}
 
 	// The re-armed item, stopped outright by the control plane, which re-arms

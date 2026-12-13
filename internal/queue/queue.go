@@ -417,38 +417,12 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) 
 // real lease (Ack installs a startup lease, heartbeats extend it), not the
 // un-acked poll reservation. The active-item reclaim keys on the lapsed lease,
 // NOT on reclaim_older_than_ms (which stays the un-acked-reservation window, per
-// the wire). The C2a driver re-derives work from the still-unanswered tool uses,
-// so a reclaimed run re-executes only unanswered tools.
+// the wire).
+// The API settles uncertain writes before returning the next offer.
 //
-// Poll also FINALIZES the one stranded item it must never re-offer. A graceful
-// stop is finished by the worker that was asked for it, but a worker that dies
-// mid-wind-down never gets there, and re-offering a stopping item would resurrect
-// work a caller asked to stop. Its lease lapses like any other holder's, and that
-// is the signal: a stopping item whose lease has lapsed has nobody left to finish
-// it, so the poll settles it terminally (→ stopped, stopped_at stamped, lease
-// cleared) instead of leaving it non-terminal forever (#25). Such an item always
-// carries a lease to lapse, because a graceful stop enters stopping only from
-// starting or active and keeps the lease it finds (see StopWith); the lapse
-// counts only once WindDown has passed since the request, a live worker having
-// stopped heartbeating the moment it learned of the stop. The null-lease arm
-// is not for it, but for the one row the new state machine does not write:
-// during a rolling upgrade a not-yet-upgraded
-// replica can still park a never-polled queued item, which has no lease at all,
-// in stopping. Migration 0014 finalizes the ones written before the upgrade;
-// ListAbandoned + FinalizeAbandoned — run by the work API ahead of every
-// poll, so the re-arm the finalize owes (plan 35 decision 13 iii) happens
-// under the session lock the poll itself cannot take, in the same
-// transaction as the flip to stopped — catch the ones written during it.
-// Concurrent polls of one environment serialize per session on that lock,
-// and the loser's guarded flip is a no-op; the list is bounded so a poll
-// costs a bounded read even in the pathological case (an environment whose
-// whole fleet died mid-wind-down across many sessions); the remainder drains
-// on the polls that follow, and no row can starve because a finalized one
-// leaves the set. No ORDER BY: every row in the set is equally abandoned, so
-// which 50 go first does not matter, and ordering would buy a sort the bound
-// exists to avoid. They need no environment-kind guard of their own: only
-// the work API's Stop produces a stopping row, and that is already scoped to
-// a self_hosted tool_exec item.
+// Before polling, the work API settles abandoned stops under the
+// session lock, including legacy stops without a lease. ListAbandoned
+// and FinalizeAbandoned keep that work separate from a new handout.
 //
 // Every RE-hand-out mints a fresh work id (#62). A work item's identity is stable
 // only while one worker holds it, because the wire's lifecycle calls carry no
@@ -483,47 +457,94 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) 
 // kind, so an item a worker has polled is never also run by the executor even
 // if an environment key were misconfigured against a cloud environment.
 func (q *Queue) Poll(ctx context.Context, envID domain.ID, reclaim time.Duration) (*Work, error) {
-	return q.PollOn(ctx, q.pool, envID, reclaim)
+	var item *Work
+	err := pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
+		claim, err := q.PollOn(ctx, tx, envID)
+		if err != nil || claim == nil {
+			return err
+		}
+		item, err = claim.Reserve(ctx, reclaim)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return item, nil
 }
 
-// PollOn is Poll on db — a transaction, when the claim must commit together
-// with a row that depends on it (the work API's sessions token, plan 36
-// decision 15), or the pool. The statement is Poll's, unchanged.
-func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time.Duration) (*Work, error) {
-	w, err := scanWork(db.QueryRow(ctx,
-		`WITH picked AS (
-		    SELECT w.id AS pid FROM work_items w
+// WorkerClaim holds the candidate's row lock through recovery. ID is the
+// future handout. The current ID remains visible until Reserve commits.
+type WorkerClaim struct {
+	ID, OriginalID, SessionID, EnvironmentID domain.ID
+	Acknowledged, ReportsDispatch            bool
+	workspaceID                              string
+	tx                                       pgx.Tx
+}
+
+// PollOn selects the oldest available item, preferring fresh work after
+// a failed attempt. A queued item that already failed must take its
+// turn with the recoveries, or a page of failed mints can hide a read.
+// Only acknowledged work requires a session lock.
+// Never wait for the session while holding the work row (#643).
+func (q *Queue) PollOn(ctx context.Context, tx pgx.Tx, envID domain.ID, failed ...string) (*WorkerClaim, error) {
+	c := WorkerClaim{tx: tx, EnvironmentID: envID}
+	var reissue bool
+	err := tx.QueryRow(ctx,
+		`WITH candidates AS (
+		    SELECT w.id AS pid, w.state <> 'queued' AS claimed, w.dispatch_work_id IS NOT DISTINCT FROM w.id AS previous_reports,
+		           w.session_id AS sid, w.workspace_id AS wsid, w.lease_expires_at IS NOT NULL AS reissue
+		    FROM work_items w
 		    JOIN environments e ON e.id = w.environment_id
 		    JOIN workspaces ws ON ws.id = w.workspace_id AND ws.archived_at IS NULL
 		    WHERE w.environment_id = $1 AND e.kind = 'self_hosted'
 		      AND w.kind = 'tool_exec'
+		      AND w.id <> ALL($2::text[])
+		      AND NOT EXISTS (
+		          SELECT 1 FROM work_items old
+		          WHERE old.session_id = w.session_id AND old.kind = 'tool_exec' AND old.state = 'stopping'
+		      )
 		      AND (
 		            (w.state = 'queued' AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
 		         OR (w.state IN ('starting', 'active') AND w.lease_expires_at < now())
 		      )
-		    ORDER BY w.created_at
+		    ORDER BY (cardinality($2::text[])>0 AND (w.state<>'queued' OR w.recovery_deferred_at IS NOT NULL)),
+                     COALESCE(w.recovery_deferred_at,w.created_at)
 		    FOR SHARE OF ws SKIP LOCKED FOR UPDATE OF w SKIP LOCKED
-		    LIMIT 1
 		 )
-		 UPDATE work_items t
-		 SET id               = CASE WHEN t.lease_expires_at IS NULL THEN t.id ELSE $3 END,
-		     state            = 'queued',
-		     last_heartbeat   = NULL,
-		     acknowledged_at  = NULL,
-		     started_at       = CASE WHEN t.state = 'queued' THEN COALESCE(t.started_at, t.created_at) ELSE now() END,
-		     lease_expires_at = now() + make_interval(secs => $2),
-		     updated_at       = now()
-		 FROM picked p
-		 WHERE t.id = p.pid
-		 RETURNING `+workColumns,
-		envID, reclaim.Seconds(), domain.NewID("work")))
+		SELECT pid,sid,wsid,claimed,previous_reports,reissue FROM candidates c
+		    WHERE CASE WHEN c.claimed THEN EXISTS (
+		        SELECT 1 FROM sessions s WHERE s.id = c.sid AND s.workspace_id = c.wsid AND s.environment_id = $1
+		        FOR UPDATE SKIP LOCKED
+		    ) ELSE true END
+		    LIMIT 1`, envID, append([]string{}, failed...)).Scan(&c.OriginalID, &c.SessionID, &c.workspaceID, &c.Acknowledged, &c.ReportsDispatch, &reissue)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("queue: poll %s: %w", envID, err)
 	}
-	return w, nil
+	c.ID = c.OriginalID
+	if reissue {
+		c.ID = domain.NewID("work")
+	}
+	return &c, nil
+}
+
+// Reserve starts the acknowledgement window after recovery and token
+// minting. Update the locked item once. A second update can recheck its
+// session foreign key and deadlock with a concurrent delete (#643).
+func (c *WorkerClaim) Reserve(ctx context.Context, reclaim time.Duration) (*Work, error) {
+	return scanWork(c.tx.QueryRow(ctx,
+		`WITH receipt AS (SELECT clock_timestamp() AS offered)
+         UPDATE work_items t
+         SET id=$2, state='queued',last_heartbeat=NULL,acknowledged_at=NULL,
+             dispatch_work_id=NULL,recovery_deferred_at=NULL,
+             started_at=CASE WHEN t.state='queued' THEN COALESCE(t.started_at,t.created_at) ELSE receipt.offered END,
+             lease_expires_at=receipt.offered+make_interval(secs => $3),
+             updated_at=receipt.offered
+         FROM receipt
+         WHERE t.id=$1 AND t.environment_id=$4 AND t.session_id=$5 AND t.workspace_id=$6 AND t.kind='tool_exec'
+         RETURNING `+workColumns, c.OriginalID, c.ID, reclaim.Seconds(), c.EnvironmentID, c.SessionID, c.workspaceID))
 }
 
 // WindDown is what a stopped item's worker gets to finish: a graceful stop's
@@ -551,20 +572,19 @@ type AbandonedWork struct {
 	SessionID domain.ID
 }
 
-// ListAbandoned lists the environment's abandoned wind-downs: candidates for
-// FinalizeAbandoned, which re-checks each row under its own transaction — so
-// this is a plain bounded read, and a candidate a concurrent poll settles
-// first is simply not settled twice. Bounded to 50 per call; the rest drain
-// on the polls that follow.
+// ListAbandoned skips busy handouts before limiting a poll
+// to 50 candidates. The statement releases its locks before settlement,
+// so FinalizeAbandoned rechecks each item in the caller's transaction.
 func (q *Queue) ListAbandoned(ctx context.Context, envID domain.ID) ([]AbandonedWork, error) {
 	rows, err := q.pool.Query(ctx,
-		`SELECT id, session_id FROM work_items
-		 WHERE environment_id = $1 AND kind = 'tool_exec'
-		   AND state = 'stopping'
-		   AND (lease_expires_at IS NULL
-		        OR lease_expires_at < now()
-		           AND (stop_requested_at IS NULL OR stop_requested_at < now() - make_interval(secs => $2)))
-		 LIMIT 50`, envID, WindDown.Seconds())
+		`SELECT w.id, w.session_id FROM work_items w
+         WHERE w.environment_id=$1 AND w.kind='tool_exec'
+           AND w.state='stopping'
+           AND (w.lease_expires_at IS NULL
+                OR w.lease_expires_at < now()
+                   AND (w.stop_requested_at IS NULL OR w.stop_requested_at < now() - make_interval(secs => $2)))
+         ORDER BY COALESCE(w.recovery_deferred_at,w.created_at), w.id
+         LIMIT 50 FOR UPDATE SKIP LOCKED`, envID, WindDown.Seconds())
 	if err != nil {
 		return nil, fmt.Errorf("queue: list abandoned %s: %w", envID, err)
 	}
@@ -591,16 +611,18 @@ func (q *Queue) ListAbandoned(ctx context.Context, envID domain.ID) ([]Abandoned
 // concurrent poll settled first — reports false and is left alone.
 func (q *Queue) FinalizeAbandoned(ctx context.Context, db DB, envID, workID domain.ID) (bool, error) {
 	tag, err := db.Exec(ctx,
-		`UPDATE work_items
-		 SET state            = 'stopped',
-		     stopped_at       = now(),
-		     lease_expires_at = NULL,
-		     updated_at       = now()
-		 WHERE id = $1 AND environment_id = $2 AND kind = 'tool_exec'
-		   AND state = 'stopping'
-		   AND (lease_expires_at IS NULL
-		        OR lease_expires_at < now()
-		           AND (stop_requested_at IS NULL OR stop_requested_at < now() - make_interval(secs => $3)))`,
+		`WITH expired AS (
+          SELECT id FROM work_items
+          WHERE id=$1 AND environment_id=$2 AND kind='tool_exec'
+            AND state='stopping'
+            AND (lease_expires_at IS NULL
+                 OR lease_expires_at < now()
+                    AND (stop_requested_at IS NULL OR stop_requested_at < now() - make_interval(secs => $3)))
+          FOR UPDATE SKIP LOCKED
+         )
+         UPDATE work_items SET state='stopped', stopped_at=now(),
+                lease_expires_at=NULL, updated_at=now()
+         WHERE id IN (SELECT id FROM expired)`,
 		workID, envID, WindDown.Seconds())
 	if err != nil {
 		return false, fmt.Errorf("queue: finalize abandoned %s: %w", workID, err)
@@ -898,4 +920,24 @@ func (q *Queue) Complete(ctx context.Context, db DB, item *Item) error {
 		return fmt.Errorf("queue: complete %s: %w", item.ID, ErrLeaseLost)
 	}
 	return nil
+}
+
+// YieldRecoveries moves failed claims and settlements behind waiting work.
+// Only move the original item if it remains eligible. Never change a lease.
+func (q *Queue) YieldRecoveries(ctx context.Context, envID domain.ID, ids []string) error {
+	// Rotation only affects ordering. Bound pool and statement waits,
+	// including those detached from a successful poll.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err := q.pool.Exec(ctx, `UPDATE work_items SET recovery_deferred_at=statement_timestamp()
+        WHERE id IN (SELECT id FROM work_items
+          WHERE environment_id=$1 AND workspace_id=$2 AND id=ANY($3::text[])
+            AND kind='tool_exec' AND (
+                (state='queued' AND (lease_expires_at IS NULL OR lease_expires_at<now()))
+             OR (state IN ('starting','active') AND lease_expires_at<now())
+             OR (state='stopping' AND (lease_expires_at IS NULL
+                   OR lease_expires_at<now() AND (stop_requested_at IS NULL
+                     OR stop_requested_at<now()-make_interval(secs => $4)))))
+          FOR UPDATE SKIP LOCKED)`, envID, workspace.ID(ctx), ids, WindDown.Seconds())
+	return err
 }

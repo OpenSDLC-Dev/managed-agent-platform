@@ -17,12 +17,15 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api/apitest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp/mcptest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 func (h *harness) checkLostMCP(t *testing.T, id string) {
@@ -356,5 +359,117 @@ func TestMCPInterruptDuringConnectionKeepsSiblingRunnable(t *testing.T) {
 	}
 	if len(results) != 2 || results[0]["mcp_tool_use_id"] != lost.String() || results[0]["is_error"] != true || results[1]["mcp_tool_use_id"] != next || results[1]["is_error"] == true {
 		t.Fatalf("results=%v", results)
+	}
+}
+
+func selfHostedMCPHarness(t *testing.T) *harness {
+	t.Helper()
+	h := mcpHarness(t)
+	ctx := workspace.WithID(t.Context(), workspace.Default)
+	if _, err := h.pool.Exec(ctx, `UPDATE environments SET kind='self_hosted', config=jsonb_set(config,'{type}','"self_hosted"') WHERE id=$1`, h.envID); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestMCPKeepsConfirmedReplyWhenWorkerPausesThread(t *testing.T) {
+	h := selfHostedMCPHarness(t)
+	ctx := workspace.WithID(t.Context(), workspace.Default)
+	// Model a stock worker losing a write while the second MCP call is in flight.
+	pause := func() {
+		err := pgx.BeginFunc(ctx, h.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id=$1 FOR UPDATE`, h.sid); err != nil {
+				return err
+			}
+			pending, err := events.RunnableWorkerEffects(ctx, tx, h.sid)
+			if err != nil {
+				return err
+			}
+			if len(pending) != 1 {
+				return fmt.Errorf("pending effects: %v", pending)
+			}
+			_, err = h.log.PauseWorkerTools(ctx, tx, h.sid, pending)
+			return err
+		})
+		if err != nil {
+			t.Errorf("pause: %v", err)
+		}
+	}
+	srv := mcptest.Server(t, mcptest.Tool{Name: "first", Result: "saved"}, mcptest.Tool{Name: "second", Result: "late", While: pause})
+	h.declareListedMCPServers(t, [2]string{"docs", srv})
+	first := h.appendMCPToolUse(t, "docs", "first", `{}`)
+	second := h.appendMCPToolUse(t, "docs", "second", `{}`)
+	if _, err := h.log.Append(ctx, h.sid, []events.NewEvent{{Type: domain.EventAgentToolUse, Payload: json.RawMessage(`{"name":"write","input":{"file_path":"a","content":"x"},"evaluated_permission":"allow","session_thread_id":null}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	h.enqueueMCP(t)
+	h.stepOnce(t)
+	got := h.mcpResults(t)
+	if len(got) != 2 || got[0]["mcp_tool_use_id"] != first || got[0]["is_error"] == true || blocksOf(t, got[0])[0]["text"] != "saved" ||
+		got[1]["mcp_tool_use_id"] != second || got[1]["is_error"] != true || !strings.Contains(blocksOf(t, got[1])[0]["text"].(string), "may have taken effect") {
+		t.Fatalf("MCP replies: %v", got)
+	}
+	if h.liveOf(t, queue.ModelTurn) != 0 || h.liveOf(t, queue.MCPExec) != 0 {
+		t.Fatal("resumed a paused thread")
+	}
+}
+
+func TestMCPCheckpointFailureDoesNotReplay(t *testing.T) {
+	for _, failures := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d failed commits", failures), func(t *testing.T) {
+			h := selfHostedMCPHarness(t)
+			var first, next atomic.Int32
+			srv := mcptest.Server(t, mcptest.Tool{Name: "save", Result: "saved", While: func() { first.Add(1) }}, mcptest.Tool{Name: "next", Result: "ok", While: func() { next.Add(1) }})
+			h.declareListedMCPServers(t, [2]string{"docs", srv})
+			a := h.appendMCPToolUse(t, "docs", "save", "{}")
+			b := h.appendMCPToolUse(t, "docs", "next", "{}")
+			h.enqueueMCP(t)
+			// A sequence counts attempts even when the result transaction rolls back.
+			if _, err := h.pool.Exec(t.Context(), fmt.Sprintf(`
+ CREATE SEQUENCE save_attempt;
+ CREATE FUNCTION refuse_result() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   IF nextval('save_attempt') <= %d THEN RAISE EXCEPTION 'result unavailable'; END IF;
+   RETURN NEW;
+ END $$;
+ CREATE TRIGGER refuse_result BEFORE INSERT ON events FOR EACH ROW
+ WHEN (NEW.type='agent.mcp_tool_result') EXECUTE FUNCTION refuse_result()`, failures)); err != nil {
+				t.Fatal(err)
+			}
+			err := h.runMCPAttempt(t)
+			got := h.mcpResults(t)
+			if first.Load() != 1 || next.Load() != 0 {
+				t.Fatalf("ran %d, %d calls before saving the first reply", first.Load(), next.Load())
+			}
+			if failures == 2 {
+				// Neither the checkpoint nor the final drain could record a reply.
+				if err == nil || !strings.Contains(err.Error(), "result unavailable") || len(got) != 0 {
+					t.Fatalf("uncommitted: %v %v", got, err)
+				}
+				if tag, err := h.pool.Exec(t.Context(), `UPDATE work_items SET lease_expires_at=now()-interval '1 second'
+     WHERE session_id=$1 AND kind='mcp_exec' AND state='active'`, h.sid); err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("expire: %v %v", tag, err)
+				}
+				if err := h.runMCPAttempt(t); err != nil {
+					t.Fatal(err)
+				}
+				h.checkLostMCP(t, a)
+				got = h.mcpResults(t)
+				if len(got) != 2 || got[1]["mcp_tool_use_id"] != b || got[1]["is_error"] != true || first.Load() != 1 || next.Load() != 0 {
+					t.Fatalf("lost: %v, calls %d, %d", got, first.Load(), next.Load())
+				}
+				return
+			}
+			if err != nil || len(got) != 1 || got[0]["mcp_tool_use_id"] != a || got[0]["is_error"] == true || blocksOf(t, got[0])[0]["text"] != "saved" {
+				t.Fatalf("saved: %v %v", got, err)
+			}
+			if err := h.runMCPAttempt(t); err != nil {
+				t.Fatal(err)
+			}
+			got = h.mcpResults(t)
+			if len(got) != 2 || got[1]["mcp_tool_use_id"] != b || got[1]["is_error"] == true || first.Load() != 1 || next.Load() != 1 || h.liveOf(t, queue.ModelTurn) != 1 {
+				t.Fatalf("resumed: %v, calls %d, %d", got, first.Load(), next.Load())
+			}
+		})
 	}
 }

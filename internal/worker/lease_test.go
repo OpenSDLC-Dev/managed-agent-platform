@@ -353,7 +353,8 @@ func TestWorkerForceStopIgnoresAnOlderServersConflict(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is held open, mid-run
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	// The claim beat first: a force stop leaves a still-starting item stopped,
 	// and a claim on stopped work is refused (an inference docs/DIVERGENCES.md
 	// registers), which the worker reads as a lost lease, sending no stop at all.
@@ -658,7 +659,8 @@ func TestWorkerHeartbeatClaimsLease(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is now running, held open by the gate
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	// The first heartbeat claims the lease (queued → starting → active) shortly
 	// after the run begins; the item being briefly starting is still safe (Poll
 	// only reclaims queued items), so wait for the claim rather than racing it.
@@ -809,14 +811,14 @@ func TestWorkerReclaimsStrandedItem(t *testing.T) {
 	h.suspend(t, writeUse("out.txt", "hi"))
 	h.enqueueWork(t)
 
-	// Simulate a worker that acked and claimed the item, then died: drive the
+	// A reporting worker died before it started any tool. Drive the
 	// queue to active, then expire its lease.
 	q := queue.New(h.pool)
 	dead, err := q.Poll(ctx, h.envID, time.Minute)
 	if err != nil || dead == nil {
 		t.Fatalf("seed poll: %+v %v", dead, err)
 	}
-	if _, err := q.Ack(ctx, h.envID, dead.ID); err != nil {
+	if _, err := q.AckWorker(ctx, h.envID, dead.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := q.Heartbeat(ctx, h.envID, dead.ID, queue.NoHeartbeat, 30); err != nil {
@@ -860,13 +862,14 @@ func TestStaleWorkerStopCannotStrandTheReplacement(t *testing.T) {
 	h.suspend(t, writeUse("out.txt", "hi"))
 	h.enqueueWork(t)
 
-	// A worker polls, acks and claims the lease — then hangs, and its lease lapses.
+	// A reporting worker claims the lease but stalls before dispatch.
+	// The replacement can safely start this unanswered write.
 	q := queue.New(h.pool)
 	stale, err := q.Poll(ctx, h.envID, time.Minute)
 	if err != nil || stale == nil {
 		t.Fatalf("seed poll: %+v %v", stale, err)
 	}
-	if _, err := q.Ack(ctx, h.envID, stale.ID); err != nil {
+	if _, err := q.AckWorker(ctx, h.envID, stale.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := q.Heartbeat(ctx, h.envID, stale.ID, queue.NoHeartbeat, 30); err != nil {
@@ -967,7 +970,7 @@ func (h *harness) workID(t *testing.T) string {
 // TestWorkerControlPlaneStopWindsDown: while the worker runs a session's tool,
 // the control plane moving the work item to stopping (a graceful stop) must make
 // the worker's heartbeat wind the run down — cancelling the in-flight tool rather
-// than finishing it. No result is posted for the cancelled tool.
+// than finishing it. The control plane closes the uncertain write.
 func TestWorkerControlPlaneStopWindsDown(t *testing.T) {
 	sb := &fakeSandbox{entered: make(chan struct{}, 1), gate: make(chan struct{})}
 	h := newHarness(t, sb)
@@ -977,7 +980,8 @@ func TestWorkerControlPlaneStopWindsDown(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is held open, mid-run
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	// Wait for the claim beat before stopping, so the stop reaches a worker that
 	// holds the lease and is told by an echo beat — the channel this test is
 	// about. A stop landing on a still-starting item is told by the claim
@@ -987,15 +991,13 @@ func TestWorkerControlPlaneStopWindsDown(t *testing.T) {
 	waitForState(t, h, "active")
 	// The control plane asks the item to stop. The next heartbeat sees the
 	// stopping state and cancels the run; the held tool unblocks via ctx and
-	// never completes, so no result is posted.
+	// never completes. The worker cannot post a successful result.
 	if _, _, err := queue.New(h.pool).Stop(context.Background(), h.envID, domain.ID(h.workID(t)), false); err != nil {
 		t.Fatalf("graceful stop: %v", err)
 	}
 
 	waitDone(t, done)
-	if got := len(h.results(t)); got != 0 {
-		t.Errorf("user.tool_result = %d, want 0 (the run was wound down)", got)
-	}
+	h.wantUnknownWrite(t)
 	// Winding the run down is only half the contract. The graceful stop's second
 	// phase — stopping → stopped — belongs to the worker that was asked to stop:
 	// Poll never re-offers a stopping item, so nothing else would ever finish the
@@ -1178,7 +1180,8 @@ func TestWorkerLeaseLossDoesNotStopTheItem(t *testing.T) {
 	w, done := h.newWorker(Config{})
 	cancel, errc := runWorker(w)
 
-	<-sb.entered // the tool is held open, mid-run
+	t.Cleanup(cancel)
+	waitForHeldTool(t, sb)
 	waitForState(t, h, "active")
 	// Move last_heartbeat out from under the worker, which is exactly what a
 	// reclaim does: its next beat echoes a value the row no longer carries, and
@@ -1289,6 +1292,15 @@ func (o *beatOverride) wrap(next http.Handler) http.Handler {
 	})
 }
 
+func waitForHeldTool(t *testing.T, sb *fakeSandbox) {
+	t.Helper()
+	select {
+	case <-sb.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the held tool was never entered")
+	}
+}
+
 // heldRun stages one tool on a harness behind wrap and starts a worker on it,
 // its client retrying nothing so each answer a test stages reaches the
 // heartbeat as it is. It returns once the claim has reached the control plane
@@ -1306,11 +1318,7 @@ func heldRun(t *testing.T, wrap func(http.Handler) http.Handler) (h *harness, sb
 	w, done = h.newWorker(Config{})
 	cancel, errc = runWorker(w)
 	t.Cleanup(cancel) // so a failure below still unblocks the held tool via ctx
-	select {
-	case <-sb.entered:
-	case <-time.After(15 * time.Second):
-		t.Fatal("the held tool was never entered")
-	}
+	waitForHeldTool(t, sb)
 	waitForState(t, h, "active")
 	return h, sb, done, cancel, errc
 }
@@ -1334,9 +1342,7 @@ func TestWorkerLeaseNotExtendedStopsTheItem(t *testing.T) {
 	if got := h.workState(t); got != "stopped" {
 		t.Errorf("work item state = %q, want stopped", got)
 	}
-	if got := len(h.results(t)); got != 0 {
-		t.Errorf("user.tool_result = %d, want 0 (the run was cancelled)", got)
-	}
+	h.wantUnknownWrite(t)
 	close(sb.gate)
 	waitExit(t, cancel, errc)
 }
@@ -1372,9 +1378,7 @@ func TestWorkerRejectedHeartbeatStopsTheItem(t *testing.T) {
 			if got := h.workState(t); got != "stopped" {
 				t.Errorf("work item state = %q, want stopped", got)
 			}
-			if got := len(h.results(t)); got != 0 {
-				t.Errorf("user.tool_result = %d, want 0 (the run was cancelled)", got)
-			}
+			h.wantUnknownWrite(t)
 			close(sb.gate)
 			waitExit(t, cancel, errc)
 			// Run has returned, so a backoff it began is logged by now.
@@ -1609,7 +1613,9 @@ func TestWorkerBacksOffAfterItemsRefusedFromTheirClaim(t *testing.T) {
 			o.armed.Store(true)
 			sb := &fakeSandbox{gate: make(chan struct{})} // never released: no run answers its tool
 			h := newHarnessWrapped(t, sb, o.wrap)
-			h.suspend(t, writeUse("out.txt", "hi"))
+			// Block before dispatch while staging the command. Reclaim can
+			// safely try again, even after a heartbeat was accepted.
+			h.suspend(t, `{"name":"bash","input":{"command":"true"}}`)
 			h.enqueueWork(t)
 			h.client = h.noRetryClient()
 			w, done := h.newWorker(Config{})
@@ -2024,5 +2030,16 @@ func TestWorkerDefaultsFillWorkerID(t *testing.T) {
 	}
 	if cfg.EmptyPollSleep <= 0 {
 		t.Errorf("EmptyPollSleep = %v, want a positive default", cfg.EmptyPollSleep)
+	}
+}
+
+func (h *harness) wantUnknownWrite(t *testing.T) {
+	t.Helper()
+	got := h.results(t)
+	if len(got) != 1 || !got[0].IsError || len(got[0].Content) != 1 || !strings.Contains(fmt.Sprint(got[0].Content[0]["text"]), "unknown") {
+		t.Fatalf("lost worker answer: %+v", got)
+	}
+	if len(h.types(t, "session.error")) != 1 || h.liveModelTurns(t) != 0 {
+		t.Fatal("lost worker answer did not pause its thread")
 	}
 }
