@@ -43,14 +43,15 @@ func (q *Queue) StartTool(ctx context.Context, item *Item, id domain.ID) error {
 		if err := events.StartTool(ctx, tx, item.SessionID, id, family); err != nil {
 			return err
 		}
-		return checkDispatchLease(ctx, tx, item.ID)
+		return CheckDispatchLease(ctx, tx, item.ID)
 	})
 }
 
+// CheckDispatchLease validates a previously locked claim at the end of its start transaction.
 // A WHERE predicate can run before FOR UPDATE waits on the work row.
 // The event update can also block. Recheck after both writes are locked
 // so an expired holder rolls back the marker instead of starting a tool.
-func checkDispatchLease(ctx context.Context, tx pgx.Tx, id domain.ID) error {
+func CheckDispatchLease(ctx context.Context, tx pgx.Tx, id domain.ID) error {
 	var live bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_items
         WHERE id=$1 AND workspace_id=$2 AND lease_expires_at>clock_timestamp())`, id, workspace.ID(ctx)).Scan(&live); err != nil {

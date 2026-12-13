@@ -148,6 +148,9 @@ type Item struct {
 // none of them but started_at, which marks entry to the queue, not a worker's
 // taking it — the reference's value, #542).
 type Work struct {
+	// Previous describes an expired acknowledgement replaced by this poll.
+	// It is used only inside the claiming transaction.
+	Previous        *WorkerClaim
 	ID              domain.ID
 	EnvironmentID   domain.ID
 	SessionID       domain.ID
@@ -176,12 +179,18 @@ type Work struct {
 const workColumns = `id, environment_id, session_id, state, metadata, created_at,
 	acknowledged_at, started_at, stop_requested_at, stopped_at, last_heartbeat, trace_context`
 
-// scanWork decodes a workColumns row into a Work.
-func scanWork(row pgx.Row) (*Work, error) {
+// WorkerClaim records the protocol of the previous acknowledgement.
+type WorkerClaim struct {
+	ReportsDispatch bool
+}
+
+// scanWork decodes workColumns and any handout-specific columns.
+func scanWork(row pgx.Row, extra ...any) (*Work, error) {
 	var w Work
-	if err := row.Scan(&w.ID, &w.EnvironmentID, &w.SessionID, &w.State, &w.Metadata,
+	dest := []any{&w.ID, &w.EnvironmentID, &w.SessionID, &w.State, &w.Metadata,
 		&w.CreatedAt, &w.AcknowledgedAt, &w.StartedAt, &w.StopRequestedAt, &w.StoppedAt,
-		&w.LastHeartbeat, &w.TraceContext); err != nil {
+		&w.LastHeartbeat, &w.TraceContext}
+	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}
 	return &w, nil
@@ -488,11 +497,17 @@ func (q *Queue) Poll(ctx context.Context, envID domain.ID, reclaim time.Duration
 
 // PollOn is Poll on db — a transaction, when the claim must commit together
 // with a row that depends on it (the work API's sessions token, plan 36
-// decision 15), or the pool. The statement is Poll's, unchanged.
+// decision 15), or the pool. Scan candidates in queue order until a claim
+// succeeds. Only acknowledged work needs a session lock for recovery.
+// Never wait on it while holding the work row (#643).
 func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time.Duration) (*Work, error) {
+	var claimed bool
+	var prev WorkerClaim
 	w, err := scanWork(db.QueryRow(ctx,
-		`WITH picked AS (
-		    SELECT w.id AS pid FROM work_items w
+		`WITH candidates AS (
+		    SELECT w.id AS pid, w.state <> 'queued' AS claimed, w.reports_dispatch AS previous_reports,
+		           w.session_id AS sid, w.workspace_id AS wsid
+		    FROM work_items w
 		    JOIN environments e ON e.id = w.environment_id
 		    JOIN workspaces ws ON ws.id = w.workspace_id AND ws.archived_at IS NULL
 		    WHERE w.environment_id = $1 AND e.kind = 'self_hosted'
@@ -503,6 +518,12 @@ func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time
 		      )
 		    ORDER BY w.created_at
 		    FOR SHARE OF ws SKIP LOCKED FOR UPDATE OF w SKIP LOCKED
+		 ), picked AS (
+		    SELECT pid, claimed, previous_reports FROM candidates c
+		    WHERE CASE WHEN c.claimed THEN EXISTS (
+		        SELECT 1 FROM sessions s WHERE s.id = c.sid AND s.workspace_id = c.wsid AND s.environment_id = $1
+		        FOR UPDATE SKIP LOCKED
+		    ) ELSE true END
 		    LIMIT 1
 		 )
 		 UPDATE work_items t
@@ -510,18 +531,22 @@ func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time
 		     state            = 'queued',
 		     last_heartbeat   = NULL,
 		     acknowledged_at  = NULL,
+		     reports_dispatch = false,
 		     started_at       = CASE WHEN t.state = 'queued' THEN COALESCE(t.started_at, t.created_at) ELSE now() END,
 		     lease_expires_at = now() + make_interval(secs => $2),
 		     updated_at       = now()
 		 FROM picked p
 		 WHERE t.id = p.pid
-		 RETURNING `+workColumns,
-		envID, reclaim.Seconds(), domain.NewID("work")))
+		 RETURNING `+workColumns+`, p.claimed, p.previous_reports`,
+		envID, reclaim.Seconds(), domain.NewID("work")), &claimed, &prev.ReportsDispatch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("queue: poll %s: %w", envID, err)
+	}
+	if claimed {
+		w.Previous = &prev
 	}
 	return w, nil
 }

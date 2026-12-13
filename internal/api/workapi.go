@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/unknownkey"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/worktoken"
 	"github.com/jackc/pgx/v5"
 )
@@ -99,54 +99,76 @@ func toWire(w *queue.Work) workWire {
 	}
 }
 
-// claimWork is the poll's claim: Poll's statement and, for an item whose
-// session attaches a memory store, the sessions token's row, in one
-// transaction — an item is never leased without the credential its worker
-// needs, and a token insert that fails leaves the item unclaimed for the
-// next poll (plan 36 decision 15). The rendered secret comes back beside the
-// item; nil for a storeless session, whose item is what it was before the
-// plan, byte for byte.
-//
-// The claim locks the item and nothing of its session's: the resources read
-// takes no row lock, the item's own key to its session goes unchecked because
-// PollOn never changes session_id, and the token's row names its session
-// without a foreign key (migration 0043). That key's check took the session
-// row FOR KEY SHARE after the item — the reverse of every path that holds the
-// session FOR UPDATE and then needs its items, a delete cascading into them
-// and an interrupt cancelling them — and the ordinary self_hosted wait put the
-// two together: the turn that calls a worker's tools idles the session on
-// requires_action in the commit that queues the item, and requireNotRunning
-// lets an idle session's delete through. Postgres broke the cycle by aborting
-// either side (#643). A deleted session's tokens go by 0043's trigger.
+// Keep the handout, any previous lease recovery and the memory token
+// atomic. A busy recovery or a settled item need not end this poll.
 func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Duration) (*queue.Work, *string, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	item, err := s.queue.PollOn(ctx, tx, envID, reclaim)
-	if err != nil || item == nil {
-		return nil, nil, err
-	}
-	var withStore bool
-	if err := tx.QueryRow(ctx,
-		`SELECT resources @> '[{"type": "memory_store"}]'::jsonb FROM sessions WHERE id = $1`,
-		item.SessionID.String()).Scan(&withStore); err != nil {
-		return nil, nil, err
-	}
-	var secret *string
-	if withStore {
-		token, err := worktoken.Mint(ctx, tx, item.ID.String(), item.SessionID.String())
+	// Bound the number of settlements per poll. Each one retires an item.
+	for range 50 {
+		var item *queue.Work
+		var secret *string
+		var offer bool
+		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+			var err error
+			item, err = s.queue.PollOn(ctx, tx, envID, reclaim)
+			if err != nil || item == nil {
+				return err
+			}
+			offer, err = s.recoverPolledWork(ctx, tx, item)
+			if err != nil || !offer {
+				return err
+			}
+
+			var withStore bool
+			if err := tx.QueryRow(ctx, `SELECT resources @> '[{"type":"memory_store"}]'::jsonb
+                FROM sessions WHERE id=$1 AND workspace_id=$2`, item.SessionID, workspace.ID(ctx)).Scan(&withStore); err != nil {
+				return err
+			}
+			if withStore {
+				token, err := worktoken.Mint(ctx, tx, item.ID.String(), item.SessionID.String())
+				if err != nil {
+					return err
+				}
+				rendered := worktoken.Secret(token)
+				secret = &rendered
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, nil, err
 		}
-		rendered := worktoken.Secret(token)
-		secret = &rendered
+		if item == nil || offer {
+			return item, secret, nil
+		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, err
+	return nil, nil, nil
+}
+
+// PollOn has already locked the session for acknowledged work.
+func (s *server) recoverPolledWork(ctx context.Context, tx pgx.Tx, item *queue.Work) (bool, error) {
+	if item.Previous == nil {
+		return true, nil
 	}
-	return item, secret, nil
+	paused, err := s.recoverWorker(ctx, tx, item.EnvironmentID, item.SessionID, item.Previous.ReportsDispatch)
+	if err != nil {
+		return false, err
+	}
+	if !paused {
+		return true, nil
+	}
+	kind, err := execKindFor(ctx, tx, item.SessionID, nil, nil)
+	if err != nil {
+		return false, err
+	}
+	if kind == queue.ToolExec {
+		return true, nil
+	}
+	if _, _, err = s.queue.StopWith(ctx, tx, item.EnvironmentID, item.ID, true); err != nil {
+		return false, err
+	}
+	if kind != "" {
+		_, err = s.queue.Enqueue(ctx, tx, item.EnvironmentID, item.SessionID, kind)
+	}
+	return false, err
 }
 
 // pollWork is the wire work API's long poll (GET .../work/poll). It hands the
@@ -247,6 +269,7 @@ func (s *server) pollWork(w http.ResponseWriter, r *http.Request) {
 			for k, v := range item.TraceContext {
 				w.Header().Set(k, v)
 			}
+			w.Header().Set(domain.WorkDispatchHeader, domain.WorkDispatchVersion)
 			wire := toWire(item)
 			wire.Secret = secret
 			writeJSON(w, http.StatusOK, wire)
@@ -571,7 +594,7 @@ func (s *server) ackWork(r *http.Request) (any, error) {
 	if err := checkWorkID(workID); err != nil {
 		return nil, err
 	}
-	w, err := s.queue.Ack(r.Context(), envID, workID)
+	w, err := s.queue.AckWorker(r.Context(), envID, workID, r.Header.Get(domain.WorkDispatchHeader) == domain.WorkDispatchVersion)
 	if err != nil {
 		return nil, mapWorkErr(err)
 	}
@@ -655,7 +678,7 @@ func (s *server) stopWork(r *http.Request) (any, error) {
 	// thread committed under the live item, and the re-arm below must be
 	// serialized with every settlement and trigger that appends calls or
 	// enqueues — not rest on ON CONFLICT's wait-and-recheck.
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE`, cur.SessionID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id = $1 AND workspace_id=$2 FOR UPDATE`, cur.SessionID, workspace.ID(ctx)); err != nil {
 		return nil, err
 	}
 	w, moved, err := s.queue.StopWith(ctx, tx, envID, workID, force)
@@ -674,7 +697,7 @@ func (s *server) stopWork(r *http.Request) (any, error) {
 	// for a wind-down nobody finishes, the poll that finalizes it past its
 	// lease and WindDown (finalizeAbandoned), in the same transaction.
 	if moved && w.State == "stopped" {
-		if err := s.rearm(ctx, tx, envID, cur.SessionID); err != nil {
+		if err := s.rearm(ctx, tx, envID, cur.SessionID, workID); err != nil {
 			return nil, err
 		}
 	}
@@ -690,7 +713,17 @@ func (s *server) stopWork(r *http.Request) (any, error) {
 // one; the runnable set, so an ask-gated sibling call never loops stop →
 // re-arm → nothing runnable → stop. Under the session row lock the caller
 // holds, serialized with every settlement and trigger that appends calls.
-func (s *server) rearm(ctx context.Context, tx pgx.Tx, envID, sessionID domain.ID) error {
+func (s *server) rearm(ctx context.Context, tx pgx.Tx, envID, sessionID, workID domain.ID) error {
+	var acked, reports bool
+	if err := tx.QueryRow(ctx, `SELECT acknowledged_at IS NOT NULL,reports_dispatch FROM work_items
+        WHERE id=$1 AND session_id=$2 AND environment_id=$3 AND workspace_id=$4`, workID, sessionID, envID, workspace.ID(ctx)).Scan(&acked, &reports); err != nil {
+		return err
+	}
+	if acked {
+		if _, err := s.recoverWorker(ctx, tx, envID, sessionID, reports); err != nil {
+			return err
+		}
+	}
 	kind, err := execKindFor(ctx, tx, sessionID, nil, nil)
 	if err != nil {
 		return err
@@ -724,8 +757,8 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 		err = func() error {
 			defer func() { _ = tx.Rollback(ctx) }()
 			var one int
-			err := tx.QueryRow(ctx, `SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE SKIP LOCKED`,
-				it.SessionID.String()).Scan(&one)
+			err := tx.QueryRow(ctx, `SELECT 1 FROM sessions WHERE id = $1 AND workspace_id=$2 FOR UPDATE SKIP LOCKED`,
+				it.SessionID.String(), workspace.ID(ctx)).Scan(&one)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -739,7 +772,7 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 			if !done {
 				return nil
 			}
-			if err := s.rearm(ctx, tx, envID, it.SessionID); err != nil {
+			if err := s.rearm(ctx, tx, envID, it.SessionID, it.ID); err != nil {
 				return err
 			}
 			return tx.Commit(ctx)

@@ -161,10 +161,17 @@ func (q *Queue) ListWork(ctx context.Context, envID domain.ID, after bool, after
 // item not visible to the work API (missing, wrong environment, or not a
 // self_hosted tool_exec item) is ErrWorkNotFound.
 func (q *Queue) Ack(ctx context.Context, envID, workID domain.ID) (*Work, error) {
+	return q.AckWorker(ctx, envID, workID, false)
+}
+
+// AckWorker binds the dispatch protocol on the first acknowledgement.
+// Retrying an acknowledgement never changes an existing worker's mode.
+func (q *Queue) AckWorker(ctx context.Context, envID, workID domain.ID, reports bool) (*Work, error) {
 	w, err := scanWork(q.pool.QueryRow(ctx,
 		`UPDATE work_items
 		 SET state            = CASE WHEN state = 'queued' THEN 'starting' ELSE state END,
 		     acknowledged_at  = CASE WHEN state = 'queued' THEN now() ELSE acknowledged_at END,
+		     reports_dispatch = CASE WHEN state = 'queued' THEN $4 ELSE reports_dispatch END,
 		     lease_expires_at = CASE WHEN state = 'queued'
 		                             THEN now() + make_interval(secs => ($3)::double precision)
 		                             ELSE lease_expires_at END,
@@ -172,7 +179,7 @@ func (q *Queue) Ack(ctx context.Context, envID, workID domain.ID) (*Work, error)
 		     updated_at       = now()
 		 WHERE id = $1 AND environment_id = $2`+workAPIScope+`
 		 RETURNING `+workColumns,
-		workID, envID, ackStartupLeaseSeconds))
+		workID, envID, ackStartupLeaseSeconds, reports))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrWorkNotFound
 	}

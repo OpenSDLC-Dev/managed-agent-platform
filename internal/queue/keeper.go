@@ -214,7 +214,7 @@ func (k *LeaseKeeper) AssertLive(ctx context.Context, tx pgx.Tx) error {
 	if err := k.q.Assert(ctx, tx, k.item); err != nil {
 		return err
 	}
-	return checkDispatchLease(ctx, tx, k.item.ID)
+	return CheckDispatchLease(ctx, tx, k.item.ID)
 }
 
 // Progress reports that the work has moved: another tool answered, another mount

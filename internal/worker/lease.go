@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	mrand "math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"sync/atomic"
 	"time"
@@ -205,6 +206,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 }
 
+type workerClaim struct {
+	*sdk.BetaSelfHostedWork
+	reportsDispatch bool
+}
+
 // pollAck polls for the oldest queued item and acknowledges it (queued →
 // starting), returning the acked item or nil when the queue is empty. Both a
 // poll error and an ack error are returned to Run to back off on.
@@ -221,7 +227,7 @@ func (w *Worker) Run(ctx context.Context) error {
 // identity (#62), which another worker now owns. That is routine hand-off, not a
 // fault, so it is dropped as an empty poll rather than returned as an error —
 // see the branch below.
-func (w *Worker) pollAck(ctx context.Context) (*sdk.BetaSelfHostedWork, map[string]string, error) {
+func (w *Worker) pollAck(ctx context.Context) (*workerClaim, map[string]string, error) {
 	var resp *http.Response
 	work, err := w.client.Beta.Environments.Work.Poll(ctx, w.cfg.EnvironmentID, sdk.BetaEnvironmentWorkPollParams{
 		BlockMs:           sdk.Int(pollBlockMs),
@@ -233,9 +239,14 @@ func (w *Worker) pollAck(ctx context.Context) (*sdk.BetaSelfHostedWork, map[stri
 	if work == nil || work.ID == "" {
 		return nil, nil, nil
 	}
+	reports := resp != nil && resp.Header.Get(domain.WorkDispatchHeader) == domain.WorkDispatchVersion
+	var opts []option.RequestOption
+	if reports {
+		opts = append(opts, option.WithHeader(domain.WorkDispatchHeader, domain.WorkDispatchVersion))
+	}
 	if _, err := w.client.Beta.Environments.Work.Ack(ctx, work.ID, sdk.BetaEnvironmentWorkAckParams{
 		EnvironmentID: w.cfg.EnvironmentID,
-	}); err != nil {
+	}, opts...); err != nil {
 		if isStatus(err, 404) {
 			// Not a fault, so it must not reach Run's error path: reporting it
 			// there would log a control-plane failure at Error and escalate the
@@ -247,7 +258,7 @@ func (w *Worker) pollAck(ctx context.Context) (*sdk.BetaSelfHostedWork, map[stri
 		}
 		return nil, nil, fmt.Errorf("ack %s: %w", work.ID, err)
 	}
-	return work, pollTraceContext(resp), nil
+	return &workerClaim{BetaSelfHostedWork: work, reportsDispatch: reports}, pollTraceContext(resp), nil
 }
 
 // pollTraceContext lifts the enqueue-time W3C trace context the control plane
@@ -334,7 +345,7 @@ const (
 //
 // It reports whether the control plane refused the item's heartbeat before any
 // beat extended its lease, which Run backs off after.
-func (w *Worker) handleItem(ctx context.Context, work *sdk.BetaSelfHostedWork, parent map[string]string) (refused bool) {
+func (w *Worker) handleItem(ctx context.Context, work *workerClaim, parent map[string]string) (refused bool) {
 	sessCtx, cancel := context.WithCancel(ctx)
 	// The run's progress, watched by the heartbeat: the beat is the one loop
 	// that keeps ticking while the run is wedged, so it is where the item's
@@ -405,7 +416,7 @@ func (w *Worker) handleItem(ctx context.Context, work *sdk.BetaSelfHostedWork, p
 // run, a drain, and a reclaim caused by cancellation; non-nil only for the
 // platform's own faults (see reclaimFault). handleItem sets the span's status
 // from it.
-func (w *Worker) runItem(ctx context.Context, work *sdk.BetaSelfHostedWork, prog *progress) (itemOutcome, error) {
+func (w *Worker) runItem(ctx context.Context, work *workerClaim, prog *progress) (itemOutcome, error) {
 	sessionID := work.Data.ID
 	live, coordinator, err := w.sessionLive(ctx, sessionID)
 	if err != nil {
@@ -436,7 +447,23 @@ func (w *Worker) runItem(ctx context.Context, work *sdk.BetaSelfHostedWork, prog
 		slog.WarnContext(ctx, "worker: the work item carried a secret payload but no sessions token could be read from it",
 			"session", sessionID, "work", work.ID)
 	}
+	var start func(context.Context, domain.ID) error
+	if work.reportsDispatch {
+		path := "v1/environments/" + url.PathEscape(w.cfg.EnvironmentID) + "/work/" + url.PathEscape(work.ID) + "/tool-start"
+		start = func(ctx context.Context, id domain.ID) error {
+			var receipt domain.WorkToolStart
+			if err := w.client.Post(ctx, path, domain.WorkToolStart{ToolUseID: id}, &receipt, option.WithMaxRetries(0)); err != nil {
+				return fmt.Errorf("record tool start: %w", err)
+			}
+			if receipt.ToolUseID != id {
+				return errors.New("worker: missing or mismatched tool start receipt")
+			}
+			prog.report()
+			return nil
+		}
+	}
 	if err := RunSessionTools(ctx, w.client, w.provider, sessionID, ToolExecConfig{
+		BeforeEffect:  start,
 		Image:         w.cfg.Image,
 		Workdir:       w.cfg.Workdir,
 		Networking:    w.cfg.Networking,

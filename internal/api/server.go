@@ -402,6 +402,7 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("GET /v1/environments/{id}/work/{work_id}", s.handle(identity.RoleNone, s.getWork))
 	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}", s.handle(identity.RoleNone, s.updateWork)) // metadata patch
 	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}/ack", s.handle(identity.RoleNone, s.ackWork))
+	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}/tool-start", s.handle(identity.RoleNone, s.startWorkerTool))
 	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}/heartbeat", s.handle(identity.RoleNone, s.heartbeatWork))
 	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}/stop", s.handle(identity.RoleNone, s.stopWork))
 	// Method-less 405 fallbacks. No explicit ".../work/poll" or ".../work/stats"
@@ -417,6 +418,7 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 		"/v1/environments/{id}/work",
 		"/v1/environments/{id}/work/{work_id}",
 		"/v1/environments/{id}/work/{work_id}/ack",
+		"/v1/environments/{id}/work/{work_id}/tool-start",
 		"/v1/environments/{id}/work/{work_id}/heartbeat",
 		"/v1/environments/{id}/work/{work_id}/stop",
 	} {

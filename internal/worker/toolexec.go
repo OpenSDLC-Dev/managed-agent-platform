@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"time"
 
@@ -21,9 +22,11 @@ import (
 // Config. Networking is the session's egress policy, read from the session's
 // environment and threaded in by the caller.
 type ToolExecConfig struct {
-	Image      string
-	Workdir    string
-	Networking domain.Networking
+	// BeforeEffect records a start when the control plane offers per-call reporting.
+	BeforeEffect func(context.Context, domain.ID) error
+	Image        string
+	Workdir      string
+	Networking   domain.Networking
 	// Hardening is the containment the worker's sandboxes are created with, the
 	// BYOC twin of the platform executor's (#65). cmd/worker resolves it from
 	// the same environment variables the executor reads, so a customer-hosted
@@ -173,7 +176,7 @@ func RunSessionTools(ctx context.Context, client sdk.Client, provider sandbox.Pr
 	if mem.materialize(ctx, report) > 0 {
 		mem.sync(ctx, report)
 	}
-	runner := toolset.Runner{Sandbox: sb, Session: domain.ID(sessionID), Workdir: cfg.Workdir}
+	runner := toolset.Runner{BeforeEffect: cfg.BeforeEffect, Sandbox: sb, Session: domain.ID(sessionID), Workdir: cfg.Workdir}
 	runner.MemoryRoots, runner.ReadOnlyRoots = mem.roots()
 	for {
 		for _, u := range uses {
@@ -204,7 +207,14 @@ func RunSessionTools(ctx context.Context, client sdk.Client, provider sandbox.Pr
 			report()
 			rctx, stop := answeredWatch(ctx, client, sessionID, u.id, cfg.AnsweredBeat)
 			res, err := runner.Run(rctx, u.id, u.name, u.input)
-			if stop() {
+			closed := stop()
+			// A start can lose to an answer before the first watch tick.
+			// The same conflict can mean lease loss, so only skip a confirmed answer.
+			if !closed && cfg.BeforeEffect != nil && isStatus(err, http.StatusConflict) {
+				answered, checkErr := answeredOnLog(ctx, client, sessionID, u.id)
+				closed = checkErr == nil && answered
+			}
+			if closed {
 				// Answered while it ran, so whatever it returned — or failed
 				// with — is a late result for a call the log already closed.
 				// Skipping is not a fault: the call has its answer, and the
@@ -218,6 +228,9 @@ func RunSessionTools(ctx context.Context, client sdk.Client, provider sandbox.Pr
 				// Backend fault: stop here. The results posted so far stay answered;
 				// this tool and any after it are re-derived on a reclaiming pass.
 				return fmt.Errorf("tool %s (%s): %w", u.name, u.id, err)
+			}
+			if res.OutcomeUnknown && cfg.BeforeEffect != nil {
+				return fmt.Errorf("tool %s (%s): outcome unknown, leaving start for recovery", u.name, u.id)
 			}
 			// The run and the post are two steps, and reporting only after both puts
 			// them in one silent interval — which the floor does not cover. A `bash`
