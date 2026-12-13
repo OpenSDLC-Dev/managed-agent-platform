@@ -167,18 +167,27 @@ func (q *Queue) Ack(ctx context.Context, envID, workID domain.ID) (*Work, error)
 // AckWorker binds the dispatch protocol on the first acknowledgement.
 // Retrying an acknowledgement never changes an existing worker's mode.
 func (q *Queue) AckWorker(ctx context.Context, envID, workID domain.ID, reports bool) (*Work, error) {
+	// A pause can hold the queued row. Start the full lease only after
+	// that lock is ours, using the same database time for both stamps.
 	w, err := scanWork(q.pool.QueryRow(ctx,
-		`UPDATE work_items
+		`WITH locked AS (
+            SELECT id AS wid FROM work_items
+            WHERE id = $1 AND environment_id = $2`+workAPIScope+`
+            FOR UPDATE
+         ), receipt AS (
+            SELECT wid, clock_timestamp() AS accepted FROM locked
+         )
+         UPDATE work_items
 		 SET state            = CASE WHEN state = 'queued' THEN 'starting' ELSE state END,
-		     acknowledged_at  = CASE WHEN state = 'queued' THEN now() ELSE acknowledged_at END,
+		     acknowledged_at  = CASE WHEN state = 'queued' THEN receipt.accepted ELSE acknowledged_at END,
 		     dispatch_work_id = CASE WHEN state <> 'queued' THEN dispatch_work_id
 		                             WHEN $4 THEN id END,
 		     lease_expires_at = CASE WHEN state = 'queued'
-		                             THEN now() + make_interval(secs => ($3)::double precision)
+		                             THEN receipt.accepted + make_interval(secs => ($3)::double precision)
 		                             ELSE lease_expires_at END,
 		     started_at       = COALESCE(started_at, created_at),
-		     updated_at       = now()
-		 WHERE id = $1 AND environment_id = $2`+workAPIScope+`
+		     updated_at       = receipt.accepted
+		 FROM receipt WHERE id = receipt.wid
 		 RETURNING `+workColumns,
 		workID, envID, ackStartupLeaseSeconds, reports))
 	if errors.Is(err, pgx.ErrNoRows) {

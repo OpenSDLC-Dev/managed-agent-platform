@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,7 @@ func TestWorkerDispatchIsBoundToHandout(t *testing.T) {
 // An approved worker write and a later confirmation of MCP may both
 // have reached their destinations before either driver reports a result.
 func TestWorkerDispatchMixedCalls(t *testing.T) {
-	for _, mode := range []string{"worker-first", "mcp-first", "mcp-first-stock", "mcp-first-unsent"} {
+	for _, mode := range []string{"worker-first", "mcp-first", "mcp-first-stock", "mcp-first-unsent", "mcp-before-ack"} {
 		t.Run(mode, func(t *testing.T) {
 			l := dispatchFixture(t)
 			ctx := workspace.WithID(t.Context(), workspace.Default)
@@ -82,7 +83,7 @@ func TestWorkerDispatchMixedCalls(t *testing.T) {
 			l.reserve(t)
 			if mode == "mcp-first-stock" {
 				l.ack(t, "")
-			} else {
+			} else if mode != "mcp-before-ack" {
 				l.ack(t, domain.WorkDispatchVersion)
 				if mode != "mcp-first-unsent" {
 					l.start(t, write, 200)
@@ -111,8 +112,28 @@ func TestWorkerDispatchMixedCalls(t *testing.T) {
 				if paused, err := events.NewLog(l.s.pool).PauseDispatched(ctx, tx, sid, domain.EventAgentMCPToolUse, events.UnknownTool{}); err != nil || !paused {
 					t.Fatalf("MCP pause: %v %v", paused, err)
 				}
+				var ack <-chan reply
+				var beforeCommit time.Time
+				if mode == "mcp-before-ack" {
+					// A stock worker can act on the event list as soon
+					// as ack returns. The pause must be visible by then.
+					ack = l.s.sendAsync(http.MethodPost, l.path()+"/ack", nil, asBearer(l.key))
+					waitUntilBlockedOnALock(t, l.s.pool, int(tx.Conn().PgConn().PID()), ack)
+					if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&beforeCommit); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := tx.Commit(ctx); err != nil {
 					t.Fatal(err)
+				}
+				if ack != nil {
+					if r := awaitReply(t, ack); r.err != nil || r.code != http.StatusOK {
+						t.Fatalf("ack: %d %v", r.code, r.err)
+					}
+					var timely bool
+					if err := l.s.pool.QueryRow(ctx, `SELECT acknowledged_at >= $2 AND lease_expires_at > acknowledged_at FROM work_items WHERE id=$1`, l.id, beforeCommit).Scan(&timely); err != nil || !timely {
+						t.Fatalf("startup lease predates pause settlement: %v %v", timely, err)
+					}
 				}
 				wantStopped(t, l.s, l.path(), l.key, map[string]any{"force": true})
 			}
@@ -120,7 +141,7 @@ func TestWorkerDispatchMixedCalls(t *testing.T) {
 				var body string
 				err := l.s.pool.QueryRow(ctx, `SELECT payload::text FROM events WHERE session_id=$1 AND
        COALESCE(payload->>'tool_use_id',payload->>'mcp_tool_use_id')=$2 AND type IN ('user.tool_result','agent.mcp_tool_result') AND payload->>'is_error'='true'`, sid, id).Scan(&body)
-				wantUnknown := id == mcp || mode != "mcp-first-unsent"
+				wantUnknown := id == mcp || (mode != "mcp-first-unsent" && mode != "mcp-before-ack")
 				if err != nil || strings.Contains(body, "may have taken effect") != wantUnknown {
 					t.Errorf("unknown=%v for %s, got %s %v", wantUnknown, id, body, err)
 				}
@@ -143,13 +164,7 @@ func TestWorkerDispatchRecoveryFailureDoesNotBlockOtherSessions(t *testing.T) {
 	enqueueOn(t, l.s, l.env, other.String())
 	// Refuse just the pause notice. The tool error and lease replacement
 	// must roll back together and the unrelated item must remain reachable.
-	if _, err := l.s.pool.Exec(ctx, `
- CREATE FUNCTION refuse_pause() RETURNS trigger LANGUAGE plpgsql AS $$
- BEGIN RAISE EXCEPTION 'injected pause failure'; END $$;
- CREATE TRIGGER refuse_pause BEFORE INSERT ON events FOR EACH ROW
- WHEN (NEW.type='session.error') EXECUTE FUNCTION refuse_pause()`); err != nil {
-		t.Fatal(err)
-	}
+	refusePause(t, l)
 	l.poll(t, other.String())
 	if res, _ := l.s.poll(t, l.env, asBearer(l.key)); res.StatusCode != 500 {
 		t.Fatalf("recovery failure hidden: %d", res.StatusCode)
@@ -157,9 +172,59 @@ func TestWorkerDispatchRecoveryFailureDoesNotBlockOtherSessions(t *testing.T) {
 	if countEventType(t, l.s, l.sid, "user.tool_result") != 0 {
 		t.Fatal("partially settled a failed recovery")
 	}
+	var yielded bool
+	if err := l.s.pool.QueryRow(ctx, `SELECT recovery_deferred_at IS NOT NULL AND acknowledged_at IS NOT NULL
+        AND lease_expires_at < now() AND state='starting' FROM work_items WHERE id=$1`, l.id).Scan(&yielded); err != nil || !yielded {
+		t.Fatalf("failed handout changed or did not yield: %v %v", yielded, err)
+	}
 	if _, err := l.s.pool.Exec(ctx, `DROP TRIGGER refuse_pause ON events`); err != nil {
 		t.Fatal(err)
 	}
 	l.poll(t, "")
 	l.checkLost(t, use)
+}
+
+func TestWorkerDispatchPollPassesFailedBacklog(t *testing.T) {
+	l := dispatchFixture(t)
+	ctx, pool, env := t.Context(), l.s.pool, domain.ID(l.env)
+	const backlog = 64
+	for range backlog {
+		sid := pgtest.NewSessionInEnv(t, pool, env)
+		appendOn(t, l.s, sid.String(), "", false, domain.EventAgentToolUse, allowBashCall)
+		enqueueOn(t, l.s, l.env, sid.String())
+	}
+	// A read can be reclaimed even if writing any pause notice fails.
+	read := pgtest.NewSessionInEnv(t, pool, env)
+	appendOn(t, l.s, read.String(), "", false, domain.EventAgentToolUse, strings.Replace(allowBashCall, "bash", "read", 1))
+	enqueueOn(t, l.s, l.env, read.String())
+	tag, err := pool.Exec(ctx, `UPDATE work_items SET state='starting', acknowledged_at=now()-interval '20 seconds',
+        lease_expires_at=now()-interval '10 seconds' WHERE environment_id=$1`, env)
+	if err != nil || tag.RowsAffected() != backlog+1 {
+		t.Fatalf("expire: %v %v", tag, err)
+	}
+	enqueueOn(t, l.s, l.env, l.sid)
+	refusePause(t, l)
+	l.poll(t, l.sid)
+	for range 2 {
+		res, raw := l.s.poll(t, l.env, asBearer(l.key))
+		if res.StatusCode == http.StatusInternalServerError {
+			continue
+		}
+		if res.StatusCode != http.StatusOK || !strings.Contains(raw, read.String()) {
+			t.Fatalf("wrong handout: %d %s", res.StatusCode, raw)
+		}
+		return
+	}
+	t.Fatal("failed recoveries starved a reclaimable read")
+}
+
+func refusePause(t *testing.T, l workerLease) {
+	t.Helper()
+	if _, err := l.s.pool.Exec(t.Context(), `
+ CREATE FUNCTION refuse_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'injected pause failure'; END $$;
+ CREATE TRIGGER refuse_pause BEFORE INSERT ON events FOR EACH ROW
+ WHEN (NEW.type='session.error') EXECUTE FUNCTION refuse_pause()`); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -113,11 +113,16 @@ func otherDriverEffects(ctx context.Context, tx pgx.Tx, sid domain.ID, env domai
 		return DispatchedTools(ctx, tx, sid, domain.EventAgentMCPToolUse)
 	}
 	if env == domain.EnvSelfHosted {
+		// Serialize the first stock acknowledgement with the pause.
+		// A worker that hasn't acknowledged yet must see the closed
+		// calls when it reads the log. Lock queued handouts too.
 		var stock bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_items
-    WHERE session_id=$1 AND workspace_id=$2 AND kind='tool_exec'
-      AND state IN ('starting','active','stopping') AND acknowledged_at IS NOT NULL
-      AND dispatch_work_id IS DISTINCT FROM id)`, sid, workspace.ID(ctx)).Scan(&stock); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(bool_or(acknowledged_at IS NOT NULL
+               AND dispatch_work_id IS DISTINCT FROM id),false)
+            FROM (SELECT id, acknowledged_at, dispatch_work_id FROM work_items
+              WHERE session_id=$1 AND workspace_id=$2 AND kind='tool_exec'
+                AND state IN ('queued','starting','active','stopping')
+              FOR UPDATE) AS handouts`, sid, workspace.ID(ctx)).Scan(&stock); err != nil {
 			return nil, err
 		}
 		if stock {

@@ -179,8 +179,9 @@ type Work struct {
 const workColumns = `id, environment_id, session_id, state, metadata, created_at,
 	acknowledged_at, started_at, stop_requested_at, stopped_at, last_heartbeat, trace_context`
 
-// WorkerClaim records the protocol of the previous acknowledgement.
+// WorkerClaim identifies the handout and protocol before a reclaim.
 type WorkerClaim struct {
+	ID              domain.ID
 	ReportsDispatch bool
 }
 
@@ -499,7 +500,8 @@ func (q *Queue) Poll(ctx context.Context, envID domain.ID, reclaim time.Duration
 // with a row that depends on it (the work API's sessions token, plan 36
 // decision 15), or the pool. Scan candidates in queue order until a claim
 // succeeds. Only acknowledged work needs a session lock for recovery.
-// Never wait on it while holding the work row (#643). A winding-down
+// After a failed settlement prefer unacknowledged work for this poll.
+// Never wait on a session while holding the work row (#643). A winding-down
 // worker still owns calls even if another trigger has enqueued a new item.
 func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time.Duration, failed ...string) (*Work, error) {
 	var claimed bool
@@ -513,7 +515,7 @@ func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time
 		    JOIN workspaces ws ON ws.id = w.workspace_id AND ws.archived_at IS NULL
 		    WHERE w.environment_id = $1 AND e.kind = 'self_hosted'
 		      AND w.kind = 'tool_exec'
-		      AND w.session_id <> ALL($4::text[])
+		      AND w.id <> ALL($4::text[])
 		      AND NOT EXISTS (
 		          SELECT 1 FROM work_items old
 		          WHERE old.session_id = w.session_id AND old.kind = 'tool_exec' AND old.state = 'stopping'
@@ -522,7 +524,8 @@ func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time
 		            (w.state = 'queued' AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
 		         OR (w.state IN ('starting', 'active') AND w.lease_expires_at < now())
 		      )
-		    ORDER BY w.created_at
+		    ORDER BY (cardinality($4::text[])>0 AND w.state<>'queued'),
+                     COALESCE(w.recovery_deferred_at,w.created_at)
 		    FOR SHARE OF ws SKIP LOCKED FOR UPDATE OF w SKIP LOCKED
 		 ), picked AS (
 		    SELECT pid, claimed, previous_reports FROM candidates c
@@ -538,13 +541,14 @@ func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time
 		     last_heartbeat   = NULL,
 		     acknowledged_at  = NULL,
 		     dispatch_work_id = NULL,
+             recovery_deferred_at = NULL,
 		     started_at       = CASE WHEN t.state = 'queued' THEN COALESCE(t.started_at, t.created_at) ELSE now() END,
 		     lease_expires_at = now() + make_interval(secs => $2),
 		     updated_at       = now()
 		 FROM picked p
 		 WHERE t.id = p.pid
-		 RETURNING `+workColumns+`, p.claimed, p.previous_reports`,
-		envID, reclaim.Seconds(), domain.NewID("work"), append([]string{}, failed...)), &claimed, &prev.ReportsDispatch)
+		 RETURNING `+workColumns+`, p.claimed, p.pid, p.previous_reports`,
+		envID, reclaim.Seconds(), domain.NewID("work"), append([]string{}, failed...)), &claimed, &prev.ID, &prev.ReportsDispatch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -929,4 +933,16 @@ func (q *Queue) Complete(ctx context.Context, db DB, item *Item) error {
 		return fmt.Errorf("queue: complete %s: %w", item.ID, ErrLeaseLost)
 	}
 	return nil
+}
+
+// YieldRecoveries moves failed settlements behind work already waiting.
+// The claim was rolled back. Match only those original expired handouts,
+// skipping any since renewed, replaced or already being recovered.
+func (q *Queue) YieldRecoveries(ctx context.Context, envID domain.ID, ids []string) error {
+	_, err := q.pool.Exec(ctx, `UPDATE work_items SET recovery_deferred_at=statement_timestamp()
+        WHERE id IN (SELECT id FROM work_items
+          WHERE environment_id=$1 AND workspace_id=$2 AND id=ANY($3::text[])
+            AND kind='tool_exec' AND state IN ('starting','active') AND lease_expires_at<now()
+          FOR UPDATE SKIP LOCKED)`, envID, workspace.ID(ctx), ids)
+	return err
 }

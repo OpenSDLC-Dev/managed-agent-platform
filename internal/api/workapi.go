@@ -105,6 +105,15 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 	// Limit work per poll. After a failed recovery, try a different
 	// session. If none can be delivered, report the first failure.
 	var failed []string
+	// A full page of persistent failures must not hide later
+	// recoveries on every poll. Only queue order changes after rollback.
+	defer func() {
+		if len(failed) > 0 {
+			if err := s.queue.YieldRecoveries(ctx, envID, failed); err != nil {
+				slog.WarnContext(ctx, "could not rotate failed recoveries", "environment", envID, "error", err)
+			}
+		}
+	}()
 	var firstErr error
 	for range 50 {
 		var item *queue.Work
@@ -145,7 +154,7 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 				firstErr = err
 			}
 			slog.WarnContext(ctx, "worker recovery rolled back", "session", item.SessionID, "error", err)
-			failed = append(failed, item.SessionID.String())
+			failed = append(failed, item.Previous.ID.String())
 			continue
 		}
 		if item == nil {
