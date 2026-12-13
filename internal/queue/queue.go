@@ -586,20 +586,19 @@ type AbandonedWork struct {
 	SessionID domain.ID
 }
 
-// ListAbandoned lists the environment's abandoned wind-downs: candidates for
-// FinalizeAbandoned, which re-checks each row under its own transaction — so
-// this is a plain bounded read, and a candidate a concurrent poll settles
-// first is simply not settled twice. Bounded to 50 per call; the rest drain
-// on the polls that follow.
+// ListAbandoned skips busy handouts before limiting a poll
+// to 50 candidates. The statement releases its locks before settlement,
+// so FinalizeAbandoned rechecks each item in the caller's transaction.
 func (q *Queue) ListAbandoned(ctx context.Context, envID domain.ID) ([]AbandonedWork, error) {
 	rows, err := q.pool.Query(ctx,
-		`SELECT id, session_id FROM work_items
-		 WHERE environment_id = $1 AND kind = 'tool_exec'
-		   AND state = 'stopping'
-		   AND (lease_expires_at IS NULL
-		        OR lease_expires_at < now()
-		           AND (stop_requested_at IS NULL OR stop_requested_at < now() - make_interval(secs => $2)))
-		 LIMIT 50`, envID, WindDown.Seconds())
+		`SELECT w.id, w.session_id FROM work_items w
+         WHERE w.environment_id=$1 AND w.kind='tool_exec'
+           AND w.state='stopping'
+           AND (w.lease_expires_at IS NULL
+                OR w.lease_expires_at < now()
+                   AND (w.stop_requested_at IS NULL OR w.stop_requested_at < now() - make_interval(secs => $2)))
+         ORDER BY COALESCE(w.recovery_deferred_at,w.created_at), w.id
+         LIMIT 50 FOR UPDATE SKIP LOCKED`, envID, WindDown.Seconds())
 	if err != nil {
 		return nil, fmt.Errorf("queue: list abandoned %s: %w", envID, err)
 	}
@@ -626,16 +625,18 @@ func (q *Queue) ListAbandoned(ctx context.Context, envID domain.ID) ([]Abandoned
 // concurrent poll settled first — reports false and is left alone.
 func (q *Queue) FinalizeAbandoned(ctx context.Context, db DB, envID, workID domain.ID) (bool, error) {
 	tag, err := db.Exec(ctx,
-		`UPDATE work_items
-		 SET state            = 'stopped',
-		     stopped_at       = now(),
-		     lease_expires_at = NULL,
-		     updated_at       = now()
-		 WHERE id = $1 AND environment_id = $2 AND kind = 'tool_exec'
-		   AND state = 'stopping'
-		   AND (lease_expires_at IS NULL
-		        OR lease_expires_at < now()
-		           AND (stop_requested_at IS NULL OR stop_requested_at < now() - make_interval(secs => $3)))`,
+		`WITH expired AS (
+          SELECT id FROM work_items
+          WHERE id=$1 AND environment_id=$2 AND kind='tool_exec'
+            AND state='stopping'
+            AND (lease_expires_at IS NULL
+                 OR lease_expires_at < now()
+                    AND (stop_requested_at IS NULL OR stop_requested_at < now() - make_interval(secs => $3)))
+          FOR UPDATE SKIP LOCKED
+         )
+         UPDATE work_items SET state='stopped', stopped_at=now(),
+                lease_expires_at=NULL, updated_at=now()
+         WHERE id IN (SELECT id FROM expired)`,
 		workID, envID, WindDown.Seconds())
 	if err != nil {
 		return false, fmt.Errorf("queue: finalize abandoned %s: %w", workID, err)
@@ -942,7 +943,11 @@ func (q *Queue) YieldRecoveries(ctx context.Context, envID domain.ID, ids []stri
 	_, err := q.pool.Exec(ctx, `UPDATE work_items SET recovery_deferred_at=statement_timestamp()
         WHERE id IN (SELECT id FROM work_items
           WHERE environment_id=$1 AND workspace_id=$2 AND id=ANY($3::text[])
-            AND kind='tool_exec' AND state IN ('starting','active') AND lease_expires_at<now()
-          FOR UPDATE SKIP LOCKED)`, envID, workspace.ID(ctx), ids)
+            AND kind='tool_exec' AND (
+                (state IN ('starting','active') AND lease_expires_at<now())
+             OR (state='stopping' AND (lease_expires_at IS NULL
+                   OR lease_expires_at<now() AND (stop_requested_at IS NULL
+                     OR stop_requested_at<now()-make_interval(secs => $4)))))
+          FOR UPDATE SKIP LOCKED)`, envID, workspace.ID(ctx), ids, WindDown.Seconds())
 	return err
 }

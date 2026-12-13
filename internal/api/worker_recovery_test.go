@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -112,6 +113,16 @@ func TestWorkerDispatchMixedCalls(t *testing.T) {
 				if paused, err := events.NewLog(l.s.pool).PauseDispatched(ctx, tx, sid, domain.EventAgentMCPToolUse, events.UnknownTool{}); err != nil || !paused {
 					t.Fatalf("MCP pause: %v %v", paused, err)
 				}
+				if mode == "mcp-first-stock" {
+					// The worker can still serve other threads while MCP
+					// settles this one. Heartbeats must not wait on it.
+					beatCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					defer cancel()
+					beat, err := q.Heartbeat(beatCtx, domain.ID(l.env), domain.ID(l.id), queue.NoHeartbeat, 30)
+					if err != nil || !beat.LeaseExtended {
+						t.Fatalf("heartbeat during MCP pause: %v %v", beat, err)
+					}
+				}
 				var ack <-chan reply
 				var beforeCommit time.Time
 				if mode == "mcp-before-ack" {
@@ -185,37 +196,66 @@ func TestWorkerDispatchRecoveryFailureDoesNotBlockOtherSessions(t *testing.T) {
 }
 
 func TestWorkerDispatchPollPassesFailedBacklog(t *testing.T) {
-	l := dispatchFixture(t)
-	ctx, pool, env := t.Context(), l.s.pool, domain.ID(l.env)
-	const backlog = 64
-	for range backlog {
-		sid := pgtest.NewSessionInEnv(t, pool, env)
-		appendOn(t, l.s, sid.String(), "", false, domain.EventAgentToolUse, allowBashCall)
-		enqueueOn(t, l.s, l.env, sid.String())
+	for _, tc := range []struct{ name, state, hold string }{
+		{"claim failure", "starting", ""},
+		{"stop failure", "stopping", ""},
+		{"busy sessions", "stopping", `SELECT id FROM sessions WHERE environment_id=$1 AND id<>$2 AND id<>$3 FOR UPDATE`},
+		{"busy handouts", "stopping", `SELECT id FROM work_items WHERE environment_id=$1 AND session_id<>$2 AND session_id<>$3 AND state='stopping' FOR UPDATE`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := tc.state
+			l := dispatchFixture(t)
+			ctx, pool, env := t.Context(), l.s.pool, domain.ID(l.env)
+			const backlog = 64
+			for range backlog {
+				sid := pgtest.NewSessionInEnv(t, pool, env)
+				appendOn(t, l.s, sid.String(), "", false, domain.EventAgentToolUse, allowBashCall)
+				enqueueOn(t, l.s, l.env, sid.String())
+			}
+			// A read can be reclaimed even if writing any pause notice fails.
+			read := pgtest.NewSessionInEnv(t, pool, env)
+			appendOn(t, l.s, read.String(), "", false, domain.EventAgentToolUse, strings.Replace(allowBashCall, "bash", "read", 1))
+			enqueueOn(t, l.s, l.env, read.String())
+			tag, err := pool.Exec(ctx, `UPDATE work_items SET state=$2, acknowledged_at=now()-interval '3 minutes',
+        stop_requested_at=CASE WHEN $2='stopping' THEN now()-interval '2 minutes' END,
+        lease_expires_at=now()-interval '10 seconds' WHERE environment_id=$1`, env, state)
+			if err != nil || tag.RowsAffected() != backlog+1 {
+				t.Fatalf("expire: %v %v", tag, err)
+			}
+			enqueueOn(t, l.s, l.env, l.sid)
+			if state == "stopping" {
+				// An independent trigger may already have queued the next handout.
+				// It cannot be delivered until this session's old stop settles.
+				enqueueOn(t, l.s, l.env, read.String())
+			}
+			if tc.hold == "" {
+				refusePause(t, l)
+			} else {
+				tx, err := pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				tag, err := tx.Exec(ctx, tc.hold, env, read.String(), l.sid)
+				if err != nil || tag.RowsAffected() != backlog {
+					t.Fatalf("hold: %v %v", tag, err)
+				}
+			}
+			l.poll(t, l.sid)
+			for range 2 {
+				res, raw := l.s.poll(t, l.env, asBearer(l.key))
+				if (tc.hold == "" && res.StatusCode == http.StatusInternalServerError) ||
+					(state == "stopping" && res.StatusCode == http.StatusOK && strings.TrimSpace(raw) == "null") {
+					continue
+				}
+				if res.StatusCode != http.StatusOK || !strings.Contains(raw, read.String()) {
+					t.Fatalf("wrong handout: %d %s", res.StatusCode, raw)
+				}
+				return
+			}
+			t.Fatal("failed recoveries starved a reclaimable read")
+		})
 	}
-	// A read can be reclaimed even if writing any pause notice fails.
-	read := pgtest.NewSessionInEnv(t, pool, env)
-	appendOn(t, l.s, read.String(), "", false, domain.EventAgentToolUse, strings.Replace(allowBashCall, "bash", "read", 1))
-	enqueueOn(t, l.s, l.env, read.String())
-	tag, err := pool.Exec(ctx, `UPDATE work_items SET state='starting', acknowledged_at=now()-interval '20 seconds',
-        lease_expires_at=now()-interval '10 seconds' WHERE environment_id=$1`, env)
-	if err != nil || tag.RowsAffected() != backlog+1 {
-		t.Fatalf("expire: %v %v", tag, err)
-	}
-	enqueueOn(t, l.s, l.env, l.sid)
-	refusePause(t, l)
-	l.poll(t, l.sid)
-	for range 2 {
-		res, raw := l.s.poll(t, l.env, asBearer(l.key))
-		if res.StatusCode == http.StatusInternalServerError {
-			continue
-		}
-		if res.StatusCode != http.StatusOK || !strings.Contains(raw, read.String()) {
-			t.Fatalf("wrong handout: %d %s", res.StatusCode, raw)
-		}
-		return
-	}
-	t.Fatal("failed recoveries starved a reclaimable read")
 }
 
 func refusePause(t *testing.T, l workerLease) {
@@ -226,5 +266,59 @@ func refusePause(t *testing.T, l workerLease) {
  CREATE TRIGGER refuse_pause BEFORE INSERT ON events FOR EACH ROW
  WHEN (NEW.type='session.error') EXECUTE FUNCTION refuse_pause()`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWorkerDispatchLeaseStartsAfterLock(t *testing.T) {
+	for _, mode := range []string{"first heartbeat", "extension", "graceful stop", "force stop"} {
+		t.Run(mode, func(t *testing.T) {
+			l := dispatchFixture(t)
+			l.add(t, allowBashCall)
+			l.reserve(t)
+			l.ack(t, "")
+			ctx := t.Context()
+			var body any
+			path := l.path() + "/stop"
+			stop := strings.HasSuffix(mode, "stop")
+			if stop {
+				body = map[string]any{"force": mode == "force stop"}
+			} else {
+				expected := queue.NoHeartbeat
+				if mode == "extension" {
+					r, err := queue.New(l.s.pool).Heartbeat(ctx, domain.ID(l.env), domain.ID(l.id), queue.NoHeartbeat, 30)
+					if err != nil || r.LastHeartbeat == nil {
+						t.Fatalf("first heartbeat: %v %v", r, err)
+					}
+					expected = r.LastHeartbeat.UTC().Format(time.RFC3339Nano)
+				}
+				path = l.path() + "/heartbeat?expected_last_heartbeat=" + expected + "&desired_ttl_seconds=1"
+			}
+			tx, err := l.s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM work_items WHERE id=$1 FOR UPDATE`, l.id); err != nil {
+				t.Fatal(err)
+			}
+			req := l.s.sendAsync(http.MethodPost, path, body, asBearer(l.key))
+			waitUntilBlockedOnALock(t, l.s.pool, int(tx.Conn().PgConn().PID()), req)
+			var before time.Time
+			if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if r := awaitReply(t, req); r.err != nil || r.code != http.StatusOK {
+				t.Fatalf("%s: %d %v", mode, r.code, r.err)
+			}
+			var timely bool
+			if err := l.s.pool.QueryRow(ctx, `SELECT CASE WHEN $2 THEN stop_requested_at>=$3
+     ELSE last_heartbeat>=$3 AND lease_expires_at=last_heartbeat+interval '1 second' END
+     FROM work_items WHERE id=$1`, l.id, stop, before).Scan(&timely); err != nil || !timely {
+				t.Fatalf("%s timestamp predates row lock: %v %v", mode, timely, err)
+			}
+		})
 	}
 }

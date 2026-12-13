@@ -777,6 +777,7 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 		return err
 	}
 	var failures error
+	var deferred []string
 	for _, it := range items {
 		tx, err := s.pool.Begin(ctx)
 		if err != nil {
@@ -788,6 +789,9 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 			err := tx.QueryRow(ctx, `SELECT 1 FROM sessions WHERE id = $1 AND workspace_id=$2 FOR UPDATE SKIP LOCKED`,
 				it.SessionID.String(), workspace.ID(ctx)).Scan(&one)
 			if errors.Is(err, pgx.ErrNoRows) {
+				// The session lock is busy. Let the next poll reach
+				// work beyond this batch instead of trying it again.
+				deferred = append(deferred, it.ID.String())
 				return nil
 			}
 			if err != nil {
@@ -806,11 +810,15 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 			return tx.Commit(ctx)
 		}()
 		if err != nil {
+			deferred = append(deferred, it.ID.String())
 			failures = errors.Join(failures, err)
 			if ctx.Err() != nil {
 				break
 			}
 		}
+	}
+	if len(deferred) > 0 {
+		failures = errors.Join(failures, s.queue.YieldRecoveries(ctx, envID, deferred))
 	}
 	return failures
 }
