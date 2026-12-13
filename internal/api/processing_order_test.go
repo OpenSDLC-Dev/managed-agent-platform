@@ -124,7 +124,7 @@ func TestTheRunnersInterruptWritesItsResultsFirst(t *testing.T) {
 	}
 
 	want := []string{"session.status_running", "session.thread_status_running", "user.message",
-		"agent.tool_use", "agent.tool_result", "user.interrupt",
+		"agent.tool_use", "user.tool_result", "user.interrupt",
 		"session.thread_status_idle", "session.usage", "session.status_idle"}
 	if got := s.eventTypes(sid); !sameStrings(got, want) {
 		t.Fatalf("event log = %v, want %v", got, want)

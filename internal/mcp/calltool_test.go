@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -53,6 +54,19 @@ func serveToolCall(t *testing.T, result func(params json.RawMessage) map[string]
 func serveToolCallWithHeaders(t *testing.T, result func(params json.RawMessage) map[string]any) (
 	url string, seen *atomic.Pointer[json.RawMessage], headers func() map[string]string) {
 	t.Helper()
+	return serveCallReply(t, func(w http.ResponseWriter, id, params json.RawMessage) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  result(params),
+		})
+	})
+}
+
+func serveCallReply(t *testing.T, reply func(http.ResponseWriter, json.RawMessage, json.RawMessage)) (
+	url string, seen *atomic.Pointer[json.RawMessage], headers func() map[string]string) {
+	t.Helper()
 	seen = &atomic.Pointer[json.RawMessage]{}
 	var mu sync.Mutex
 	seenHeaders := map[string]string{}
@@ -85,12 +99,7 @@ func serveToolCallWithHeaders(t *testing.T, result func(params json.RawMessage) 
 		seenHeaders[req.Method] = r.Header.Get("traceparent")
 		mu.Unlock()
 		seen.Store(&params)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"result":  result(req.Params),
-		})
+		reply(w, req.ID, params)
 	}))
 	t.Cleanup(ts.Close)
 	return ts.URL, seen, func() map[string]string {
@@ -802,5 +811,137 @@ func TestRequestsWithoutATraceCarryNoTraceparent(t *testing.T) {
 		if header != "" {
 			t.Errorf("%s carries a traceparent header %q with no active span", method, header)
 		}
+	}
+}
+
+// Empty success, a structured answer and an explicit failure all carry a
+// verdict. A proxy substituting a null or unrelated object does not.
+func TestCallToolRequiresAnOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		result  map[string]any
+		unknown bool
+	}{
+		{"null", nil, true},
+		{"empty object", map[string]any{}, true},
+		{"null content", map[string]any{"content": nil}, true},
+		{"unrelated", map[string]any{"status": "upstream unavailable"}, true},
+		{"empty content", map[string]any{"content": []any{}}, false},
+		{"structured", map[string]any{"structuredContent": map[string]any{"saved": true}}, false},
+		{"failure", map[string]any{"isError": true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, _ := serveToolCall(t, func(json.RawMessage) map[string]any { return tc.result })
+			res, err := connect(t, url).CallTool(t.Context(), "echo", nil)
+			if tc.unknown {
+				if err == nil || errors.Is(err, mcp.ErrServerAnswered) || res != nil {
+					t.Fatalf("want unconfirmed result, got %+v err=%v", res, err)
+				}
+			} else if err != nil || res == nil || res.IsError != (tc.result["isError"] == true) {
+				t.Fatalf("answer=%+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestCallToolMatchesEmptyResultsByIDValue(t *testing.T) {
+	for _, suffix := range []string{".0", "e0", "00E-2", ".75"} {
+		t.Run(suffix, func(t *testing.T) {
+			url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				// A string ID with the same spelling belongs to a different call.
+				fmt.Fprintf(w, "data: "+`{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}`+"\n\n", id)
+				fmt.Fprintf(w, `event: message
+data: {"jsonrpc":"2.0","id":%s%s,
+data: "result":{"content":[]}}
+
+`, id, suffix)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result, err := connect(t, url).CallTool(ctx, "echo", nil)
+			if suffix == ".75" {
+				if err == nil || errors.Is(err, mcp.ErrServerAnswered) || result != nil {
+					t.Fatalf("fractional ID accepted: %+v %v", result, err)
+				}
+			} else if err != nil || result == nil || result.IsError || len(result.Content) > 0 {
+				t.Fatalf("empty result: %+v %v", result, err)
+			}
+		})
+	}
+}
+
+// The SDK takes the first frame whose numeric ID converts to the request's
+// integer. A later frame must never validate a different result it consumed.
+func TestCallToolConfirmsTheReplyTheSDKUsed(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix, body string
+	}{
+		{"rounded empty", ".000000000000000001", `"result":{"content":[]}`},
+		{"text", ".75", `"result":{"content":[{"type":"text","text":"other call"}]}`},
+		{"structured", ".75", `"result":{"structuredContent":{"ok":true}}`},
+		{"failure", ".75", `"result":{"isError":true}`},
+		{"mixed case code", "", `"error":{"Code":504,"message":"lost"}`},
+		{"mixed case message", "", `"error":{"code":0,"Message":"lost"}`},
+		{"mixed case content", "", `"result":{"Content":[]}`},
+		{"mixed case result", "", `"Result":{"content":[]}`},
+		{"other ID spelling", "", `"ID":99,"result":{}`},
+		{"other method spelling", "", `"Method":"update","error":{}`},
+		{"trailing object", "", `"result":{}} {"other":null`},
+		{"unmarked input", "", `"result":{"inputRequests":{}}`},
+		{"completed input", "", `"result":{"resultType":"complete","inputRequests":{},"content":[]}`},
+		{"ambiguous input", "", `"result":{"resultType":"input_required","inputRequests":{},"content":[{"type":"text","text":"saved"}]}`},
+		{"empty error", "", `"error":{}`},
+		{"missing code", "", `"error":{"message":"lost"}`},
+		{"missing message", "", `"error":{"code":-32601}`},
+		{"irrelevant result beside error", "", `"result":1,"error":{"code":-32601,"message":"lost"}`},
+		{"both outcomes", "", `"result":{"content":[]},"error":{"code":-32601,"message":"lost"}`},
+		{"rpc error", ".75", `"error":{"code":-32601,"message":"other method"}`},
+		{"input", ".75", `"result":{"resultType":"input_required","inputRequests":{}}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+				var calls atomic.Int32
+				url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+					calls.Add(1)
+					wrong := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s%s,%s}`, id, tc.suffix, tc.body)
+					if !stream {
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprint(w, wrong)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: %s\n\ndata: "+`{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}`+"\n\n", wrong, id)
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				result, err := connect(t, url).CallTool(ctx, "echo", nil)
+				if err == nil || errors.Is(err, mcp.ErrServerAnswered) || result != nil || calls.Load() != 1 {
+					t.Fatalf("calls=%d answer=%+v err=%v", calls.Load(), result, err)
+				}
+			})
+		}
+	}
+}
+
+// Both fields are present, even when their values are the Go zero values.
+func TestCallToolAcceptsZeroValuedRPCError(t *testing.T) {
+	url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":0,"message":""}}`, id)
+	})
+	if result, err := connect(t, url).CallTool(t.Context(), "echo", nil); result != nil || !errors.Is(err, mcp.ErrServerAnswered) {
+		t.Fatalf("zero-valued error: %+v %v", result, err)
+	}
+}
+
+// An extension with a lookalike field name must not replace a real field.
+func TestCallToolIgnoresDifferentlyCasedExtensions(t *testing.T) {
+	url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"ID":99,"Method":"extension","result":{"content":[],"Content":null},"Error":{"message":"unused"}}`, id)
+	})
+	if result, err := connect(t, url).CallTool(t.Context(), "echo", nil); err != nil || result == nil || len(result.Content) != 0 || result.IsError {
+		t.Fatalf("empty result: %+v %v", result, err)
 	}
 }

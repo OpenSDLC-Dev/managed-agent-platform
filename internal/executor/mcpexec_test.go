@@ -1250,7 +1250,7 @@ func TestMCPCallPassReportsProgressPerCall(t *testing.T) {
 	results, faultErr, runErr := h.exec.runMCPTools(context.Background(), sess.envConfig,
 		sess.vaultIDs, threads,
 		&mcpSpiller{exec: h.exec, sid: item.SessionID, sess: sess},
-		calls, queue.MCPLookupRetry{}, func() { reports++ })
+		calls, item, func() { reports++ })
 	if faultErr != nil || runErr != nil {
 		t.Fatalf("runMCPTools: fault=%v run=%v", faultErr, runErr)
 	}
@@ -1273,11 +1273,7 @@ func TestMCPCallPassReportsProgressPerCall(t *testing.T) {
 	}
 }
 
-// TestAStalledMCPPassKeepsTheCallsThatAnswered: an MCP call that returned ran in
-// someone else's system, and its side effect is spent — a second run is a second
-// write to a third-party server, which no retry can undo. So a stall commits the
-// answers it has and hands the item back for the rest, exactly as the tool_exec
-// lane does; a lost lease still commits nothing.
+// The confirmed answer survives. The unanswered dispatch blocks replay.
 func TestAStalledMCPPassKeepsTheCallsThatAnswered(t *testing.T) {
 	release := make(chan struct{})
 	url := mcptest.Server(t,
@@ -1294,7 +1290,7 @@ func TestAStalledMCPPassKeepsTheCallsThatAnswered(t *testing.T) {
 	})
 	h.declareListedMCPServers(t, [2]string{"docs", url})
 	answered := h.appendMCPToolUse(t, "docs", "quick", `{}`)
-	h.appendMCPToolUse(t, "docs", "wedged", `{}`)
+	wedged := h.appendMCPToolUse(t, "docs", "wedged", `{}`)
 	h.enqueueMCP(t)
 
 	item, err := h.queue.Claim(context.Background(), queue.MCPExec, 1500*time.Millisecond)
@@ -1316,30 +1312,12 @@ func TestAStalledMCPPassKeepsTheCallsThatAnswered(t *testing.T) {
 	}
 
 	results := h.mcpResults(t)
-	if len(results) != 1 {
-		t.Fatalf("results = %d, want 1 (the call that answered before the stall must not be re-run)", len(results))
+	if len(results) != 2 || results[0]["mcp_tool_use_id"] != answered || results[0]["is_error"] == true || blocksOf(t, results[0])[0]["text"] != "answered" {
+		t.Fatalf("lost the confirmed prefix: %v", results)
 	}
-	if results[0]["mcp_tool_use_id"] != answered {
-		t.Errorf("kept %v, want the answer to the call that finished (%s)", results[0]["mcp_tool_use_id"], answered)
-	}
-	// The item is handed back for the call the stall cut short, never completed
-	// over: Enqueue is keyed (session, kind), so a second mcp_exec would be
-	// dropped on conflict and nothing would ever answer it.
-	if n := h.liveOf(t, queue.MCPExec); n != 1 {
-		t.Errorf("live mcp_exec = %d, want 1 (requeued for the unanswered call)", n)
-	}
-	if n := h.liveOf(t, queue.ModelTurn); n != 0 {
-		t.Errorf("live model_turn = %d, want 0 (a call is still unanswered)", n)
-	}
+	h.checkLostMCP(t, wedged)
 }
 
-// TestAStalledMCPPassWithNothingAnsweredStillNamesTheCall: the exit taken when a
-// stall leaves *nothing* to commit. It has no results to protect, so it settles
-// nothing and lets the reclaim re-derive the pass — but the call it was inside
-// when the budget ran out is the first one, and the fault is the only place its
-// tool_use id is ever written down. Returning the bare sentinel there would
-// leave an operator a stalled item with no way to tell which call wedged, which
-// is the question they will actually have (#383).
 func TestAStalledMCPPassWithNothingAnsweredStillNamesTheCall(t *testing.T) {
 	release := make(chan struct{})
 	url := mcptest.Server(t, mcptest.Tool{Name: "wedged", While: func() { <-release }})
@@ -1364,7 +1342,5 @@ func TestAStalledMCPPassWithNothingAnsweredStillNamesTheCall(t *testing.T) {
 	if !strings.Contains(err.Error(), wedged) {
 		t.Errorf("processMCP = %q, want it to name the call the stall cut short (%s)", err, wedged)
 	}
-	if n := len(h.mcpResults(t)); n != 0 {
-		t.Errorf("results = %d, want 0 (nothing answered, so nothing to keep)", n)
-	}
+	h.checkLostMCP(t, wedged)
 }

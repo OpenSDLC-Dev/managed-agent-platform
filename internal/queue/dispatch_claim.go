@@ -14,7 +14,13 @@ import (
 // StartTool uses the immutable claim generation. The lease keeper may
 // concurrently extend the expiry, so only the database reads that value.
 func (q *Queue) StartTool(ctx context.Context, item *Item, id domain.ID) error {
-	if item.Kind != ToolExec {
+	var family domain.EventType
+	switch item.Kind {
+	case ToolExec:
+		family = domain.EventAgentToolUse
+	case MCPExec:
+		family = domain.EventAgentMCPToolUse
+	default:
 		return errors.New("tool dispatch requires a tool claim")
 	}
 	ctx = workspace.WithID(ctx, item.WorkspaceID)
@@ -34,7 +40,7 @@ func (q *Queue) StartTool(ctx context.Context, item *Item, id domain.ID) error {
 		if err != nil {
 			return err
 		}
-		if err := events.StartTool(ctx, tx, item.SessionID, id, domain.EventAgentToolUse); err != nil {
+		if err := events.StartTool(ctx, tx, item.SessionID, id, family); err != nil {
 			return err
 		}
 		return checkDispatchLease(ctx, tx, item.ID)

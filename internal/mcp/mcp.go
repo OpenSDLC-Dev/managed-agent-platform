@@ -147,7 +147,8 @@ type Conn struct {
 	// (401), answered by the server (a 2xx), or neither. Nil on a Conn built
 	// without the transport chain, which marks nothing refused and nothing
 	// answered.
-	auth *authWatch
+	auth    *authWatch
+	replies *toolReplies
 }
 
 // DefaultClient is the guarded HTTP client used when a Config supplies none.
@@ -355,6 +356,8 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	// anywhere above the limit would be a 401 the limit can swallow.
 	httpClient, auth := withAuthWatch(httpClient)
 	httpClient = withResponseLimit(httpClient)
+	replies := &toolReplies{base: httpClient.Transport}
+	httpClient.Transport = replies
 	httpClient, legacy := withLegacyWatch(httpClient)
 	httpClient = withTraceContext(httpClient)
 	if cfg.BearerToken != "" {
@@ -392,6 +395,8 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	// alone, and joining the context's error to a server's real refusal would
 	// make the refusal read as the caller running out of time.
 	if legacy.settle() && connErr != nil && ctx.Err() == nil {
+		// The legacy reader forwards every event name to its JSON-RPC decoder.
+		replies.legacy = true
 		var legacyErr error
 		session, legacyErr = connectOver(ctx, client, legacyTransport{&sdk.SSEClientTransport{
 			Endpoint:   cfg.URL,
@@ -416,7 +421,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		return nil, auth.mark(
 			fmt.Errorf("mcp: connect to %s://%s: %w", endpoint.Scheme, endpoint.Host, connErr))
 	}
-	return &Conn{session: session, auth: auth}, nil
+	return &Conn{session: session, auth: auth, replies: replies}, nil
 }
 
 // connectOver runs the SDK's handshake over one transport and closes the

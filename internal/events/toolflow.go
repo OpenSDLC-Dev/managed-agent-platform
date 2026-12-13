@@ -873,7 +873,7 @@ func payloadString(payload json.RawMessage, key string) (string, error) {
 // every case. docs/DIVERGENCES.md holds the decision; read it before changing
 // this row.
 //
-// thread marks the one shape whose wire object carries a session_thread_id; the
+// thread marks a result whose wire object carries a session_thread_id. The
 // two agent.* results have no such field (verified against the SDK's event
 // types).
 var toolUseAnswer = map[domain.EventType]struct {
@@ -925,7 +925,7 @@ const InterruptResultText = "Tool execution was interrupted before completion. P
 // package already owns — which result type answers which use type, under which
 // reference key — and one definition is what keeps them from drifting apart.
 //
-// For the agent.tool_use family this is now recorded rather than inferred: the
+// For cloud agent.tool_use this is now recorded rather than inferred: the
 // reference answers an abandoned call with an agent.tool_result carrying
 // is_error true, exactly one text block, a tool_use_id naming the tool-use
 // *event* id, and a populated processed_at — all four of which this already
@@ -934,15 +934,21 @@ const InterruptResultText = "Tool execution was interrupted before completion. P
 // by tool_use_id (2026-10-22-duplicate-result-edges, setup.json idx 25), where
 // this writes a user.custom_tool_result, for the reason toolUseAnswer gives.
 // The MCP arm stays inferred (docs/DIVERGENCES.md).
-func InterruptResults(uses []ToolUseRef) ([]NewEvent, error) {
-	return closeToolCalls(uses, func(string) string { return InterruptResultText })
+func InterruptResults(uses []ToolUseRef, env domain.EnvironmentKind) ([]NewEvent, error) {
+	return closeToolCalls(uses, env, func(string) string { return InterruptResultText })
 }
 
-func closeToolCalls(uses []ToolUseRef, message func(string) string) ([]NewEvent, error) {
+func closeToolCalls(uses []ToolUseRef, env domain.EnvironmentKind, message func(string) string) ([]NewEvent, error) {
 	now := time.Now().UTC()
 	out := make([]NewEvent, 0, len(uses))
 	for _, use := range uses {
 		answer, ok := toolUseAnswer[use.Type]
+		// A fresh SDK runner reconciles built-ins only from user.tool_result.
+		// It would execute an interrupted call again on each attach (#429).
+		if env == domain.EnvSelfHosted && use.Type == domain.EventAgentToolUse {
+			answer.result = domain.EventUserToolResult
+			answer.thread = true
+		}
 		if !ok {
 			// Unreachable while this map and toolUseTypes agree; the check is
 			// what keeps them agreeing, since a new tool-use type with no answer

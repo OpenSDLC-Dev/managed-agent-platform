@@ -393,3 +393,37 @@ func TestUnknownToolNotifiesCoordinatorAfterChildPause(t *testing.T) {
 		})
 	}
 }
+
+type interruptBeforeEdit struct {
+	*fakeSandbox
+	interrupt func()
+}
+
+func (s *interruptBeforeEdit) ReadFile(ctx context.Context, p string) ([]byte, error) {
+	data, err := s.fakeSandbox.ReadFile(ctx, p)
+	s.interrupt()
+	return data, err
+}
+
+func TestEditInterruptedBeforeDispatchLeavesSiblingRunnable(t *testing.T) {
+	sb := &fakeSandbox{files: map[string]string{"/workspace/note.txt": "old"}}
+	h := newHarnessWith(t, &fakeProvider{sb: sb}, Config{LeaseTTL: time.Minute})
+	child := h.childThread(t, "running")
+	h.appendOn(t, child, domain.EventAgentToolUse, withPerm(`{"name":"edit","input":{"file_path":"note.txt","old_string":"old","new_string":"new"}}`, "allow"))
+	sibling := h.appendOn(t, "", domain.EventAgentToolUse, withPerm(writeUse("other", "ok"), "allow"))
+	h.enqueueToolExec(t)
+	ctx := workspace.WithID(t.Context(), workspace.Default)
+	item, err := h.queue.Claim(ctx, queue.ToolExec, time.Minute)
+	if err != nil || item == nil {
+		t.Fatalf("claim: %v %v", item, err)
+	}
+	uses, err := h.exec.runnableToolUses(ctx, h.sid)
+	if err != nil || len(uses) != 2 {
+		t.Fatalf("uses: %v %v", uses, err)
+	}
+	held := &interruptBeforeEdit{sb, func() { h.sendLookupEvent(t, `{"type":"user.interrupt","session_thread_id":"`+child.String()+`"}`) }}
+	run, err := h.exec.runTools(ctx, held, item, uses, nil, &nestedSkills{}, func() {})
+	if err != nil || len(run.results) != 1 || resultRef(run.results[0]) != sibling || sb.writes != 1 || sb.files["/workspace/note.txt"] != "old" || sb.files["/workspace/other"] != "ok" {
+		t.Fatalf("results=%d writes=%d files=%v err=%v", len(run.results), sb.writes, sb.files, err)
+	}
+}

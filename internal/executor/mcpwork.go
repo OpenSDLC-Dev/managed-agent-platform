@@ -132,6 +132,9 @@ func (e *Executor) processMCP(ctx context.Context, item *queue.Item) (err error)
 	// waiting on this pass, while a listing is wanted by a turn that has not
 	// started. Spending this pass's budget dialling for a catalog would leave
 	// that turn stopped for as long as the dials take.
+	if handled, err := e.recoverDispatch(ctx, item, domain.EventAgentMCPToolUse); err != nil || handled {
+		return err
+	}
 	calls, err := e.runnableMCPToolUses(ctx, item.SessionID)
 	if err != nil {
 		return err

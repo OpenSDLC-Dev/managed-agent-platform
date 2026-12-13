@@ -134,7 +134,7 @@ func TestInterruptEndsATurnStuckOnAnUnansweredToolUse(t *testing.T) {
 	// Processing order (#539): the result the interrupt synthesizes, then the
 	// interrupt, then the idle it ends in — the order the reference recorded.
 	want := []string{"session.status_running", "session.thread_status_running", "user.message",
-		"agent.tool_use", "agent.tool_result", "user.interrupt",
+		"agent.tool_use", "user.tool_result", "user.interrupt",
 		"session.thread_status_idle", "session.usage", "session.status_idle"}
 	if got := s.eventTypes(sessionID); !sameStrings(got, want) {
 		t.Fatalf("event log = %v, want %v", got, want)
@@ -146,16 +146,16 @@ func TestInterruptEndsATurnStuckOnAnUnansweredToolUse(t *testing.T) {
 	}
 	// The abandoned call is answered, or every later replay would carry a
 	// tool_use the model protocol requires a result for.
-	result := lastEventOfType(t, s, sessionID, "agent.tool_result")
+	result := lastEventOfType(t, s, sessionID, "user.tool_result")
 	if result["tool_use_id"] != toolUseID {
-		t.Errorf("agent.tool_result tool_use_id = %v, want %v", result["tool_use_id"], toolUseID)
+		t.Errorf("user.tool_result tool_use_id = %v, want %v", result["tool_use_id"], toolUseID)
 	}
 	if result["is_error"] != true {
-		t.Errorf("agent.tool_result is_error = %v, want true", result["is_error"])
+		t.Errorf("user.tool_result is_error = %v, want true", result["is_error"])
 	}
 	abandonedText(t, result)
 	if result["processed_at"] == nil {
-		t.Errorf("platform-emitted agent.tool_result has a null processed_at")
+		t.Errorf("platform-emitted user.tool_result has a null processed_at")
 	}
 	// Nothing may still be working the interrupted turn.
 	if n := s.liveWork(sessionID, queue.ToolExec); n != 0 {
@@ -176,7 +176,7 @@ func TestInterruptEndsATurnStuckOnAnUnansweredToolUse(t *testing.T) {
 func TestInterruptAnswersEachToolFamilyInItsOwnShape(t *testing.T) {
 	// A result event's family must match its tool use's: a custom tool is
 	// answered by user.custom_tool_result keyed by custom_tool_use_id, a
-	// platform built-in by agent.tool_result keyed by tool_use_id. The custom
+	// self-hosted built-in by user.tool_result keyed by tool_use_id. The custom
 	// answer is not the reference's, on purpose (docs/DIVERGENCES.md, "user.interrupt —
 	// an abandoned custom call is answered with a `user.custom_tool_result`").
 	s := newTestServer(t)
@@ -197,9 +197,9 @@ func TestInterruptAnswersEachToolFamilyInItsOwnShape(t *testing.T) {
 
 	sendEvents(t, s, sessionID, map[string]any{"type": "user.interrupt"})
 
-	agentResult := lastEventOfType(t, s, sessionID, "agent.tool_result")
-	if agentResult["tool_use_id"] != toolID {
-		t.Errorf("agent.tool_result tool_use_id = %v, want %v", agentResult["tool_use_id"], toolID)
+	builtinResult := lastEventOfType(t, s, sessionID, "user.tool_result")
+	if builtinResult["tool_use_id"] != toolID {
+		t.Errorf("user.tool_result tool_use_id = %v, want %v", builtinResult["tool_use_id"], toolID)
 	}
 	customResult := lastEventOfType(t, s, sessionID, "user.custom_tool_result")
 	if customResult["custom_tool_use_id"] != customID {
@@ -211,7 +211,7 @@ func TestInterruptAnswersEachToolFamilyInItsOwnShape(t *testing.T) {
 	}
 	// Both families carry the same answer, and a client reading either one is
 	// told why the call has no real result.
-	abandonedText(t, agentResult)
+	abandonedText(t, builtinResult)
 	abandonedText(t, customResult)
 	// The platform wrote this answer, so it is processed on arrival — not left
 	// looking like a client event still queued behind earlier ones.
@@ -221,7 +221,7 @@ func TestInterruptAnswersEachToolFamilyInItsOwnShape(t *testing.T) {
 	// Exactly one answer per call. The lookups above read the last event of
 	// each type, so they would pass with a call answered twice, or in a second
 	// family as well.
-	wantOneAnswer(t, s, sessionID, toolID, "agent.tool_result")
+	wantOneAnswer(t, s, sessionID, toolID, "user.tool_result")
 	wantOneAnswer(t, s, sessionID, customID, "user.custom_tool_result")
 
 	// Both calls are answered, so the client's own late result is dropped
@@ -255,7 +255,7 @@ func TestInterruptAndRedirectInOneBatch(t *testing.T) {
 	// synthesized result, the interrupt, the idle it ends in, the redirect's
 	// running pair, and only then the message the new turn consumes.
 	want := []string{"session.status_running", "session.thread_status_running", "user.message",
-		"agent.tool_use", "agent.tool_result", "user.interrupt",
+		"agent.tool_use", "user.tool_result", "user.interrupt",
 		"session.thread_status_idle", "session.usage", "session.status_idle",
 		"session.status_running", "session.thread_status_running", "user.message"}
 	if got := s.eventTypes(sessionID); !sameStrings(got, want) {
@@ -424,8 +424,8 @@ func TestInterruptFreesASessionStrandedIdleOnAPlainToolUse(t *testing.T) {
 	if got := s.sessionStatus(sessionID); got != "idle" {
 		t.Errorf("status after the interrupt = %q, want idle", got)
 	}
-	if got := lastEventOfType(t, s, sessionID, "agent.tool_result")["tool_use_id"]; got != toolUseID {
-		t.Errorf("agent.tool_result tool_use_id = %v, want %v", got, toolUseID)
+	if got := lastEventOfType(t, s, sessionID, "user.tool_result")["tool_use_id"]; got != toolUseID {
+		t.Errorf("user.tool_result tool_use_id = %v, want %v", got, toolUseID)
 	}
 	if got := stopReasonType(t, lastEventOfType(t, s, sessionID, "session.status_idle")); got != "end_turn" {
 		t.Errorf("stop_reason.type = %q, want end_turn", got)

@@ -39,7 +39,7 @@ func (h *harness) interrupt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("interrupt: %v", err)
 	}
-	results, err := events.InterruptResults(abandoned)
+	results, err := events.InterruptResults(abandoned, domain.EnvSelfHosted)
 	if err != nil {
 		t.Fatalf("interrupt: %v", err)
 	}

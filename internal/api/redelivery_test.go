@@ -179,7 +179,8 @@ func TestARedeliveredToolResultIsANoOp(t *testing.T) {
 // reference was recorded answering this send (managed-agents-wire-recordings
 // 2026-10-18-selfhost-worker-reconnect, worker-wire/0009.json; the
 // interrupt's agent.tool_result stayed the call's only result, setup.json
-// idx 11). The worker's hold on the work is not modelled: the reference kept
+// idx 11). We use user.tool_result for reconnect safety (#429).
+// The worker's hold on the work is not modelled: the reference kept
 // its item active through the interrupt, and here the interrupt stops it (the
 // work items entry in docs/DIVERGENCES.md); the post does not depend on it.
 func TestAWorkersResultAfterAnInterruptIsANoOp(t *testing.T) {
@@ -190,11 +191,12 @@ func TestAWorkersResultAfterAnInterruptIsANoOp(t *testing.T) {
 	callID := appendToolUseWithPerm(t, s, sid, "bash", "ask")
 	sendEvents(t, s, sid, map[string]any{"type": "user.tool_confirmation", "result": "allow", "tool_use_id": callID})
 	sendEvents(t, s, sid, map[string]any{"type": "user.interrupt"})
-	if n := countEventType(t, s, sid, "agent.tool_result"); n != 1 {
-		t.Fatalf("agent.tool_result on the log = %d, want the interrupt's alone", n)
+	wantOneAnswer(t, s, sid, callID, "user.tool_result")
+	if n := countEventType(t, s, sid, "user.tool_result"); n != 1 {
+		t.Fatalf("user.tool_result on the log = %d, want the interrupt's alone", n)
 	}
-	if got := lastEventOfType(t, s, sid, "agent.tool_result")["tool_use_id"]; got != callID {
-		t.Fatalf("the interrupt's agent.tool_result answers %v, want %v", got, callID)
+	if got := lastEventOfType(t, s, sid, "user.tool_result")["tool_use_id"]; got != callID {
+		t.Fatalf("the interrupt's user.tool_result answers %v, want %v", got, callID)
 	}
 
 	sendIsANoOp(t, s, workerAuth(t, s, sid), sid, map[string]any{"type": "user.tool_result",
