@@ -187,13 +187,19 @@ func (c *Conn) CallTool(ctx context.Context, name string, arguments json.RawMess
 		if c.auth.refused() {
 			return nil, c.auth.mark(fmt.Errorf("mcp: call tool %q: %w", name, err))
 		}
-		if answered(c.auth, err) && c.replies.confirmed(false) {
+		if reply := c.replies.outcome(); answered(c.auth, err) && (reply == toolRPCError || reply == toolInput) {
 			return nil, fmt.Errorf("mcp: call tool %q: %w: %w", name, ErrServerAnswered, err)
 		}
 		return nil, fmt.Errorf("mcp: call tool %q: %w", name, err)
 	}
-	empty := !res.NeedsInput() && !res.IsError && len(res.Content) == 0 && res.StructuredContent == nil
-	if !c.replies.confirmed(empty) {
+	want := toolResult
+	switch {
+	case res.NeedsInput():
+		want = toolInput
+	case !res.IsError && len(res.Content) == 0 && res.StructuredContent == nil:
+		want = toolEmpty
+	}
+	if c.replies.outcome() != want {
 		return nil, fmt.Errorf("mcp: call tool %q: missing or mismatched tool outcome", name)
 	}
 	if res.NeedsInput() {

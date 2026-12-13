@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	rpcjson "github.com/segmentio/encoding/json"
 )
 
 // The SDK converts response IDs through float64 to int64 (checked against
@@ -74,7 +76,7 @@ func (w *toolReplies) observeCall(req *http.Request) (int64, error) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if id <= 0 || (w.id != 0 && !w.confirmedLocked(false)) {
+	if id <= 0 || (w.id != 0 && w.outcomeLocked() != toolInput) {
 		return 0, errors.New("mcp: unconfirmed tool reply before input round")
 	}
 	w.id = id
@@ -151,60 +153,106 @@ func sameToolID(number, want string) bool {
 	return exp == len(want)+len(frac)-len(digits) && strings.TrimRight(digits, "0") == strings.TrimRight(want, "0")
 }
 
-func (w *toolReplies) confirmed(requireEmpty bool) bool {
+type toolOutcome uint8
+
+const (
+	toolUnknown toolOutcome = iota
+	toolRPCError
+	toolInput
+	toolEmpty
+	toolResult
+)
+
+// Match the SDK's case-sensitive field names (checked against go-sdk v1.7.0 —
+// internal/json/json.go NewDecoder). Raw fields stay within the locked buffer.
+const replyFlags = rpcjson.DontMatchCaseInsensitiveStructFields | rpcjson.DontCopyRawMessage
+
+type rpcReply struct {
+	ID     json.RawMessage `json:"id"`
+	Method json.RawMessage `json:"method"`
+	Result json.RawMessage `json:"result"`
+	Error  json.RawMessage `json:"error"`
+}
+
+func present(raw json.RawMessage) bool {
+	return len(raw) > 0 && !bytes.Equal(raw, []byte("null"))
+}
+
+func (r rpcReply) outcome() toolOutcome {
+	if present(r.Error) {
+		// Zero and the empty string are valid. Missing or null fields are not.
+		var problem struct {
+			Code    *int64  `json:"code"`
+			Message *string `json:"message"`
+		}
+		if _, err := rpcjson.Parse(r.Error, &problem, replyFlags); err != nil || len(r.Result) != 0 || problem.Code == nil || problem.Message == nil {
+			return toolUnknown
+		}
+		return toolRPCError
+	}
+	var result struct {
+		Content    []struct{}      `json:"content"`
+		Structured json.RawMessage `json:"structuredContent"`
+		Failed     bool            `json:"isError"`
+		Type       string          `json:"resultType"`
+		Requests   json.RawMessage `json:"inputRequests"`
+	}
+	if _, err := rpcjson.Parse(r.Result, &result, replyFlags); err != nil {
+		return toolUnknown
+	}
+	output := len(result.Content) > 0 || present(result.Structured) || result.Failed
+	// Any non-nil inputRequests can cause a retry (checked against go-sdk v1.7.0 —
+	// mcp/mrtr.go clientMultiRoundTripMiddleware). Require an
+	// explicit request for input with no conflicting output before a new POST.
+	if result.Type == "input_required" || present(result.Requests) {
+		if result.Type != "input_required" || output {
+			return toolUnknown
+		}
+		return toolInput
+	}
+	if output {
+		return toolResult
+	}
+	if result.Content != nil {
+		return toolEmpty
+	}
+	return toolUnknown
+}
+
+func (w *toolReplies) outcome() toolOutcome {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.confirmedLocked(requireEmpty)
+	return w.outcomeLocked()
 }
 
 // Stop at the first response the SDK would consume, even if a later frame
 // has the right ID. An open event stream need not have reached EOF.
-func (w *toolReplies) confirmedLocked(requireEmpty bool) bool {
+func (w *toolReplies) outcomeLocked() toolOutcome {
 	if w.source == nil || w.id == 0 {
-		return false
+		return toolUnknown
 	}
 	want := strconv.FormatInt(w.id, 10)
-	check := func(data []byte) (consumed, confirmed bool) {
-		var response struct {
-			ID, Method json.RawMessage
-			Result     *struct{}
-			Error      *struct {
-				Code    *int64
-				Message *string
-			}
-		}
-		decodeErr := json.Unmarshal(data, &response)
-		if response.Method != nil || len(response.ID) == 0 {
-			return false, false
+	check := func(data []byte) (bool, toolOutcome) {
+		var response rpcReply
+		rest, err := rpcjson.Parse(data, &response, replyFlags)
+		if err != nil || response.Method != nil || len(response.ID) == 0 {
+			return false, toolUnknown
 		}
 		raw := string(response.ID)
 		n, err := strconv.ParseFloat(raw, 64)
 		if err != nil || int64(n) != w.id {
-			return false, false
+			return false, toolUnknown
 		}
-		// A type error can leave the ID intact. It must still stop the scan.
-		if decodeErr != nil || !sameToolID(raw, want) {
-			return true, false
+		// The decoder can consume the first object of a malformed frame.
+		// A later event must never confirm that object on its behalf.
+		if len(rest) > 0 || !sameToolID(raw, want) {
+			return true, toolUnknown
 		}
-		// Gateway errors may have an ID but no JSON-RPC error fields.
-		// Pointers distinguish missing or null fields from valid zero values.
-		if problem := response.Error; problem != nil {
-			return true, !requireEmpty && response.Result == nil && problem.Code != nil && problem.Message != nil
-		}
-		if response.Result == nil {
-			return true, false
-		}
-		if !requireEmpty {
-			return true, true
-		}
-		var reply struct {
-			Result struct{ Content []json.RawMessage }
-		}
-		return true, json.Unmarshal(data, &reply) == nil && reply.Result.Content != nil && len(reply.Result.Content) == 0
+		return true, response.outcome()
 	}
 	if !w.source.stream {
-		_, ok := check(w.body)
-		return ok
+		_, outcome := check(w.body)
+		return outcome
 	}
 	var data []byte
 	var event string
@@ -214,8 +262,8 @@ func (w *toolReplies) confirmedLocked(requireEmpty bool) bool {
 		switch {
 		case len(line) == 0:
 			if len(data) > 0 && allowed() {
-				if match, ok := check(data); match {
-					return ok
+				if match, outcome := check(data); match {
+					return outcome
 				}
 			}
 			data = data[:0]
@@ -227,6 +275,9 @@ func (w *toolReplies) confirmedLocked(requireEmpty bool) bool {
 			event = string(bytes.TrimSpace(line[6:]))
 		}
 	}
-	_, ok := check(data)
-	return ok && allowed()
+	if !allowed() {
+		return toolUnknown
+	}
+	_, outcome := check(data)
+	return outcome
 }

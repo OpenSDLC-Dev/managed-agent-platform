@@ -881,6 +881,16 @@ func TestCallToolConfirmsTheReplyTheSDKUsed(t *testing.T) {
 		{"text", ".75", `"result":{"content":[{"type":"text","text":"other call"}]}`},
 		{"structured", ".75", `"result":{"structuredContent":{"ok":true}}`},
 		{"failure", ".75", `"result":{"isError":true}`},
+		{"mixed case code", "", `"error":{"Code":504,"message":"lost"}`},
+		{"mixed case message", "", `"error":{"code":0,"Message":"lost"}`},
+		{"mixed case content", "", `"result":{"Content":[]}`},
+		{"mixed case result", "", `"Result":{"content":[]}`},
+		{"other ID spelling", "", `"ID":99,"result":{}`},
+		{"other method spelling", "", `"Method":"update","error":{}`},
+		{"trailing object", "", `"result":{}} {"other":null`},
+		{"unmarked input", "", `"result":{"inputRequests":{}}`},
+		{"completed input", "", `"result":{"resultType":"complete","inputRequests":{},"content":[]}`},
+		{"ambiguous input", "", `"result":{"resultType":"input_required","inputRequests":{},"content":[{"type":"text","text":"saved"}]}`},
 		{"empty error", "", `"error":{}`},
 		{"missing code", "", `"error":{"message":"lost"}`},
 		{"missing message", "", `"error":{"code":-32601}`},
@@ -922,5 +932,16 @@ func TestCallToolAcceptsZeroValuedRPCError(t *testing.T) {
 	})
 	if result, err := connect(t, url).CallTool(t.Context(), "echo", nil); result != nil || !errors.Is(err, mcp.ErrServerAnswered) {
 		t.Fatalf("zero-valued error: %+v %v", result, err)
+	}
+}
+
+// An extension with a lookalike field name must not replace a real field.
+func TestCallToolIgnoresDifferentlyCasedExtensions(t *testing.T) {
+	url, _, _ := serveCallReply(t, func(w http.ResponseWriter, id, _ json.RawMessage) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"ID":99,"Method":"extension","result":{"content":[],"Content":null},"Error":{"message":"unused"}}`, id)
+	})
+	if result, err := connect(t, url).CallTool(t.Context(), "echo", nil); err != nil || result == nil || len(result.Content) != 0 || result.IsError {
+		t.Fatalf("empty result: %+v %v", result, err)
 	}
 }

@@ -93,6 +93,18 @@ func TestMCPLostReplyKeepsPrefixAndStopsTheTurn(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintf(w, "data: "+`{"jsonrpc":"2.0","id":%s,"error":{"code":null,"message":null}}`+"\n\n", id)
 		}},
+		{"wrong case in error", func(w http.ResponseWriter, id json.RawMessage) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"Code":504,"message":"gateway-detail"}}`, id)
+		}},
+		{"wrong case in result", func(w http.ResponseWriter, id json.RawMessage) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: "+`{"jsonrpc":"2.0","id":%s,"result":{"Content":[]}}`+"\n\n", id)
+		}},
+		{"ambiguous input request", func(w http.ResponseWriter, id json.RawMessage) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","inputRequests":{}}}`, id)
+		}},
 		{"invalid stream outcome", func(w http.ResponseWriter, id json.RawMessage) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			// Non-message events cannot confirm the outcome, even with a matching ID.

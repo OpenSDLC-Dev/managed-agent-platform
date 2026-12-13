@@ -58,7 +58,7 @@ func TestCallToolIgnoresDrainedInputRound(t *testing.T) {
 			if _, err := io.Copy(io.Discard, current); err != nil {
 				t.Fatal(err)
 			}
-			if !replies.confirmed(true) {
+			if replies.outcome() != toolEmpty {
 				t.Fatal("draining the old stream lost the current reply")
 			}
 		})
