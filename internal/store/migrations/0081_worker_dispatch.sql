@@ -1,3 +1,3 @@
--- A worker opts in per acknowledged lease. Existing and unacknowledged
--- leases remain conservative until the next handout.
-ALTER TABLE work_items ADD COLUMN reports_dispatch boolean NOT NULL DEFAULT false;
+-- Scope the opt-in to a single handout, including when a pre-0081
+-- replica replaces the work ID without clearing this field.
+ALTER TABLE work_items ADD COLUMN dispatch_work_id text;

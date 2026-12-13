@@ -77,7 +77,7 @@ func (l workerLease) poll(t *testing.T, wantSession string) string {
 		Data struct{ ID string }
 	}
 	if err := json.Unmarshal([]byte(raw), &item); err != nil || item.ID == "" || item.ID == l.id || item.Data.ID != wantSession ||
-		res.Header.Get(domain.WorkDispatchHeader) != domain.WorkDispatchVersion || strings.Contains(raw, "reports_dispatch") {
+		res.Header.Get(domain.WorkDispatchHeader) != domain.WorkDispatchVersion || strings.Contains(raw, "dispatch_work_id") {
 		t.Fatalf("replacement: %s (%v)", raw, err)
 	}
 	return item.ID
@@ -210,7 +210,7 @@ func TestWorkerDispatchOnlyStartedThreadPauses(t *testing.T) {
 	}
 	var text string
 	if err := l.s.pool.QueryRow(t.Context(), `SELECT payload::text FROM events WHERE session_id=$1 AND type='user.tool_result'
-        AND payload->>'tool_use_id'=$2`, l.sid, tail).Scan(&text); err != nil || !strings.Contains(text, "earlier call") {
+        AND payload->>'tool_use_id'=$2`, l.sid, tail).Scan(&text); err != nil || !strings.Contains(text, "another call") {
 		t.Fatalf("tail: %q %v", text, err)
 	}
 	l.id = next

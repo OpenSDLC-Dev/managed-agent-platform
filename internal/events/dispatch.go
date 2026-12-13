@@ -49,7 +49,7 @@ func DispatchedTools(ctx context.Context, q Querier, sid domain.ID, family domai
 
 const (
 	unknownResult = "The outcome of this tool call is unknown. It may have taken effect. Check the outcome before deciding what to do next."
-	notRunResult  = "This tool call was closed because an earlier call had an unknown outcome."
+	notRunResult  = "This tool call was closed because another call had an unknown outcome."
 )
 
 // UnknownTool carries an optional diagnosis for a specific started call.
@@ -84,13 +84,13 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 	return result.Paused, err
 }
 
-// RunnableWorkerCalls follows the worker branch of RunnableExecClass.
+// RunnableWorkerEffects lists permitted worker calls that may change state.
 // A self-hosted worker can execute approved calls before an earlier custom
 // response arrives. Only processing the results waits for their log order.
-func RunnableWorkerCalls(ctx context.Context, q Querier, sid domain.ID, names []string) ([]ToolUseRef, error) {
+func RunnableWorkerEffects(ctx context.Context, q Querier, sid domain.ID) ([]ToolUseRef, error) {
 	return scanToolUseRefs(q.Query(ctx, `SELECT tu.id,tu.type,COALESCE(tu.thread_id,''),tu.cross_posted FROM events tu
         WHERE `+runnableToolUse+` AND tu.workspace_id=$6 AND tu.payload->>'name'=ANY($7) ORDER BY tu.seq`,
-		sid, []string{string(domain.EventAgentToolUse)}, toolResultTypes, []string{}, []string{}, workspace.ID(ctx), names))
+		sid, []string{string(domain.EventAgentToolUse)}, toolResultTypes, []string{}, []string{}, workspace.ID(ctx), []string{"bash", "write", "edit"}))
 }
 
 // ToolPause describes the scheduling work left to a worker recovery.
@@ -105,11 +105,40 @@ func (l *Log) PauseWorkerTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pe
 	return l.pauseTools(ctx, tx, sid, pending, UnknownTool{}, domain.EnvSelfHosted)
 }
 
+// The other driver can have in-flight effects on the same thread. Their
+// outcomes are also unknown. Only the recovering driver's calls select
+// which threads pause.
+func otherDriverEffects(ctx context.Context, tx pgx.Tx, sid domain.ID, env domain.EnvironmentKind, driver domain.EventType) ([]ToolUseRef, error) {
+	if driver == domain.EventAgentToolUse {
+		return DispatchedTools(ctx, tx, sid, domain.EventAgentMCPToolUse)
+	}
+	if env == domain.EnvSelfHosted {
+		var stock bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_items
+    WHERE session_id=$1 AND workspace_id=$2 AND kind='tool_exec'
+      AND state IN ('starting','active','stopping') AND acknowledged_at IS NOT NULL
+      AND dispatch_work_id IS DISTINCT FROM id)`, sid, workspace.ID(ctx)).Scan(&stock); err != nil {
+			return nil, err
+		}
+		if stock {
+			return RunnableWorkerEffects(ctx, tx, sid)
+		}
+	}
+	return DispatchedTools(ctx, tx, sid, domain.EventAgentToolUse)
+}
+
 func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending []ToolUseRef, cause UnknownTool, env domain.EnvironmentKind) (ToolPause, error) {
 	if len(pending) == 0 {
 		return ToolPause{}, nil
 	}
-	started := map[string]bool{}
+	others, err := otherDriverEffects(ctx, tx, sid, env, pending[0].Type)
+	if err != nil {
+		return ToolPause{}, err
+	}
+	started := make(map[string]bool, len(others)+len(pending))
+	for _, use := range others {
+		started[use.ID] = true
+	}
 	for _, use := range pending {
 		started[use.ID] = true
 	}

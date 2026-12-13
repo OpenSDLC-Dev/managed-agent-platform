@@ -102,20 +102,24 @@ func toWire(w *queue.Work) workWire {
 // Keep the handout, any previous lease recovery and the memory token
 // atomic. A busy recovery or a settled item need not end this poll.
 func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Duration) (*queue.Work, *string, error) {
-	// Bound the number of settlements per poll. Each one retires an item.
+	// Limit work per poll. After a failed recovery, try a different
+	// session. If none can be delivered, report the first failure.
+	var failed []string
+	var firstErr error
 	for range 50 {
 		var item *queue.Work
 		var secret *string
 		var offer bool
+		var recoveryErr error
 		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 			var err error
-			item, err = s.queue.PollOn(ctx, tx, envID, reclaim)
+			item, err = s.queue.PollOn(ctx, tx, envID, reclaim, failed...)
 			if err != nil || item == nil {
 				return err
 			}
-			offer, err = s.recoverPolledWork(ctx, tx, item)
-			if err != nil || !offer {
-				return err
+			offer, recoveryErr = s.recoverPolledWork(ctx, tx, item)
+			if recoveryErr != nil || !offer {
+				return recoveryErr
 			}
 
 			var withStore bool
@@ -134,13 +138,24 @@ func (s *server) claimWork(ctx context.Context, envID domain.ID, reclaim time.Du
 			return nil
 		})
 		if err != nil {
-			return nil, nil, err
+			if recoveryErr == nil || ctx.Err() != nil || !errors.Is(err, recoveryErr) {
+				return nil, nil, err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			slog.WarnContext(ctx, "worker recovery rolled back", "session", item.SessionID, "error", err)
+			failed = append(failed, item.SessionID.String())
+			continue
 		}
-		if item == nil || offer {
+		if item == nil {
+			break
+		}
+		if offer {
 			return item, secret, nil
 		}
 	}
-	return nil, nil, nil
+	return nil, nil, firstErr
 }
 
 // PollOn has already locked the session for acknowledged work.
@@ -715,7 +730,7 @@ func (s *server) stopWork(r *http.Request) (any, error) {
 // holds, serialized with every settlement and trigger that appends calls.
 func (s *server) rearm(ctx context.Context, tx pgx.Tx, envID, sessionID, workID domain.ID) error {
 	var acked, reports bool
-	if err := tx.QueryRow(ctx, `SELECT acknowledged_at IS NOT NULL,reports_dispatch FROM work_items
+	if err := tx.QueryRow(ctx, `SELECT acknowledged_at IS NOT NULL, dispatch_work_id IS NOT DISTINCT FROM id FROM work_items
         WHERE id=$1 AND session_id=$2 AND environment_id=$3 AND workspace_id=$4`, workID, sessionID, envID, workspace.ID(ctx)).Scan(&acked, &reports); err != nil {
 		return err
 	}
@@ -729,6 +744,9 @@ func (s *server) rearm(ctx context.Context, tx pgx.Tx, envID, sessionID, workID 
 		return err
 	}
 	if kind == "" {
+		if acked {
+			return s.queue.RetirePendingWorker(ctx, tx, envID, sessionID)
+		}
 		return nil
 	}
 	_, err = s.queue.Enqueue(ctx, tx, envID, sessionID, kind)
@@ -749,6 +767,7 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 	if err != nil {
 		return err
 	}
+	var failures error
 	for _, it := range items {
 		tx, err := s.pool.Begin(ctx)
 		if err != nil {
@@ -778,10 +797,13 @@ func (s *server) finalizeAbandoned(ctx context.Context, envID domain.ID) error {
 			return tx.Commit(ctx)
 		}()
 		if err != nil {
-			return err
+			failures = errors.Join(failures, err)
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
-	return nil
+	return failures
 }
 
 // heartbeatTTL reads desired_ttl_seconds (default 30, clamped to

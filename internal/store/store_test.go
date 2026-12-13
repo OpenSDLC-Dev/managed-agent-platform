@@ -1780,7 +1780,7 @@ func TestWorkerDispatchUpgradePreservesActiveLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stock bool
-	if err := db.QueryRow(ctx, `SELECT state='active' AND acknowledged_at IS NOT NULL AND NOT reports_dispatch
+	if err := db.QueryRow(ctx, `SELECT state='active' AND acknowledged_at IS NOT NULL AND dispatch_work_id IS NULL
         FROM work_items WHERE id='work_pre_dispatch'`).Scan(&stock); err != nil || !stock {
 		t.Fatalf("legacy work: %v %v", stock, err)
 	}

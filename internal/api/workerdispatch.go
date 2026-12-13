@@ -52,11 +52,11 @@ func (s *server) startWorkerTool(r *http.Request) (any, error) {
 		}
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM work_items
             WHERE id=$1 AND session_id=$2 AND environment_id=$3 AND workspace_id=$4
-              AND kind='tool_exec' AND reports_dispatch AND state IN ('starting','active')
+              AND kind='tool_exec' AND dispatch_work_id=id AND state IN ('starting','active')
               AND lease_expires_at>clock_timestamp() FOR UPDATE`, wid, sid, envID, workspace.ID(ctx)).Scan(&one); err != nil {
 			return err
 		}
-		calls, err := runnableWorkerEffects(ctx, tx, sid)
+		calls, err := events.RunnableWorkerEffects(ctx, tx, sid)
 		if err != nil {
 			return err
 		}
@@ -79,19 +79,13 @@ func (s *server) startWorkerTool(r *http.Request) (any, error) {
 	return domain.WorkToolStart{ToolUseID: domain.ID(id)}, nil
 }
 
-// An unmodified worker only acknowledges its item. Count every permitted
-// command or file mutation that the worker could have executed.
-func runnableWorkerEffects(ctx context.Context, tx pgx.Tx, sid domain.ID) ([]events.ToolUseRef, error) {
-	return events.RunnableWorkerCalls(ctx, tx, sid, []string{"bash", "write", "edit"})
-}
-
 func (s *server) recoverWorker(ctx context.Context, tx pgx.Tx, envID, sid domain.ID, reports bool) (bool, error) {
 	var pending []events.ToolUseRef
 	var err error
 	if reports {
 		pending, err = events.DispatchedTools(ctx, tx, sid, domain.EventAgentToolUse)
 	} else {
-		pending, err = runnableWorkerEffects(ctx, tx, sid)
+		pending, err = events.RunnableWorkerEffects(ctx, tx, sid)
 	}
 	if err != nil {
 		return false, err

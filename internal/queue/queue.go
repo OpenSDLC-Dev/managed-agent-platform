@@ -499,19 +499,25 @@ func (q *Queue) Poll(ctx context.Context, envID domain.ID, reclaim time.Duration
 // with a row that depends on it (the work API's sessions token, plan 36
 // decision 15), or the pool. Scan candidates in queue order until a claim
 // succeeds. Only acknowledged work needs a session lock for recovery.
-// Never wait on it while holding the work row (#643).
-func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time.Duration) (*Work, error) {
+// Never wait on it while holding the work row (#643). A winding-down
+// worker still owns calls even if another trigger has enqueued a new item.
+func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time.Duration, failed ...string) (*Work, error) {
 	var claimed bool
 	var prev WorkerClaim
 	w, err := scanWork(db.QueryRow(ctx,
 		`WITH candidates AS (
-		    SELECT w.id AS pid, w.state <> 'queued' AS claimed, w.reports_dispatch AS previous_reports,
+		    SELECT w.id AS pid, w.state <> 'queued' AS claimed, w.dispatch_work_id IS NOT DISTINCT FROM w.id AS previous_reports,
 		           w.session_id AS sid, w.workspace_id AS wsid
 		    FROM work_items w
 		    JOIN environments e ON e.id = w.environment_id
 		    JOIN workspaces ws ON ws.id = w.workspace_id AND ws.archived_at IS NULL
 		    WHERE w.environment_id = $1 AND e.kind = 'self_hosted'
 		      AND w.kind = 'tool_exec'
+		      AND w.session_id <> ALL($4::text[])
+		      AND NOT EXISTS (
+		          SELECT 1 FROM work_items old
+		          WHERE old.session_id = w.session_id AND old.kind = 'tool_exec' AND old.state = 'stopping'
+		      )
 		      AND (
 		            (w.state = 'queued' AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
 		         OR (w.state IN ('starting', 'active') AND w.lease_expires_at < now())
@@ -531,14 +537,14 @@ func (q *Queue) PollOn(ctx context.Context, db DB, envID domain.ID, reclaim time
 		     state            = 'queued',
 		     last_heartbeat   = NULL,
 		     acknowledged_at  = NULL,
-		     reports_dispatch = false,
+		     dispatch_work_id = NULL,
 		     started_at       = CASE WHEN t.state = 'queued' THEN COALESCE(t.started_at, t.created_at) ELSE now() END,
 		     lease_expires_at = now() + make_interval(secs => $2),
 		     updated_at       = now()
 		 FROM picked p
 		 WHERE t.id = p.pid
 		 RETURNING `+workColumns+`, p.claimed, p.previous_reports`,
-		envID, reclaim.Seconds(), domain.NewID("work")), &claimed, &prev.ReportsDispatch)
+		envID, reclaim.Seconds(), domain.NewID("work"), append([]string{}, failed...)), &claimed, &prev.ReportsDispatch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

@@ -76,8 +76,24 @@ func TestUnknownWritePausesOnlyItsThread(t *testing.T) {
 		}
 	}
 	results := h.toolResults(t)
-	if len(results) != 4 || results[0].ToolUseID != first.String() || results[0].IsError || !results[1].IsError || !strings.Contains(results[1].Content[0].Text, "unknown") || !results[2].IsError || !strings.Contains(results[2].Content[0].Text, "earlier") || results[3].ToolUseID != sibling.String() || results[3].IsError {
-		t.Fatalf("results: %+v", results)
+	if len(results) != 4 {
+		t.Fatalf("got %d results, want 4", len(results))
+	}
+	for i, want := range []struct {
+		id      domain.ID
+		isError bool
+		detail  string
+	}{
+		{first, false, "first.txt"},
+		{lost, true, "outcome of this tool call is unknown"},
+		{after, true, "closed because another call had an unknown outcome"},
+		{sibling, false, "other.txt"},
+	} {
+		got := results[i]
+		if got.ToolUseID != want.id.String() || got.IsError != want.isError ||
+			len(got.Content) == 0 || !strings.Contains(got.Content[0].Text, want.detail) {
+			t.Fatalf("result %d for %s: got %s, is_error=%t, content=%+v", i, want.id, got.ToolUseID, got.IsError, got.Content)
+		}
 	}
 	if got := h.liveTurnThreads(t); len(got) != 2 || got[1] != b.String() {
 		t.Fatalf("woken: %v", got)

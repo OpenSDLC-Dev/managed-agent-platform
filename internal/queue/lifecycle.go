@@ -171,7 +171,8 @@ func (q *Queue) AckWorker(ctx context.Context, envID, workID domain.ID, reports 
 		`UPDATE work_items
 		 SET state            = CASE WHEN state = 'queued' THEN 'starting' ELSE state END,
 		     acknowledged_at  = CASE WHEN state = 'queued' THEN now() ELSE acknowledged_at END,
-		     reports_dispatch = CASE WHEN state = 'queued' THEN $4 ELSE reports_dispatch END,
+		     dispatch_work_id = CASE WHEN state <> 'queued' THEN dispatch_work_id
+		                             WHEN $4 THEN id END,
 		     lease_expires_at = CASE WHEN state = 'queued'
 		                             THEN now() + make_interval(secs => ($3)::double precision)
 		                             ELSE lease_expires_at END,
@@ -387,4 +388,15 @@ func (q *Queue) UpdateMetadata(ctx context.Context, envID, workID domain.ID, ups
 		return nil, fmt.Errorf("queue: update metadata %s: %w", workID, err)
 	}
 	return w, nil
+}
+
+// RetirePendingWorker closes a follow-up queued during wind-down if the
+// final answers left nothing to run. Never touch a reserved handout.
+// The caller holds the session lock through settlement.
+func (q *Queue) RetirePendingWorker(ctx context.Context, tx pgx.Tx, envID, sid domain.ID) error {
+	_, err := tx.Exec(ctx, `UPDATE work_items SET state='stopped', stop_requested_at=clock_timestamp(),
+         stopped_at=clock_timestamp(), updated_at=clock_timestamp()
+       WHERE environment_id=$1 AND session_id=$2 AND workspace_id=$3 AND kind='tool_exec'
+         AND state='queued' AND lease_expires_at IS NULL`, envID, sid, workspace.ID(ctx))
+	return err
 }
