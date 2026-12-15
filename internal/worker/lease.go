@@ -122,7 +122,7 @@ func (c Config) withDefaults() Config {
 // It polls the control plane's self_hosted work queue over HTTP, acknowledges an
 // item, keeps its lease alive with heartbeats while the C2a tool-exec driver
 // runs the session's tools in a local sandbox, and force-stops the item when the
-// run ends. One session at a time, mirroring the reference `ant beta:worker`.
+// run ends. At most two distinct sessions run concurrently.
 type Worker struct {
 	client   sdk.Client
 	provider sandbox.Provider
@@ -140,7 +140,11 @@ func NewWorker(client sdk.Client, provider sandbox.Provider, cfg Config) *Worker
 	return &Worker{client: client, provider: provider, cfg: cfg.withDefaults()}
 }
 
-// Run polls until ctx is cancelled, handling one work item at a time. A poll
+// A local call is still running after it lost its claim. Its unacknowledged
+// reservation expires normally while this process serves other sessions.
+var errSessionBusy = errors.New("worker: session already running")
+
+// Run polls until cancellation with at most two different sessions in flight. A poll
 // that fails with an auth error (a bad environment key) is fatal and returns the
 // error; any other poll error backs off and retries, so a transient network
 // blip does not kill the worker. Cancellation (SIGINT/SIGTERM via the caller's
@@ -160,12 +164,71 @@ func NewWorker(client sdk.Client, provider sandbox.Provider, cfg Config) *Worker
 // v1.70.1 — poller.go WorkPoller.discardUnprocessable). The count resets on the
 // next item that does not end this way.
 func (w *Worker) Run(ctx context.Context) error {
-	fails, refusals := 0, 0
-	for {
-		if ctx.Err() != nil {
-			return nil
+	const slots = 2
+	type completion struct {
+		session, work string
+		refused       bool
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	busy := make(map[string]bool, slots)
+	done := make(chan completion, slots)
+	defer func() {
+		cancel()
+		for len(busy) > 0 {
+			delete(busy, (<-done).session)
 		}
-		work, parent, err := w.pollAck(ctx)
+	}()
+	fails, refusals := 0, 0
+	finish := func(c completion) {
+		delete(busy, c.session)
+		if !c.refused {
+			refusals = 0
+			return
+		}
+		refusals++
+		slog.Warn("worker: heartbeat refused before its lease was extended, backing off",
+			"work", c.work, "attempt", refusals)
+		_ = sleep(ctx, backoff(refusals))
+	}
+	// A poll can return the very next item enqueued by the preceding
+	// stop before its HTTP response reaches us. Drain that completion
+	// before ack. A still-running local call must never overlap its successor.
+	available := func(sid string) bool {
+		if !busy[sid] {
+			return true
+		}
+		select {
+		case c := <-done:
+			finish(c)
+			return ctx.Err() == nil && !busy[sid]
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(w.cfg.EmptyPollSleep, pollBlockMs*time.Millisecond)):
+			return false
+		}
+	}
+	for ctx.Err() == nil {
+		select {
+		case c := <-done:
+			finish(c)
+			continue
+		default:
+		}
+		if len(busy) == slots {
+			select {
+			case c := <-done:
+				finish(c)
+			case <-ctx.Done():
+			}
+			continue
+		}
+		work, parent, err := w.pollAck(ctx, available)
+		if errors.Is(err, errSessionBusy) {
+			// The callback already waited for the local call. Do not
+			// charge the empty-queue delay to the next session.
+			fails = 0
+			continue
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -193,17 +256,14 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		if !w.handleItem(ctx, work, parent) {
-			refusals = 0
-			continue
-		}
-		refusals++
-		slog.Warn("worker: heartbeat refused before its lease was extended, backing off",
-			"work", work.ID, "attempt", refusals)
-		if sleep(ctx, backoff(refusals)) != nil {
-			return nil
-		}
+		sid := work.Data.ID
+		busy[sid] = true
+		go func() {
+			refused := w.handleItem(ctx, work, parent)
+			done <- completion{session: sid, work: work.ID, refused: refused}
+		}()
 	}
+	return nil
 }
 
 type workerClaim struct {
@@ -227,7 +287,7 @@ type workerClaim struct {
 // identity (#62), which another worker now owns. That is routine hand-off, not a
 // fault, so it is dropped as an empty poll rather than returned as an error —
 // see the branch below.
-func (w *Worker) pollAck(ctx context.Context) (*workerClaim, map[string]string, error) {
+func (w *Worker) pollAck(ctx context.Context, available func(string) bool) (*workerClaim, map[string]string, error) {
 	var resp *http.Response
 	work, err := w.client.Beta.Environments.Work.Poll(ctx, w.cfg.EnvironmentID, sdk.BetaEnvironmentWorkPollParams{
 		BlockMs:           sdk.Int(pollBlockMs),
@@ -238,6 +298,11 @@ func (w *Worker) pollAck(ctx context.Context) (*workerClaim, map[string]string, 
 	}
 	if work == nil || work.ID == "" {
 		return nil, nil, nil
+	}
+	// Another claim can be offered while a local call ignores cancellation.
+	// Never acknowledge it or start a second sandbox for that session.
+	if !available(work.Data.ID) {
+		return nil, nil, errSessionBusy
 	}
 	reports := resp != nil && resp.Header.Get(domain.WorkDispatchHeader) == domain.WorkDispatchVersion
 	var opts []option.RequestOption

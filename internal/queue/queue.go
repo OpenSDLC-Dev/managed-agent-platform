@@ -318,12 +318,12 @@ func traceContextArg(ctx context.Context) any {
 // session's sandbox lives.
 func (q *Queue) Claim(ctx context.Context, kind Kind, ttl time.Duration) (*Item, error) {
 	if kind != ModelTurn {
-		return q.claim(ctx, q.pool, kind, ttl)
+		return q.claim(ctx, q.pool, kind, ttl, nil)
 	}
 	var item *Item
 	err := pgx.BeginTxFunc(ctx, q.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		var err error
-		item, err = q.claim(ctx, tx, kind, ttl)
+		item, err = q.claim(ctx, tx, kind, ttl, nil)
 		return err
 	})
 	if err != nil {
@@ -332,7 +332,16 @@ func (q *Queue) Claim(ctx context.Context, kind Kind, ttl time.Duration) (*Item,
 	return item, nil
 }
 
-func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) (*Item, error) {
+// ClaimOutside skips sessions already running on this executor before
+// the FIFO limit. A skipped task keeps its generation and lease.
+func (q *Queue) ClaimOutside(ctx context.Context, kind Kind, ttl time.Duration, busy []string) (*Item, error) {
+	if kind == ModelTurn {
+		return nil, errors.New("executor cannot claim a model turn")
+	}
+	return q.claim(ctx, q.pool, kind, ttl, busy)
+}
+
+func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration, busy []string) (*Item, error) {
 	it := Item{Kind: kind}
 	var generation int64
 	err := db.QueryRow(ctx,
@@ -341,11 +350,12 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) 
 		    FROM work_items w
 		    JOIN environments e ON e.id = w.environment_id
 		    JOIN workspaces ws ON ws.id = w.workspace_id AND ws.archived_at IS NULL
-		    WHERE (w.kind = $1 AND (w.kind <> 'tool_exec' OR e.kind = 'cloud')
+		    WHERE w.session_id <> ALL($3::text[])
+		      AND ((w.kind = $1 AND (w.kind <> 'tool_exec' OR e.kind = 'cloud')
 		           AND ((w.state = 'queued' AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
 		                OR (w.state = 'active' AND w.lease_expires_at < now())))
 		       OR ($1 = 'idle_outputs_harvest' AND w.kind = 'outputs_harvest' AND w.state = 'starting'
-		           AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now()))
+		           AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now())))
 		    ORDER BY w.created_at
 		    FOR SHARE OF ws SKIP LOCKED FOR UPDATE OF w SKIP LOCKED
 		    LIMIT 1
@@ -364,7 +374,7 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration) 
 		           CASE WHEN w.kind='mcp_exec' THEN w.metadata->'mcp_lookup' END,
 		           COALESCE((w.metadata->>'chain_grading')::bool, false),
 		           COALESCE(w.metadata @> '{"archive_harvest":true}', false), w.inference_generation, w.workspace_id`,
-		kind, ttl.Seconds()).Scan(&it.ID, &it.EnvironmentID, &it.SessionID, &it.ThreadID, &it.Lease,
+		kind, ttl.Seconds(), append([]string{}, busy...)).Scan(&it.ID, &it.EnvironmentID, &it.SessionID, &it.ThreadID, &it.Lease,
 		&it.claimGeneration, &it.Reclaimed, &it.TraceContext, &it.Chain, &it.MCPLookup, &it.ChainGrading, &it.ArchiveHarvest, &generation, &it.WorkspaceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
