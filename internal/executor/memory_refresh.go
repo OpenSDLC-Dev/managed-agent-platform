@@ -31,10 +31,10 @@ type refreshPaths map[string]refreshPoint
 // If a pull did not land, the observed file still needs to follow the
 // store. Otherwise compare later edits against the confirmed target,
 // including edits back to the bytes in the old on-disk baseline.
-func (e *Executor) recoverBaseline(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
+func recoverBaseline(ctx context.Context, db rowQueryer, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
 	st.disk = st.baseline.Synced
 	var paths refreshPaths
-	err := e.pool.QueryRow(ctx, `SELECT revision::text, paths FROM session_memory_refreshes
+	err := db.QueryRow(ctx, `SELECT revision::text, paths FROM session_memory_refreshes
         WHERE session_id=$1 AND memory_store_id=$2 AND workspace_id=$3`,
 		sid.String(), st.ref.MemoryStoreID, workspace.ID(ctx)).Scan(&st.readRevision, &paths)
 	if errors.Is(err, pgx.ErrNoRows) {

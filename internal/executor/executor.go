@@ -347,7 +347,7 @@ func New(pool *pgxpool.Pool, log *events.Log, q *queue.Queue, provider sandbox.P
 const sessionSlots = 2
 
 // MinPoolConns reserves a session lock per execution slot, one for
-// the reaper and a connection for nested work. LISTEN is outside the pool.
+// the reaper and a connection for lease renewal. LISTEN is outside the pool.
 const MinPoolConns = sessionSlots + 2
 
 // Run drains in-flight work before releasing the provider and pool to its caller.
@@ -609,7 +609,7 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	existing, unanswered, pending := e.materializeMemory(ctx, sb, item.SessionID, sess.memories, keeper)
 	synced := withoutStores(sess.memories, unanswered)
 	if len(existing) > 0 {
-		before := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, existing, progress)}
+		before := toolRun{memory: readMemory(ctx, e.pool, sb, item.SessionID, existing, progress)}
 		need, err := e.commitMemoryRun(ctx, item, keeper, &before)
 		if err != nil {
 			pending = memoryMounts(sess.memories)
@@ -660,7 +660,7 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		if faultErr != nil || run.unknown.ID != "" || run.interruptedWrite {
 			return run, faultErr, nil
 		}
-		run.memory = e.readMemory(ctx, sb, item.SessionID, run.memoryScope(synced), progress)
+		run.memory = readMemory(ctx, e.pool, sb, item.SessionID, run.memoryScope(synced), progress)
 		if run.memory == nil && run.check == nil {
 			return run, nil, nil
 		}
@@ -817,14 +817,14 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 // marker before Reap removes the old sandbox, so a crash during Reap,
 // Provision, or restore leaves the `ready` marker standing and the next
 // provisionSandbox call replays Reap → Provision → restoreCheckpoint cleanly.
-func (e *Executor) migrateGateShape(ctx context.Context, conn rowQueryer, sessionID domain.ID, sess sessionRun, spec sandbox.Spec, progress func()) (sandbox.Sandbox, string, bool, error) {
+func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, sessionID domain.ID, sess sessionRun, spec sandbox.Spec, progress func()) (sandbox.Sandbox, string, bool, error) {
 	if e.blobs == nil {
 		return nil, "", false, fmt.Errorf("cannot migrate existing sandbox gate shape without an object store configured: %w", sandbox.ErrGateShapeMismatch)
 	}
 	if len(sess.memories) > 0 {
 		switch existing, err := e.provider.Attach(ctx, sessionID); {
 		case err == nil:
-			if err := e.syncMemoryNow(ctx, existing, sessionID, sess.memories, progress); err != nil {
+			if err := e.syncMemoryNow(ctx, conn, existing, sessionID, sess.memories, progress); err != nil {
 				return nil, "", false, fmt.Errorf("sync memory before gate-shape migration: %w", err)
 			}
 			progress()

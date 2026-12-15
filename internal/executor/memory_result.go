@@ -161,7 +161,7 @@ func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper
 // may have landed, and the store may have changed in the meantime.
 // The already committed tool and its answer are never part of this retry.
 func (e *Executor) retryMemoryPull(ctx context.Context, sb sandbox.Sandbox, item *queue.Item, keeper *queue.LeaseKeeper, refs []memoryRef, unanswered map[string]bool) (bool, error) {
-	retry := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, refs, keeper.Progress)}
+	retry := toolRun{memory: readMemory(ctx, e.pool, sb, item.SessionID, refs, keeper.Progress)}
 	if retry.memory == nil {
 		return false, nil
 	}

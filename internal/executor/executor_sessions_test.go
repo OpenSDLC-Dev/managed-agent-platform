@@ -12,6 +12,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -85,8 +86,8 @@ func TestExecutorSeparatesBusySessions(t *testing.T) {
 	}
 }
 
-// Hold one advisory lock per execution slot. Reaping needs a third lock
-// and a transient connection to commit the dirty store before teardown.
+// If the reaper pins a second connection waiting for a busy store, the
+// writer cannot renew its lease and its result transaction cannot commit.
 func TestExecutorPoolSupportsReapingWhileSlotsAreBusy(t *testing.T) {
 	h, sb := materialized(t, "read_write")
 	sb.files[memMount+"/late.md"] = "pending"
@@ -101,16 +102,59 @@ func TestExecutorPoolSupportsReapingWhileSlotsAreBusy(t *testing.T) {
 	e := New(pool, events.NewLog(pool), queue.New(pool), h.prov, h.blobs, h.cipher, Config{})
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	for range sessionSlots {
-		sid := otherSession(t, h).sid
+	writer := otherSession(t, h)
+	writer.refMemory(t, memStoreID, memMount, "read_write")
+	writer.suspend(t, writeUse(memMount+"/fast.md", "pending"))
+	item, err := e.queue.Claim(ctx, queue.ToolExec, time.Minute)
+	if err != nil || item == nil || item.SessionID != writer.sid {
+		t.Fatalf("claim writer: %+v %v", item, err)
+	}
+	ctx = workspace.WithID(ctx, item.WorkspaceID)
+	_, keeper := e.queue.KeepLease(ctx, item, time.Minute, 0)
+	defer keeper.Close()
+
+	var writerConn *pgxpool.Conn
+	for _, sid := range []domain.ID{writer.sid, otherSession(t, h).sid} {
 		conn, err := e.lockSandbox(ctx, sid)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Release()
 		defer unlockSession(conn, sid)
+		if sid == writer.sid {
+			writerConn = conn
+		}
 	}
-	if err := e.reapSession(ctx, h.sid); err != nil {
+	tx, err := writerConn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var pid int
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM memory_stores WHERE id=$1 FOR UPDATE`, memStoreID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	reaped := make(chan error, 1)
+	go func() { reaped <- e.reapSession(ctx, h.sid) }()
+	waitFor(t, func() bool {
+		var waiting bool
+		if err := h.pool.QueryRow(ctx, `SELECT EXISTS(
+           SELECT FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		return waiting
+	})
+	renewCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if err := keeper.Renew(renewCtx); err != nil {
+		t.Errorf("reaper blocked writer's renewal: %v", err)
+	} else if err := keeper.AssertLive(ctx, tx); err != nil {
+		t.Errorf("writer could not settle: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-reaped; err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := h.memoryContent(t, memStoreID, "/late.md"); got != "pending" || !slices.Contains(h.prov.reapedSnapshot(), h.sid) {

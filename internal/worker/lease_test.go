@@ -1238,9 +1238,14 @@ type beatOverride struct {
 	stops          atomic.Int32
 	landed         atomic.Bool
 	pollsAfterStop atomic.Int32
+
+	// Gate polls after the first handout when the test needs the heartbeat
+	// to observe a rejection before the independent poller can see it.
+	afterStop chan struct{}
 }
 
 func (o *beatOverride) wrap(next http.Handler) http.Handler {
+	var polled atomic.Bool
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch path := r.URL.Path; {
 		case strings.HasSuffix(path, "/heartbeat"):
@@ -1269,7 +1274,9 @@ func (o *beatOverride) wrap(next http.Handler) http.Handler {
 			w.WriteHeader(rec.Code)
 			_, _ = w.Write(body)
 		case strings.HasSuffix(path, "/stop"):
-			o.stops.Add(1)
+			if o.stops.Add(1) == 1 && o.afterStop != nil {
+				defer close(o.afterStop)
+			}
 			rec := httptest.NewRecorder()
 			next.ServeHTTP(rec, r)
 			if rec.Code == http.StatusOK {
@@ -1277,6 +1284,13 @@ func (o *beatOverride) wrap(next http.Handler) http.Handler {
 			}
 			relay(w, rec)
 		case strings.HasSuffix(path, "/work/poll"):
+			if o.afterStop != nil && polled.Swap(true) {
+				select {
+				case <-o.afterStop:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if o.stops.Load() > 0 {
 				o.pollsAfterStop.Add(1)
 			}
@@ -1398,7 +1412,7 @@ func TestWorkerRejectedHeartbeatStopsTheItem(t *testing.T) {
 // error, as any poll refused 401 or 403 does.
 func TestWorkerRevokedKeyEndsTheRunThenTheWorker(t *testing.T) {
 	warnings := captureWarnings(t)
-	o := &beatOverride{} // never armed: it only counts the stops
+	o := &beatOverride{afterStop: make(chan struct{})}
 	h, sb, done, _, errc := heldRun(t, o.wrap)
 	if _, err := h.pool.Exec(context.Background(),
 		`UPDATE environment_keys SET revoked_at = now() WHERE environment_id = $1`, h.envID.String()); err != nil {
@@ -1425,6 +1439,46 @@ func TestWorkerRevokedKeyEndsTheRunThenTheWorker(t *testing.T) {
 		t.Errorf("work item state = %q, want active (the stop never reached it)", got)
 	}
 	close(sb.gate)
+}
+
+// The other ordering: the poll fails while the active item's heartbeat
+// is healthy. Run must cancel that item and drain it before returning.
+func TestWorkerPollRejectionDrainsActiveCall(t *testing.T) {
+	reject := make(chan struct{})
+	var polled atomic.Bool
+	h, sb, done, _, errc := heldRun(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/work/poll") || !polled.Swap(true) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-reject:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"refused"}}`)
+			}
+		})
+	})
+	close(reject)
+	select {
+	case err := <-errc:
+		if !isAuthError(err) {
+			t.Fatalf("poll returned %v, want an auth error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not drain after poll rejection")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("worker returned before cancelling its active item")
+	}
+	close(sb.gate)
+	if h.workState(t) != "active" || len(h.results(t)) != 0 {
+		t.Error("cancelled write must be left for lease recovery")
+	}
 }
 
 // TestWorkerRejectedBeatOnAReissuedIDLeavesTheReplacementAlone drives the path
@@ -1459,7 +1513,7 @@ func TestWorkerRejectedBeatOnAReissuedIDLeavesTheReplacementAlone(t *testing.T) 
 			next.ServeHTTP(w, r)
 		})
 	}
-	o := &beatOverride{} // never armed: it counts the stops and the polls after them
+	o := &beatOverride{afterStop: make(chan struct{})}
 	h, sb, done, cancel, errc := heldRun(t, func(next http.Handler) http.Handler { return o.wrap(hold(next)) })
 	stale := h.workID(t)
 

@@ -282,7 +282,7 @@ func TestMemoryRefreshRejectsLateAck(t *testing.T) {
 	sb.files[memMount+"/added.md"] = "acknowledged"
 	sync := func() {
 		t.Helper()
-		if err := h.exec.syncMemoryStandalone(ctx, sb, h.sid); err != nil {
+		if err := h.exec.syncMemoryStandalone(ctx, h.pool, sb, h.sid); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -385,7 +385,7 @@ func TestMemoryRefreshPreservesRecreation(t *testing.T) {
 			h, sb := materialized(t, "read_write")
 			sync := func() {
 				t.Helper()
-				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+				if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, sb, h.sid); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -662,7 +662,7 @@ func TestMemoryRefreshDistinguishesRevertedPull(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := h.exec.syncMemoryStandalone(t.Context(), w, h.sid); err != nil {
+			if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, w, h.sid); err != nil {
 				t.Fatal(err)
 			}
 			if w.stop != "" {
@@ -1033,12 +1033,12 @@ func TestMemoryRefreshForeignMarkerAfterWipe(t *testing.T) {
 				h.suspend(t, writeUse(memMount+"/mine.md", "local"))
 				h.stepOnce(t)
 			} else {
-				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+				if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, sb, h.sid); err != nil {
 					t.Fatal(err)
 				}
 				sb.readErrOn = ""
 				sb.files[memMount+"/mine.md"] = "local"
-				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+				if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, sb, h.sid); err != nil {
 					t.Fatal(err)
 				}
 			}
