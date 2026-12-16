@@ -2,14 +2,21 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
+	"go.opentelemetry.io/otel/codes"
 )
 
 func TestWorkerDispatchNegotiation(t *testing.T) {
@@ -21,6 +28,8 @@ func TestWorkerDispatchNegotiation(t *testing.T) {
 			wrapper := func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch {
+					case isWorkLookup(r) && mode != "conflict":
+						t.Error("unexpected stop check without a start conflict")
 					case legacy && strings.HasSuffix(r.URL.Path, "/work/poll"):
 						rr := httptest.NewRecorder()
 						next.ServeHTTP(rr, r)
@@ -112,6 +121,9 @@ func TestWorkerDispatchLateAnswerLeavesSiblingRunnable(t *testing.T) {
 	answer := make(chan func(context.Context) error, 1)
 	wrap := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isWorkLookup(r) {
+				t.Error("a confirmed answer should not trigger a stop check")
+			}
 			if strings.HasSuffix(r.URL.Path, "/tool-start") && starts.Add(1) == 1 {
 				if err := (<-answer)(r.Context()); err != nil {
 					t.Errorf("closing first use: %v", err)
@@ -135,5 +147,296 @@ func TestWorkerDispatchLateAnswerLeavesSiblingRunnable(t *testing.T) {
 	got := h.results(t)
 	if starts.Load() != 2 || len(got) != 1 || got[0].ToolUseID != uses[1].ID.String() || got[0].IsError || sb.files["/workspace/before.txt"] != "" || sb.files["/workspace/after.txt"] != "once" || h.liveModelTurns(t) != 1 {
 		t.Fatalf("starts=%d work=%s files=%v results=%v", starts.Load(), h.workState(t), sb.files, got)
+	}
+}
+
+func isWorkLookup(r *http.Request) bool {
+	return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/work/") && !strings.HasSuffix(r.URL.Path, "/work/poll")
+}
+
+// A start can lose to a graceful stop on either side of the claim. Order the
+// two requests explicitly, without relying on a particular scheduler.
+func TestWorkerDispatchConflict(t *testing.T) {
+	for _, mode := range []string{"before-claim", "after-claim", "active", "lost-lease", "gone", "unavailable", "id", "environment_id", "data", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			ended := recordSpans(t)
+			var logChecked sync.Once
+			var starts, beats, reads, stops atomic.Int32
+			claimed := make(chan struct{})
+			checked := make(chan struct{})
+			holdClaim := mode == "before-claim" || mode == "lost-lease"
+			stop := mode == "before-claim" || mode == "after-claim"
+			await := func(r *http.Request, ready <-chan struct{}) bool {
+				t.Helper()
+				select {
+				case <-ready:
+					return true
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Errorf("timed out at %s", r.URL.Path)
+				}
+				return false
+			}
+			wrap := func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					path := r.URL.Path
+					switch {
+					case strings.HasSuffix(path, "/heartbeat"):
+						if beats.Add(1) != 1 {
+							http.Error(w, "unexpected renewal", 412)
+							return
+						}
+						if holdClaim {
+							if !await(r, checked) {
+								return
+							}
+							if mode == "lost-lease" {
+								http.Error(w, "lost lease", 412)
+								return
+							}
+						}
+						next.ServeHTTP(w, r)
+						close(claimed)
+						return
+					case strings.HasSuffix(path, "/tool-start"):
+						starts.Add(1)
+						if !holdClaim && !await(r, claimed) {
+							return
+						}
+						if !stop {
+							http.Error(w, "conflict", http.StatusConflict)
+							return
+						}
+						req := httptest.NewRequest(http.MethodPost, strings.TrimSuffix(path, "/tool-start")+"/stop", strings.NewReader("{}"))
+						req.Header = r.Header.Clone()
+						rec := httptest.NewRecorder()
+						next.ServeHTTP(rec, req)
+						if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"state":"stopping"`) {
+							t.Errorf("graceful stop: %d %s", rec.Code, rec.Body.String())
+						}
+						rec = httptest.NewRecorder()
+						next.ServeHTTP(rec, r)
+						if rec.Code != http.StatusConflict {
+							t.Errorf("start: %d %s", rec.Code, rec.Body.String())
+						}
+						relay(w, rec)
+						return
+					case r.Method == http.MethodGet && strings.HasSuffix(path, "/events") && starts.Load() > 0:
+						logChecked.Do(func() { close(checked) })
+					case isWorkLookup(r):
+						reads.Add(1)
+						switch mode {
+						case "gone":
+							http.Error(w, "gone", 404)
+							return
+						case "unavailable":
+							http.Error(w, "unavailable", 503)
+							return
+						case "cancel":
+							cancel()
+							select {
+							case <-r.Context().Done():
+							case <-time.After(5 * time.Second):
+								t.Error("work lookup outlived worker cancellation")
+							}
+							return
+						case "id", "environment_id", "data":
+							rec := httptest.NewRecorder()
+							next.ServeHTTP(rec, r)
+							var body map[string]any
+							if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 200 {
+								t.Errorf("work lookup: %d %s", rec.Code, rec.Body.String())
+								return
+							}
+							body["state"] = "stopping"
+							if mode == "data" {
+								body[mode] = map[string]string{"id": "different", "type": "session"}
+							} else {
+								body[mode] = "different"
+							}
+							w.Header().Set("Content-Type", "application/json")
+							_ = json.NewEncoder(w).Encode(body)
+							return
+						}
+					case strings.HasSuffix(path, "/stop"):
+						stops.Add(1)
+					}
+					next.ServeHTTP(w, r)
+				})
+			}
+			sb := &fakeSandbox{}
+			h := newHarnessWrapped(t, sb, wrap)
+			h.suspend(t, writeUse("out.txt", "once"))
+			h.enqueueWork(t)
+			w, _ := h.newWorker(Config{HeartbeatInterval: time.Minute})
+			work, parent, err := w.pollAck(ctx, func(string) bool { return true })
+			if err != nil || work == nil || !work.reportsDispatch {
+				t.Fatalf("expected a negotiated handout: %v", err)
+			}
+			if w.handleItem(ctx, work, parent) {
+				t.Fatal("unexpected backoff for a dispatch conflict")
+			}
+			if (ctx.Err() != nil) != (mode == "cancel") {
+				t.Fatalf("worker cancellation: %v", ctx.Err())
+			}
+			wantCode := codes.Error
+			if stop || mode == "lost-lease" || mode == "cancel" {
+				wantCode = codes.Unset
+			}
+			if got := toolExecSpan(t, ended()).Status().Code; got != wantCode {
+				t.Errorf("dispatch conflict span = %v, want %v", got, wantCode)
+			}
+			if starts.Load() != 1 || beats.Load() != 1 || len(h.results(t)) != 0 {
+				t.Fatalf("starts=%d beats=%d results=%d", starts.Load(), beats.Load(), len(h.results(t)))
+			}
+			if _, ran := sb.files["/workspace/out.txt"]; ran {
+				t.Fatal("ran the tool after a refused start")
+			}
+			wantReads := int32(1)
+			if holdClaim {
+				wantReads = 0
+			}
+			if reads.Load() != wantReads {
+				t.Errorf("work lookups=%d, want %d", reads.Load(), wantReads)
+			}
+			wantState, wantStops := "active", int32(0)
+			if stop {
+				wantState, wantStops = "stopped", 1
+			} else if mode == "lost-lease" {
+				wantState = "starting"
+			}
+			var queued int32
+			if err := h.pool.QueryRow(t.Context(), "SELECT count(*) FROM work_items WHERE session_id=$1 AND kind='tool_exec' AND state='queued'", h.sid.String()).Scan(&queued); err != nil || queued != wantStops {
+				t.Errorf("rearmed items=%d want %d: %v", queued, wantStops, err)
+			}
+			if state := h.workState(t); stops.Load() != wantStops || state != wantState {
+				t.Fatalf("force stops=%d state=%s, want %d %s", stops.Load(), state, wantStops, wantState)
+			}
+		})
+	}
+}
+
+// Exercise the SDK's actual retry path on a virtual clock. A 503 can
+// arrive before or after we learn that a start was disputed.
+func TestWorkerHeartbeatDispatchRetry(t *testing.T) {
+	type beat struct {
+		status         int
+		body           string
+		after, afterMS string
+		block          bool
+	}
+	active := func(ttl string) beat {
+		return beat{status: 200, body: `{"state":"active","lease_extended":true,"ttl_seconds":` + ttl + `,"last_heartbeat":"2026-01-01T00:00:00Z"}`}
+	}
+	stop := beat{status: 200, body: `{"state":"stopping","lease_extended":false}`}
+	transient := beat{status: 503}
+	hung := beat{block: true}
+	for _, tc := range []struct {
+		name                                string
+		beats                               []beat
+		legacy, extended, disputed, expired bool
+		signalAfter                         time.Duration
+		minTime, maxTime                    time.Duration
+	}{
+		{name: "claim", beats: []beat{transient, transient, stop}, minTime: 750 * time.Millisecond, maxTime: 2 * time.Second},
+		{name: "legacy", beats: []beat{transient, transient, stop}, legacy: true, minTime: time.Second, maxTime: 2 * time.Second},
+		{name: "renew", beats: []beat{active("2"), transient, stop}, extended: true, minTime: 1250 * time.Millisecond, maxTime: 1500 * time.Millisecond},
+		{name: "recovered", beats: []beat{transient, transient, active("6"), transient, transient, stop}, extended: true, minTime: 4500 * time.Millisecond, maxTime: 6 * time.Second},
+		{name: "retry-after", beats: []beat{{status: 503, after: "2"}, stop}, minTime: 2 * time.Second, maxTime: 2 * time.Second},
+		{name: "backing-off", beats: []beat{{status: 503, after: "20"}}, disputed: true, signalAfter: time.Second, minTime: time.Second, maxTime: time.Second},
+		{name: "disputed", beats: []beat{transient}, disputed: true},
+		{name: "expiry", beats: []beat{{status: 503, after: "60"}}, expired: true, minTime: heartbeatCap, maxTime: heartbeatCap},
+		{name: "claim-timeout", beats: []beat{{status: 503, after: "29"}, hung}, expired: true, minTime: heartbeatCap, maxTime: heartbeatCap},
+		{name: "renew-timeout", beats: []beat{active("2"), {status: 503, afterMS: "750"}, hung}, extended: true, expired: true, minTime: 2 * time.Second, maxTime: 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+				defer cancel()
+				var signal chan struct{}
+				if !tc.legacy {
+					signal = make(chan struct{})
+				}
+				work := &workerClaim{BetaSelfHostedWork: &sdk.BetaSelfHostedWork{ID: "work_a", Data: sdk.BetaSessionWorkData{ID: "session_a"}}, reportsDispatch: !tc.legacy}
+				start := time.Now()
+				beats, reads := 0, 0
+				client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL("http://worker.invalid/"),
+					option.WithMiddleware(func(r *http.Request, _ option.MiddlewareNext) (*http.Response, error) {
+						h := http.Header{"Content-Type": {"application/json"}}
+						response := func(status int, body string) (*http.Response, error) {
+							return &http.Response{Request: r, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+						}
+						switch r.Method + " " + r.URL.Path {
+						case "GET /v1/environments/env_a/work/work_a":
+							reads++
+							return response(200, `{"id":"work_a","environment_id":"env_a","state":"stopping","data":{"id":"session_a","type":"session"}}`)
+						case "POST /v1/environments/env_a/work/work_a/heartbeat":
+							if beats == len(tc.beats) {
+								t.Fatalf("unexpected heartbeat %d after %s", beats+1, time.Since(start))
+							}
+							b := tc.beats[beats]
+							beats++
+							if tc.disputed {
+								if tc.signalAfter == 0 {
+									close(signal)
+								} else {
+									time.AfterFunc(tc.signalAfter, func() { close(signal) })
+								}
+							}
+							if b.block {
+								<-r.Context().Done()
+								return nil, r.Context().Err()
+							}
+							if b.after != "" {
+								h.Set("Retry-After", b.after)
+							}
+							if b.afterMS != "" {
+								h.Set("Retry-After-Ms", b.afterMS)
+							}
+							if b.status == 503 {
+								return response(503, "{}")
+							}
+							return response(b.status, b.body)
+						default:
+							t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+							return nil, context.Canceled
+						}
+					}))
+				w := NewWorker(client, nil, Config{WorkerID: "probe", EnvironmentID: "env_a"})
+				exit, extended := w.heartbeat(ctx, cancel, work, newProgress(), signal)
+				elapsed := time.Since(start)
+				wantExit, wantReads := hbExitStopRequested, 0
+				if tc.expired {
+					wantExit = hbExitLeaseLost
+				}
+				if tc.disputed {
+					wantReads = 1
+				}
+				if exit != wantExit || extended != tc.extended || beats != len(tc.beats) || reads != wantReads || elapsed < tc.minTime || elapsed > tc.maxTime {
+					t.Errorf("exit %v extended %v, %d beats and %d reads after %s, want %v %v, %d beats and %d reads in [%s, %s]", exit, extended, beats, reads, elapsed, wantExit, tc.extended, len(tc.beats), wantReads, tc.minTime, tc.maxTime)
+				}
+			})
+		})
+	}
+}
+
+func TestHeartbeatRetryWait(t *testing.T) {
+	for _, tc := range []struct {
+		header, value string
+		attempt       int
+		want          time.Duration
+	}{
+		{"Retry-After-Ms", "750", 1, 750 * time.Millisecond},
+		{"X-Should-Retry", "false", 1, heartbeatCap},
+		{"Retry-After", "1", 3, heartbeatCap},
+	} {
+		h := http.Header{}
+		h.Set(tc.header, tc.value)
+		err := &sdk.Error{Response: &http.Response{Header: h}}
+		if got := heartbeatRetryWait(err, heartbeatCap, tc.attempt); got != tc.want {
+			t.Errorf("%s=%s, failure %d: got %s want %s", tc.header, tc.value, tc.attempt, got, tc.want)
+		}
 	}
 }
