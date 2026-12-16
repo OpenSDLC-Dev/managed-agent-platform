@@ -122,8 +122,6 @@ func (s *server) listMemoryVersions(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// No default limit is published for this list; 20 is the sibling lists'
-	// and the one this platform applies (registered as an inference).
 	page, err := parsePage(workspace.ID(r.Context()), q)
 	if err != nil {
 		return nil, err
