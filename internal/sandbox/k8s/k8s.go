@@ -166,6 +166,13 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			if err := checkGuard(existing); err != nil {
 				return nil, err
 			}
+			// A restarting gate does not stop a running sandbox. Report a
+			// previous writer before waiting for the sidecar's full timeout.
+			if gated && podReady(existing, false) && !podReady(existing, true) {
+				if err := p.checkLocalActivity(ctx, existing); err != nil {
+					return nil, err
+				}
+			}
 			if err := p.waitReady(ctx, name, gated); err != nil {
 				if gated {
 					// A gated pod that never turns ready may be wedged for good: an
@@ -186,9 +193,8 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			// would return before the gated reclaim above could remove a pod
 			// that is wedged *and* mismatched — permanently, since a mismatch
 			// deletes nothing and the platform has no other automatic teardown
-			// — un-doing the #198 recovery. Nothing runs in the pod either
-			// way: waitReady only observes, and a refusal still lands before
-			// the pod is handed to a tool run (#296).
+			// — un-doing the #198 recovery. Only a guarded activity probe
+			// may run before this check, never a tool or setup action.
 			if aerr := adoptable(existing, spec, workdir); aerr != nil {
 				return nil, aerr
 			}
@@ -579,6 +585,22 @@ func (p *Provider) discardFailedGate(ctx context.Context, name string, uid types
 	return p.deleteAndWaitGone(ctx, name, uid)
 }
 
+// Use the same admission checks as Attach. A pod that never started
+// has no writer. If the running sandbox cannot be inspected, keep it.
+func (p *Provider) checkLocalActivity(ctx context.Context, existing *corev1.Pod) error {
+	sb, err := p.localSandbox(existing)
+	if errors.Is(err, sandbox.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := sb.WaitIdle(ctx); err != nil {
+		return fmt.Errorf("k8s: check activity in pod %s: %w", existing.Name, err)
+	}
+	return nil
+}
+
 // reclaimUnready deletes a pod that could not be brought to readiness — one
 // this call created, or a gated one it adopted (possibly created by an executor
 // that has since crashed) — so a retry of the session is not poisoned by
@@ -602,6 +624,15 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 		return nil
 	}
 	if spec.Gate != nil {
+		if err := p.checkLocalActivity(ctx, pod); err != nil {
+			return err
+		}
+		// A probe can take two seconds. A readiness change or replacement
+		// in that interval invalidates the decision to retire the gate.
+		current, err := pods.Get(ctx, name, metav1.GetOptions{})
+		if err != nil || current.UID != uid || current.ResourceVersion != pod.ResourceVersion || podReady(current, true) {
+			return nil
+		}
 		for _, c := range pod.Spec.InitContainers {
 			if c.Name != gateContainerName {
 				continue
@@ -1169,6 +1200,11 @@ func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.San
 	if aerr := ours(existing, sessionID); aerr != nil {
 		return nil, aerr
 	}
+	return p.localSandbox(existing)
+}
+
+func (p *Provider) localSandbox(existing *corev1.Pod) (sandbox.Sandbox, error) {
+	name := existing.Name
 	gated := hasGateSidecar(existing)
 	if err := checkGuard(existing); err != nil {
 		return nil, err
@@ -1842,10 +1878,8 @@ func (c *client) execWork(ctx context.Context, pod, state string, argv []string,
 	if err := ctx.Err(); err != nil {
 		return streamResult{}, err
 	}
-	if ctx.Done() != nil {
-		argv = execgroup.Label(state, argv)
-		defer c.cancelOnError(ctx, pod, state, &err)
-	}
+	argv = execgroup.Label(state, argv)
+	defer c.cancelOnError(ctx, pod, state, &err)
 	return c.exec(ctx, pod, containerName, argv, stdin, stdout, stderr)
 }
 

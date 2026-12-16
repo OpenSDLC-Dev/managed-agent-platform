@@ -337,7 +337,7 @@ func TestFailedAdmissionRetiresOnlyThePodsTokenBeforeDeletion(t *testing.T) {
 func TestProvisionGatedAdoptWedgedMismatchStillReclaims(t *testing.T) {
 	m := &mintRecorder{}
 	sid := domain.ID("sesn_wedgedmis")
-	p := fakeProvider()
+	p := gateRecoveryProvider(t, func() string { return "idle" })
 	created := sandbox.Spec{SessionID: sid, Image: "img:1",
 		Networking: domain.Networking{Type: domain.NetLimited}, Gate: gateSpecFixture(m)}
 	wedged := p.podSpec(podName(sid), sandbox.DefaultWorkdir, created, "gtk_never_persisted")
@@ -2866,7 +2866,7 @@ func TestProvisionGatedPersistFailureCleansUp(t *testing.T) {
 func TestProvisionGatedAdoptUnreadyReclaims(t *testing.T) {
 	m := &mintRecorder{}
 	sid := domain.ID("sesn_wedged")
-	p := fakeProvider()
+	p := gateRecoveryProvider(t, func() string { return "idle" })
 	spec := sandbox.Spec{SessionID: sid, Image: "img",
 		Networking: domain.Networking{Type: domain.NetLimited}, Gate: gateSpecFixture(m)}
 
@@ -3126,7 +3126,7 @@ func TestTheRefusedBulkScriptAnswersInTheSingleWritesTerms(t *testing.T) {
 	if len(argvs) != 1 {
 		t.Fatalf("the pod was asked %d times, want once", len(argvs))
 	}
-	argv := argvs[0]
+	argv := sandboxtest.Launched(argvs[0])
 	if len(argv) != 6 || !slices.Equal(argv[:2], []string{"/bin/bash", "-c"}) ||
 		!slices.Equal(argv[3:], []string{"map-bulk-write", b.Manifest, b.DirList}) {
 		t.Fatalf("the pod was asked to run %q, want a script over the batch's bookkeeping", argv)
@@ -3340,9 +3340,7 @@ func execsAsked(t *testing.T) (*pod, func() []string) {
 		if strings.HasSuffix(r.URL.Path, "/exec") {
 			mu.Lock()
 			argv := r.URL.Query()["command"]
-			if len(argv) >= 6 && argv[4] == "map-start" && strings.HasPrefix(argv[5], "/tmp/.map-exec-") {
-				argv = argv[6:]
-			}
+			argv = sandboxtest.Launched(argv)
 			if len(argv) < 4 {
 				t.Errorf("short command: %q", argv)
 			} else {

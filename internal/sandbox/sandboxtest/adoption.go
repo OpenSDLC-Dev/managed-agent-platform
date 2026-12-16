@@ -3,6 +3,8 @@ package sandboxtest
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,7 +20,8 @@ func waitForIdleSandbox(t *testing.T, sb sandbox.Sandbox, h Harness, sid domain.
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: `
+		// A client's lifetime can end even without a cancellation signal.
+		res, err := sb.Exec(context.WithoutCancel(ctx), sandbox.ExecRequest{Command: `
 printf started > /workspace/state
 while [ ! -e /tmp/release ]; do sleep 0.05; done
 printf done > /workspace/state`, Timeout: 20 * time.Second})
@@ -83,22 +86,27 @@ printf done > /workspace/state`, Timeout: 20 * time.Second})
 // foreground call acknowledges only that invocation's surviving jobs.
 func checkBackgroundAdoption(t *testing.T, ctx context.Context, sb sandbox.Sandbox, sid domain.ID) {
 	t.Helper()
-	start := shell.Request{Command: "sleep 60 </dev/null >/dev/null 2>&1 & echo $! >/tmp/job", Timeout: 10 * time.Second}
-	res, err := shell.Run(ctx, sb, sid, domain.NewID("sevt"), start)
-	if err != nil || res.ExitCode != 0 || res.TimedOut {
-		t.Fatalf("background job: %+v %v", res, err)
-	}
-	if err := sb.WaitIdle(ctx); err != nil {
-		t.Fatalf("a confirmed bash job blocked the next call: %v", err)
-	}
-	check := shell.Request{Restart: true, Command: "kill -0 $(cat /tmp/job)", Timeout: 10 * time.Second}
-	res, err = shell.Run(ctx, sb, sid, domain.NewID("sevt"), check)
-	if err != nil || res.ExitCode != 0 || res.TimedOut {
-		t.Fatalf("the job did not survive: %+v %v", res, err)
+	const job = "sleep 60 </dev/null >/dev/null 2>&1 & echo $! >/tmp/job"
+	const nested = "bash -c '" + job + "'"
+	for _, command := range []string{job, nested, "(" + job + ")", job + "; disown", "set -f; " + nested, "GLOBIGNORE=\"*\"; " + nested} {
+		start := shell.Request{Command: command, Timeout: 10 * time.Second}
+		res, err := shell.Run(ctx, sb, sid, domain.NewID("sevt"), start)
+		if err != nil || res.ExitCode != 0 || res.TimedOut {
+			t.Fatalf("background job %q: %+v %v", command, res, err)
+		}
+		if err := sb.WaitIdle(ctx); err != nil {
+			t.Fatalf("a confirmed bash job %q blocked the next call: %v", command, err)
+		}
+		check := shell.Request{Restart: true, Command: "kill -0 $(cat /tmp/job)", Timeout: 10 * time.Second}
+		res, err = shell.Run(ctx, sb, sid, domain.NewID("sevt"), check)
+		if err != nil || res.ExitCode != 0 || res.TimedOut {
+			t.Fatalf("the job %q did not survive: %+v %v", command, res, err)
+		}
 	}
 	if err := sb.WaitIdle(ctx); err != nil {
 		t.Fatalf("a shell reset lost the confirmation: %v", err)
 	}
+	start := shell.Request{Command: nested, Timeout: 10 * time.Second}
 	lost := errors.New("missing shell reply")
 	if _, err := shell.Run(ctx, lostShellReply{sb, lost}, sid, domain.NewID("sevt"), start); !errors.Is(err, lost) {
 		t.Fatalf("did not lose a completed command's reply: %v", err)
@@ -119,4 +127,59 @@ func (s lostShellReply) Exec(ctx context.Context, req sandbox.ExecRequest) (sand
 		return sandbox.ExecResult{}, s.lost
 	}
 	return res, err
+}
+
+// A write may have no cancellation signal. Its process still owns the
+// workspace until the last byte arrives and the file has been replaced.
+func waitForStreamingWrite(t *testing.T, sb sandbox.Sandbox) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const path = "/workspace/stream"
+	if err := sb.WriteFile(ctx, path, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- sb.WriteFileStream(context.WithoutCancel(ctx), path, io.MultiReader(strings.NewReader("par"), r), 4)
+	}()
+	for {
+		probe, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "test -s /workspace/" + sandbox.TempPrefix + "*", Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probe.ExitCode == 0 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("write ended before final byte: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if err := sb.WaitIdle(ctx); !errors.Is(err, sandbox.ErrSandboxBusy) {
+		t.Fatalf("adopted during file transfer: %v", err)
+	}
+	if b, err := sb.ReadFile(ctx, path); err != nil || string(b) != "old" {
+		t.Fatalf("partial file: %q %v", b, err)
+	}
+	go func() { _, err := io.WriteString(w, "t"); w.CloseWithError(err) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := sb.WaitIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := sb.ReadFile(ctx, path); err != nil || string(b) != "part" {
+		t.Fatalf("completed file: %q %v", b, err)
+	}
 }

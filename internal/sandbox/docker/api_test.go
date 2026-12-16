@@ -178,6 +178,7 @@ const fakeExecPid = 4242
 // either fails the test, where stripping it silently would let a platform exec
 // that lost it run under an image's errexit unnoticed (#860).
 func wrapperCommand(t testing.TB, cmd []string) string {
+	cmd = sandboxtest.Launched(cmd)
 	const commandArg = 4
 	if len(cmd) <= commandArg {
 		return ""
@@ -194,6 +195,7 @@ func wrapperCommand(t testing.TB, cmd []string) string {
 // execFrame is the frame a framed platform exec's command carries
 // (sandboxtest.Unwrap), and whether it carries one.
 func execFrame(cmd []string) (sandbox.Frame, bool) {
+	cmd = sandboxtest.Launched(cmd)
 	const commandArg = 4
 	if len(cmd) <= commandArg {
 		return sandbox.Frame{}, false
@@ -206,6 +208,7 @@ func execFrame(cmd []string) (sandbox.Frame, bool) {
 // daemon can hold Exec to the path it actually handed the wrapper rather than
 // answering any archive HEAD it happens to receive.
 func wrapperState(cmd []string) string {
+	cmd = sandboxtest.Launched(cmd)
 	const stateArg = 6
 	if len(cmd) <= stateArg {
 		return ""

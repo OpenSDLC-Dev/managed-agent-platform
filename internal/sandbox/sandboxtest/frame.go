@@ -97,3 +97,11 @@ func Scripted(command string) bool {
 	m := wrapped.FindStringSubmatch(command)
 	return m != nil && strings.HasPrefix(command, sandbox.FrameOf(m[1], m[2]).Open())
 }
+
+// Launched returns the command inside the execgroup launcher, if present.
+func Launched(argv []string) []string {
+	if len(argv) >= 6 && argv[4] == "map-start" {
+		return argv[6:]
+	}
+	return argv
+}

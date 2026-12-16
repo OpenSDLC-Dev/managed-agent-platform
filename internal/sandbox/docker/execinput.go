@@ -17,7 +17,8 @@ import (
 )
 
 func (c *container) createExec(ctx context.Context, argv []string, stdin bool, state string) (string, error) {
-	if state != "" && ctx.Done() != nil {
+	// A client can disappear even when its context has no Done channel.
+	if state != "" {
 		argv = execgroup.Label(state, argv)
 	}
 	if c.guardVolume != "" {
