@@ -248,7 +248,19 @@ func TestSkillUploadResolvesAMissingNameFromTheDirectory(t *testing.T) {
 func TestSkillArchiveThroughSDK(t *testing.T) {
 	s := newTestServer(t)
 	client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(s.managementKey()), option.WithMaxRetries(0))
-	archive := testZip(t, map[string]string{"financial-skill/SKILL.md": testSkillMD})
+	// A small response lets net/http supply a missing Content-Length.
+	var rows strings.Builder
+	for i := range 4096 {
+		rows.WriteString(strconv.Itoa(i))
+		rows.WriteByte('\n')
+	}
+	archive := testZip(t, map[string]string{
+		"financial-skill/SKILL.md": testSkillMD,
+		"financial-skill/rows.csv": rows.String(),
+	})
+	if len(archive) <= 4<<10 {
+		t.Fatalf("archive too small to exercise streaming: %d bytes", len(archive))
+	}
 	upload := func(filename, mime string) []io.Reader {
 		return []io.Reader{sdk.File(bytes.NewReader(archive), filename, mime)}
 	}
@@ -256,9 +268,10 @@ func TestSkillArchiveThroughSDK(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.ID == "" || created.DisplayName != "financial-skill" {
-		t.Fatalf("unexpected skill %q (%q)", created.DisplayName, created.ID)
+	if created.ID == "" || created.LatestVersionID == "" || created.DisplayName != "financial-skill" {
+		t.Fatalf("unexpected skill %q (%q), latest version %q", created.DisplayName, created.ID, created.LatestVersionID)
 	}
+	versions := map[string]bool{created.LatestVersionID: true}
 	for _, tc := range []struct{ name, mime string }{
 		{"archive.zip", "text/plain"},
 		{"archive.skill", "application/octet-stream"},
@@ -271,6 +284,10 @@ func TestSkillArchiveThroughSDK(t *testing.T) {
 			if version.ID == "" || version.SkillID != created.ID || version.Name != "financial-skill" {
 				t.Fatalf("unexpected version %q of %q (%q)", version.ID, version.SkillID, version.Name)
 			}
+			if versions[version.ID] {
+				t.Fatalf("upload reused version %q", version.ID)
+			}
+			versions[version.ID] = true
 			response, err := client.Beta.Skills.Versions.Download(t.Context(), version.ID, sdk.BetaSkillVersionDownloadParams{SkillID: created.ID})
 			if err != nil {
 				t.Fatal(err)

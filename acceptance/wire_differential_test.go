@@ -399,9 +399,13 @@ func TestWireDifferentialManagedAgentsSurfaces(t *testing.T) {
 			t.Fatalf("env id = %q, want env_*", cloudEnv.ID)
 		}
 		assertWireShape(t, "environment.create.cloud", cloudEnv)
-		if cloudEnv.Config.Packages.Type != anthropic.BetaPackagesTypePackages {
-			t.Errorf("cloud creation without packages returned packages.type = %q", cloudEnv.Config.Packages.Type)
+		checkCloud := func(env anthropic.BetaEnvironment) {
+			t.Helper()
+			if env.Config.Type != "cloud" || env.Config.Packages.Type != anthropic.BetaPackagesTypePackages {
+				t.Errorf("cloud config.type = %q, packages.type = %q", env.Config.Type, env.Config.Packages.Type)
+			}
 		}
+		checkCloud(*cloudEnv)
 
 		byocEnv, err := client.Beta.Environments.New(ctx, anthropic.BetaEnvironmentNewParams{
 			Name: "wire-env-byoc",
@@ -413,9 +417,14 @@ func TestWireDifferentialManagedAgentsSurfaces(t *testing.T) {
 			t.Fatalf("create byoc env: %v", err)
 		}
 		assertWireShape(t, "environment.create.byoc", byocEnv)
-		if byocEnv.Config.JSON.Packages.Raw() != respjson.Omitted {
-			t.Error("self-hosted creation returned cloud packages")
+		checkSelfHosted := func(env anthropic.BetaEnvironment) {
+			t.Helper()
+			hasPackages := env.Config.JSON.Packages.Raw() != respjson.Omitted
+			if env.Config.Type != "self_hosted" || hasPackages {
+				t.Errorf("self-hosted config.type = %q, packages present = %t", env.Config.Type, hasPackages)
+			}
 		}
+		checkSelfHosted(*byocEnv)
 
 		got, err := client.Beta.Environments.Get(ctx, cloudEnv.ID, anthropic.BetaEnvironmentGetParams{})
 		if err != nil {
@@ -448,11 +457,11 @@ func TestWireDifferentialManagedAgentsSurfaces(t *testing.T) {
 		}
 		assertWireShape(t, "environment.list.item", p2.Data[0])
 		for _, env := range []anthropic.BetaEnvironment{p1.Data[0], p2.Data[0]} {
-			if env.ID == cloudEnv.ID && env.Config.Packages.Type != anthropic.BetaPackagesTypePackages {
-				t.Errorf("listed cloud packages.type = %q", env.Config.Packages.Type)
-			}
-			if env.ID == byocEnv.ID && env.Config.JSON.Packages.Raw() != respjson.Omitted {
-				t.Error("listed self-hosted environment includes cloud packages")
+			switch env.ID {
+			case cloudEnv.ID:
+				checkCloud(env)
+			case byocEnv.ID:
+				checkSelfHosted(env)
 			}
 		}
 		seen := map[string]bool{p1.Data[0].ID: true, p2.Data[0].ID: true}
