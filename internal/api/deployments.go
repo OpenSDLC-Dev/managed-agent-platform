@@ -45,7 +45,9 @@ var (
 
 // deploymentColumns is the select list every read path shares, in the order
 // scanDeployment reads it.
-const deploymentColumns = `id, name, description, agent_id, agent_version, environment_id,
+const deploymentColumns = `id, name,
+	CASE WHEN description <> '' OR description_explicitly_empty THEN description END AS description,
+	agent_id, agent_version, environment_id,
 	vault_ids, initial_events, resources, metadata, schedule_expression, schedule_timezone,
 	paused_at, paused_kind, paused_error_type, created_at, updated_at, archived_at,budget_minor,budget_currency`
 
@@ -55,7 +57,6 @@ const deploymentColumns = `id, name, description, agent_id, agent_version, envir
 func scanDeployment(row pgx.Row) (domain.Deployment, error) {
 	var (
 		d                         domain.Deployment
-		description               string
 		cap                       *string
 		currency                  string
 		agentID                   string
@@ -65,20 +66,13 @@ func scanDeployment(row pgx.Row) (domain.Deployment, error) {
 		expr, tz                  *string
 		pausedKind, pausedErrType *string
 	)
-	if err := row.Scan(&d.ID, &d.Name, &description, &agentID, &agentVersion, &d.EnvironmentID,
+	if err := row.Scan(&d.ID, &d.Name, &d.Description, &agentID, &agentVersion, &d.EnvironmentID,
 		&vaultIDs, &initial, &resources, &meta, &expr, &tz,
 		&d.PausedAt, &pausedKind, &pausedErrType, &d.CreatedAt, &d.UpdatedAt, &d.ArchivedAt, &cap, &currency); err != nil {
 		return d, err
 	}
 
-	// The column is NOT NULL with an empty-string default while the wire field
-	// is nullable, and null is how the reference spells unset. A description
-	// explicitly set to "" therefore reads back as null — the one asymmetry
-	// the two representations cannot both hold (docs/DIVERGENCES.md).
 	d.Budget = domain.BudgetLimit(cap, currency)
-	if description != "" {
-		d.Description = &description
-	}
 	d.Agent = domain.AgentReference{Type: "agent", ID: domain.ID(agentID), Version: agentVersion}
 	d.VaultIDs = deploymentVaultIDs(vaultIDs)
 	if err := json.Unmarshal(initial, &d.InitialEvents); err != nil {
@@ -323,11 +317,12 @@ func (s *server) createDeployment(r *http.Request) (any, error) {
 	}
 	stored := deploymentResourcesFrom(resourceInputs, sealed)
 	d, err := scanDeployment(tx.QueryRow(ctx,
-		`INSERT INTO deployments (workspace_id, id, name, description, agent_id, agent_version, environment_id,
+		`INSERT INTO deployments (workspace_id, id, name, description, description_explicitly_empty, agent_id, agent_version, environment_id,
 			vault_ids, initial_events, resources, metadata, schedule_expression, schedule_timezone, created_by,budget_minor)
-		 VALUES ($14, $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$15)
+		 VALUES ($14, $1, $2, coalesce($3::text, ''), coalesce($3::text = '', false),
+		         $4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$15)
 		 RETURNING `+deploymentColumns,
-		id, name, derefOr(description, ""), string(agent.ID), agent.Version, envID,
+		id, name, description, string(agent.ID), agent.Version, envID,
 		vaultIDs, mustJSON(initial), mustJSON(stored), metadata,
 		nullableText(expr), nullableText(tz), principalPtr(ctx), workspace.ID(ctx), cap))
 	if err != nil {
@@ -698,12 +693,13 @@ func (s *server) updateDeployment(r *http.Request) (any, error) {
 	}
 	updated, err := scanDeployment(tx.QueryRow(ctx,
 		`UPDATE deployments SET
-		   name = $2, description = $3, agent_id = $4, agent_version = $5, environment_id = $6,
+		   name = $2, description = coalesce($3::text, ''), description_explicitly_empty = coalesce($3::text = '', false),
+		   agent_id = $4, agent_version = $5, environment_id = $6,
 		   vault_ids = $7, initial_events = $8, resources = $9, metadata = $10,
 		   schedule_expression = $11, schedule_timezone = $12, budget_minor=$14,budget_currency=$15,updated_at = now()
 		 WHERE deployments.workspace_id = $13 AND id = $1
 		 RETURNING `+deploymentColumns,
-		id, name, derefOr(description, ""), string(agent.ID), agent.Version, envID,
+		id, name, description, string(agent.ID), agent.Version, envID,
 		vaultIDs, mustJSON(storedInitial), resourcesJSON, metadata,
 		nullableText(newExpr), nullableText(newTZ), workspace.ID(ctx), cap, currency))
 	if err != nil {

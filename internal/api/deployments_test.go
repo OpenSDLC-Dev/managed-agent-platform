@@ -16,6 +16,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob/blobtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
+	sdk "github.com/anthropics/anthropic-sdk-go"
 )
 
 // deploymentBody is the smallest create body the schema admits: name, agent,
@@ -39,6 +40,115 @@ func createDeployment(t *testing.T, s *tserver, body map[string]any) map[string]
 		t.Fatalf("create deployment: status %d, body %v", status, res)
 	}
 	return res
+}
+
+func TestDeploymentDescriptionRoundTrip(t *testing.T) {
+	s := newTestServer(t)
+	agentID, envID := fixture(t, s)
+	body := deploymentBody(agentID, envID)
+	body["description"] = ""
+	created := createDeployment(t, s, body)
+	path := "/v1/deployments/" + created["id"].(string)
+	check := func(label string, response map[string]any, want any) {
+		t.Helper()
+		if got, ok := response["description"]; !ok || got != want {
+			t.Fatalf("%s: got description %#v (present=%t), want %#v", label, got, ok, want)
+		}
+	}
+	check("create", created, "")
+	for _, tc := range []struct {
+		change map[string]any
+		want   any
+	}{
+		{map[string]any{"name": "Renamed"}, ""},
+		{map[string]any{"description": "notes"}, "notes"},
+		{map[string]any{"description": ""}, ""},
+		{map[string]any{"description": nil}, nil},
+		{map[string]any{"name": "Renamed again"}, nil},
+		{map[string]any{"description": ""}, ""},
+	} {
+		status, got := s.do(http.MethodPost, path, tc.change)
+		if status != http.StatusOK {
+			t.Fatalf("update %v: %d %v", tc.change, status, got)
+		}
+		check("update", got, tc.want)
+		status, got = s.do(http.MethodGet, path, nil)
+		if status != http.StatusOK {
+			t.Fatalf("get: %d %v", status, got)
+		}
+		check("get", got, tc.want)
+	}
+	for _, action := range []string{"pause", "unpause", "archive"} {
+		var first map[string]any
+		for range 2 {
+			status, got := s.do(http.MethodPost, path+"/"+action, nil)
+			if status != http.StatusOK {
+				t.Fatalf("%s: %d %v", action, status, got)
+			}
+			check(action, got, "")
+			if first != nil && !reflect.DeepEqual(first, got) {
+				t.Fatalf("repeated %s changed the response: %v then %v", action, first, got)
+			}
+			first = got
+		}
+	}
+}
+
+// Queue two real updates behind a row lock. The rename must read the first
+// writer's empty string even though the description was unset when both began.
+func TestDeploymentRenamePreservesConcurrentDescription(t *testing.T) {
+	s := newTestServer(t)
+	agentID, envID := fixture(t, s)
+	created := createDeployment(t, s, deploymentBody(agentID, envID))
+	id := created["id"].(string)
+	path := "/v1/deployments/" + id
+	ctx := t.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var holder int
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM deployments WHERE id = $1 FOR UPDATE`, id).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{"x-api-key": s.managementKey()}
+	describe := s.sendAsync(http.MethodPost, path, map[string]any{"description": ""}, headers)
+	writer := waitUntilBlockedOnALock(t, s.pool, holder, describe)
+	rename := s.sendAsync(http.MethodPost, path, map[string]any{"name": "Renamed"}, headers)
+	waitUntilBlockedOnALock(t, s.pool, writer, rename)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, done := range []<-chan reply{describe, rename} {
+		r := awaitReply(t, done)
+		var result map[string]any
+		if r.err != nil || r.code != http.StatusOK || json.Unmarshal([]byte(r.body), &result) != nil || result["description"] != "" {
+			t.Fatalf("update = %d %s (%v), want an explicit empty description", r.code, r.body, r.err)
+		}
+	}
+	status, got := s.do(http.MethodGet, path, nil)
+	if status != http.StatusOK || got["name"] != "Renamed" || got["description"] != "" {
+		t.Fatalf("after both writes = %d %v, want the new name and an explicit empty description", status, got)
+	}
+}
+
+func TestPlainUserMessageCompatibility(t *testing.T) {
+	s := newTestServer(t)
+	agentID, envID := fixture(t, s)
+	session := createSession(t, s, map[string]any{"agent": agentID, "environment_id": envID})
+	message := map[string]any{"type": "user.message", "content": "plain text"}
+	echo := sendEvents(t, s, session["id"].(string), message)
+	if len(echo) != 1 || echo[0]["content"] != message["content"] {
+		t.Fatalf("message echo: %v", echo)
+	}
+	body := deploymentBody(agentID, envID)
+	body["initial_events"] = []any{message}
+	deployment := createDeployment(t, s, body)
+	status, got := s.do(http.MethodGet, "/v1/deployments/"+deployment["id"].(string), nil)
+	if status != http.StatusOK || !reflect.DeepEqual(got["initial_events"], body["initial_events"]) {
+		t.Fatalf("deployment events: %d %v", status, got["initial_events"])
+	}
 }
 
 // The schema's required list is what a client may read without checking
@@ -899,9 +1009,11 @@ func TestListDeployments(t *testing.T) {
 	agentID, envID := fixture(t, s)
 
 	var ids []string
-	for i := range 3 {
+	descriptions := []any{nil, "", "on schedule"}
+	for i, desc := range descriptions {
 		body := deploymentBody(agentID, envID)
 		body["name"] = fmt.Sprintf("deployment %d", i)
+		body["description"] = desc
 		ids = append(ids, createDeployment(t, s, body)["id"].(string))
 	}
 	stampCreatedAt(t, s, "deployments", ids...)
@@ -928,8 +1040,19 @@ func TestListDeployments(t *testing.T) {
 	}
 
 	status, body = s.do(http.MethodGet, "/v1/deployments?include_archived=true", nil)
-	if status != http.StatusOK || len(listData(t, body)) != 3 {
+	if status != http.StatusOK {
 		t.Fatalf("include_archived: %d %v", status, body)
+	}
+	all := listData(t, body)
+	if len(all) != len(ids) {
+		t.Fatalf("include_archived: got %d rows, want %d", len(all), len(ids))
+	}
+	for i, row := range all {
+		j := len(ids) - 1 - i
+		desc, ok := row["description"]
+		if row["id"] != ids[j] || !ok || desc != descriptions[j] {
+			t.Errorf("list row %d: got %v, description %#v (present=%t), want %s, %#v", i, row["id"], desc, ok, ids[j], descriptions[j])
+		}
 	}
 
 	status, body = s.do(http.MethodGet, "/v1/deployments?status=paused", nil)
@@ -1066,7 +1189,7 @@ func TestListDeploymentsPagesOnASingleConnection(t *testing.T) {
 	for i := range 3 {
 		body := deploymentBody(agentID, envID)
 		body["name"] = fmt.Sprintf("scheduled %d", i)
-		body["schedule"] = map[string]any{"type": "cron", "expression": "0 9 * * *", "timezone": "UTC"}
+		body["schedule"] = map[string]any{"type": "cron", "expression": "0 0 1 1 *", "timezone": "UTC"}
 		createDeployment(t, s, body)
 	}
 
@@ -1074,6 +1197,7 @@ func TestListDeploymentsPagesOnASingleConnection(t *testing.T) {
 	// deadline is on the request rather than on a goroutine, so a regression
 	// aborts the call and fails here — leaving nothing in flight for the
 	// server's own Close to wait on.
+	before := time.Now().UTC()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/v1/deployments?limit=2", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1088,13 +1212,25 @@ func TestListDeploymentsPagesOnASingleConnection(t *testing.T) {
 		t.Fatalf("paged list: %d", res.StatusCode)
 	}
 	var page struct {
-		Data []json.RawMessage `json:"data"`
+		Data []sdk.BetaManagedAgentsDeployment `json:"data"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&page); err != nil {
 		t.Fatal(err)
 	}
 	if len(page.Data) != 2 {
 		t.Errorf("paged list returned %d rows, want 2", len(page.Data))
+	}
+	for _, d := range page.Data {
+		runs := d.Schedule.UpcomingRunsAt
+		if len(runs) != 5 || !runs[0].After(before) || runs[0].After(time.Now().UTC().AddDate(1, 0, 0)) {
+			t.Fatalf("%s: expected five upcoming annual runs starting next January, got %v", d.ID, runs)
+		}
+		for i, at := range runs {
+			want := time.Date(runs[0].UTC().Year()+i, time.January, 1, 0, 0, 0, 0, time.UTC)
+			if !at.Equal(want) {
+				t.Errorf("%s: annual run %d = %v, want %v", d.ID, i, at, want)
+			}
+		}
 	}
 }
 
