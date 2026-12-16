@@ -333,6 +333,10 @@ var dreamSecrets = []struct {
 	{regexp.MustCompile(`(?i)((?:api[_-]?key|token|secret|password)[` + dreamQuote + `]?\s*[:=]\s*[` + dreamQuote + `]?)[^\s` + dreamQuote + `,;}]+`), "${1}" + redactedSecret},
 }
 
+// A reply may abbreviate a live key to its prefix (#1144). Match after
+// a word boundary or a Markdown emphasis marker, preserving the marker.
+var abbreviatedLiveKey = regexp.MustCompile(`(?i:(\b|_)sk-live-)[A-Za-z0-9._-]*`)
+
 // Redact replaces the four secret shapes with "[REDACTED_SECRET]": an sk- key,
 // an AKIA access key id, a Bearer token, and an api_key/token/secret/password
 // assignment with either separator. Fixed in code, not configurable — a knob
@@ -347,6 +351,13 @@ var dreamSecrets = []struct {
 func Redact(s string) string {
 	for _, p := range dreamSecrets {
 		s = p.re.ReplaceAllString(s, p.repl)
+	}
+	// The case-insensitive expression has no literal prefix. Avoid a
+	// second regex pass or a lowercase copy of every transcript block.
+	for _, prefix := range [...]string{"sk-", "SK-", "Sk-", "sK-"} {
+		if strings.Contains(s, prefix) {
+			return abbreviatedLiveKey.ReplaceAllString(s, "${1}"+redactedSecret)
+		}
 	}
 	return s
 }

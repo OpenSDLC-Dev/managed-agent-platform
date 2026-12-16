@@ -351,6 +351,33 @@ func TestRedactEverySourceAndShape(t *testing.T) {
 	}
 }
 
+// A reply can echo a shortened key even when the original user message
+// contained the whole value. The completion check compares Redact with its
+// input, so repeated redaction of the replacement must be a no-op.
+func TestDreamRedactsAbbreviatedKeys(t *testing.T) {
+	for _, tc := range []struct{ key, suffix string }{
+		{"sk-live-", ""}, {"sk-live-…", "…"}, {"sk-live-**", "**"},
+		{"Sk-Live-…", "…"}, {"sK-lIvE-…", "…"},
+		{"sk-live-xy", ""}, {"SK-LIVE-…", "…"}, {"sk-live-abcd0123456789", ""},
+	} {
+		got := Redact("vendor key " + tc.key + " stays private")
+		want := "vendor key " + redactedSecret + tc.suffix + " stays private"
+		if got != want || Redact(got) != got {
+			t.Errorf("redaction for %q = %q, want stable %q", tc.key, got, want)
+		}
+	}
+	got := Redact("_sk-live-…_ and __SK-LIVE-…__")
+	want := "_" + redactedSecret + "…_ and __" + redactedSecret + "…__"
+	if got != want || Redact(got) != got {
+		t.Errorf("Markdown emphasis = %q, want %q", got, want)
+	}
+	for _, text := range []string{"task-live-", "sk-short", "disk-live-x", "ask-live-?"} {
+		if got := Redact(text); got != text {
+			t.Errorf("changed ordinary text %q to %q", text, got)
+		}
+	}
+}
+
 // The assignment shape quotes its value three ways, and a quoted value ends at
 // its closing quote rather than swallowing it. A single-quoted value is the one
 // that escaped both defences before this test existed: the pattern left it

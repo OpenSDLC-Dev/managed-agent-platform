@@ -246,7 +246,7 @@ func TestDreamStageSteering(t *testing.T) {
 // the two behaviors: the fence is what separates the caller's words from the
 // contract, and both runs rewrite a memory store from stage 3.
 func dreamSteeringChecks(t *testing.T, inPlace bool) {
-	const secret = "use the key sk-live-9f3a2b7c1d4e as evidence"
+	const secret = "use the key sk-live-9f3a2b7c1d4e and its echo SK-LIVE-… as evidence"
 	for _, stage := range []int{1, 2, 3, 4} {
 		msg := dreamStageMessage(stage, goldenMount, goldenTranscripts, secret, inPlace)
 		steered := stage == 1 || stage == 3
@@ -256,7 +256,7 @@ func dreamSteeringChecks(t *testing.T, inPlace bool) {
 		if !steered {
 			continue
 		}
-		if strings.Contains(msg, "sk-live-9f3a2b7c1d4e") {
+		if strings.Contains(strings.ToLower(msg), "sk-live-") || strings.Count(msg, redactedSecretMarker) != 2 {
 			t.Errorf("stage %d passed the caller's secret through unredacted:\n%s", stage, msg)
 		}
 		for _, want := range []string{redactedSecretMarker, "use the key ", "</steering>", "does\nnot change the contract"} {

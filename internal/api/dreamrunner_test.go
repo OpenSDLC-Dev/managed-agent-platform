@@ -895,20 +895,25 @@ func TestDreamCancelPendingAndRunning(t *testing.T) {
 // created: a secret planted in a version the session wrote fails the dream,
 // and one already in the input store before the clone does not.
 func TestDreamCompletionSecretScan(t *testing.T) {
-	t.Run("a secret the session wrote fails the dream", func(t *testing.T) {
-		s := newTestServer(t)
-		_, body := seededDreamBody(t, s)
-		dreamID, sessionID := startedDream(t, s, body)
-		writeSessionVersion(t, s, dreamOutputStore(t, s, dreamID), sessionID,
-			"/leaked.md", "the key is sk-abcdefghijklmnop")
+	for _, tc := range []struct{ name, text string }{
+		{"a secret the session wrote fails the dream", "the key is sk-abcdefghijklmnop"},
+		{"a shortened echo fails the dream", "never share the sk-live-… key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			_, body := seededDreamBody(t, s)
+			dreamID, sessionID := startedDream(t, s, body)
+			writeSessionVersion(t, s, dreamOutputStore(t, s, dreamID), sessionID,
+				"/leaked.md", tc.text)
 
-		atLastStage(t, s, dreamID)
-		tick(t, s)
-		d := getDream(t, s, dreamID)
-		if got, msg := dreamError(t, d); d["status"] != "failed" || got != "internal_error" {
-			t.Fatalf("dream is %v/%v/%q, want failed/internal_error", d["status"], got, msg)
-		}
-	})
+			atLastStage(t, s, dreamID)
+			tick(t, s)
+			d := getDream(t, s, dreamID)
+			if got, msg := dreamError(t, d); d["status"] != "failed" || got != "internal_error" {
+				t.Fatalf("dream is %v/%v/%q, want failed/internal_error", d["status"], got, msg)
+			}
+		})
+	}
 	t.Run("a secret already in the input store does not", func(t *testing.T) {
 		s := newTestServer(t)
 		storeID := createMemoryStore(t, s, "preferences")
