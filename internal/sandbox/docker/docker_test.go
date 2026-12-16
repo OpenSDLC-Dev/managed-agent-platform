@@ -112,7 +112,7 @@ func gateFixture(t *testing.T, mode domain.NetworkingType) sandboxtest.GateFixtu
 	stub := sandboxtest.StartGateStub(t, mode)
 	return sandboxtest.GateFixture{
 		SandboxImage: func(t *testing.T, dockerfile string) string {
-			return dockertest.ImageFrom(t, "image-identity", dockerfile, "--host", docker.DaemonHost())
+			return dockertest.ImageFrom(t, "image-identity", dockerfile)
 		},
 		Spec: &sandbox.GateSpec{
 			Image:           image,

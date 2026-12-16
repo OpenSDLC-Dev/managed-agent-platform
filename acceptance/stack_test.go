@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
-	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api/apitest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob/blobtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/brain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/executor"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
@@ -92,7 +92,7 @@ func (s *stack) reapAll() {
 	for _, id := range s.sessions {
 		// Idempotent: rm --force on a never-created or already-gone container
 		// is a no-op. The name is the docker provider's convention.
-		_ = exec.Command("docker", "rm", "--force", "--volumes", "map-"+id).Run()
+		_ = dockertest.CLI(context.Background(), "rm", "--force", "--volumes", "map-"+id).Run()
 	}
 }
 

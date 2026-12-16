@@ -15,6 +15,8 @@ import (
 func TestContainerDiagWithFakeDocker(t *testing.T) {
 	fakeDir := t.TempDir()
 	fake := `#!/bin/sh
+[ "$1" = --host ] && [ "$2" = "${DOCKER_HOST:-unix:///var/run/docker.sock}" ] || exit 65
+shift 2
 printf '%s\n' "$1" >> "$PGTEST_DIAG_CALL_FILE"
 if [ "$PGTEST_DIAG_SCENARIO" = unavailable ] && [ "$1" != exec ]; then
 	printf '%s unavailable\n' "$1" >&2
@@ -289,6 +291,8 @@ func containerDiagWithOwnedDelay(t *testing.T, scenario string) string {
 func TestStartReadySharedMemoryBudgetWithFakeDocker(t *testing.T) {
 	fakeDir := t.TempDir()
 	fake := `#!/bin/sh
+[ "$1" = --host ] && [ "$2" = "${DOCKER_HOST:-unix:///var/run/docker.sock}" ] || exit 65
+shift 2
 printf '%s\n' "$$" >> "$PGTEST_START_PID_FILE"
 case "$1" in
 run)

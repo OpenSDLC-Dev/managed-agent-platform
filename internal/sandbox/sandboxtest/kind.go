@@ -2,6 +2,7 @@ package sandboxtest
 
 import (
 	"archive/tar"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,9 @@ import (
 	"time"
 
 	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockerhost"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 )
 
 // KubeContext is the kube context the Kubernetes tests run against —
@@ -49,7 +53,6 @@ func KubeContext(t testing.TB) string {
 // fail on it.
 type KindLoad struct {
 	cluster, ref, index string
-	docker              []string
 }
 
 // LoadIntoKind makes a locally built image visible to a kind cluster's nodes,
@@ -66,9 +69,8 @@ type KindLoad struct {
 // cluster none of whose nodes holds an import record at all, the load is one
 // with no record to hold or remove (recordEvidence). The removal is registered
 // before that listing, so a listing that fails the test still has the removal
-// attempted. docker is the docker CLI's global flags — "--host" and the
-// daemon's address — as dockertest.ImageFrom takes them.
-func LoadIntoKind(t testing.TB, kubeCtx, image string, docker ...string) *KindLoad {
+// attempted.
+func LoadIntoKind(t testing.TB, kubeCtx, image string) *KindLoad {
 	t.Helper()
 	cluster, ok := strings.CutPrefix(kubeCtx, "kind-")
 	if !ok {
@@ -76,7 +78,7 @@ func LoadIntoKind(t testing.TB, kubeCtx, image string, docker ...string) *KindLo
 	}
 	archive := filepath.Join(t.TempDir(), "image.tar")
 	save := func(arg ...string) ([]byte, error) {
-		return exec.Command("docker", append(append(append([]string{}, docker...), "save"), arg...)...).CombinedOutput()
+		return dockertest.CLI(context.Background(), append([]string{"save"}, arg...)...).CombinedOutput()
 	}
 	if out, err := save("--platform", "linux/"+runtime.GOARCH, "-o", archive, image); err != nil {
 		if out2, err2 := save("-o", archive, image); err2 != nil {
@@ -96,10 +98,10 @@ func LoadIntoKind(t testing.TB, kubeCtx, image string, docker ...string) *KindLo
 	if index == "" {
 		t.Logf("the archive of %s has no index.json (Docker before 25): the import record kind leaves for it cannot be named, and stays on the nodes", image)
 	}
-	if out, err := exec.Command("kind", "load", "image-archive", archive, "--name", cluster).CombinedOutput(); err != nil {
+	if out, err := kindCommand("load", "image-archive", archive, "--name", cluster).CombinedOutput(); err != nil {
 		t.Fatalf("kind load image-archive: %v\n%s", err, out)
 	}
-	l := &KindLoad{cluster: cluster, ref: ref, index: index, docker: docker}
+	l := &KindLoad{cluster: cluster, ref: ref, index: index}
 	t.Cleanup(func() { l.Remove(t) })
 	// Some kind setups leave no import record at all: kind 0.30.0 on node
 	// image 1.34.0 left the tag alone, where kind 0.33.0 on node image 1.37.0
@@ -317,14 +319,22 @@ func (l *KindLoad) containerdRefs(t testing.TB, node string) []string {
 }
 
 func (l *KindLoad) on(node string, arg ...string) ([]byte, error) {
-	return exec.Command("docker", append(append(append([]string{}, l.docker...), "exec", node), arg...)...).CombinedOutput()
+	return dockertest.CLI(context.Background(), append([]string{"exec", node}, arg...)...).CombinedOutput()
 }
 
 func (l *KindLoad) nodes(t testing.TB) []string {
 	t.Helper()
-	out, err := exec.Command("kind", "get", "nodes", "--name", l.cluster).Output()
+	out, err := kindCommand("get", "nodes", "--name", l.cluster).Output()
 	if err != nil {
 		t.Fatalf("kind get nodes: %v", err)
 	}
 	return strings.Fields(string(out))
+}
+
+// kind invokes Docker itself. Keep its node lookup and image import on
+// the same daemon as the provider without changing the test process.
+func kindCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command("kind", args...)
+	cmd.Env = append(cmd.Environ(), "DOCKER_CONTEXT=", "DOCKER_HOST="+dockerhost.Resolve(""))
+	return cmd
 }

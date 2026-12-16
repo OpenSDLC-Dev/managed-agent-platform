@@ -597,12 +597,12 @@ RUN useradd -m -u 10001 app \
 // sandbox contract suite), which a maintainer flipping it would update in
 // lockstep; this is the first that shows why it has to be 0666.
 func TestMemoryRoundTripRealSandboxAsNonRoot(t *testing.T) {
-	// One daemon for the image and the sandbox run from it (docker.DaemonHost).
+	// Build the image on the daemon that will run the sandbox.
 	provider, err := docker.New(docker.Config{})
 	if err != nil {
 		t.Fatalf("integration test requires Docker: %v", err)
 	}
-	image := dockertest.ImageFrom(t, "nonroot-memory", nonRootImage, "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "nonroot-memory", nonRootImage)
 	uid := int64(nonRootUID)
 	h := newHarnessWith(t, provider, Config{Image: image, Hardening: sandbox.Hardening{RunAsUser: &uid}})
 	t.Cleanup(func() {

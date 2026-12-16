@@ -13,10 +13,11 @@
 package evals
 
 import (
+	"context"
 	"os"
-	"os/exec"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 )
@@ -52,7 +53,7 @@ func TestMain(m *testing.M) {
 	// One pull for the whole run: trials that raced N first-run pulls of the
 	// same image would each pay for it, and a slow pull inside a trial reads as
 	// a slow agent.
-	if out, err := exec.Command("docker", "pull", evalImage).CombinedOutput(); err != nil {
+	if out, err := dockertest.CLI(context.Background(), "pull", evalImage).CombinedOutput(); err != nil {
 		// Not fatal here — a trial that needs the image fails with its own
 		// message, and this keeps a transient registry blip from failing a run
 		// whose image is already cached locally.

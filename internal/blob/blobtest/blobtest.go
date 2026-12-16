@@ -99,7 +99,7 @@ func startReady() (string, error) {
 	// No --rm: a container whose entrypoint crashes would be auto-removed by
 	// the daemon before containerDiag could read its state and logs — the one
 	// forensic a dead start leaves. Removal is wholly removeContainer's job.
-	out, err := exec.Command("docker", dockertest.RunArgs("blobtest",
+	out, err := dockertest.CLI(context.Background(), dockertest.RunArgs("blobtest",
 		"-e", "MINIO_ROOT_USER="+RootUser,
 		"-e", "MINIO_ROOT_PASSWORD="+RootPassword,
 		"-p", "127.0.0.1:0:9000", Image, "server", "/data")...).Output()
@@ -139,7 +139,7 @@ func startReady() (string, error) {
 func removeContainer(containerID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "docker", "rm", "-f", "-v", containerID).CombinedOutput(); err != nil {
+	if out, err := dockertest.CLI(ctx, "rm", "-f", "-v", containerID).CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "blobtest: remove container %s: %v: %s\n",
 			containerID, err, strings.TrimSpace(string(out)))
 	}
@@ -151,7 +151,7 @@ func removeContainer(containerID string) {
 func containerState(containerID string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Status}}", containerID).Output()
+	out, _ := dockertest.CLI(ctx, "inspect", "-f", "{{.State.Status}}", containerID).Output()
 	return strings.TrimSpace(string(out))
 }
 
@@ -161,13 +161,13 @@ func containerState(containerID string) string {
 func containerDiag(containerID string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	logs, _ := exec.CommandContext(ctx, "docker", "logs", "--tail", "3", containerID).CombinedOutput()
+	logs, _ := dockertest.CLI(ctx, "logs", "--tail", "3", containerID).CombinedOutput()
 	return fmt.Sprintf("container state %s; last log: %s",
 		containerState(containerID), strings.TrimSpace(string(logs)))
 }
 
 func hostPort(containerID string) (string, error) {
-	out, err := exec.Command("docker", "port", containerID, "9000/tcp").Output()
+	out, err := dockertest.CLI(context.Background(), "port", containerID, "9000/tcp").Output()
 	if err != nil {
 		return "", err
 	}

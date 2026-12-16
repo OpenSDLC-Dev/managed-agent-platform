@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
@@ -67,12 +68,12 @@ func TestAttachRefusesAContainerThatIsNotOurs(t *testing.T) {
 	}
 	sid := domain.NewID("sesn")
 	name := "map-" + string(sid)
-	if out, err := dockerCLI(context.Background(), "create", "--name", name, testImage, "sleep", "1").
+	if out, err := dockertest.CLI(context.Background(), "create", "--name", name, testImage, "sleep", "1").
 		CombinedOutput(); err != nil {
 		t.Fatalf("docker create %s: %v: %s", name, err, out)
 	}
 	t.Cleanup(func() {
-		if out, err := dockerCLI(context.Background(), "rm", "-f", name).CombinedOutput(); err != nil {
+		if out, err := dockertest.CLI(context.Background(), "rm", "-f", name).CombinedOutput(); err != nil {
 			t.Errorf("docker rm %s: %v: %s", name, err, out)
 		}
 	})
@@ -104,7 +105,7 @@ func stopContainer(t *testing.T, id string) {
 	defer cancel()
 	// The budget is named in the message because a killed child reports
 	// "signal: killed", which otherwise reads as though the container was.
-	if out, err := dockerCLI(ctx, "stop", "-t", "0", id).CombinedOutput(); err != nil {
+	if out, err := dockertest.CLI(ctx, "stop", "-t", "0", id).CombinedOutput(); err != nil {
 		t.Fatalf("docker stop %s within %s: %v: %s", id, cliBudget, err, out)
 	}
 }
@@ -118,7 +119,7 @@ func containerState(t *testing.T, id string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), cliBudget)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
-	cmd := dockerCLI(ctx, "inspect", "-f", "{{.State.Status}}", id)
+	cmd := dockertest.CLI(ctx, "inspect", "-f", "{{.State.Status}}", id)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("docker inspect %s: %v: %s", id, err, bytes.TrimSpace(stderr.Bytes()))
@@ -138,7 +139,7 @@ func TestTheHostFlagOutranksTheContext(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "docker", "version").CombinedOutput(); err == nil {
 		t.Fatalf("a context that does not exist was ignored, so this test proves nothing: %s", out)
 	}
-	if out, err := dockerCLI(ctx, "version").CombinedOutput(); err != nil {
+	if out, err := dockertest.CLI(ctx, "version").CombinedOutput(); err != nil {
 		t.Fatalf("--host did not outrank DOCKER_CONTEXT: %v: %s", err, out)
 	}
 }
@@ -157,21 +158,4 @@ func TestTheStateHelperTrimsRatherThanSlices(t *testing.T) {
 	if got := containerState(t, "any-id"); got != "exited" {
 		t.Errorf("state %q, want %q", got, "exited")
 	}
-}
-
-// dockerCLI is `docker`, aimed at the daemon this package's provider resolved.
-// Left alone the CLI follows the active `docker context`, while the provider
-// reads only DOCKER_HOST and then the well-known socket — so on a host where
-// those name different daemons a fixture is created against one and read back
-// from the other, and the test reports a missing container as though the product
-// had lost it (#627). Every `docker` this package's own test files run goes
-// through here — but not the gate image `sandboxtest` builds for the contract
-// suite, which is in a package that cannot reach this seam.
-//
-// The address is a flag rather than DOCKER_HOST because DOCKER_CONTEXT overrides
-// that variable; `--host` outranks both, which is measurable: `DOCKER_CONTEXT`
-// naming no context fails on its own and succeeds beside `--host`.
-func dockerCLI(ctx context.Context, arg ...string) *exec.Cmd {
-	return exec.CommandContext(ctx, "docker",
-		append([]string{"--host", docker.DaemonHost()}, arg...)...)
 }

@@ -9,12 +9,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -629,7 +629,7 @@ fi`, originAddr, originAddr, hostAddr, originPort)
 		if !strings.Contains(toolOut, want) {
 			hits := 0
 			gateConfigHits.Range(func(_, _ any) bool { hits++; return true })
-			logs, _ := exec.Command("docker", "--host", docker.DaemonHost(), "logs", "map-gate-"+sess.ID).CombinedOutput()
+			logs, _ := dockertest.CLI(context.Background(), "logs", "map-gate-"+sess.ID).CombinedOutput()
 			t.Errorf("turn 2 tool_result missing %q (gate config fetches=%d, cpGateURL=%s);\ngate logs:\n%s\ntool_result:\n%s", want, hits, cpGateURL, logs, toolOut)
 		}
 	}
