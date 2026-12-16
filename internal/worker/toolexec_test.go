@@ -47,11 +47,13 @@ func TestMain(m *testing.M) {
 // with that suffix — the failPath idiom, so one call of a set can be held
 // while its siblings run straight through.
 type fakeSandbox struct {
-	files    map[string]string
-	failPath string
-	gatePath string
-	entered  chan struct{}
-	gate     chan struct{}
+	idleErr     error
+	onIdleCheck func()
+	files       map[string]string
+	failPath    string
+	gatePath    string
+	entered     chan struct{}
+	gate        chan struct{}
 	// delay, if set, is how long each WriteFile takes, so a test can build a run
 	// that is long overall while every single step is quick — the shape a stall
 	// guard must carry rather than kill (#383).
@@ -280,6 +282,13 @@ func (f *fakeSandbox) WriteFiles(ctx context.Context, files []sandbox.FileWrite)
 	}
 	return nil
 }
+func (f *fakeSandbox) WaitIdle(context.Context) error {
+	if f.onIdleCheck != nil {
+		f.onIdleCheck()
+	}
+	return f.idleErr
+}
+
 func (f *fakeSandbox) Destroy(context.Context) error { return nil }
 
 type fakeProvider struct {
@@ -1028,6 +1037,8 @@ func TestRunSessionToolsReportsProgressPerItem(t *testing.T) {
 	h.suspend(t, writeUse("out.txt", "hello"))
 
 	var reports int
+	var idleAt []int
+	sb.onIdleCheck = func() { idleAt = append(idleAt, reports) }
 	if err := RunSessionTools(context.Background(), h.client, h.prov, h.sid.String(),
 		ToolExecConfig{Progress: func() { reports++ }}); err != nil {
 		t.Fatalf("RunSessionTools: %v", err)
@@ -1035,7 +1046,7 @@ func TestRunSessionToolsReportsProgressPerItem(t *testing.T) {
 	// The boundary before the scan (whatever the caller did last ends there),
 	// the one event the scan walks and the scan's own boundary, the boundary
 	// that brackets the memory-references read (a wire GET, plan 36 slice 6),
-	// the provision,
+	// provisioning, the idle check,
 	// the two references resolved — one version GET each, the dangling one's
 	// answering 404 — the sentinel decision, the one skill written,
 	// the skills pass boundary before its sentinel write, the caller's skills and
@@ -1043,8 +1054,8 @@ func TestRunSessionToolsReportsProgressPerItem(t *testing.T) {
 	// run and its posted result, which are three steps and not one (#383). This
 	// session mounts no files and no memory stores, so neither pass returns a
 	// boundary of its own.
-	if reports != 15 {
-		t.Errorf("progress reports = %d, want 15", reports)
+	if reports != 16 || !slices.Equal(idleAt, []int{5}) {
+		t.Errorf("progress reports = %d, idle check after %v, want 16 and [5]", reports, idleAt)
 	}
 
 	// A second pass over an unchanged set takes the sentinel skip, which returns
@@ -1053,18 +1064,19 @@ func TestRunSessionToolsReportsProgressPerItem(t *testing.T) {
 	h.refSkills(t, [2]string{"prog-good", "100"})
 	h.suspend(t, writeUse("out2.txt", "again"))
 	reports = 0
+	idleAt = nil
 	if err := RunSessionTools(context.Background(), h.client, h.prov, h.sid.String(),
 		ToolExecConfig{Progress: func() { reports++ }}); err != nil {
 		t.Fatalf("second run: %v", err)
 	}
 	// The boundary before the scan, the two events this scan walks before it can
 	// bound the set, its own boundary, the memory-references read boundary,
-	// the provision, the one reference resolved, the one sentinel read, the
+	// provisioning, the idle check, one reference resolved, one sentinel read, the
 	// caller's skills and files boundaries, and the tool's answered check, run and
 	// posted result. The skip returns before the pass boundary the first run
 	// reached, which is what makes this count one lower than a rewriting pass.
-	if reports != 13 {
-		t.Errorf("unchanged-set reports = %d, want 13", reports)
+	if reports != 14 || !slices.Equal(idleAt, []int{6}) {
+		t.Errorf("unchanged-set reports = %d, idle check after %v, want 14 and [6]", reports, idleAt)
 	}
 }
 
@@ -1831,6 +1843,58 @@ func TestNumberedReadResult(t *testing.T) {
 	}
 	if text := got[1].Content[0]["text"].(string); !strings.HasPrefix(text, "The requested range produced 110004 characters (3 lines)") {
 		t.Fatalf("range over cap: %.90q", text)
+	}
+}
+
+func TestBusySandboxLeavesBothToolsUnstarted(t *testing.T) {
+	sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy, files: map[string]string{"/workspace/existing": "untouched"}}
+	h := newHarness(t, sb)
+	uses := h.suspend(t, writeUse("existing", "replacement"), writeUse("new", "second"))
+	if err := h.run(); err != nil {
+		t.Fatal(err)
+	}
+	got := h.results(t)
+	if len(got) != len(uses) {
+		t.Fatalf("answered %d of %d", len(got), len(uses))
+	}
+	for i, res := range got {
+		text := res.Content[0]["text"].(string)
+		if res.ToolUseID != uses[i].ID.String() || !res.IsError || !strings.Contains(text, "did not run") || !strings.Contains(text, "earlier command") {
+			t.Fatalf("reply %d = %+v", i, res)
+		}
+	}
+	sb.idleErr = nil
+	if err := h.run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.results(t); len(got) != 2 {
+		t.Fatalf("unexpected repeated results %d", len(got))
+	}
+	if len(sb.files) != 1 || sb.files["/workspace/existing"] != "untouched" {
+		t.Fatalf("unexpected write: %v", sb.files)
+	}
+}
+
+func TestBusyCoordinatorDrainsLateCallsWithoutDispatch(t *testing.T) {
+	sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy}
+	h := newHarness(t, sb)
+	first := h.suspend(t, writeUse("first", "1"))[0].ID
+	var late domain.ID
+	sb.onIdleCheck = func() {
+		late = h.suspend(t, writeUse("late", "2"))[0].ID
+	}
+	cfg := ToolExecConfig{Coordinator: true, BeforeEffect: func(context.Context, domain.ID) error {
+		t.Error("reported a start on a busy sandbox")
+		return nil
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := RunSessionTools(ctx, h.client, h.prov, h.sid.String(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := h.results(t)
+	if len(got) != 2 || got[0].ToolUseID != first.String() || got[1].ToolUseID != late.String() || !got[0].IsError || !got[1].IsError || h.prov.provisions != 1 || len(sb.files) != 0 {
+		t.Fatalf("busy coordinator: results=%+v provisions=%d files=%v", got, h.prov.provisions, sb.files)
 	}
 }
 

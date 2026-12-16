@@ -488,6 +488,10 @@ func (m *memoryStores) flush(ctx context.Context, progress func()) {
 	defer cancel()
 	ctx, span := otel.GetTracerProvider().Tracer(tracerName).Start(ctx, "memory_flush")
 	defer span.End()
+	if err := m.sb.WaitIdle(ctx); err != nil {
+		slog.WarnContext(ctx, "memory flush deferred while sandbox activity is unresolved", "session_id", m.sessionID, "err", err)
+		return
+	}
 	for _, ref := range m.mounts {
 		progress()
 		m.flushStore(ctx, &storeSync{ref: ref}, progress)

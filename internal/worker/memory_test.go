@@ -1408,3 +1408,30 @@ func TestAMarkerReadTheStartupEndedLandsNothing(t *testing.T) {
 		t.Errorf("baseline = %q, want it as it was: %q", got, before)
 	}
 }
+
+func TestDetachedFlushWaitsForOldWrites(t *testing.T) {
+	sb := &fakeSandbox{}
+	h := newHarness(t, sb)
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, [3]string{memStoreID, memMount, "read_write"})
+	mounts, err := memoryRefs(t.Context(), h.client, h.sid.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := newMemoryStores(h.client, h.sessionsToken(t), h.sid.String(), sb, mounts)
+	mem.materialize(t.Context(), func() {})
+	sb.files[memMount+"/late.md"] = "partial"
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sb.idleErr = sandbox.ErrSandboxBusy
+	mem.flush(ctx, func() {})
+	if _, ok := h.memoryContent(t, memStoreID, "/late.md"); ok {
+		t.Fatal("flushed a partial write")
+	}
+	sb.files[memMount+"/late.md"] = "done"
+	sb.idleErr = nil
+	mem.flush(ctx, func() {})
+	if got, ok := h.memoryContent(t, memStoreID, "/late.md"); !ok || got != "done" {
+		t.Fatalf("expected settled write, got %q %t", got, ok)
+	}
+}

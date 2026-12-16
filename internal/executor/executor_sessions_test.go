@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -218,5 +219,26 @@ func TestExecutorRotatesKindsWhileSessionBusy(t *testing.T) {
 	item, err := h.exec.claimNext(ctx, nil)
 	if err != nil || item == nil || item.ID != idle.ID || item.Kind != queue.IdleOutputsHarvest {
 		t.Fatalf("released idle snapshot: %+v %v", item, err)
+	}
+}
+
+func TestBusyReapRetainsWorkspaceAndDefersSync(t *testing.T) {
+	h, sb := materialized(t, "read_write")
+	sb.files[memMount+"/late.md"] = "partial"
+	setStatus(t, h, "terminated")
+	sb.idleErr = sandbox.ErrSandboxBusy
+	if err := h.exec.reapSession(t.Context(), h.sid); !errors.Is(err, sandbox.ErrSandboxBusy) {
+		t.Fatalf("reap: %v", err)
+	}
+	if _, ok := h.memoryContent(t, memStoreID, "/late.md"); ok || len(h.prov.reapedSnapshot()) != 0 {
+		t.Fatal("reaped or stored a partial write")
+	}
+	sb.idleErr = nil
+	sb.files[memMount+"/late.md"] = "done"
+	if err := h.exec.reapSession(t.Context(), h.sid); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := h.memoryContent(t, memStoreID, "/late.md"); !ok || got != "done" || !slices.Contains(h.prov.reapedSnapshot(), h.sid) {
+		t.Fatalf("after release: %q %t", got, ok)
 	}
 }

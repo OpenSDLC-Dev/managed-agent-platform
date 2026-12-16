@@ -11,8 +11,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +29,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun/uidguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/internal/execgroup"
 )
 
 // sessionLabel tags every container we own, so an operator can find and reap
@@ -1100,7 +1099,7 @@ func (c *container) Exec(ctx context.Context, req sandbox.ExecRequest) (result s
 	// caller's unrounded request — is the one a kill has to have arrived after.
 	deadline := time.Duration(seconds) * time.Second
 
-	state := execState()
+	state := execgroup.State()
 	argv := []string{"/bin/bash", "-c", execWrapper,
 		"map-exec", req.Command, strconv.Itoa(seconds), state}
 	execID, err := c.createExec(ctx, argv, false, state)
@@ -1328,27 +1327,6 @@ func (c *container) watchdogFired(ctx context.Context, seconds, code int, v verd
 	return err == nil && fired
 }
 
-// execState is the per-exec state path handed to the wrapper as $3. The token is
-// random so that a tenant cannot pre-create the mark for an exec that has not
-// started yet: the path is its own wrapper's argv and readable from /proc once
-// the command runs, but by then the only mark it can plant is its own. /tmp
-// because sandbox.WritablePaths keeps it writable under a read-only rootfs, and
-// because nothing there is the agent's workdir — the mark must not appear among
-// the files a tool call lists.
-//
-// The uniqueness is load-bearing beyond one command, because nothing removes a
-// mark: a repeated path would let one timeout's mark be read as a later command's.
-// Discarding the error is still right, and is what k8s's nonce does. Since Go
-// 1.24 crypto/rand.Read "never returns an error, and always fills b entirely",
-// and crashes the program irrecoverably rather than handing back a short or
-// zeroed buffer — so the failure mode that would matter here, every exec quietly
-// sharing one all-zero path, is not reachable.
-func execState() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return "/tmp/.map-exec-" + hex.EncodeToString(b[:])
-}
-
 // pollExec inspects the exec until ready is satisfied, giving up after
 // exitBudget so a daemon that never reaches the state fails loudly rather than
 // hanging; stuck is that give-up error. The daemon round trips here are bounded
@@ -1500,6 +1478,41 @@ func (c *container) WriteFileStream(ctx context.Context, path string, src io.Rea
 
 func (c *container) WriteFiles(ctx context.Context, files []sandbox.FileWrite) error {
 	return c.fileWriter().WriteFiles(ctx, files)
+}
+
+func (c *container) WaitIdle(ctx context.Context) error {
+	return sandbox.CheckIdle(ctx, c.onlyInitSession, c.fileCommand)
+}
+
+// Managed commands start in a different session from the container's
+// init. Only skip the in-container check when the daemon sees init and
+// no other session. An ambiguous reply leaves time for the normal check.
+func (c *container) onlyInitSession(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	info, err := c.api.inspectContainer(ctx, c.id)
+	if err != nil || info.ID != c.id || !info.State.Running || info.State.PID <= 0 || len(info.ExecIDs) > 0 {
+		return false
+	}
+	var top processList
+	if err := c.api.getJSON(ctx, "/containers/"+c.id+"/top?ps_args=-eo+pid,sid", &top); err != nil || !slices.Equal(top.Titles, []string{"PID", "SID"}) {
+		return false
+	}
+	init := strconv.Itoa(info.State.PID)
+	seen := false
+	for _, row := range top.Processes {
+		if len(row) != 2 || row[1] != init {
+			return false
+		}
+		pid, err := strconv.Atoi(row[0])
+		if err != nil || pid <= 0 {
+			return false
+		}
+		if row[0] == init {
+			seen = true
+		}
+	}
+	return seen && ctx.Err() == nil
 }
 
 func (c *container) fileWriter() sandbox.ExecFileWriter {

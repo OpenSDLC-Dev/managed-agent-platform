@@ -187,15 +187,12 @@ func (e *Executor) harvestSandbox(ctx context.Context, item *queue.Item, sess se
 		progress()
 		return sb, true, nil
 	}
-	sb, err := e.provider.Attach(ctx, item.SessionID)
-	switch {
-	case errors.Is(err, sandbox.ErrNotFound):
-		return nil, false, nil
-	case err != nil:
+	sb, err := e.attachIdle(ctx, item.SessionID)
+	if err != nil {
 		return nil, false, fmt.Errorf("attach session sandbox: %w", err)
 	}
 	progress()
-	return sb, true, nil
+	return sb, sb != nil, nil
 }
 
 // collectOutputs lists the outputs tree in the given sandbox and stages every

@@ -47,9 +47,11 @@ func TestMain(m *testing.M) {
 // tools, which use the file primitives directly (no shell template), so a
 // minimal store is enough; bash is covered by the real-container test below.
 type fakeSandbox struct {
-	files    map[string]string
-	writeErr error
-	readErr  error
+	onIdleCheck func()
+	idleErr     error
+	files       map[string]string
+	writeErr    error
+	readErr     error
 	// writes counts every WriteFile, successful or not, so a test can pin how
 	// many attempts a pass made rather than only what survived them.
 	writes int
@@ -416,6 +418,13 @@ func (f *fakeSandbox) WriteFiles(ctx context.Context, files []sandbox.FileWrite)
 	}
 	return nil
 }
+func (f *fakeSandbox) WaitIdle(context.Context) error {
+	if f.onIdleCheck != nil {
+		f.onIdleCheck()
+	}
+	return f.idleErr
+}
+
 func (f *fakeSandbox) Destroy(context.Context) error { return nil }
 
 type fakeProvider struct {
@@ -1410,19 +1419,21 @@ func TestMaterializationReportsProgressPerItem(t *testing.T) {
 func TestProvisioningReportsBetweenItsSteps(t *testing.T) {
 	// Provisioning is the run's longest stretch of not-a-tool-call — resolving
 	// credentials, waiting out another goroutine's checkpoint capture on the
-	// session lock, then the pull — and the budget clears one silent step at a
+	// session lock, the pull and the activity check — and the budget clears one silent step at a
 	// time. Reporting only on return would make the whole stretch one interval
 	// and put the largest healthy pause of all under the wedge bound (#383).
 	sb := &fakeSandbox{}
 	h := newHarness(t, sb)
 	var reports int
+	var idleAt []int
+	sb.onIdleCheck = func() { idleAt = append(idleAt, reports) }
 	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}},
 		func() { reports++ }); err != nil {
 		t.Fatalf("provisionSandbox: %v", err)
 	}
-	if reports != 3 {
-		t.Errorf("provision reports = %d, want 3 (credentials resolved, session lock taken, sandbox up)", reports)
+	if reports != 4 || !slices.Equal(idleAt, []int{3}) {
+		t.Errorf("provision reports = %d, idle check after %v, want 4 and [3]", reports, idleAt)
 	}
 }
 
@@ -1717,6 +1728,35 @@ func TestNumberedReadResult(t *testing.T) {
 	}
 	if text := resultText(got[1]); !strings.HasPrefix(text, "The requested range produced 110004 characters (3 lines)") {
 		t.Fatalf("range over cap: %.90q", text)
+	}
+}
+
+func TestBusySandboxLeavesBothToolsUnstarted(t *testing.T) {
+	sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy, files: map[string]string{"/workspace/existing": "untouched"}}
+	h := newHarness(t, sb)
+	h.setPackages(t, map[string][]string{"apt": {"jq"}})
+	// Delegation belongs to the coordinator even when this sandbox is busy.
+	uses := h.suspend(t, delegationUse(), writeUse("existing", "replacement"), writeUse("new", "second"))[1:]
+	h.stepOnce(t)
+	if len(sb.cmds) != 0 || sb.writes != 0 {
+		t.Fatalf("setup started on a busy sandbox: %d commands, %d writes", len(sb.cmds), sb.writes)
+	}
+	got := h.toolResults(t)
+	if len(got) != len(uses) {
+		t.Fatalf("answered %d of %d", len(got), len(uses))
+	}
+	for i, res := range got {
+		text := resultText(res)
+		if res.ToolUseID != uses[i].ID.String() || !res.IsError || !strings.Contains(text, "did not run") || !strings.Contains(text, "earlier command") {
+			t.Fatalf("reply %d = %+v", i, res)
+		}
+	}
+	sb.idleErr = nil
+	if worked, err := h.exec.step(t.Context()); err != nil || worked {
+		t.Fatalf("unexpected second work %t, %v", worked, err)
+	}
+	if len(sb.files) != 1 || sb.files["/workspace/existing"] != "untouched" {
+		t.Fatalf("unexpected write: %v", sb.files)
 	}
 }
 

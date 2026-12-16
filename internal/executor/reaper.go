@@ -37,7 +37,6 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 )
 
 // MetricSessionsReaped counts reaped sessions by tier.
@@ -198,13 +197,14 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 	// that cannot reach the database aborts the reap like a failed capture
 	// does, and the next pass retries. A deleted session has no row to read.
 	if tier != tierDeleted {
-		switch sb, err := e.provider.Attach(ctx, sid); {
-		case err == nil:
+		sb, err := e.attachIdle(ctx, sid)
+		if err != nil {
+			return fmt.Errorf("check sandbox before reap: %w", err)
+		}
+		if sb != nil {
 			if err := e.syncMemoryStandalone(ctx, conn, sb, sid); err != nil {
 				return fmt.Errorf("memory sync: %w", err)
 			}
-		case !errors.Is(err, sandbox.ErrNotFound):
-			return fmt.Errorf("attach for memory sync: %w", err)
 		}
 	}
 	if tier == tierIdle {

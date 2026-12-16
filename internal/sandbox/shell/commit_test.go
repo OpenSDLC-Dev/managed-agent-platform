@@ -32,6 +32,7 @@ type fakeSandbox struct {
 	execs      []string
 	snap       string // the directory the template was told to snapshot into
 	saves      bool
+	done       []byte
 	execResult sandbox.ExecResult
 	execErr    error
 	readErr    error
@@ -45,7 +46,7 @@ func (f *fakeSandbox) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbo
 	if m := snapDir.FindStringSubmatch(req.Command); m != nil {
 		f.snap = m[1]
 		if f.saves {
-			_ = f.WriteFile(ctx, f.snap+"/done", nil)
+			_ = f.WriteFile(ctx, f.snap+"/done", f.done)
 		}
 	}
 	return f.execResult, f.execErr
@@ -107,6 +108,8 @@ func (f *fakeSandbox) WriteFiles(ctx context.Context, files []sandbox.FileWrite)
 	}
 	return nil
 }
+
+func (f *fakeSandbox) WaitIdle(context.Context) error { return nil }
 
 func (f *fakeSandbox) Destroy(_ context.Context) error { return nil }
 
@@ -398,4 +401,46 @@ func (f *fakeSandbox) ReadFileRange(ctx context.Context, path string, lines sand
 		return nil, err
 	}
 	return lines.Read(ctx, bytes.NewReader(data))
+}
+
+func TestBackgroundReceiptRequiresCommittedSnapshot(t *testing.T) {
+	session, id := domain.NewID("sesn"), domain.NewID("sevt")
+	const label = "/tmp/.map-exec-0123456789abcdef:42"
+	const file = "/.background-0123456789abcdef"
+	boom := errors.New("full")
+	for _, tc := range []struct {
+		name, marker, fail string
+		timeout            bool
+		wantErr            error
+	}{
+		{"committed", label, "", false, nil},
+		{"normal", "", "", false, nil},
+		{"invalid", label + "/../test", "", false, nil},
+		{"timeout", label, "", true, nil},
+		{"failed head", label, "/head", false, boom},
+		{"failed receipt", label, file, false, shell.ErrStateUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &failOnHead{fakeSandbox: fakeSandbox{saves: true, done: []byte(tc.marker), execResult: sandbox.ExecResult{TimedOut: tc.timeout}}, err: boom, headSuffix: "/never"}
+			if tc.fail != "" {
+				sb.headSuffix = tc.fail
+			}
+			_, err := shell.Run(t.Context(), sb, session, id, shell.Request{Command: "sleep 60 &"})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+			_, saved := sb.files[sandbox.ShellStateRoot+"/"+session.String()+file]
+			if saved != (tc.name == "committed") {
+				t.Errorf("unexpected background receipt %v", saved)
+			}
+			if len(sb.execs) != 1 {
+				t.Errorf("ran %d times", len(sb.execs))
+			}
+			for name := range sb.files {
+				if strings.Contains(name, "..") {
+					t.Errorf("used marker as a path: %q", name)
+				}
+			}
+		})
+	}
 }

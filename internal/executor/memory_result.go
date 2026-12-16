@@ -191,11 +191,11 @@ func (e *Executor) retryMemoryPull(ctx context.Context, sb sandbox.Sandbox, item
 }
 
 // Only unanswered calls get this error. commitRun still filters any
-// interrupt that arrived while the refresh was in progress.
-func unrefreshedTools(uses []toolUse, skills skillRecords) (toolRun, error) {
+// interrupt that arrived while we waited.
+func skippedTools(uses []toolUse, skills skillRecords, reason toolset.Result) (toolRun, error) {
 	run := toolRun{skills: skills}
 	for _, u := range uses {
-		ev, err := toolResultEvent(u.id, toolset.Result{IsError: true, Content: "The tool did not run because the sandbox could not load the latest memory changes. Check the memory store before trying again."})
+		ev, err := toolResultEvent(u.id, reason)
 		if err != nil {
 			return toolRun{}, err
 		}

@@ -30,8 +30,11 @@ func (c *container) createExec(ctx context.Context, argv []string, stdin bool, s
 	})
 }
 
-func (c *container) fileExec(ctx context.Context, argv []string, stdin io.Reader) (res sandbox.ExecResult, err error) {
-	state := execState()
+func (c *container) fileExec(ctx context.Context, argv []string, stdin io.Reader) (sandbox.ExecResult, error) {
+	return c.fileCommand(ctx, argv, stdin, execgroup.State())
+}
+
+func (c *container) fileCommand(ctx context.Context, argv []string, stdin io.Reader, state string) (res sandbox.ExecResult, err error) {
 	id, err := c.createExec(ctx, argv, stdin != nil, state)
 	if err != nil {
 		return sandbox.ExecResult{}, c.wrap(err)

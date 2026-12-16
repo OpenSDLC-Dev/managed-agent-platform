@@ -3,6 +3,8 @@ package execgroup
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"time"
 )
 
@@ -11,6 +13,22 @@ import (
 // the old label, so cancellation cannot mistake it for the original group.
 const Name = "__map_exec_group"
 const Env = Name + "="
+const StatePrefix = "/tmp/.map-exec-"
+const BackgroundPrefix = ".background-"
+
+// State gives each invocation a fresh path outside the workspace. Reuse
+// could make an old timeout marker apply to an unrelated command.
+func State() string { return StatePrefix + nonce() }
+
+// ProbeState keeps an idle check cancellable, with a distinct label so two
+// concurrent observers cannot make each other look like active writers.
+func ProbeState() string { return "/tmp/.map-idle-" + nonce() }
+
+func nonce() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
 
 // Label a direct Docker or CRI exec with its own group ID before running
 // any image startup code. exec preserves the PID. Bash -p skips BASH_ENV

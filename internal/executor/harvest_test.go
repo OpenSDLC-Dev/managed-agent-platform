@@ -1136,3 +1136,16 @@ func TestNoLiveSandboxGradingCollisionRequeuesInsteadOfGradingStale(t *testing.T
 		t.Errorf("outputs_harvest live = %d, want 0 (completed)", got)
 	}
 }
+
+func TestBusyIdleHarvestDefersPartialSnapshot(t *testing.T) {
+	sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy, files: map[string]string{outputsDir + "/state": "partial"}}
+	h := newHarness(t, sb)
+	h.prov.markRunning(h.sid)
+	h.enqueueIdleHarvest(t)
+	var fault error
+	h.exec.onFault = func(_ *queue.Item, err error) { fault = err }
+	h.stepOnce(t)
+	if !errors.Is(fault, sandbox.ErrSandboxBusy) || h.liveHarvests(t) != 1 || len(h.fileRows(t)) != 0 {
+		t.Fatalf("fault=%v pending=%d published=%d", fault, h.liveHarvests(t), len(h.fileRows(t)))
+	}
+}

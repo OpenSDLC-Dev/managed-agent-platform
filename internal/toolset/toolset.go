@@ -81,6 +81,12 @@ const (
 	truncationNotice = "[output truncated]"
 )
 
+// SandboxBusyResult answers an unstarted call. An earlier invocation
+// may still be writing, so its effects and its result are left alone.
+func SandboxBusyResult() Result {
+	return Result{IsError: true, Content: "The tool did not run because the sandbox could not confirm that an earlier command had finished. The workspace was preserved. Do not replay the earlier command."}
+}
+
 // Result is one tool call as the model sees it. IsError marks a tool-level
 // failure — a missing file, a bad regex, a nonzero exit — which the model reads
 // and can recover from. A backend fault (the sandbox is gone, the daemon is

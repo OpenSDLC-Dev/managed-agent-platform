@@ -2,7 +2,6 @@ package executor
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -167,23 +166,20 @@ func spillableText(content []mcp.Content) bool {
 // sandbox is the session's sandbox if it has a running one on this endpoint, and
 // nil if it has not.
 //
-// A miss is the ordinary case and costs one inspect to learn, so it is not
+// A miss is the ordinary case and is not
 // cached: a pass of several oversized answers pays that inspect each time rather
 // than carrying a stale "no" past a sandbox that appeared. A hit is cached
 // because the handle is reusable and a second inspect would say nothing new.
 //
-// An error other than ErrNotFound is logged rather than returned. The call has
+// An unavailable or busy sandbox skips the spill. The call has
 // an answer, and losing the whole pass over the file it could have spilled into
 // would cost more than the truncation does.
 func (s *mcpSpiller) sandbox(ctx context.Context) sandbox.Sandbox {
 	if s.sb != nil {
 		return s.sb
 	}
-	sb, err := s.exec.provider.Attach(ctx, s.sid)
-	switch {
-	case errors.Is(err, sandbox.ErrNotFound):
-		return nil
-	case err != nil:
+	sb, err := s.exec.attachIdle(ctx, s.sid)
+	if err != nil {
 		slog.WarnContext(ctx, "mcp answer not spilled: sandbox unavailable",
 			"session_id", s.sid.String(), "error", err)
 		return nil

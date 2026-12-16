@@ -121,6 +121,8 @@ func (f *fakeSandbox) WriteFiles(ctx context.Context, files []sandbox.FileWrite)
 	return nil
 }
 
+func (f *fakeSandbox) WaitIdle(context.Context) error { return nil }
+
 func (f *fakeSandbox) Destroy(_ context.Context) error { return nil }
 
 func run(t *testing.T, sb sandbox.Sandbox, name, input string) (toolset.Result, error) {

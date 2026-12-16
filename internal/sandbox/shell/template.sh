@@ -173,7 +173,13 @@ __map_save() {
   # shell and the body in the subshell. It is what the caller checks before it
   # commits, so an incomplete snapshot is simply never pointed at.
   if [[ $__map_opts_ok -eq 0 && $__map_body_ok -eq 0 ]]; then
-    builtin : >"$__map_snap/done" 2>/dev/null
+    # Only a caller that receives and commits this snapshot may
+    # acknowledge the invocation's surviving background jobs.
+    if [[ -n ${__map_exec_group-} && -n $(builtin jobs -p) ]]; then
+      builtin printf '%s' "$__map_exec_group" >"$__map_snap/done" 2>/dev/null
+    else
+      builtin : >"$__map_snap/done" 2>/dev/null
+    fi
   fi
 
   builtin return $__map_code

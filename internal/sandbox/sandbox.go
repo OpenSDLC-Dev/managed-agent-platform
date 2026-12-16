@@ -652,6 +652,10 @@ func (r ExecResult) Truncated() bool { return r.StdoutTruncated || r.StderrTrunc
 
 // Sandbox is one session's execution environment.
 type Sandbox interface {
+	// WaitIdle waits briefly for earlier command groups before another
+	// owner changes the workspace. It never stops or restarts a command.
+	WaitIdle(ctx context.Context) error
+
 	// ID identifies the sandbox to the backend (a container id, a pod name).
 	ID() string
 	// Exec runs one command to completion and reports what it did (ExecRequest,

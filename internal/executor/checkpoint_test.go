@@ -791,20 +791,23 @@ func TestRestoreOverBudgetFails(t *testing.T) {
 func TestRestoreReportsBetweenItsSteps(t *testing.T) {
 	sb := &fakeSandbox{}
 	h := newHarness(t, sb)
+	h.prov.markRunning(h.sid)
 	setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/prev.txt": "x"}))
 
 	var reports int
+	var idleAt []int
+	sb.onIdleCheck = func() { idleAt = append(idleAt, reports) }
 	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}},
 		func() { reports++ }); err != nil {
 		t.Fatalf("provisionSandbox: %v", err)
 	}
-	// Three provisioning steps (credentials, session lock, sandbox) plus the
-	// pre-restore reap, then the restore's own four: fetched and spooled,
+	// Check the original workspace after taking the lock and the new one
+	// after provisioning. The restore then reports four steps: spooled,
 	// validated, shipped into the sandbox, extracted — the last of them landing
 	// before the marker update, which is a round trip of its own.
-	if reports != 8 {
-		t.Errorf("provision-with-restore reports = %d, want 8 (4 provisioning steps + 4 restore steps)", reports)
+	if reports != 10 || !slices.Equal(idleAt, []int{2, 5}) {
+		t.Errorf("restore reports = %d, idle checks after %v, want 10 and [2 5]", reports, idleAt)
 	}
 }
 
@@ -824,5 +827,27 @@ func TestRestoreTheStartupEndedLeavesTheMarkerReady(t *testing.T) {
 	}
 	if state, _ := markerState(t, h); state != "ready" {
 		t.Errorf("marker = %q, want ready", state)
+	}
+}
+
+func TestBusyRestoreKeepsOriginalUntilIdle(t *testing.T) {
+	sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy}
+	h := newHarness(t, sb)
+	h.prov.running = map[domain.ID]bool{h.sid: true}
+	key := checkpointBlob(t, h, map[string]string{"workspace/previous": "unchanged"})
+	setMarker(t, h, "ready", key)
+	sess := sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}
+	if _, err := h.exec.provisionSandbox(t.Context(), h.sid, sess, func() {}); !errors.Is(err, sandbox.ErrSandboxBusy) {
+		t.Fatalf("busy restore returned %v", err)
+	}
+	if state, blob := markerState(t, h); state != "ready" || blob != key || len(h.prov.calls) != 0 {
+		t.Fatalf("busy restore changed marker or original sandbox: %s %s %v", state, blob, h.prov.calls)
+	}
+	sb.idleErr = nil
+	if _, err := h.exec.provisionSandbox(t.Context(), h.sid, sess, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := markerState(t, h); state != "consumed" || len(h.prov.reapedSnapshot()) != 1 {
+		t.Fatalf("retry: %s %v", state, h.prov.calls)
 	}
 }
