@@ -553,10 +553,11 @@ func TestSDKPagersEndOnEitherTerminalEnvelope(t *testing.T) {
 	walk("environments", client.Beta.Environments.ListAutoPaging(ctx, sdk.BetaEnvironmentListParams{Limit: sdk.Int(2)}))
 	walk("memories", client.Beta.MemoryStores.Memories.ListAutoPaging(ctx, storeID, sdk.BetaMemoryStoreMemoryListParams{Limit: sdk.Int(2)}))
 
-	// Walk newest to oldest and back through the middle page. The SDK
-	// exposes both cursors but only follows next_page automatically.
+	// Enter the middle page from both directions. Each time, try both
+	// continuing and turning back. The SDK auto-pager follows only next_page.
+	route := []int{2, 1, 2, 1, 0, 1, 0, 1, 2}
 	params := sdk.BetaSessionListParams{Limit: sdk.Int(1)}
-	for step, i := range []int{2, 1, 0, 1, 2} {
+	for step, i := range route {
 		p, err := client.Beta.Sessions.List(ctx, params)
 		if err != nil {
 			t.Fatal(err)
@@ -567,7 +568,10 @@ func TestSDKPagersEndOnEitherTerminalEnvelope(t *testing.T) {
 		if (p.PrevPage != "") != (i < 2) || (p.NextPage != "") != (i > 0) {
 			t.Fatalf("step %d: unexpected cursors next=%q prev=%q", step, p.NextPage, p.PrevPage)
 		}
-		if step < 2 {
+		if step+1 == len(route) {
+			break
+		}
+		if route[step+1] < i {
 			params.Page = sdk.String(p.NextPage)
 		} else {
 			params.Page = sdk.String(p.PrevPage)
