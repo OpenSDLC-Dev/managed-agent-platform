@@ -1284,15 +1284,19 @@ func (o *beatOverride) wrap(next http.Handler) http.Handler {
 			}
 			relay(w, rec)
 		case strings.HasSuffix(path, "/work/poll"):
+			// Count arrivals before waiting. A poll already in flight
+			// cannot prove the worker kept polling after the stop.
+			select {
+			case <-o.afterStop:
+				o.pollsAfterStop.Add(1)
+			default:
+			}
 			if o.afterStop != nil && polled.Swap(true) {
 				select {
 				case <-o.afterStop:
 				case <-r.Context().Done():
 					return
 				}
-			}
-			if o.stops.Load() > 0 {
-				o.pollsAfterStop.Add(1)
 			}
 			if o.landed.Load() && !o.repoll {
 				w.Header().Set("Content-Type", "application/json")
