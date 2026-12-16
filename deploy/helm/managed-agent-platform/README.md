@@ -187,11 +187,25 @@ For IAP and SDK bypass, follow [the security guide](../../../docs/self-hosted-se
 
 ## The executor and the Kubernetes sandbox
 
-The executor is wired to the **k8s** sandbox backend (`SANDBOX_BACKEND=k8s`). It launches,
-execs into, and tears down one sandbox Pod per session in the release namespace, using
-**in-cluster config** (its `SANDBOX_K8S_KUBECONFIG` / `_CONTEXT` are intentionally unset).
-The chart grants its ServiceAccount a namespaced Role with exactly the pod lifecycle and
-`pods/exec` verbs the provider calls — nothing cluster-wide.
+Helm creates a dedicated namespace per release for session Pods. Its name
+appears in `helm get notes`. The executor ServiceAccount stays in the release
+namespace. Its Role and RoleBinding grant Pod management and exec only in
+the sandbox namespace. The gate reaches the control plane via the Service
+in the release namespace.
+
+Helm needs permission to manage Namespaces for this default. Uninstall
+deletes the generated namespace and its contents. To keep the namespace
+after uninstall, set `sandboxNamespace` to a different, existing namespace
+reserved for this release's sandboxes. Provide registry pull Secrets there
+separately.
+`sandboxImagePullSecrets: null` inherits only the names.
+
+Drain sessions and save their work before upgrading, changing the target
+or uninstalling. Upgrade from a shared namespace with your values file or
+`--reset-then-reuse-values` so Helm picks up the new namespace default.
+Existing Pods do not move. Check for old session Pods in the previous
+namespace. Switching away from a Helm-created namespace can delete its
+contents.
 
 ## The model gateway (`modelgateway.enabled`)
 
@@ -656,8 +670,8 @@ the example maps it to user, which cannot read. Use developer for readers.
 
 ## Security notes
 
-- **Sandbox Pod network isolation.** The executor launches sandbox Pods in the release
-  namespace, alongside the control plane, brain, and Postgres. `executor.gateImage` is
+- **Sandbox Pod network isolation.** The sandbox namespace separates Pod permissions.
+  Apply any sandbox network policy in that namespace. `executor.gateImage` is
   required. Every cloud session (`limited` and `unrestricted`, with or without
   vaults) gets an egress gate sidecar. It enforces `allowed_hosts` plus
   whatever `allow_mcp_servers` and `allow_package_managers` open on `limited` sessions, and

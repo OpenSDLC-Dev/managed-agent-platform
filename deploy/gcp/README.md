@@ -1089,12 +1089,9 @@ The custom role is granted at the **project**, because GKE offers no narrower sc
 permissions: a cluster takes no IAM policy of its own, and IAM has no namespace dimension —
 namespace scoping in GKE is Kubernetes RBAC, which is the basis Role's job.
 
-**What the basis bounds is which rules may be granted, not to whom.** `create` and `update` are
-checked against it, and it grants nothing outside namespace `map` — elsewhere the deploy
-identity resolves only to what every authenticated principal already holds, so the most it
-could mint there is a Role granting what the cluster grants everyone anyway. Inside `map` it
-can bind the basis's own rules to a subject of its choosing; the ceiling is on the rules, and
-those are the executor's.
+The deploy identity can bind these Pod permissions to any subject, including
+the executor ServiceAccount in `map`. The permissions apply only inside
+`map-sandboxes`.
 
 **What the basis does not bound is destruction**, and `delete` is not the only verb that
 reaches: the guard checks the rules being *granted* and never compares them with the object's
@@ -1106,11 +1103,19 @@ and all of it is far narrower than `roles/container.admin`. It is the residual, 
 the two `delete` permissions would not close it: `delete` is there for `--atomic`, which tears
 a failed *first* install down whole, RBAC objects included.
 
-`kubectl create role` cannot express the basis: repeated `--verb` flags apply to every
-`--resource` named, which would hand `pods/exec` the three verbs it must not have and make the
-basis wider than the Role it exists to bound. So it is a manifest — unquoted heredoc, so the
-identity loaded in "The deployment's coordinates" is the one bound, and `map` is the namespace
-the workflow installs into.
+**Prepare the staging sandbox namespace before CD.** The deploy identity needs
+the basis before Helm can install the executor Role. Create a dedicated namespace
+once, or verify that the existing one is reserved for this release. Helm leaves it
+in place on uninstall. Keep the platform Secret in `map`.
+
+```sh
+kubectl create namespace map-sandboxes
+```
+
+For an existing release, save work and drain old session Pods before upgrading.
+After checking the new binding, retire the old `map-cd-deployer-rbac-basis`
+RoleBinding and Role in `map`. Rolling back to a chart that runs sandboxes in
+`map` requires restoring that basis first.
 
 **Apply it as a principal that already holds these rules**, or one holding both `escalate` and
 `bind` — in practice the human with Owner who stood the cluster up. The deploy identity cannot
@@ -1121,7 +1126,7 @@ exists to satisfy, and the RoleBinding needs `bind` on the Role it references.
 kubectl apply -f - <<YAML
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata: { name: map-cd-deployer-rbac-basis, namespace: map }
+metadata: { name: map-cd-deployer-rbac-basis, namespace: map-sandboxes }
 rules:
   - apiGroups: [""]
     resources: ["pods"]
@@ -1132,7 +1137,7 @@ rules:
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata: { name: map-cd-deployer-rbac-basis, namespace: map }
+metadata: { name: map-cd-deployer-rbac-basis, namespace: map-sandboxes }
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

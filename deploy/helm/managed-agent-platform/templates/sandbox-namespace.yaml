@@ -1,0 +1,10 @@
+{{- $target := include "map.sandboxNamespace" . -}}
+{{- if not .Values.sandboxNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $target | quote }}
+  labels:
+    {{- include "map.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+{{- end }}

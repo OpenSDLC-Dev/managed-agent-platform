@@ -302,6 +302,8 @@ jobs:
           echo "ok: keyless GCS mode"
       - name: every cloud sandbox requires the egress gate
         run: python3 -I "$CHART/ci/gate_default_test.py"
+      - name: sandbox namespace ownership and executor binding
+        run: python3 -I "$CHART/ci/sandbox_namespace_test.py"
       - name: sandbox hardening and RuntimeClass are off by default and complete when set
         run: |
           out="$(helm template t "$CHART" -f "$VALUES" --show-only templates/executor-deployment.yaml)"
@@ -457,10 +459,8 @@ jobs:
           echo "$out" | grep -A1 'name: SANDBOX_K8S_IMAGE_PULL_SECRETS' | grep -F 'value: "regcred,ghcr-pull"' > /dev/null \
             || { echo "sandboxImagePullSecrets did not render as comma-joined names" >&2
                  echo "$out" | grep -A1 'name: SANDBOX_K8S_IMAGE_PULL_SECRETS' >&2; exit 1; }
-          # Null inherits the top-level imagePullSecrets: an operator who told
-          # the platform's pods how to reach the registry means the sandbox
-          # pods too, and they run in the release namespace where the same
-          # Secrets answer.
+          # Null inherits the registry Secret names. The operator provides
+          # separate Secrets in the sandbox namespace.
           out="$(helm template t "$CHART" -f "$VALUES" --set 'imagePullSecrets[0].name=regcred' \
             --show-only templates/executor-deployment.yaml)"
           echo "$out" | grep -A1 'name: SANDBOX_K8S_IMAGE_PULL_SECRETS' | grep -F 'value: "regcred"' > /dev/null \
