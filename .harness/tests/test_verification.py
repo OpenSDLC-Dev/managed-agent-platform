@@ -56,6 +56,20 @@ class ProofTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed|stale"):
             v.status(self.root,"commit",self.session)
 
+    def test_review_order_survives_stamp_round_trip(self):
+        self.plan["review"].append({"id": "R02", "check": "inspect ordering", "hits": ["a.txt"]})
+        v.run(self.root, "commit", self.session, "Check ordering", self.probes)
+        review = {
+            "R04": {"note": "The staged value has the expected shape.", "proof": "test.log"},
+            "R02": {"note": "The staged value keeps its position.", "proof": "test.log"},
+        }
+        first = v.stamp(self.root, "commit", self.session, {"review": review})
+        self.assertEqual(v.status(self.root, "commit", self.session)["trailer"], first["trailer"])
+        other = dict(reversed(review.items()))
+        second = v.stamp(self.root, "commit", self.session, {"review": other})
+        self.assertEqual(first["report"], second["report"])
+        self.assertEqual(first["trailer"], second["trailer"])
+
     def test_real_failed_probes_count_only_once_per_run(self):
         self.probes["happy"]["expect"] = "absent outcome"
         for n in range(3):
