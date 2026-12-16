@@ -753,6 +753,8 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, work 
 	// Both start at the default before the first response refines them.
 	ttl := heartbeatCap
 	lastSuccess := time.Now()
+	var failures int
+beats:
 	for {
 		if prog.stalledFor(w.cfg.StallTimeout) {
 			// The run has said nothing for its whole budget: cancel it and beat no
@@ -770,10 +772,24 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, work 
 		if callTimeout < time.Second {
 			callTimeout = time.Second
 		}
+		opts := []option.RequestOption{option.WithRequestTimeout(callTimeout)}
+		if work.reportsDispatch {
+			// SDK retries, including Retry-After sleeps, cannot observe a
+			// disputed start. Own the retries here so a stop check can wake
+			// them. The first claim still has to report any stop or lost lease.
+			opts = append(opts, option.WithMaxRetries(0))
+			if extended || failures > 0 {
+				select {
+				case <-checkStop:
+					break beats
+				default:
+				}
+			}
+		}
 		resp, err := w.client.Beta.Environments.Work.Heartbeat(ctx, workID, sdk.BetaEnvironmentWorkHeartbeatParams{
 			EnvironmentID:         w.cfg.EnvironmentID,
 			ExpectedLastHeartbeat: sdk.String(last),
-		}, option.WithRequestTimeout(callTimeout))
+		}, opts...)
 		wait := interval
 		if err != nil {
 			// A 412 is read before the context, as the reference reads it, so one
@@ -801,6 +817,10 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, work 
 				return hbExitLeaseLost, extended
 			}
 			slog.Warn("worker: transient heartbeat error, retrying", "work", workID, "err", err)
+			if work.reportsDispatch {
+				failures++
+				wait = heartbeatRetryWait(err, interval, failures)
+			}
 			// Shrink the wait so the next iteration re-checks the ceiling at the
 			// deadline rather than up to a full interval past it.
 			if untilDeadline := ttl - time.Since(lastSuccess); untilDeadline < wait {
@@ -817,6 +837,7 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, work 
 				}
 				return hbExitLeaseDeclined, extended
 			}
+			failures = 0
 			extended = true
 			last = resp.LastHeartbeat
 			lastSuccess = time.Now()
@@ -835,15 +856,54 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, work 
 		case <-ctx.Done():
 			return hbExitCancelled, extended
 		case <-checkStop:
-			// A 409 alone can also mean lease loss. Never renew or replay a
-			// disputed start. Only finish a stop for this exact handout.
-			if w.stopRequested(ctx, work) {
-				return hbExitStopRequested, extended
-			}
-			return hbExitCancelled, extended
+			break beats
 		case <-time.After(wait):
+			if failures > 0 && time.Since(lastSuccess) >= ttl {
+				// A retry scheduled at or beyond expiry can no longer renew
+				// this lease in time. Release it without another request.
+				slog.Warn("worker: heartbeat stale beyond lease TTL, releasing", "work", workID, "err", err)
+				cancel()
+				return hbExitLeaseLost, extended
+			}
 		}
 	}
+	// A 409 alone can also mean lease loss. Only finish a stop for
+	// this exact handout, without renewing its disputed lease.
+	if ctx.Err() == nil && w.stopRequested(ctx, work) {
+		return hbExitStopRequested, extended
+	}
+	return hbExitCancelled, extended
+}
+
+// Two quick retries give the initial claim and short leases a chance
+// to recover before the next full interval. The caller caps waits at TTL.
+func heartbeatRetryWait(err error, interval time.Duration, failures int) time.Duration {
+	if failures < 1 || failures > 2 {
+		return interval
+	}
+	var apiErr *sdk.Error
+	if errors.As(err, &apiErr) && apiErr.Response != nil {
+		h := apiErr.Response.Header
+		if h.Get("X-Should-Retry") == "false" {
+			return interval
+		}
+		if ms := h.Get("Retry-After-Ms"); ms != "" {
+			if d, e := time.ParseDuration(ms + "ms"); e == nil && d > 0 {
+				return d
+			}
+		}
+		if after := h.Get("Retry-After"); after != "" {
+			if d, e := time.ParseDuration(after + "s"); e == nil && d > 0 {
+				return d
+			}
+			if at, e := http.ParseTime(after); e == nil {
+				if d := time.Until(at); d > 0 {
+					return d
+				}
+			}
+		}
+	}
+	return min(interval, jitter(500*time.Millisecond<<(failures-1)))
 }
 
 func (w *Worker) stopRequested(ctx context.Context, work *workerClaim) bool {

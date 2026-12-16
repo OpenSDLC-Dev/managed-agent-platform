@@ -3,16 +3,19 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 )
 
 func TestWorkerDispatchNegotiation(t *testing.T) {
@@ -303,5 +306,122 @@ func TestWorkerDispatchConflict(t *testing.T) {
 				t.Fatalf("force stops=%d state=%s, want %d %s", stops.Load(), state, wantStops, wantState)
 			}
 		})
+	}
+}
+
+// Exercise the SDK's actual retry path on a virtual clock. A 503 can
+// arrive before or after we learn that a start was disputed.
+func TestWorkerHeartbeatDispatchRetry(t *testing.T) {
+	for _, mode := range []string{"claim", "renew", "retry-after", "backing-off", "disputed", "expiry", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+				defer cancel()
+				signal := make(chan struct{})
+				if mode == "legacy" {
+					signal = nil
+				}
+				work := &workerClaim{BetaSelfHostedWork: &sdk.BetaSelfHostedWork{ID: "work_a", Data: sdk.BetaSessionWorkData{ID: "session_a"}}, reportsDispatch: signal != nil}
+				start := time.Now()
+				beats, reads := 0, 0
+				client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL("http://worker.invalid/"),
+					option.WithMiddleware(func(r *http.Request, _ option.MiddlewareNext) (*http.Response, error) {
+						h := http.Header{"Content-Type": {"application/json"}}
+						reply := func(status int, body string) (*http.Response, error) {
+							return &http.Response{Request: r, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+						}
+						switch r.Method + " " + r.URL.Path {
+						case "GET /v1/environments/env_a/work/work_a":
+							reads++
+							return reply(200, `{"id":"work_a","environment_id":"env_a","state":"stopping","data":{"id":"session_a","type":"session"}}`)
+						case "POST /v1/environments/env_a/work/work_a/heartbeat":
+							beats++
+							switch mode {
+							case "disputed":
+								if beats == 1 {
+									close(signal)
+									return reply(503, "{}")
+								}
+							case "backing-off":
+								if beats == 1 {
+									h.Set("Retry-After", "20")
+									time.AfterFunc(time.Second, func() { close(signal) })
+									return reply(503, "{}")
+								}
+							case "expiry":
+								if beats == 1 {
+									h.Set("Retry-After", "60")
+									return reply(503, "{}")
+								}
+							case "renew":
+								if beats == 1 {
+									return reply(200, `{"state":"active","lease_extended":true,"ttl_seconds":2,"last_heartbeat":"2026-01-01T00:00:00Z"}`)
+								}
+								if beats == 2 {
+									return reply(503, "{}")
+								}
+							case "retry-after":
+								if beats == 1 {
+									h.Set("Retry-After", "2")
+									return reply(503, "{}")
+								}
+							case "claim", "legacy":
+								if beats <= 2 {
+									return reply(503, "{}")
+								}
+							}
+							return reply(200, `{"state":"stopping","lease_extended":false}`)
+						default:
+							t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+							return nil, context.Canceled
+						}
+					}))
+				w := NewWorker(client, nil, Config{WorkerID: "probe", EnvironmentID: "env_a"})
+				exit, extended := w.heartbeat(ctx, cancel, work, newProgress(), signal)
+				elapsed := time.Since(start)
+				if mode == "expiry" {
+					if exit != hbExitLeaseLost || extended || beats != 1 || reads != 0 || elapsed != heartbeatCap {
+						t.Fatalf("expired lease: exit %v extended %v, %d beats and %d reads after %s", exit, extended, beats, reads, elapsed)
+					}
+					return
+				}
+				if exit != hbExitStopRequested || extended != (mode == "renew") {
+					t.Fatalf("exit=%v extended=%v", exit, extended)
+				}
+				switch mode {
+				case "disputed", "backing-off":
+					if beats != 1 || reads != 1 || elapsed > time.Second {
+						t.Fatalf("disputed start: %d beats and %d reads after %s", beats, reads, elapsed)
+					}
+				case "retry-after":
+					if beats != 2 || reads != 0 || elapsed != 2*time.Second {
+						t.Fatalf("server wait: %d beats and %d reads after %s", beats, reads, elapsed)
+					}
+				default:
+					if beats != 3 || reads != 0 || elapsed <= 0 || elapsed >= 2*time.Second {
+						t.Fatalf("recovery: %d beats and %d reads after %s", beats, reads, elapsed)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestHeartbeatRetryWait(t *testing.T) {
+	for _, tc := range []struct {
+		header, value string
+		attempt       int
+		want          time.Duration
+	}{
+		{"Retry-After-Ms", "750", 1, 750 * time.Millisecond},
+		{"X-Should-Retry", "false", 1, heartbeatCap},
+		{"Retry-After", "1", 3, heartbeatCap},
+	} {
+		h := http.Header{}
+		h.Set(tc.header, tc.value)
+		err := &sdk.Error{Response: &http.Response{Header: h}}
+		if got := heartbeatRetryWait(err, heartbeatCap, tc.attempt); got != tc.want {
+			t.Errorf("%s=%s, failure %d: got %s want %s", tc.header, tc.value, tc.attempt, got, tc.want)
+		}
 	}
 }
