@@ -152,9 +152,11 @@ func (e *Executor) commitMemoryRun(ctx context.Context, item *queue.Item, keeper
 		return nil, err
 	}
 	keeper.Progress()
-	pending := applyMemory(ctx, db, run.memory)
+	// The result has committed. A failed acknowledgement leaves the pull
+	// pending, so the next tool waits for a fresh sync without replay.
+	applied := applyMemory(ctx, db, run.memory)
 	keeper.Progress()
-	return pending, ctx.Err()
+	return applied.pending, ctx.Err()
 }
 
 // Recompute a failed pull once under the same claim. A partial write

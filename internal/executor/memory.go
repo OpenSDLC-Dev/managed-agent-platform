@@ -813,19 +813,25 @@ func insertSessionVersion(ctx context.Context, tx pgx.Tx, versionID, storeID, me
 	return err
 }
 
+type memoryApplyResult struct {
+	pending []memoryRef
+	dbErr   error
+}
+
 // Remove deleted files before landing updates, with the baseline last.
 // A failed batch may leave a prefix on disk. Keep its refresh record,
 // even if only the baseline failed, until the sandbox acknowledges it.
-func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) []memoryRef {
+func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) (result memoryApplyResult) {
 	if ms == nil {
-		return nil
+		return result
 	}
-	var pending []memoryRef
 	defer ms.end(ctx)
 	for _, st := range ms.stores {
-		if st.skipped {
-			if st.retryPull || len(st.removals) != 0 {
-				pending = append(pending, st.ref)
+		// Do not touch more files after a database failure on the lock
+		// connection. A tool run can retry outstanding pulls under a new lock.
+		if st.skipped || result.dbErr != nil {
+			if st.retryPull || len(st.removals) != 0 || st.revision != "" {
+				result.pending = append(result.pending, st.ref)
 			}
 			continue
 		}
@@ -850,22 +856,27 @@ func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) []memoryRef {
 				break
 			}
 		}
+		var err error
 		if !removed {
-			if err := st.recordPartial(ctx, db, ms.sb, ms.sid); err != nil {
-				slog.WarnContext(ctx, "memory deletion progress not recorded", "session_id", ms.sid, "memory_store_id", id, "err", err)
+			err = st.recordPartial(ctx, db, ms.sb, ms.sid)
+		} else {
+			if st.revision == "" {
+				continue
 			}
-			pending = append(pending, st.ref)
-			continue
+			err = st.writeRefresh(ctx, db, ms.sb, ms.sid)
+			if err == nil {
+				continue
+			}
 		}
-		if st.revision == "" {
-			continue
-		}
-		if err := st.writeRefresh(ctx, db, ms.sb, ms.sid); err != nil {
-			pending = append(pending, st.ref)
+		result.pending = append(result.pending, st.ref)
+		if err != nil {
 			slog.WarnContext(ctx, "memory refresh not acknowledged", "session_id", ms.sid, "memory_store_id", id, "err", err)
+			if errors.Is(err, errRefreshDB) {
+				result.dbErr = err
+			}
 		}
 	}
-	return pending
+	return result
 }
 
 func (st *storeSync) writeRefresh(ctx context.Context, db queue.DB, sb sandbox.Sandbox, sid domain.ID) error {
@@ -967,6 +978,5 @@ func (e *Executor) syncMemoryNow(ctx context.Context, db runDB, sb sandbox.Sandb
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	applyMemory(ctx, db, ms)
-	return nil
+	return applyMemory(ctx, db, ms).dbErr
 }

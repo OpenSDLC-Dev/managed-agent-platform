@@ -154,12 +154,8 @@ func TestMemoryRefreshBeforeTail(t *testing.T) {
 	}
 }
 
-func TestMemoryFileCheckpointsSkipUnrelatedMounts(t *testing.T) {
-	sb := &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}
-	h := newHarness(t, sb.fakeSandbox)
-	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
-	h.seedMemoryStore(t, memStoreID, "Notes")
-	h.refMemory(t, memStoreID, memMount, "read_write")
+func addOtherMemoryMount(t *testing.T, h *harness) string {
+	t.Helper()
 	const other = "memstore_01ARZ3NDEKTSV4RRFFQ69G5FAY"
 	h.seedMemoryStore(t, other, "Other")
 	if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resources=resources||jsonb_build_array(
@@ -167,6 +163,16 @@ func TestMemoryFileCheckpointsSkipUnrelatedMounts(t *testing.T) {
         WHERE id=$1`, h.sid.String(), other); err != nil {
 		t.Fatal(err)
 	}
+	return other
+}
+
+func TestMemoryFileCheckpointsSkipUnrelatedMounts(t *testing.T) {
+	sb := &memoryWriteSandbox{fakeSandbox: &fakeSandbox{}}
+	h := newHarness(t, sb.fakeSandbox)
+	h.prov.provisionHook = func(sandbox.Spec) (sandbox.Sandbox, error) { return sb, nil }
+	h.seedMemoryStore(t, memStoreID, "Notes")
+	h.refMemory(t, memStoreID, memMount, "read_write")
+	addOtherMemoryMount(t, h)
 	start := -1
 	sb.afterWrite = func() {
 		if start < 0 {
@@ -1047,6 +1053,65 @@ func TestMemoryRefreshForeignMarkerAfterWipe(t *testing.T) {
 			}
 			if _, ok := h.memoryContent(t, memStoreID, "/mine.md"); ok {
 				t.Fatal("pushed under an untrusted marker")
+			}
+		})
+	}
+}
+
+// Settlement commits before the sandbox receives its new baseline. A
+// failed SQL acknowledgement must stop the reaper at that boundary.
+func TestReaperRequiresRefreshConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name, operation, fault string
+	}{
+		{"lost connection", "DELETE", "PERFORM pg_terminate_backend(pg_backend_pid());"},
+		{"failed acknowledgement", "DELETE", "RAISE EXCEPTION 'refuse acknowledgement';"},
+		{"failed progress", "UPDATE", "RAISE EXCEPTION 'refuse progress';"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			ctx := t.Context()
+			other := addOtherMemoryMount(t, h)
+			h.seedMemory(t, other, "/remote.md", "waiting")
+			const later = "/mnt/memory/other/remote.md"
+			setStatus(t, h, "terminated")
+			sb.files[memMount+"/late.md"] = "confirmed"
+			if tc.operation == "UPDATE" {
+				// Land the pull, then fail the baseline so the progress UPDATE runs.
+				h.seedMemory(t, memStoreID, "/remote.md", "new")
+				sb.failPath = memStoreID
+			}
+			if _, err := h.pool.Exec(ctx, `
+				CREATE FUNCTION reject_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN `+tc.fault+` RETURN NULL; END $$;
+				CREATE TRIGGER reject_ack BEFORE `+tc.operation+` ON session_memory_refreshes
+				FOR EACH ROW EXECUTE FUNCTION reject_ack()`); err != nil {
+				t.Fatal(err)
+			}
+			err := h.exec.reapSession(ctx, h.sid)
+			if !errors.Is(err, errRefreshDB) || len(h.prov.reapedSnapshot()) != 0 {
+				t.Fatalf("reap continued after the acknowledgement failed: err=%v reaped=%v", err, h.prov.reapedSnapshot())
+			}
+			assertRefreshCount(t, h, 2)
+			if _, ok := sb.files[later]; ok {
+				t.Fatal("wrote another mount after the database error")
+			}
+			if got, _ := h.memoryContent(t, memStoreID, "/late.md"); got != "confirmed" {
+				t.Fatalf("missing committed write: %q", got)
+			}
+			if _, err := h.pool.Exec(ctx, "DROP TRIGGER reject_ack ON session_memory_refreshes"); err != nil {
+				t.Fatal(err)
+			}
+			sb.failPath = ""
+			if err := h.exec.reapSession(ctx, h.sid); err != nil {
+				t.Fatal(err)
+			}
+			assertRefreshCount(t, h, 0)
+			if sb.files[later] != "waiting" {
+				t.Fatal("did not refresh the remaining mount on retry")
+			}
+			if got := h.versionsOf(t, memStoreID, "/late.md"); len(got) != 1 || len(h.prov.reapedSnapshot()) != 1 {
+				t.Fatalf("after retry: versions=%v reaped=%v", got, h.prov.reapedSnapshot())
 			}
 		})
 	}
