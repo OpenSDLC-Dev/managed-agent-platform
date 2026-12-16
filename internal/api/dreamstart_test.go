@@ -39,7 +39,9 @@ func TestDreamStartLandsEverythingInOneCommit(t *testing.T) {
 	// the header — and a secret in it, so the redaction is on the path a
 	// dream's bytes actually take.
 	appendEvent(t, s, first, "user.message",
-		`{"content":[{"type":"text","text":"deploy with token sk-abcdefghijklmnopqr"}]}`)
+		`{"content":[{"type":"text","text":"deploy with token sk-abcdefghijklmnopqr, never share sk-live-…"}]}`)
+	appendEvent(t, s, first, "agent.message",
+		`{"content":[{"type":"text","text":"I will keep the SK-LIVE-** key private."}]}`)
 
 	body := map[string]any{
 		"inputs":       dreamInputs(storeID, []any{first, second}),
@@ -123,6 +125,11 @@ func TestDreamStartLandsEverythingInOneCommit(t *testing.T) {
 		t.Errorf("the stored transcript shows no redaction marker:\n%s", transcriptBody)
 	}
 	index := blobText(t, s, files[2].id)
+	for name, text := range map[string]string{"transcript": transcriptBody, "index": index} {
+		if strings.Contains(strings.ToLower(text), "sk-live-") || !strings.Contains(text, "[REDACTED_SECRET]") {
+			t.Errorf("abbreviated key was not redacted in %s", name)
+		}
+	}
 	for _, want := range []string{first, second, "1 · ", "2 · "} {
 		if !strings.Contains(index, want) {
 			t.Errorf("INDEX.md is missing %q:\n%s", want, index)
