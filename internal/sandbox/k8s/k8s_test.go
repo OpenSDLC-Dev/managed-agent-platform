@@ -18,6 +18,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/hookedtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/k8s"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/shell"
 )
 
 // testImage satisfies the plan's image contract: /bin/bash at that exact path,
@@ -146,6 +147,11 @@ chmod +x /tmp/bin/{cat,tar}`})
 // different mechanism). Same cluster gating as the contract test.
 func liveSandbox(t *testing.T) sandbox.Sandbox {
 	t.Helper()
+	return liveSandboxWithEnv(t, domain.NewID("sesn"), nil)
+}
+
+func liveSandboxWithEnv(t *testing.T, sid domain.ID, env map[string]string) sandbox.Sandbox {
+	t.Helper()
 	provider, err := k8s.New(k8s.Config{
 		Context:   os.Getenv("MAP_K8S_CONTEXT"),
 		Namespace: os.Getenv("MAP_K8S_NAMESPACE"),
@@ -154,8 +160,9 @@ func liveSandbox(t *testing.T) sandbox.Sandbox {
 		t.Fatalf("these tests require a Kubernetes cluster: %v", err)
 	}
 	sb, err := provider.Provision(context.Background(), sandbox.Spec{
-		SessionID:  domain.NewID("sesn"),
+		SessionID:  sid,
 		Image:      testImage,
+		Env:        env,
 		Networking: domain.Networking{Type: domain.NetUnrestricted},
 	})
 	if err != nil {
@@ -163,6 +170,69 @@ func liveSandbox(t *testing.T) sandbox.Sandbox {
 	}
 	t.Cleanup(func() { _ = sb.Destroy(context.Background()) })
 	return sb
+}
+
+// BASH_ENV can start a writer in the launcher's group before setsid.
+// The command itself has no background jobs in either case.
+func TestK8sStartupWriter(t *testing.T) {
+	const hook = `
+if [[ $0 == map-exec ]]; then
+  (printf A
+   until [[ -e /tmp/release ]]; do sleep 0.02; done
+   printf B) </dev/null >/tmp/startup-job 2>/dev/null &
+fi
+`
+	for _, tc := range []struct {
+		name, command string
+		want          error
+	}{
+		{"Snapshot", ":", nil},
+		{"NoSnapshot", "exec true", sandbox.ErrSandboxBusy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			sid := domain.NewID("sesn")
+			sb := liveSandboxWithEnv(t, sid, map[string]string{"BASH_ENV": "/tmp/hook"})
+			if err := sb.WriteFile(ctx, "/tmp/hook", []byte(hook)); err != nil {
+				t.Fatal(err)
+			}
+			req := shell.Request{
+				Command: "until [[ -s /tmp/startup-job ]]; do sleep 0.02; done; " + tc.command,
+				Timeout: 5 * time.Second,
+			}
+			result, err := shell.Run(ctx, sb, sid, domain.NewID("sevt"), req)
+			if err != nil || result.ExitCode != 0 || result.TimedOut {
+				t.Fatalf("foreground: %+v, %v", result, err)
+			}
+			if err := sb.WaitIdle(ctx); !errors.Is(err, tc.want) {
+				t.Errorf("while writing: got %v, want %v", err, tc.want)
+			}
+			if b, err := sb.ReadFile(ctx, "/tmp/startup-job"); err != nil || string(b) != "A" {
+				t.Fatalf("before release: %q, %v", b, err)
+			}
+			if err := sb.WriteFile(ctx, "/tmp/release", nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.WaitIdle(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				b, err := sb.ReadFile(ctx, "/tmp/startup-job")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(b) == "AB" {
+					break
+				}
+				select {
+				case <-time.After(20 * time.Millisecond):
+				case <-ctx.Done():
+					t.Fatalf("after release: %q, %v", b, ctx.Err())
+				}
+			}
+		})
+	}
 }
 
 // podUID asks the cluster — not the provider — for the pod's immutable UID.
@@ -374,32 +444,12 @@ func TestK8sNoServiceAccountToken(t *testing.T) {
 	}
 }
 
-// The deadline watchdog must not pin the exec's stderr open: a quick command
-// under a timeout returns as soon as it finishes, not a watchdog poll interval
-// (~1s) later. The script's half of that — the watchdog closing its inherited
-// copy of the stream — is pinned without a cluster by
-// TestExecWrapperReleasesTheStreamWhenTheCommandExits; what only a cluster can
-// answer is whether the whole path still returns on the command's exit, kubelet
-// and provider included.
-//
-// Measured as a difference rather than a wall clock (#318). The same command
-// makes the same two round trips with and without a deadline — Exec's second
-// exec collects the state either way — so the deadline adds the watchdog and
-// nothing else, and runner load, which scales both, cancels. An absolute bound
-// measured the cluster's latency as much as the property and reddened CI on a
-// loaded runner: 900ms held at 0.85s on an idle machine and failed at 2.27s on a
-// busy one, while the regression it exists for is a fixed ~1s.
-//
-// The pairs are interleaved and the **median** of their differences decides.
-// Not the best pair: `min` passes as soon as one pair's noise runs 500ms the
-// favourable way, so it would go green against a regression that delayed every
-// timed exec by a second — the most permissive statistic is the one a guard can
-// least afford. Not the worst either, which flakes on a single adverse outlier.
-// The median has to be bought three times out of five in whichever direction is
-// wrong, so both failure modes need a majority of the samples rather than one.
-// The bound is half the watchdog's poll interval — far above the difference
-// between two adjacent execs (single-digit ms idle, tens of ms on a host under
-// 5x load), far below the interval a regression adds.
+// The watchdog's last sleep must neither hold the stream open nor block
+// adoption. TestExecWrapperReleasesTheStreamWhenTheCommandExits covers
+// the stream in isolation. Measure Exec and WaitIdle together on kind.
+// Compare interleaved pairs to cancel cluster latency (#318). A median
+// penalty above half a poll interval catches a stuck watchdog even with
+// two noisy pairs out of five.
 func TestK8sTimedExecDoesNotWaitForItsWatchdog(t *testing.T) {
 	sb := liveSandbox(t)
 	// Half these execs carry no deadline of their own — that is what makes them
@@ -417,6 +467,9 @@ func TestK8sTimedExecDoesNotWaitForItsWatchdog(t *testing.T) {
 		}
 		if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "hi" {
 			t.Fatalf("unexpected result: %+v", res)
+		}
+		if err := sb.WaitIdle(ctx); err != nil {
+			t.Fatalf("idle after exec: %v", err)
 		}
 		return time.Since(start)
 	}
@@ -438,7 +491,7 @@ func TestK8sTimedExecDoesNotWaitForItsWatchdog(t *testing.T) {
 	}
 	slices.Sort(costs)
 	if median := costs[len(costs)/2]; median > 500*time.Millisecond {
-		t.Errorf("across %d pairs a deadline cost a quick command a median %s (%v) — the watchdog is pinning the exec stream open again",
+		t.Errorf("across %d pairs a deadline cost a quick command a median %s (%v) — the watchdog delayed exec or adoption",
 			pairs, median, costs)
 	}
 }

@@ -68,10 +68,8 @@ other_running() {
     read -r state parent group session _ <<<"${record##*) }"
     [[ $state != Z && $session == "$group" && $group != 1 && $group != "$$" ]] || continue
     while IFS= read -r -d '' field; do
-      # Only the launcher itself counts. Its watchdog may outlive it.
-      [[ $field != "` + execgroup.Env + execgroup.Wrapper + `:$pid" ]] || return 0
-      if [[ $field =~ ^"` + execgroup.Env + execgroup.StatePrefix + `"([0-9a-f]{16}):$group$ ]]; then
-        acknowledged "${BASH_REMATCH[1]}" && break
+      if [[ $field =~ ^"` + execgroup.Env + `"("` + execgroup.Wrapper + `")?"` + execgroup.StatePrefix + `"([0-9a-f]{16}):$group$ ]]; then
+        [[ $pid != "$group" ]] && acknowledged "${BASH_REMATCH[2]}" && break
         return 0
       fi
     done <"$dir/environ"

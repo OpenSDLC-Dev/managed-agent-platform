@@ -180,9 +180,11 @@ __map_save() {
     if [[ -n $__map_confirm && $- != *f* && -z ${GLOBIGNORE-} && -r /proc/self/stat ]]; then
       __map_confirm=
       # After the final ')' come state, parent PID and group ID.
-      __map_in_group="^. [0-9]+ $$ "
+      # A Kubernetes startup hook can leave a writer in the launcher's
+      # group ($PPID). Skip both leaders, check both groups.
+      __map_in_group="^. [0-9]+ ($$|$PPID) "
       for __map_stat in /proc/[0-9]*/stat; do
-        [[ $__map_stat == "/proc/$$/stat" ]] && continue
+        [[ $__map_stat == "/proc/$$/stat" || $__map_stat == "/proc/$PPID/stat" ]] && continue
         if ! { __map_row=$(<"$__map_stat"); } 2>/dev/null ||
            [[ ${__map_row##*) } =~ $__map_in_group ]]; then
           __map_confirm=$__map_exec_group

@@ -36,16 +36,10 @@ import (
 // wrapper leaves: the pid it guards, the exit code it records, and whether the
 // watchdog reports having fired.
 //
-// All of that rests on the wrapper running without job control, which it turns
-// off first (`set +m`) for an image whose SHELLOPTS names monitor (#866): bash
-// reads that variable as it starts, and exports it. With job control on, the
-// wrapper would launch the command as a job, in a group of its own, which
-// setsid — refused a new session as a group leader — forks out of: `$!` would
-// name a parent that exits 0 at once, the exit line would record that 0, and
-// nothing would watch the command. And the command's own shell, reading monitor
-// back, would fork each of its jobs out of the group the watchdog kills.
-// Turned off here, monitor leaves the exported value too; the rest of the
-// image's SHELLOPTS still reaches the command.
+// Launch the command with job control off (#866). Otherwise setsid gets
+// a group leader and forks, so $! identifies a short-lived parent. Turning
+// monitor off also keeps it out of the command's exported SHELLOPTS. Only
+// the watchdog needs job control at launch, after the command has started.
 //
 // That last piece — the watchdog marking `$3.killed` between its final `kill -0`
 // and its `kill -9` — is what makes a punctual kill classifiable at all here
@@ -114,6 +108,9 @@ t0=
 read -r t0 _ </proc/uptime || :
 echo "$cmd" > "$3.pid" || :
 if [ "$2" != "0" ]; then
+  # Put the watchdog in a separate group so its last sleep cannot be
+  # mistaken for a surviving image startup job.
+  set -m
   (
     n=0
     while [ "$n" -lt "$2" ]; do
@@ -126,6 +123,7 @@ if [ "$2" != "0" ]; then
       kill -9 -"$cmd" 2>/dev/null
     fi
   ) >/dev/null 2>&1 3>&- &
+  set +m
 fi
 tw=
 read -r tw _ </proc/uptime || :
