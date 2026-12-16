@@ -200,10 +200,12 @@ reserved for this release's sandboxes. Provide registry pull Secrets there
 separately.
 `sandboxImagePullSecrets: null` inherits only the names.
 
-Before upgrading from a shared namespace or changing the target, quiesce
-sessions and save their work. Existing Pods do not move with the release.
-Check for old session Pods in the previous namespace after the upgrade.
-Moving away from a Helm-created namespace can remove all of its contents.
+Drain sessions and save their work before upgrading, changing the target
+or uninstalling. Upgrade from a shared namespace with your values file or
+`--reset-then-reuse-values` so Helm picks up the new namespace default.
+Existing Pods do not move. Check for old session Pods in the previous
+namespace. Switching away from a Helm-created namespace can delete its
+contents.
 
 ## The model gateway (`modelgateway.enabled`)
 

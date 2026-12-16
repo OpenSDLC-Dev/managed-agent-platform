@@ -41,13 +41,16 @@ class SandboxNamespaceTest(unittest.TestCase):
             self.assertFalse(objects("Namespace"))
             target = existing
         else:
-            target = field(one("Namespace"), "name")
+            managed = one("Namespace")
+            self.assertNotIn("helm.sh/resource-policy", managed)
+            target = field(managed, "name")
         self.assertNotEqual(target, namespace)
         self.assertRegex(target, r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
         self.assertLessEqual(len(target), 63)
         self.assertFalse(objects("ClusterRole") + objects("ClusterRoleBinding"))
         role, binding = one("Role"), one("RoleBinding")
         for doc in [role, binding]:
+            self.assertNotIn("helm.sh/resource-policy", doc)
             self.assertIn(f'\n  namespace: "{target}"\n', doc)
         for doc in docs:
             if doc not in (role, binding):
