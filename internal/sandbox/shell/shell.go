@@ -78,12 +78,15 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"log/slog"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/internal/execgroup"
 )
 
 //go:embed template.sh
@@ -228,7 +231,8 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 	if res.TimedOut {
 		return res, nil
 	}
-	if _, err := sb.ReadFile(ctx, snap+"/done"); err != nil {
+	done, err := sb.ReadFile(ctx, snap+"/done")
+	if err != nil {
 		if errors.Is(err, sandbox.ErrFileNotExist) || errors.Is(err, sandbox.ErrOutputLost) ||
 			errors.Is(err, sandbox.ErrUnframedStatus) {
 			return res, nil
@@ -238,8 +242,19 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 	if err := setHead(ctx, sb, state, []byte(path.Base(snap))); err != nil {
 		return Result{}, err
 	}
+	// Only a confirmed command and head commit can reach this point.
+	// The receipt lets the next observer ignore this invocation's background
+	// jobs. A lost rename reply cannot undo the commit. A missing receipt
+	// conservatively leaves those jobs blocking adoption until they exit.
+	if group := completedGroup.FindSubmatch(done); group != nil {
+		if err := sb.WriteFile(ctx, state+"/"+execgroup.BackgroundPrefix+string(group[1]), nil); err != nil {
+			slog.WarnContext(ctx, "background receipt not confirmed after shell commit", "session_id", session, "err", err)
+		}
+	}
 	return res, nil
 }
+
+var completedGroup = regexp.MustCompile("^" + regexp.QuoteMeta(execgroup.StatePrefix) + "([0-9a-f]{16}):[0-9]+$")
 
 // shellSingleQuote wraps s so bash treats it as a single literal word. Session
 // and tool ids carry no metacharacters, but quoting keeps the substitution

@@ -1,0 +1,1 @@
+- Cloud and the built-in worker wait briefly for a previous sandbox command to finish. If the workspace is still busy, new tools report that they did not run and the workspace is preserved. (#598)

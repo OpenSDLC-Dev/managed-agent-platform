@@ -356,7 +356,12 @@ func (q *Queue) claim(ctx context.Context, db DB, kind Kind, ttl time.Duration, 
 		                OR (w.state = 'active' AND w.lease_expires_at < now())))
 		       OR ($1 = 'idle_outputs_harvest' AND w.kind = 'outputs_harvest' AND w.state = 'starting'
 		           AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now())))
-		    ORDER BY w.created_at
+		    -- A busy harvest can outlast many other sessions. Order both
+		    -- harvest queues by the time each item became eligible, including
+		    -- archived retries that the routing trigger keeps in starting.
+		    ORDER BY CASE WHEN $1 IN ('outputs_harvest', 'idle_outputs_harvest')
+		                  THEN COALESCE(w.lease_expires_at, w.created_at)
+		                  ELSE w.created_at END
 		    FOR SHARE OF ws SKIP LOCKED FOR UPDATE OF w SKIP LOCKED
 		    LIMIT 1
 		 )

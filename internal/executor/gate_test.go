@@ -309,6 +309,14 @@ func TestProvisionRefusesGateShapeMigrationWhenCaptureFails(t *testing.T) {
 		maxBytes int64
 	}{
 		{
+			name: "busy sandbox",
+			setup: func(_ *testing.T, h *harness) {
+				h.prov.markRunning(h.sid)
+				h.prov.sb.idleErr = sandbox.ErrSandboxBusy
+			},
+			wantErr: sandbox.ErrSandboxBusy,
+		},
+		{
 			name: "export error",
 			setup: func(_ *testing.T, h *harness) {
 				h.prov.exportErr = errors.New("export unavailable")

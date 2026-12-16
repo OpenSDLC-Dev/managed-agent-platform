@@ -375,6 +375,16 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
+	t.Run("WaitForIdleSandbox", func(t *testing.T) {
+		sb, h, sid := provision(t, unrestricted)
+		waitForIdleSandbox(t, sb, h, sid)
+	})
+
+	t.Run("WaitForStreamingWrite", func(t *testing.T) {
+		sb, _, _ := provision(t, unrestricted)
+		waitForStreamingWrite(t, sb)
+	})
+
 	t.Run("CancelRunningCommand", func(t *testing.T) {
 		cancelRunningCommand(t, newHarness(t))
 	})

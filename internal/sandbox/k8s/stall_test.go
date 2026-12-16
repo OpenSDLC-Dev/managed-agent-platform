@@ -300,9 +300,10 @@ func TestK8sStallGuardExtraPaths(t *testing.T) {
 		_, pd := startFakeKubeletSPDY(t, budget, 5*time.Second, func(w http.ResponseWriter, r *http.Request) {
 			acceptSPDYExec(t, w, r, 5*time.Second, func(s *spdyStreams, conn httpstream.Connection) {
 				// Extract the frame lines from the bash -c script argument.
-				_, f, ok := sandboxtest.Unwrap(s.argv[2])
+				argv := sandboxtest.Launched(s.argv)
+				_, f, ok := sandboxtest.Unwrap(argv[2])
 				if !ok {
-					t.Errorf("read script missing frame: %q", s.argv[2])
+					t.Errorf("read script missing frame: %q", argv[2])
 					s.finish(t, 1)
 					return
 				}
@@ -342,9 +343,10 @@ func TestK8sStallGuardExtraPaths(t *testing.T) {
 		var received bytes.Buffer
 		_, pd := startFakeKubeletSPDY(t, budget, 5*time.Second, func(w http.ResponseWriter, r *http.Request) {
 			acceptSPDYExec(t, w, r, 5*time.Second, func(s *spdyStreams, conn httpstream.Connection) {
-				_, f, ok := sandboxtest.Unwrap(s.argv[2])
+				argv := sandboxtest.Launched(s.argv)
+				_, f, ok := sandboxtest.Unwrap(argv[2])
 				if !ok {
-					t.Errorf("write script missing frame: %q", s.argv[2])
+					t.Errorf("write script missing frame: %q", argv[2])
 					s.finish(t, 1)
 					return
 				}

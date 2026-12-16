@@ -375,6 +375,70 @@ func TestEnqueueUnknownSessionFails(t *testing.T) {
 	}
 }
 
+func TestDelayedHarvestYieldsToWaitingSessions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		kind    queue.Kind
+		archive bool
+	}{
+		{"idle", queue.IdleOutputsHarvest, false},
+		{"archive", queue.IdleOutputsHarvest, true},
+		{"grading", queue.OutputsHarvest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pool := pgtest.NewPool(t)
+			q := queue.New(pool)
+			enqueue := func() domain.ID {
+				t.Helper()
+				sid, eid := pgtest.NewSession(t, pool, "cloud")
+				if tc.archive {
+					if err := q.EnqueueArchiveHarvest(ctx, pool, eid, sid); err != nil {
+						t.Fatal(err)
+					}
+				} else if ok, err := q.EnqueueOutputsHarvest(ctx, pool, eid, sid, tc.kind == queue.OutputsHarvest); err != nil || !ok {
+					t.Fatalf("enqueue: %v %v", ok, err)
+				}
+				return sid
+			}
+			claim := func(want domain.ID) *queue.Item {
+				t.Helper()
+				got, err := q.ClaimOutside(ctx, tc.kind, time.Minute, nil)
+				if err != nil || got == nil || got.SessionID != want {
+					t.Fatalf("expected session %s, got %+v: %v", want, got, err)
+				}
+				return got
+			}
+			busy := enqueue()
+			item := claim(busy)
+			waiting := enqueue()
+			if err := q.RequeueAfter(ctx, pool, item, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			later := enqueue()
+			// At the next free slot all three are ready. Only the waiting
+			// session was already queued when the busy retry became eligible.
+			if tag, err := pool.Exec(ctx, `UPDATE work_items SET
+				created_at = now() - CASE session_id WHEN $1 THEN interval '4 hours'
+				                                     WHEN $2 THEN interval '3 hours'
+				                                     ELSE interval '1 hour' END,
+				lease_expires_at = CASE WHEN session_id=$1 THEN now()-interval '2 hours' END
+				WHERE (session_id=$1 AND lease_expires_at IS NOT NULL) OR session_id IN ($2,$3)`, busy, waiting, later); err != nil || tag.RowsAffected() != 3 {
+				t.Fatalf("advance queue: %v %v", tag, err)
+			}
+			claim(waiting)
+			retry := claim(busy)
+			if retry.ID != item.ID || retry.ArchiveHarvest != tc.archive || retry.ChainGrading != (tc.kind == queue.OutputsHarvest) {
+				t.Fatalf("lost retry: %+v", retry)
+			}
+			if err := q.Complete(ctx, pool, item); !errors.Is(err, queue.ErrLeaseLost) {
+				t.Fatalf("old claim completed retry: %v", err)
+			}
+			claim(later)
+		})
+	}
+}
+
 func TestDelayedRequeueLeavesOtherSessionsRunnable(t *testing.T) {
 	ctx := context.Background()
 	pool := pgtest.NewPool(t)

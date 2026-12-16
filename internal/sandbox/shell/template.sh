@@ -173,7 +173,26 @@ __map_save() {
   # shell and the body in the subshell. It is what the caller checks before it
   # commits, so an incomplete snapshot is simply never pointed at.
   if [[ $__map_opts_ok -eq 0 && $__map_body_ok -eq 0 ]]; then
-    builtin : >"$__map_snap/done" 2>/dev/null
+    # A disowned or nested service is absent from jobs -p. Look for
+    # another process in this invocation's group. If globbing is
+    # restricted, request the receipt without trying to skip it.
+    __map_confirm=${__map_exec_group-}
+    if [[ -n $__map_confirm && $- != *f* && -z ${GLOBIGNORE-} && -r /proc/self/stat ]]; then
+      __map_confirm=
+      # After the final ')' come state, parent PID and group ID.
+      # A Kubernetes startup hook can leave a writer in the launcher's
+      # group ($PPID). Skip both leaders, check both groups.
+      __map_in_group="^. [0-9]+ ($$|$PPID) "
+      for __map_stat in /proc/[0-9]*/stat; do
+        [[ $__map_stat == "/proc/$$/stat" || $__map_stat == "/proc/$PPID/stat" ]] && continue
+        if ! { __map_row=$(<"$__map_stat"); } 2>/dev/null ||
+           [[ ${__map_row##*) } =~ $__map_in_group ]]; then
+          __map_confirm=$__map_exec_group
+          break
+        fi
+      done
+    fi
+    builtin printf '%s' "$__map_confirm" >"$__map_snap/done" 2>/dev/null
   fi
 
   builtin return $__map_code

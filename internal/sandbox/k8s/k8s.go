@@ -3,7 +3,6 @@ package k8s
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -167,6 +166,13 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			if err := checkGuard(existing); err != nil {
 				return nil, err
 			}
+			// A restarting gate does not stop a running sandbox. Report a
+			// previous writer before waiting for the sidecar's full timeout.
+			if gated && podReady(existing, false) && !podReady(existing, true) {
+				if err := p.checkLocalActivity(ctx, existing); err != nil {
+					return nil, err
+				}
+			}
 			if err := p.waitReady(ctx, name, gated); err != nil {
 				if gated {
 					// A gated pod that never turns ready may be wedged for good: an
@@ -187,9 +193,8 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			// would return before the gated reclaim above could remove a pod
 			// that is wedged *and* mismatched — permanently, since a mismatch
 			// deletes nothing and the platform has no other automatic teardown
-			// — un-doing the #198 recovery. Nothing runs in the pod either
-			// way: waitReady only observes, and a refusal still lands before
-			// the pod is handed to a tool run (#296).
+			// — un-doing the #198 recovery. Only a guarded activity probe
+			// may run before this check, never a tool or setup action.
 			if aerr := adoptable(existing, spec, workdir); aerr != nil {
 				return nil, aerr
 			}
@@ -495,7 +500,7 @@ func (p *Provider) Export(ctx context.Context, sessionID domain.ID, root string)
 	go func() {
 		defer close(done)
 		errOut := &cappedBuffer{limit: 4096}
-		res, err := client.execWork(exportCtx, name,
+		res, err := client.execWork(exportCtx, name, execgroup.State(),
 			[]string{"tar", "-cf", "-", "-C", gopath.Dir(clean), gopath.Base(clean)}, nil, pw, errOut)
 		if err == nil && res.code != 0 {
 			msg, _ := errOut.finish()
@@ -580,6 +585,22 @@ func (p *Provider) discardFailedGate(ctx context.Context, name string, uid types
 	return p.deleteAndWaitGone(ctx, name, uid)
 }
 
+// Use the same admission checks as Attach. A pod that never started
+// has no writer. If the running sandbox cannot be inspected, keep it.
+func (p *Provider) checkLocalActivity(ctx context.Context, existing *corev1.Pod) error {
+	sb, err := p.localSandbox(existing)
+	if errors.Is(err, sandbox.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := sb.WaitIdle(ctx); err != nil {
+		return fmt.Errorf("k8s: check activity in pod %s: %w", existing.Name, err)
+	}
+	return nil
+}
+
 // reclaimUnready deletes a pod that could not be brought to readiness — one
 // this call created, or a gated one it adopted (possibly created by an executor
 // that has since crashed) — so a retry of the session is not poisoned by
@@ -603,6 +624,15 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 		return nil
 	}
 	if spec.Gate != nil {
+		if err := p.checkLocalActivity(ctx, pod); err != nil {
+			return err
+		}
+		// A probe can take two seconds. A readiness change or replacement
+		// in that interval invalidates the decision to retire the gate.
+		current, err := pods.Get(ctx, name, metav1.GetOptions{})
+		if err != nil || current.UID != uid || current.ResourceVersion != pod.ResourceVersion || podReady(current, true) {
+			return nil
+		}
 		for _, c := range pod.Spec.InitContainers {
 			if c.Name != gateContainerName {
 				continue
@@ -1170,6 +1200,11 @@ func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.San
 	if aerr := ours(existing, sessionID); aerr != nil {
 		return nil, aerr
 	}
+	return p.localSandbox(existing)
+}
+
+func (p *Provider) localSandbox(existing *corev1.Pod) (sandbox.Sandbox, error) {
+	name := existing.Name
 	gated := hasGateSidecar(existing)
 	if err := checkGuard(existing); err != nil {
 		return nil, err
@@ -1323,9 +1358,11 @@ func (pd *pod) Exec(ctx context.Context, req sandbox.ExecRequest) (result sandbo
 		defer cancel()
 	}
 
-	state := "/tmp/.map-exec-" + nonce()
+	state := execgroup.State()
 	defer pd.client.cancelOnError(ctx, pd.name, state, &err)
-	argv := []string{"/bin/bash", "-c", execWrapper, "map-exec", req.Command, strconv.Itoa(seconds), state}
+	// Image startup can block before setsid creates the command group.
+	// Cancellation must still target the command, never this wrapper.
+	argv := execgroup.Label(execgroup.Wrapper+state, []string{"/bin/bash", "-c", execWrapper, "map-exec", req.Command, strconv.Itoa(seconds), state})
 
 	var stdout, stderr cappedBuffer
 	stdout.limit, stderr.limit = sandbox.MaxOutputBytes, sandbox.MaxOutputBytes
@@ -1637,14 +1674,6 @@ func decimalDigits(s string) bool {
 	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
-// nonce is a per-exec random token: the suffix for the wrapper's state files, so
-// concurrent execs in one pod cannot collide.
-func nonce() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
 // ReadFile returns a file's bytes, distinguishing the reasons a read is not a
 // plain success so the toolset can hand the model a recoverable error.
 func (pd *pod) ReadFile(ctx context.Context, path string) ([]byte, error) {
@@ -1722,7 +1751,7 @@ func (pd *pod) readFramed(ctx context.Context, path string, f sandbox.Frame, max
 	// the cap then makes of a stream is readStdout's to read.
 	out := cappedBuffer{limit: int(maxBytes) + readRoom}
 	msg := cappedBuffer{limit: sandbox.MaxOutputBytes}
-	res, err := pd.client.execWork(ctx, pd.name, argv, nil, &out, &msg)
+	res, err := pd.client.execWork(ctx, pd.name, execgroup.State(), argv, nil, &out, &msg)
 	if err != nil {
 		return nil, pd.execErr(ctx, err)
 	}
@@ -1837,21 +1866,22 @@ func (pd *pod) WriteFiles(ctx context.Context, files []sandbox.FileWrite) error 
 	return pd.fileWriter().WriteFiles(ctx, files)
 }
 
+func (pd *pod) WaitIdle(ctx context.Context) error {
+	return sandbox.CheckIdle(ctx, nil, pd.fileCommand)
+}
+
 func (pd *pod) fileWriter() sandbox.ExecFileWriter {
 	return sandbox.ExecFileWriter{Backend: "k8s", StallTimeout: pd.client.stallTimeout, TempDir: pd.workdir, Exec: pd.fileExec}
 }
 
 // execWork includes the file transport's actual commands, which may outlive
-// stdin or the API connection. Probes and cancellation itself use exec directly.
-func (c *client) execWork(ctx context.Context, pod string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (res streamResult, err error) {
+// stdin or the API connection. Cancellation itself uses exec directly.
+func (c *client) execWork(ctx context.Context, pod, state string, argv []string, stdin io.Reader, stdout, stderr io.Writer) (res streamResult, err error) {
 	if err := ctx.Err(); err != nil {
 		return streamResult{}, err
 	}
-	if ctx.Done() != nil {
-		state := "/tmp/.map-exec-" + nonce()
-		argv = execgroup.Label(state, argv)
-		defer c.cancelOnError(ctx, pod, state, &err)
-	}
+	argv = execgroup.Label(state, argv)
+	defer c.cancelOnError(ctx, pod, state, &err)
 	return c.exec(ctx, pod, containerName, argv, stdin, stdout, stderr)
 }
 
@@ -1866,9 +1896,13 @@ func (c *client) cancelOnError(ctx context.Context, pod, state string, err *erro
 }
 
 func (pd *pod) fileExec(ctx context.Context, argv []string, stdin io.Reader) (sandbox.ExecResult, error) {
+	return pd.fileCommand(ctx, argv, stdin, execgroup.State())
+}
+
+func (pd *pod) fileCommand(ctx context.Context, argv []string, stdin io.Reader, state string) (sandbox.ExecResult, error) {
 	out := &cappedBuffer{limit: sandbox.MaxOutputBytes}
 	msg := &cappedBuffer{limit: sandbox.MaxOutputBytes}
-	res, err := pd.client.execWork(ctx, pd.name, argv, stdin, out, msg)
+	res, err := pd.client.execWork(ctx, pd.name, state, argv, stdin, out, msg)
 	if err != nil {
 		return sandbox.ExecResult{}, pd.execErr(ctx, err)
 	}

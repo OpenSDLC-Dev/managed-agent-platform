@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -151,6 +152,13 @@ func RunSessionTools(ctx context.Context, client sdk.Client, provider sandbox.Pr
 		return fmt.Errorf("provision sandbox: %w", err)
 	}
 	report()
+	if err := sb.WaitIdle(ctx); err != nil {
+		if !errors.Is(err, sandbox.ErrSandboxBusy) {
+			return fmt.Errorf("check sandbox before setup: %w", err)
+		}
+		return postBusyResults(ctx, client, sessionID, cfg.Coordinator, uses, report)
+	}
+	report()
 	if err := SetupSkills(ctx, client, sessionID, sb, cfg.Workdir, report); err != nil {
 		return err
 	}
@@ -278,6 +286,29 @@ func RunSessionTools(ctx context.Context, client sdk.Client, provider sandbox.Pr
 	// that did not fault: a fault returns above, and the next run's held-
 	// mount sync carries what this one wrote.
 	mem.sync(ctx, report)
+	return nil
+}
+
+// Keep the normal coordinator drain rule when setup is refused. No
+// dispatch is recorded for a tool that never ran.
+func postBusyResults(ctx context.Context, client sdk.Client, sessionID string, coordinator bool, uses []toolUse, report func()) error {
+	for len(uses) > 0 {
+		for _, u := range uses {
+			report()
+			if err := postToolResult(ctx, client, sessionID, u.id, toolset.SandboxBusyResult()); err != nil {
+				return err
+			}
+		}
+		if !coordinator {
+			return nil
+		}
+		report()
+		var err error
+		uses, err = unansweredToolUses(ctx, client, sessionID, true, report)
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

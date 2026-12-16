@@ -10,6 +10,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp/mcptest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 )
 
@@ -673,5 +674,21 @@ func TestSpillableTextAsksWhatTheWriterAnswers(t *testing.T) {
 				t.Errorf("spillableText = %v, want %v", got, row.want)
 			}
 		})
+	}
+}
+
+func TestMCPSkipsBusySandboxSpill(t *testing.T) {
+	huge := strings.Repeat("a", toolset.MaxOutputBytes+5000)
+	url := mcptest.Server(t, mcptest.Tool{Name: "search", Result: huge})
+	h := mcpHarness(t)
+	h.hasSandbox()
+	h.prov.sb.idleErr = sandbox.ErrSandboxBusy
+	h.declareListedMCPServers(t, [2]string{"docs", url})
+	use := h.appendMCPToolUse(t, "docs", "search", `{}`)
+	h.enqueueMCP(t)
+	h.stepOnce(t)
+	results := h.mcpResults(t)
+	if _, wrote := h.prov.sb.files["/tmp/tool_outputs/"+use+".txt"]; wrote || len(results) != 1 || !strings.Contains(blockText(t, results[0]), "[output truncated]") {
+		t.Fatalf("busy spill wrote=%v, results=%d", wrote, len(results))
 	}
 }

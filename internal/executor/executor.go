@@ -555,10 +555,34 @@ type toolRun struct {
 	tail             []toolUse
 }
 
+// Setup failures and normal dispatch must both leave web tools to
+// their driver and delegation calls to the coordinator.
+func (e *Executor) runnableSandboxUses(ctx context.Context, sid domain.ID) ([]toolUse, error) {
+	uses, err := e.runnableToolUses(ctx, sid)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(uses, func(u toolUse) bool {
+		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
+	}), nil
+}
+
 // Preserve the prepared sandbox through every checkpoint in the batch.
 func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess sessionRun, keeper *queue.LeaseKeeper) (toolRun, error, error) {
 	progress := keeper.Progress
 	sb, err := e.provisionSandbox(ctx, item.SessionID, sess, progress)
+	if errors.Is(err, sandbox.ErrSandboxBusy) {
+		uses, err := e.runnableSandboxUses(ctx, item.SessionID)
+		if err != nil {
+			return toolRun{}, nil, err
+		}
+		stopped, err := skippedTools(uses, skillRecords{}, toolset.SandboxBusyResult())
+		if err != nil {
+			return toolRun{}, nil, err
+		}
+		_, err = e.commitMemoryRun(ctx, item, keeper, &stopped)
+		return toolRun{}, nil, err
+	}
 	if err != nil {
 		return toolRun{}, nil, err
 	}
@@ -620,21 +644,10 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		}
 	}
 	progress()
-	uses, err := e.runnableToolUses(ctx, item.SessionID)
+	uses, err := e.runnableSandboxUses(ctx, item.SessionID)
 	if err != nil {
 		return toolRun{}, nil, err
 	}
-	// The web tools are the web driver's (webwork.go), never this sandbox
-	// pass's — and normally never even seen here: a tool_exec is enqueued only
-	// after every web call is answered (the web-first hold-back). A delegation
-	// call is no driver's at all: the settlement that emits one answers it in
-	// the same commit, so this pass can only ever meet a stray. Both filters
-	// keep such a stray out of the Runner's unknown-tool arm, whose answer
-	// would commit as an agent.tool_result telling a coordinator its spawn
-	// failed — the same one rule the BYOC worker's scan spells (worker/toolexec.go).
-	uses = slices.DeleteFunc(uses, func(u toolUse) bool {
-		return toolset.IsWebTool(u.name) || toolset.IsDelegationTool(u.name)
-	})
 	nested := newNestedSkills(sb, item.SessionID, present, countRepoSkills(sess.repoSkills)+countRepoSkills(repoSkills))
 	for {
 		if len(pending) > 0 && len(uses) > 0 {
@@ -643,7 +656,8 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 				return toolRun{}, nil, err
 			}
 			if !ready {
-				stopped, err := unrefreshedTools(uses, skillRecords{repo: repoSkills, nested: nested.found})
+				reason := toolset.Result{IsError: true, Content: "The tool did not run because the sandbox could not load the latest memory changes. Check the memory store before trying again."}
+				stopped, err := skippedTools(uses, skillRecords{repo: repoSkills, nested: nested.found}, reason)
 				if err != nil {
 					return toolRun{}, nil, err
 				}
@@ -711,6 +725,22 @@ func (e *Executor) lockSandbox(ctx context.Context, sid domain.ID) (*pgxpool.Con
 	return conn, nil
 }
 
+// A stopped container has no active writers but can still be exported.
+// Only Attach can establish that there is no running sandbox.
+func (e *Executor) attachIdle(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+	sb, err := e.provider.Attach(ctx, sid)
+	if errors.Is(err, sandbox.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := sb.WaitIdle(ctx); err != nil {
+		return nil, err
+	}
+	return sb, nil
+}
+
 // provisionSandbox resolves the session's credential env and gate spec and
 // provisions (or adopts) its sandbox — the front half of provisionAndRun,
 // shared with the outputs harvest, which reads the sandbox but runs no tools.
@@ -753,6 +783,10 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 	}
 	restore := marker == "ready"
 	if restore {
+		if _, err := e.attachIdle(ctx, sessionID); err != nil {
+			return nil, fmt.Errorf("check sandbox before restore: %w", err)
+		}
+		progress()
 		if err := e.provider.Reap(ctx, sessionID); err != nil {
 			return nil, fmt.Errorf("replace pre-restore sandbox: %w", err)
 		}
@@ -778,8 +812,11 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 	if err != nil {
 		return nil, fmt.Errorf("provision sandbox: %w", err)
 	}
-	// The image pull is behind us; the restore below is the one step left that
-	// a large workspace can spend real time in, and it gets the budget alone.
+	// Give the activity check its own progress interval after the image pull.
+	progress()
+	if err := sb.WaitIdle(ctx); err != nil {
+		return nil, fmt.Errorf("check sandbox before setup: %w", err)
+	}
 	progress()
 	if restore {
 		// Failure surfaces rather than consuming the marker: the tool run
@@ -789,11 +826,10 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 			return nil, fmt.Errorf("restore checkpoint: %w", err)
 		}
 	}
-	// The environment's packages, inside this same hold and after the restore
-	// (plan 40 decision 2): the lock is what keeps a reclaiming executor
-	// waiting on the lapsed holder's install rather than racing its apt-get for
-	// the dpkg lock, with no sandbox-side lock an arbitrary image would have to
-	// supply. Only a backend fault from the sandbox comes back here — a
+	// Install after restoration, still holding the session lock. The
+	// lock serializes live holders. WaitIdle above also checks for a
+	// previous command whose holder disappeared.
+	// Only a backend fault from the sandbox comes back here — a
 	// manager that cannot install is a session.error the client reads, and the
 	// session runs on (decision 4).
 	if err := e.installPackages(ctx, sb, sessionID, sess.packages, progress); err != nil {
@@ -821,20 +857,16 @@ func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, ses
 	if e.blobs == nil {
 		return nil, "", false, fmt.Errorf("cannot migrate existing sandbox gate shape without an object store configured: %w", sandbox.ErrGateShapeMismatch)
 	}
-	if len(sess.memories) > 0 {
-		switch existing, err := e.provider.Attach(ctx, sessionID); {
-		case err == nil:
-			if err := e.syncMemoryNow(ctx, conn, existing, sessionID, sess.memories, progress); err != nil {
-				return nil, "", false, fmt.Errorf("sync memory before gate-shape migration: %w", err)
-			}
-			progress()
-		case errors.Is(err, sandbox.ErrNotFound):
-			// On Docker a stopped container is ErrNotFound to Attach yet still
-			// readable by Export; proceed to captureCheckpoint, which fails
-			// closed if the sandbox cannot be read.
-		default:
-			return nil, "", false, fmt.Errorf("attach sandbox before gate-shape migration: %w", err)
+	existing, err := e.attachIdle(ctx, sessionID)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("check sandbox before gate-shape migration: %w", err)
+	}
+	progress()
+	if existing != nil && len(sess.memories) > 0 {
+		if err := e.syncMemoryNow(ctx, conn, existing, sessionID, sess.memories, progress); err != nil {
+			return nil, "", false, fmt.Errorf("sync memory before gate-shape migration: %w", err)
 		}
+		progress()
 	}
 	if err := e.captureCheckpoint(ctx, sessionID); err != nil {
 		return nil, "", false, fmt.Errorf("checkpoint sandbox before gate-shape migration: %w", err)

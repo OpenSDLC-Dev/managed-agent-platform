@@ -1136,3 +1136,83 @@ func TestNoLiveSandboxGradingCollisionRequeuesInsteadOfGradingStale(t *testing.T
 		t.Errorf("outputs_harvest live = %d, want 0 (completed)", got)
 	}
 }
+
+func TestBusyIdleHarvestDefersPartialSnapshot(t *testing.T) {
+	sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy, files: map[string]string{outputsDir + "/state": "partial"}}
+	h := newHarness(t, sb)
+	h.exec.cfg.PollInterval = time.Minute
+	h.prov.markRunning(h.sid)
+	h.enqueueIdleHarvest(t)
+	h.stepOnce(t)
+	if len(h.fileRows(t)) != 0 {
+		t.Fatal("published a partial snapshot")
+	}
+
+	// A fresh tool must not wait for the previous harvest's lease to expire.
+	sb.idleErr = nil
+	pgtest.SetSessionStatus(t, h.pool, h.sid, "running")
+	h.suspend(t, writeUse("next", "done"))
+	h.stepOnce(t)
+	if got := h.toolResults(t); len(got) != 1 || got[0].IsError || sb.files["/workspace/next"] != "done" {
+		t.Fatalf("new tool blocked by the deferred harvest: %+v", got)
+	}
+}
+
+func TestBusyHarvestRetriesAfterWriterFinishes(t *testing.T) {
+	for _, mode := range []string{"idle", "archive", "grading"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			const path = outputsDir + "/state"
+			sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy, files: map[string]string{path: "partial"}}
+			h := newHarness(t, sb)
+			h.prov.markRunning(h.sid)
+			wantTurns := 0
+			switch mode {
+			case "idle":
+				h.enqueueIdleHarvest(t)
+			case "archive":
+				pgtest.SetSessionStatus(t, h.pool, h.sid, "idle")
+				if _, err := h.pool.Exec(ctx, "UPDATE sessions SET archived_at=now() WHERE id=$1", h.sid); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.queue.EnqueueArchiveHarvest(ctx, h.pool, h.envID, h.sid); err != nil {
+					t.Fatal(err)
+				}
+			case "grading":
+				wantTurns = 1
+				h.seedOutcome(t, domain.OutcomeResultEvaluating)
+				h.enqueueHarvest(t)
+			}
+			h.stepOnce(t)
+			if len(h.fileRows(t)) != 0 || h.liveOf(t, queue.ModelTurn) != 0 || h.liveHarvests(t) != 1 {
+				t.Fatal("busy harvest published, started grading or lost its retry")
+			}
+			sb.idleErr = nil
+			sb.files[path] = "complete"
+			if mode == "archive" {
+				h.prov.owned = []domain.ID{h.sid}
+				if err := h.exec.reapPass(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := h.prov.reapedSnapshot(); len(got) != 0 {
+					t.Fatalf("reaped before retry: %v", got)
+				}
+			}
+			// Advance the database delay without sleeping through it.
+			tag, err := h.pool.Exec(ctx, `UPDATE work_items SET lease_expires_at=now()-interval '1 second'
+				WHERE session_id=$1 AND kind IN ('outputs_harvest','idle_outputs_harvest')
+				  AND lease_expires_at=updated_at+make_interval(secs => $2)`, h.sid, h.exec.cfg.PollInterval.Seconds())
+			if err != nil || tag.RowsAffected() != 1 {
+				t.Fatalf("expected a delayed harvest: %v %v", tag, err)
+			}
+			h.stepOnce(t)
+			rows := h.fileRows(t)
+			if len(rows) != 1 || h.blobBytes(t, rows[0].id) != "complete" || h.liveHarvests(t) != 0 {
+				t.Fatalf("retry did not publish the completed file: %+v", rows)
+			}
+			if got := h.liveOf(t, queue.ModelTurn); got != wantTurns {
+				t.Fatalf("model turns after retry: %d, want %d", got, wantTurns)
+			}
+		})
+	}
+}

@@ -1,5 +1,5 @@
 ---
-status: in-progress
+status: archived
 issue: "#598"
 ---
 
@@ -32,24 +32,21 @@ sweep. The delivery checks include mutation tests for these cases.
 
 ## Slice 2 · executor crash
 
-A dead executor runs no cancellation code. The choice of how to serialize
-adoption with an earlier command remains open. A worker can also disappear
-before a cleanup request reaches the sandbox. Keep #598 open for this case.
+Docker and Kubernetes check for an earlier invocation group before a
+new owner changes the workspace. They wait about one second and bound
+the probe at two seconds. A busy workspace stays intact. The executor and
+built-in worker answer pending sandbox tools with an explicit error and
+never start or replay the old call. Normal cancellation still takes priority.
+Only a confirmed foreground result and shell snapshot can release
+background jobs. Losing the release reply leaves the result intact.
+Without the release marker, adoption waits for the jobs to finish.
 
-Four options still need evidence before a decision.
-
-- An in-sandbox lock travels to BYOC. It needs a bounded way to decide
-  whether its owner is alive on customer images.
-- Widening the PostgreSQL advisory lock changes what the reaper can do
-  concurrently (plan 24, decision 4) and leaves BYOC workers uncovered.
-- Re-provisioning stops every process and discards uncheckpointed changes.
-- An adoption-time sweep also works on BYOC. It must identify obsolete work
-  after the original caller is gone without signalling a new owner.
-
-Include the worker's detached shutdown memory flush in the reclaim tests.
-Separately, the executor's post-run memory apply and the reaper's standalone
-memory sync have their own lifetimes. Cancellation adds no new deadline to
-either operation.
+The same check protects checkpoint replacement, Gate migration, memory
+flush and final sync. A stopped worker can retry the idle check within
+its existing shutdown budget. It skips the push if the check stays inconclusive.
+Idle output collection can retry. Optional MCP file spill falls back to
+the inline result. See the shared
+`WaitForIdleSandbox` contract.
 
 ## Limits
 

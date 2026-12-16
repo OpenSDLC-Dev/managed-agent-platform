@@ -137,6 +137,12 @@ func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err er
 		e.discardStaged(ctx, files)
 		return fmt.Errorf("lease keeper: %w", kerr)
 	}
+	if !walk && errors.Is(runErr, sandbox.ErrSandboxBusy) {
+		// A claimed harvest fences new tools until its lease expires.
+		// Release the claim while we wait for the writer. The queue
+		// keeps archive harvests visible to the reaper across retries.
+		return e.queue.RequeueAfter(ctx, e.pool, item, e.cfg.PollInterval)
+	}
 	if errors.Is(runErr, errOutputsUnreadable) {
 		// A sandbox whose outputs no listing can reach settles as one with
 		// none to walk: the previous snapshot stays, a grading cycle chains
@@ -187,15 +193,12 @@ func (e *Executor) harvestSandbox(ctx context.Context, item *queue.Item, sess se
 		progress()
 		return sb, true, nil
 	}
-	sb, err := e.provider.Attach(ctx, item.SessionID)
-	switch {
-	case errors.Is(err, sandbox.ErrNotFound):
-		return nil, false, nil
-	case err != nil:
+	sb, err := e.attachIdle(ctx, item.SessionID)
+	if err != nil {
 		return nil, false, fmt.Errorf("attach session sandbox: %w", err)
 	}
 	progress()
-	return sb, true, nil
+	return sb, sb != nil, nil
 }
 
 // collectOutputs lists the outputs tree in the given sandbox and stages every

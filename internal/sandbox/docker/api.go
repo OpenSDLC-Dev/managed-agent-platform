@@ -201,8 +201,10 @@ func (c *apiClient) getJSON(ctx context.Context, path string, out any) error {
 }
 
 type containerInfo struct {
-	ID    string `json:"Id"`
-	State struct {
+	ExecIDs []string `json:"ExecIDs"`
+	ID      string   `json:"Id"`
+	State   struct {
+		PID      int  `json:"Pid"`
 		Running  bool `json:"Running"`
 		ExitCode int  `json:"ExitCode"`
 		// Both halves of a gated pair have a healthcheck.
@@ -492,15 +494,17 @@ func (c *apiClient) execInspect(ctx context.Context, execID string) (execInfo, e
 	return info, err
 }
 
+type processList struct {
+	Titles    []string   `json:"Titles"`
+	Processes [][]string `json:"Processes"`
+}
+
 // processAlive asks the daemon to list the container's live processes and looks
 // for pid among them. `ps` runs on the daemon's host, not in the container, so
 // this needs nothing of the image and — the point — nothing the sandboxed
 // command can reach, edit, or forge.
 func (c *apiClient) processAlive(ctx context.Context, containerID string, pid int) (bool, error) {
-	var top struct {
-		Titles    []string   `json:"Titles"`
-		Processes [][]string `json:"Processes"`
-	}
+	var top processList
 	err := c.getJSON(ctx, "/containers/"+containerID+"/top?ps_args=-eo+pid", &top)
 	if err != nil {
 		return false, err

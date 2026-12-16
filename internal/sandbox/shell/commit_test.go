@@ -32,6 +32,7 @@ type fakeSandbox struct {
 	execs      []string
 	snap       string // the directory the template was told to snapshot into
 	saves      bool
+	done       []byte
 	execResult sandbox.ExecResult
 	execErr    error
 	readErr    error
@@ -45,7 +46,7 @@ func (f *fakeSandbox) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbo
 	if m := snapDir.FindStringSubmatch(req.Command); m != nil {
 		f.snap = m[1]
 		if f.saves {
-			_ = f.WriteFile(ctx, f.snap+"/done", nil)
+			_ = f.WriteFile(ctx, f.snap+"/done", f.done)
 		}
 	}
 	return f.execResult, f.execErr
@@ -107,6 +108,8 @@ func (f *fakeSandbox) WriteFiles(ctx context.Context, files []sandbox.FileWrite)
 	}
 	return nil
 }
+
+func (f *fakeSandbox) WaitIdle(context.Context) error { return nil }
 
 func (f *fakeSandbox) Destroy(_ context.Context) error { return nil }
 
@@ -378,15 +381,21 @@ func TestCommitFaultFailsTheCall(t *testing.T) {
 	}
 }
 
-// failOnHead writes everything but the head pointer.
+// failOnHead fails a selected write before or after applying it.
 type failOnHead struct {
 	fakeSandbox
 	err        error
 	headSuffix string
+	loseReply  bool
 }
 
 func (f *failOnHead) WriteFile(ctx context.Context, path string, data []byte) error {
 	if strings.HasSuffix(path, f.headSuffix) {
+		if f.loseReply {
+			if err := f.fakeSandbox.WriteFile(ctx, path, data); err != nil {
+				return err
+			}
+		}
 		return f.err
 	}
 	return f.fakeSandbox.WriteFile(ctx, path, data)
@@ -398,4 +407,53 @@ func (f *fakeSandbox) ReadFileRange(ctx context.Context, path string, lines sand
 		return nil, err
 	}
 	return lines.Read(ctx, bytes.NewReader(data))
+}
+
+func TestBackgroundReceiptRequiresCommittedSnapshot(t *testing.T) {
+	session, id := domain.NewID("sesn"), domain.NewID("sevt")
+	const label = "/tmp/.map-exec-0123456789abcdef:42"
+	const file = "/.background-0123456789abcdef"
+	boom := errors.New("full")
+	for _, tc := range []struct {
+		name, marker, fail string
+		timeout            bool
+		wantErr            error
+	}{
+		{"committed", label, "", false, nil},
+		{"normal", "", "", false, nil},
+		{"invalid", label + "/../test", "", false, nil},
+		{"timeout", label, "", true, nil},
+		{"failed head", label, "/head", false, boom},
+		{"failed receipt", label, file, false, nil},
+		{"lost receipt reply", label, file, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &failOnHead{fakeSandbox: fakeSandbox{saves: true, done: []byte(tc.marker), execResult: sandbox.ExecResult{TimedOut: tc.timeout, Stdout: "result"}}, err: boom, headSuffix: "/never"}
+			if tc.fail != "" {
+				sb.headSuffix = tc.fail
+				sb.loseReply = tc.name == "lost receipt reply"
+			}
+			res, err := shell.Run(t.Context(), sb, session, id, shell.Request{Command: "sleep 60 &"})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+			_, saved := sb.files[sandbox.ShellStateRoot+"/"+session.String()+file]
+			if tc.fail == file {
+				if res.Stdout != "result" || len(sb.files[sandbox.ShellStateRoot+"/"+session.String()+"/head"]) == 0 {
+					t.Fatal("a receipt fault discarded the committed command")
+				}
+			}
+			if saved != (tc.name == "committed" || sb.loseReply) {
+				t.Errorf("unexpected background receipt %v", saved)
+			}
+			if len(sb.execs) != 1 {
+				t.Errorf("ran %d times", len(sb.execs))
+			}
+			for name := range sb.files {
+				if strings.Contains(name, "..") {
+					t.Errorf("used marker as a path: %q", name)
+				}
+			}
+		})
+	}
 }
