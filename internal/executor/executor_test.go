@@ -1719,3 +1719,17 @@ func TestNumberedReadResult(t *testing.T) {
 		t.Fatalf("range over cap: %.90q", text)
 	}
 }
+
+func TestUnsupportedRangeContinuesBatch(t *testing.T) {
+	sb := &fakeSandbox{readErr: sandbox.ErrRangeUnsupported}
+	h := newHarness(t, sb)
+	uses := h.suspend(t, `{"name":"read","input":{"file_path":"page","view_range":[2,2]}}`, writeUse("after.txt", "ok"))
+	h.stepOnce(t)
+	got := h.toolResults(t)
+	if len(got) != 2 || !got[0].IsError || got[1].IsError || got[0].ToolUseID != uses[0].ID.String() || got[1].ToolUseID != uses[1].ID.String() {
+		t.Fatalf("expected a read refusal followed by a successful write, got %+v", got)
+	}
+	if !strings.Contains(resultText(got[0]), "view_range") || sb.files["/workspace/after.txt"] != "ok" {
+		t.Fatalf("batch did not complete as expected: %+v", got)
+	}
+}

@@ -1,6 +1,7 @@
 package toolset_test
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -88,6 +89,7 @@ func TestReadRangeRefusals(t *testing.T) {
 	}{
 		{sandbox.ErrFileTooLarge, "Narrow the view_range"},
 		{sandbox.ErrRangeScanLimit, "scan limit"},
+		{sandbox.ErrRangeUnsupported, "dd iflag=fullblock"},
 		{sandbox.ErrFileNotExist, "no such file"},
 		{sandbox.ErrNotRegularFile, "not a regular file"},
 	} {
@@ -95,6 +97,10 @@ func TestReadRangeRefusals(t *testing.T) {
 		if err != nil || !res.IsError || res.ReadPath != "" || !strings.Contains(res.Content, tc.want) {
 			t.Errorf("%v: %+v, %v", tc.fault, res, err)
 		}
+	}
+	transport := errors.New("range transport failed")
+	if _, err := run(t, &fakeSandbox{readErr: transport}, "read", `{"file_path":"x","view_range":[1,2]}`); !errors.Is(err, transport) {
+		t.Fatalf("transport failure returned %v", err)
 	}
 	// A multi-line whole-file refusal should still suggest a range.
 	res, err := run(t, &fakeSandbox{files: map[string]string{"/page": strings.Repeat("row\n", 20000)}}, "read", `{"file_path":"/page"}`)

@@ -14,6 +14,10 @@ const MaxRangeScanBytes = 500 << 20
 
 var ErrRangeScanLimit = errors.New("line range exceeds the file scan limit")
 
+// ErrRangeUnsupported identifies an image that fails the range pipeline
+// on fixed input. A transport failure does not establish that condition.
+var ErrRangeUnsupported = errors.New("sandbox image does not support range reads")
+
 // LineRange selects one-based, inclusive lines, including their original
 // terminators. A nonpositive End reads through EOF.
 type LineRange struct {

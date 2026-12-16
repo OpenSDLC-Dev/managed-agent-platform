@@ -1772,6 +1772,8 @@ func readRefusal(path string, code int) error {
 		return fmt.Errorf("%s is not a regular file: %w", path, sandbox.ErrNotRegularFile)
 	case readTooLarge:
 		return fmt.Errorf("%s: %w", path, sandbox.ErrFileTooLarge)
+	case readRangeUnsupported:
+		return fmt.Errorf("%s: %w", path, sandbox.ErrRangeUnsupported)
 	case sandbox.ExitPathNotDirectory:
 		return fmt.Errorf("%s: %w", path, sandbox.ErrNotDirectory)
 	default:
@@ -1876,16 +1878,14 @@ func (pd *pod) fileExec(ctx context.Context, argv []string, stdin io.Reader) (sa
 // shellQuote makes a path a single, literal shell word.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// This backend's own script exit codes. 15, 16 and 19 are missing from the run
-// because they are not this backend's to assign: they are shared write-path codes
-// both backends embed (sandbox.ExitPathNotDirectory, sandbox.ExitPathIsDirectory
-// and sandbox.ExitPathNotReplaceable), and the scripts below spell them as
-// literals.
+// Keep the read statuses separate from the shared file operation
+// codes in sandbox/filefault.go and sandbox/execwrite.go.
 const (
-	readNotExist   = 10
-	readIsDir      = 11
-	readNotRegular = 12
-	readTooLarge   = 13
+	readNotExist         = 10
+	readIsDir            = 11
+	readNotRegular       = 12
+	readTooLarge         = 13
+	readRangeUnsupported = 22
 )
 
 // readScript classifies $1 and cats it on success, inside the read's frame
@@ -1962,22 +1962,30 @@ export LC_ALL=C
 # Observe EOF and the lookahead in one stream. A second read of the
 # file could see a later append or truncation. Unlike head, dd in
 # full-block mode leaves the lookahead in the pipe on all supported hosts.
-command head -c "$(($2 + 1))" <"$f" | (
-    block=32768
-    while (( $2 % block )); do block=$((block / 2)); done
-    command dd bs="$block" count="$(($2 / block))" iflag=fullblock 2>/dev/null |
-        command tail -n "+$3" | command head -n "$4" | command head -c "$5"
+__map_range() {
+    local scan="$1" first="$2" count="$3" limit="$4"
+    command head -c "$((scan + 1))" | (
+        block=32768
+        while (( scan % block )); do block=$((block / 2)); done
+        command dd bs="$block" count="$((scan / block))" iflag=fullblock 2>/dev/null |
+            command tail -n "+$first" | command head -n "$count" | command head -c "$limit"
+        stages=("${PIPESTATUS[@]}")
+        [ "${stages[3]}" = 0 ] || exit 1
+        for code in "${stages[@]:0:3}"; do
+            case "$code" in 0|141) ;; *) exit 1 ;; esac
+        done
+        more=$(set -o pipefail; command head -c 1 | command wc -c) || exit 1
+        printf '%d' "$more" || exit 1
+    )
     stages=("${PIPESTATUS[@]}")
-    [ "${stages[3]}" = 0 ] || exit 1
-    for code in "${stages[@]:0:3}"; do
-        case "$code" in 0|141) ;; *) exit 1 ;; esac
-    done
-    more=$(set -o pipefail; command head -c 1 | command wc -c) || exit 1
-    printf '%d' "$more" || exit 1
-)
-stages=("${PIPESTATUS[@]}")
-[ "${stages[1]}" = 0 ] || exit 1
-case "${stages[0]}" in 0|141) ;; *) exit 1 ;; esac
+    [ "${stages[1]}" = 0 ] || return 1
+    case "${stages[0]}" in 0|141) return 0 ;; *) return 1 ;; esac
+}
+__map_range "$2" "$3" "$4" "$5" <"$f" && exit 0
+# Diagnose only a failed pipeline. Never reopen the requested file.
+sample=$(printf 'a\nb\nc' | __map_range 4 2 1 4) || exit 22
+[ "$sample" = $'b\n1' ] || exit 22
+exit 1
 `
 
 func streams(out, msg *cappedBuffer, code int) sandbox.ExecResult {

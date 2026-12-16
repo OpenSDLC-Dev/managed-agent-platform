@@ -69,6 +69,8 @@ func (r Runner) read(ctx context.Context, raw json.RawMessage) (Result, error) {
 			return failf("The requested range exceeds the %d-byte read buffer. Narrow the view_range to read a smaller portion.", sandbox.MaxFileBytes)
 		}
 		return failf("File content (at least %d bytes) exceeds the %d character limit. "+rangeAdvice, sandbox.MaxFileBytes, readCharacterLimit)
+	case errors.Is(err, sandbox.ErrRangeUnsupported):
+		return failf("read: view_range is unavailable in this sandbox image. It requires head -c, head -n, tail -n +N, dd iflag=fullblock and wc -c.")
 	case errors.Is(err, sandbox.ErrRangeScanLimit):
 		return failf("read: view_range extends past the %d-byte scan limit", sandbox.MaxRangeScanBytes)
 	case err != nil:

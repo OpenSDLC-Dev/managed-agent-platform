@@ -3563,8 +3563,9 @@ exec "$REAL_HEAD" "$@"
 	}
 }
 
-// A filter can fail after it printed plausible data. Its own status 13
-// must not turn into either a successful read or a file size refusal.
+// A filter can fail after printing plausible data. Only a failure that
+// repeats on known input identifies an incompatible image. Never accept
+// the partial bytes or treat a utility's exit 13 as a size refusal.
 func TestReadRangePipelineFailure(t *testing.T) {
 	for _, tool := range []string{"head", "dd", "tail", "wc"} {
 		t.Run(tool, func(t *testing.T) {
@@ -3575,7 +3576,9 @@ func TestReadRangePipelineFailure(t *testing.T) {
 			dir := t.TempDir()
 			const shim = `#!/bin/sh
 if [ "$TOOL" = head ] && [ "$2" != 5 ]; then exec "$REAL" "$@"; fi
+if [ -f "$ONCE" ]; then exec "$REAL" "$@"; fi
 "$REAL" "$@" || exit 1
+if [ -n "$ONCE" ]; then : >"$ONCE"; fi
 exit 13
 `
 			if err := os.WriteFile(dir+"/"+tool, []byte(shim), 0755); err != nil {
@@ -3586,12 +3589,15 @@ exit 13
 			if err := os.WriteFile(p, []byte("abc"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			args := readRangeArgv(sandbox.NewFrame("read"), p, sandbox.LineRange{}, 4, 8)
-			cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
-			cmd.Env = append(hookedEnv(t, nil), "TOOL="+tool, "REAL="+real)
-			var failure *exec.ExitError
-			if err := cmd.Run(); !errors.As(err, &failure) || failure.ExitCode() != 1 {
-				t.Fatalf("got %v, want exit status 1", err)
+			env := append(hookedEnv(t, nil), "TOOL="+tool, "REAL="+real)
+			read := func(once string) ([]byte, error) {
+				return runRangeScript(t, append(env, "ONCE="+once), p, sandbox.LineRange{}, 4, 8)
+			}
+			if data, err := read(""); len(data) != 0 || !errors.Is(err, sandbox.ErrRangeUnsupported) {
+				t.Errorf("incompatible %s: %q %v", tool, data, err)
+			}
+			if data, err := read(dir + "/once"); len(data) != 0 || err == nil || !strings.Contains(err.Error(), "exit 1") {
+				t.Errorf("transient %s: %q %v", tool, data, err)
 			}
 		})
 	}
@@ -3605,9 +3611,12 @@ func runRangeScript(t *testing.T, env []string, p string, lines sandbox.LineRang
 	out, msg := &cappedBuffer{limit: readRoom}, &cappedBuffer{limit: readRoom}
 	cmd.Env, cmd.Stdout, cmd.Stderr = env, out, msg
 	if err := cmd.Run(); err != nil {
-		t.Fatal(err)
+		var failure *exec.ExitError
+		if !errors.As(err, &failure) {
+			t.Fatal(err)
+		}
 	}
-	b, err := readAnswer(p, f, limit+1, 0, out, msg)
+	b, err := readAnswer(p, f, limit+1, cmd.ProcessState.ExitCode(), out, msg)
 	if err != nil {
 		return nil, err
 	}
