@@ -297,9 +297,12 @@ type memorySync struct {
 	sb     sandbox.Sandbox
 	sid    domain.ID
 	stores []*storeSync
-	span   trace.Span
-	start  time.Time
-	ended  bool
+	// A tool run can defer a failed store to a later sync. Reaping and
+	// replacement must keep the sandbox available for that retry.
+	skippedErr error
+	span       trace.Span
+	start      time.Time
+	ended      bool
 }
 
 // storeSync is one store's sync: what the read phase saw, and what the
@@ -368,6 +371,9 @@ func readMemory(ctx context.Context, db rowQueryer, sb sandbox.Sandbox, sid doma
 		ms.stores = append(ms.stores, st)
 		if err := readStore(ctx, db, sb, sid, st); err != nil {
 			st.skipped = true
+			if errors.Is(err, errRefreshDB) {
+				ms.skippedErr = errors.Join(ms.skippedErr, err)
+			}
 			slog.WarnContext(ctx, "memory store not synced: its directory could not be read",
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath, "err", err)
 		}
@@ -520,6 +526,7 @@ func (e *Executor) settleMemory(ctx context.Context, tx pgx.Tx, ms *memorySync) 
 		if err := e.settleStore(ctx, sp, ms.sid, st); err != nil {
 			_ = sp.Rollback(ctx)
 			st.skipped = true
+			ms.skippedErr = errors.Join(ms.skippedErr, fmt.Errorf("settle memory store %s: %w", st.ref.MemoryStoreID, err))
 			slog.WarnContext(ctx, "memory store not synced: its settlement failed",
 				"session_id", ms.sid, "memory_store_id", st.ref.MemoryStoreID, "err", err)
 			continue
@@ -978,5 +985,8 @@ func (e *Executor) syncMemoryNow(ctx context.Context, db runDB, sb sandbox.Sandb
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	return applyMemory(ctx, db, ms).dbErr
+	// A failed savepoint did not roll back its siblings. Land their
+	// baselines so another pass cannot publish the same writes again.
+	applied := applyMemory(ctx, db, ms)
+	return errors.Join(ms.skippedErr, applied.dbErr)
 }

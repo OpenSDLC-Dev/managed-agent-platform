@@ -1116,3 +1116,101 @@ func TestReaperRequiresRefreshConnection(t *testing.T) {
 		})
 	}
 }
+
+// Once the baseline lands, retry may clear the previous receipt in a
+// savepoint, or replace it when another file was written in the meantime.
+func TestReaperRetriesPersistentRefreshFault(t *testing.T) {
+	for _, name := range []string{"clear", "replace"} {
+		t.Run(name, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			ctx := t.Context()
+			setStatus(t, h, "terminated")
+			sb.files[memMount+"/first.md"] = "confirmed"
+			if _, err := h.pool.Exec(ctx, `CREATE FUNCTION reject_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'journal offline'; END $$;
+                CREATE TRIGGER reject_receipt BEFORE DELETE OR UPDATE ON session_memory_refreshes
+                FOR EACH ROW EXECUTE FUNCTION reject_receipt()`); err != nil {
+				t.Fatal(err)
+			}
+			for attempt := 1; attempt <= 2; attempt++ {
+				if err := h.exec.reapSession(ctx, h.sid); err == nil || len(h.prov.reapedSnapshot()) != 0 {
+					t.Fatalf("attempt %d: err=%v reaped=%v", attempt, err, h.prov.reapedSnapshot())
+				}
+				assertRefreshCount(t, h, 1)
+				if got, _ := h.memoryContent(t, memStoreID, "/first.md"); got != "confirmed" {
+					t.Fatalf("lost committed write: %q", got)
+				}
+				if name == "replace" && attempt == 1 {
+					sb.files[memMount+"/second.md"] = "after"
+				}
+			}
+			if _, ok := h.memoryContent(t, memStoreID, "/second.md"); ok {
+				t.Fatal("failed savepoint published a write")
+			}
+			if _, err := h.pool.Exec(ctx, "DROP TRIGGER reject_receipt ON session_memory_refreshes"); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.exec.reapSession(ctx, h.sid); err != nil {
+				t.Fatal(err)
+			}
+			assertRefreshCount(t, h, 0)
+			if len(h.prov.reapedSnapshot()) != 1 || len(h.versionsOf(t, memStoreID, "/first.md")) != 1 {
+				t.Fatal("expected one reap and one committed version")
+			}
+			if got, ok := h.memoryContent(t, memStoreID, "/second.md"); ok != (name == "replace") || (ok && got != "after") {
+				t.Fatalf("new write: %q, present=%t", got, ok)
+			}
+		})
+	}
+}
+
+func TestReaperRetainsFailedMemoryStore(t *testing.T) {
+	h, sb := materialized(t, "read_write")
+	ctx := t.Context()
+	other := addOtherMemoryMount(t, h)
+	if err := h.exec.syncMemoryStandalone(ctx, h.pool, sb, h.sid); err != nil {
+		t.Fatal(err)
+	}
+	setStatus(t, h, "terminated")
+	sb.files[memMount+"/late.md"] = "retry"
+	sb.files["/mnt/memory/other/sibling.md"] = "confirmed"
+	allowVersions := refuseTestMemoryVersions(t, h)
+	if err := h.exec.reapSession(ctx, h.sid); err == nil || len(h.prov.reapedSnapshot()) != 0 {
+		t.Fatalf("lost retry opportunity: %v", err)
+	}
+	if got, _ := h.memoryContent(t, other, "/sibling.md"); got != "confirmed" {
+		t.Fatal("unaffected store did not commit")
+	}
+	allowVersions()
+	if err := h.exec.reapSession(ctx, h.sid); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.memoryContent(t, memStoreID, "/late.md"); got != "retry" || len(h.versionsOf(t, other, "/sibling.md")) != 1 || len(h.prov.reapedSnapshot()) != 1 {
+		t.Fatalf("retry: content=%q reaped=%v", got, h.prov.reapedSnapshot())
+	}
+}
+
+func TestReaperRequiresReadableRefresh(t *testing.T) {
+	h, sb := materialized(t, "read_write")
+	ctx := t.Context()
+	setStatus(t, h, "terminated")
+	sb.files[memMount+"/late.md"] = "retry"
+	// A database row that cannot be decoded must not look like no receipt.
+	if _, err := h.pool.Exec(ctx, `INSERT INTO session_memory_refreshes
+          (session_id,memory_store_id,workspace_id,paths) VALUES ($1,$2,$3,'[]')`,
+		h.sid.String(), memStoreID, workspace.Default); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.exec.reapSession(ctx, h.sid); err == nil || len(h.prov.reapedSnapshot()) != 0 {
+		t.Fatalf("lost retry opportunity: %v", err)
+	}
+	if _, err := h.pool.Exec(ctx, `UPDATE session_memory_refreshes SET paths='{}' WHERE session_id=$1 AND memory_store_id=$2`, h.sid.String(), memStoreID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.exec.reapSession(ctx, h.sid); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.memoryContent(t, memStoreID, "/late.md"); got != "retry" || len(h.prov.reapedSnapshot()) != 1 {
+		t.Fatalf("retry: content=%q reaped=%v", got, h.prov.reapedSnapshot())
+	}
+}
