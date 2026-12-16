@@ -521,11 +521,14 @@ func TestSDKPagersEndOnEitherTerminalEnvelope(t *testing.T) {
 	s := newTestServer(t)
 	client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(testKey))
 	storeID := createMemoryStore(t, s, "sdk-pager")
+	var sessionIDs []string
 	for i := range 3 {
 		agentID, envID := fixture(t, s)
-		createSession(t, s, map[string]any{"agent": agentID, "environment_id": envID})
+		sess := createSession(t, s, map[string]any{"agent": agentID, "environment_id": envID})
+		sessionIDs = append(sessionIDs, sess["id"].(string))
 		createMemory(t, s, storeID, fmt.Sprintf("/m%d.md", i), "x")
 	}
+	stampCreatedAt(t, s, "sessions", sessionIDs...)
 	walk := func(name string, pager interface {
 		Next() bool
 		Err() error
@@ -549,6 +552,28 @@ func TestSDKPagersEndOnEitherTerminalEnvelope(t *testing.T) {
 	walk("sessions", client.Beta.Sessions.ListAutoPaging(ctx, sdk.BetaSessionListParams{Limit: sdk.Int(2)}))
 	walk("environments", client.Beta.Environments.ListAutoPaging(ctx, sdk.BetaEnvironmentListParams{Limit: sdk.Int(2)}))
 	walk("memories", client.Beta.MemoryStores.Memories.ListAutoPaging(ctx, storeID, sdk.BetaMemoryStoreMemoryListParams{Limit: sdk.Int(2)}))
+
+	// Walk newest to oldest and back through the middle page. The SDK
+	// exposes both cursors but only follows next_page automatically.
+	params := sdk.BetaSessionListParams{Limit: sdk.Int(1)}
+	for step, i := range []int{2, 1, 0, 1, 2} {
+		p, err := client.Beta.Sessions.List(ctx, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Data) != 1 || p.Data[0].ID != sessionIDs[i] {
+			t.Fatalf("step %d: want session %s", step, sessionIDs[i])
+		}
+		if (p.PrevPage != "") != (i < 2) || (p.NextPage != "") != (i > 0) {
+			t.Fatalf("step %d: unexpected cursors next=%q prev=%q", step, p.NextPage, p.PrevPage)
+		}
+		if step < 2 {
+			params.Page = sdk.String(p.NextPage)
+		} else {
+			params.Page = sdk.String(p.PrevPage)
+		}
+	}
+
 	page, err := client.Beta.MemoryStores.Memories.List(ctx, storeID, sdk.BetaMemoryStoreMemoryListParams{})
 	if err != nil {
 		t.Fatal(err)
