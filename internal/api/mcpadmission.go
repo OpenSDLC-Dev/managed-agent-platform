@@ -50,11 +50,13 @@ func admitMCPServers(config []byte, servers []json.RawMessage) error {
 			URL  string `json:"url"`
 		}
 		if json.Unmarshal(raw, &server) != nil {
-			return errInvalid("mcp_servers.%d: expected an MCP server", i)
+			return classified("mcp_egress_blocked_error", errInvalid("mcp_servers.%d: expected an MCP server", i))
 		}
 		host, err := declaredMCPHost(server.URL, "", i)
 		if err != nil {
-			return err
+			// Old deployment pins must settle a failed run and pause
+			// scheduled fires even after a corrected agent is published.
+			return classified("mcp_egress_blocked_error", err)
 		}
 		if !limited {
 			continue

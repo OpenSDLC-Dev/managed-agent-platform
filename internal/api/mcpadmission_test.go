@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -344,5 +346,66 @@ func TestSDKMCPQualifiedURLRoundTrip(t *testing.T) {
 		if len(created.MCPServers) != 1 || created.MCPServers[0].URL != addr {
 			t.Errorf("server URL did not round trip: %+v", created.MCPServers)
 		}
+	}
+}
+
+// Deployments pin a version. Publishing a corrected agent does not change
+// what an existing deployment will resolve on its next run.
+func TestMCPStoredDeploymentRecordsShortNameFailure(t *testing.T) {
+	s := newTestServer(t)
+	agentID := mcpAgent(t, s, [2]string{"docs", "https://docs.example/mcp"})
+	envID := envWith(t, s, limited(nil, true))
+	manual := createDeployment(t, s, deploymentBody(agentID, envID))["id"].(string)
+	scheduled := createDeployment(t, s, scheduledBody(agentID, envID, "0 9 * * *", "UTC"))["id"].(string)
+	if code, res := s.do(http.MethodPost, "/v1/agents/"+agentID, map[string]any{"system": "v2"}); code != http.StatusOK {
+		t.Fatalf("publish v2: %d %v", code, res)
+	}
+	if _, err := s.pool.Exec(t.Context(),
+		`UPDATE agent_versions SET spec = jsonb_set(spec, '{mcp_servers,0,url}', '"https://docs/mcp"')
+		  WHERE agent_id = $1 AND version = 1`, agentID); err != nil {
+		t.Fatal(err)
+	}
+
+	const message = "mcp_servers.0.url: use a fully qualified domain name or an explicit IP address"
+	const failure = "mcp_egress_blocked_error"
+	code, res := s.do(http.MethodPost, "/v1/sessions", map[string]any{
+		"agent": map[string]any{"type": "agent", "id": agentID, "version": 1}, "environment_id": envID,
+	})
+	wantErrMsg(t, code, res, http.StatusBadRequest, "invalid_request_error", message)
+
+	t.Run("manual", func(t *testing.T) {
+		run := runDeployment(t, s, manual)
+		detail, _ := run["error"].(map[string]any)
+		if run["session_id"] != nil || detail["type"] != failure || detail["message"] != message {
+			t.Fatalf("manual run did not record the invalid MCP name: %v", run)
+		}
+		if ids := runIDs(t, listRuns(t, s, "deployment_id="+manual+"&has_error=true")); len(ids) != 1 || ids[0] != run["id"] {
+			t.Fatalf("recorded failures = %v", ids)
+		}
+	})
+	t.Run("scheduled", func(t *testing.T) {
+		at := time.Date(2026, 3, 12, 9, 0, 10, 0, time.UTC)
+		setResumedAt(t, s, scheduled, at.Add(-time.Hour))
+		for _, tick := range []time.Time{at, at.Add(time.Minute)} {
+			if err := api.SchedulerTick(t.Context(), s.pool, tick); err != nil {
+				t.Errorf("tick: %v", err)
+			}
+		}
+		runs := scheduledRuns(t, s, scheduled)
+		if len(runs) != 1 || runs[0].sessionID != nil || runs[0].errType == nil || *runs[0].errType != failure {
+			t.Fatalf("want one settled MCP failure, got %+v", runs)
+		}
+		if code, d := s.do(http.MethodGet, "/v1/deployments/"+scheduled, nil); code != http.StatusOK || d["status"] != "paused" {
+			t.Errorf("deployment did not pause: %d %v", code, d)
+		}
+	})
+	if n := sessionCount(t, s); n != 0 {
+		t.Fatalf("started %d sessions for a rejected host", n)
+	}
+	if code, res := s.do(http.MethodPost, "/v1/deployments/"+manual, map[string]any{"agent": agentID}); code != http.StatusOK {
+		t.Fatalf("repin: %d %v", code, res)
+	}
+	if run := runDeployment(t, s, manual); run["session_id"] == nil || run["error"] != nil {
+		t.Fatalf("run after repinning: %v", run)
 	}
 }

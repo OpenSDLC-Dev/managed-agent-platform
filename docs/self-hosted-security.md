@@ -724,7 +724,10 @@ match.
 Use a fully qualified domain name or an explicit IP address. For example,
 use `https://docs.tools.svc.cluster.local/mcp` with your actual cluster
 domain. Replace short names in stored agents and session overrides before
-upgrading. The executor checks the name again before discovery and calls.
+upgrading. Point deployments at the corrected agent version too. A pinned
+version keeps its old URL. A run that encounters one of these short names
+records an MCP error and a scheduled deployment pauses. The executor
+checks the name again before discovery and calls.
 
 The executor and gate resolve declared MCP names as absolute DNS names
 even when the environment already allows the destination. The URL, HTTP
