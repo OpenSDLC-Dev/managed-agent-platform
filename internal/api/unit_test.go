@@ -310,6 +310,7 @@ func TestRenderSessionActiveSecondsAddsTheOpenInterval(t *testing.T) {
 	}{
 		{"running", "running", since.Add(10*time.Second + 250*time.Millisecond), 14.5},
 		{"idle with an interval open", "idle", since.Add(10 * time.Second), 4.25},
+		{"rescheduling with an interval open", "rescheduling", since.Add(10 * time.Second), 4.25},
 		{"a read before the stamp", "running", since.Add(-time.Second), 4.25},
 	} {
 		out, err := renderSession(sessionRow{
