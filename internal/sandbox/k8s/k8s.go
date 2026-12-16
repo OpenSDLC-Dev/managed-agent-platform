@@ -1360,7 +1360,9 @@ func (pd *pod) Exec(ctx context.Context, req sandbox.ExecRequest) (result sandbo
 
 	state := execgroup.State()
 	defer pd.client.cancelOnError(ctx, pd.name, state, &err)
-	argv := []string{"/bin/bash", "-c", execWrapper, "map-exec", req.Command, strconv.Itoa(seconds), state}
+	// Image startup can block before setsid creates the command group.
+	// Cancellation must still target the command, never this wrapper.
+	argv := execgroup.Label(execgroup.Wrapper, []string{"/bin/bash", "-c", execWrapper, "map-exec", req.Command, strconv.Itoa(seconds), state})
 
 	var stdout, stderr cappedBuffer
 	stdout.limit, stderr.limit = sandbox.MaxOutputBytes, sandbox.MaxOutputBytes

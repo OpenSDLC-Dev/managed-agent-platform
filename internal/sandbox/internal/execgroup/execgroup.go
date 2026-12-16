@@ -16,6 +16,10 @@ const Env = Name + "="
 const StatePrefix = "/tmp/.map-exec-"
 const BackgroundPrefix = ".background-"
 
+// Wrapper identifies the Kubernetes launcher before it starts the command.
+// It is visible to idle checks but must never match a cancellation target.
+const Wrapper = "map-wrapper"
+
 // State gives each invocation a fresh path outside the workspace. Reuse
 // could make an old timeout marker apply to an unrelated command.
 func State() string { return StatePrefix + nonce() }

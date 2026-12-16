@@ -200,6 +200,13 @@ func (tc cancelCase) check(t *testing.T, sb sandbox.Sandbox) {
 			t.Fatalf("never observed %q running before cancellation", tc.marker)
 		}
 	}
+	if tc.name == "PendingStart" {
+		// The image startup script is already live, even though the
+		// command it will launch has no process group of its own yet.
+		if err := sb.WaitIdle(ctx); !errors.Is(err, sandbox.ErrSandboxBusy) {
+			t.Errorf("adopted during image startup: %v", err)
+		}
+	}
 	if !tc.deadline {
 		cancel()
 	}
