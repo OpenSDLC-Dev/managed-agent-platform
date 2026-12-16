@@ -6,8 +6,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 )
 
 // mcpAgent creates an agent declaring one MCP server per {name, url} pair, in
@@ -166,10 +170,8 @@ func TestSessionCreateNamesEveryBlockedMCPHost(t *testing.T) {
 // judge: a stored config whose packages will not decode — a tolerated corrupt
 // row (TestEnvironmentPackagesTypeEchoSkipsACorruptRow) — still admits a
 // session, with an MCP server or without one, and still refuses a blocked host
-// under a `limited` block beside it. A url whose authority names no host is not
-// a host the policy refuses, and a policy type nothing recognizes is not one
-// the message's advice could fix: both are left to the executor, which refuses
-// them before any dial, with reasons of its own.
+// under a `limited` block beside it. The executor handles an unrecognized
+// policy type before any dial.
 func TestSessionCreateJudgesOnlyWhatItCanRead(t *testing.T) {
 	s := newTestServer(t)
 	storeConfig := func(envID, config string) {
@@ -191,9 +193,6 @@ func TestSessionCreateJudgesOnlyWhatItCanRead(t *testing.T) {
 	storeConfig(closed, `{"type":"cloud","networking":{"type":"limited","allowed_hosts":[]},"packages":"not-an-object"}`)
 	status, res := s.do(http.MethodPost, "/v1/sessions", map[string]any{"agent": mcp, "environment_id": closed})
 	wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
-
-	hostless := mcpAgent(t, s, [2]string{"srv", "https://:443/mcp"})
-	createSession(t, s, map[string]any{"agent": hostless, "environment_id": envWith(t, s, limited([]string{}, false))})
 
 	unknown := envWith(t, s, limited([]string{}, false))
 	storeConfig(unknown, `{"type":"cloud","networking":{"type":"open","allowed_hosts":["mcp.deepwiki.com"]}}`)
@@ -300,4 +299,113 @@ func TestSessionUpdateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 		t.Errorf("a patch to tools alone: status %d (body %v)", status, res)
 	}
 	refused(sid, blocked)
+}
+
+func TestMCPHostMustBeQualified(t *testing.T) {
+	s := newTestServer(t)
+	agentID, envID := fixture(t, s)
+	sid := createSession(t, s, map[string]any{"environment_id": envID, "agent": agentID})["id"].(string)
+	for _, bad := range []string{"https://intranet:8443/mcp", "http://docs.tools.svc/mcp", "http://host./", "http://:443", "https://*.example", "https://a..b", "https://" + strings.Repeat("x", 64) + ".example", "http://999.99.1.2"} {
+		t.Run(bad, func(t *testing.T) {
+			servers := []any{map[string]any{"type": "url", "name": "docs", "url": bad}}
+			tools := []any{mcpToolset("docs")}
+			msg := "mcp_servers.0.url: use a fully qualified domain name or an explicit IP address"
+			patch := map[string]any{"mcp_servers": servers, "tools": tools}
+			status, res := s.do(http.MethodPost, "/v1/agents", agentBody(patch))
+			wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", msg)
+			wantUpdateRejected(t, s, agentID, patch, "agent."+msg)
+			status, res = s.do(http.MethodPost, "/v1/sessions", map[string]any{
+				"environment_id": envID, "agent": map[string]any{"type": "agent_with_overrides", "id": agentID, "mcp_servers": servers, "tools": tools}})
+			wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", "agent.agent_with_overrides.config."+msg)
+			status, res = s.do(http.MethodPost, "/v1/sessions/"+sid, map[string]any{"agent": patch})
+			wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", "session.agent.config."+msg)
+		})
+	}
+	for _, endpoint := range []string{"https://docs.tools.svc.cluster.local/mcp", "https://Docs.Example.:8443/mcp", "https://192.0.2.10", "https://[2001:db8::2]:8443"} {
+		id := mcpAgent(t, s, [2]string{"docs", endpoint})
+		createSession(t, s, map[string]any{"agent": id, "environment_id": envID})
+	}
+}
+
+func TestSDKMCPQualifiedURLRoundTrip(t *testing.T) {
+	s := newTestServer(t)
+	c := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(testKey))
+	for _, addr := range []string{"https://docs.tools.svc.cluster.local:8443/mcp", "http://192.0.2.44/mcp", "https://[2001:db8::1]:9443/mcp"} {
+		created, err := c.Beta.Agents.New(t.Context(), anthropic.BetaAgentNewParams{
+			Name: "docs", Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "claude-opus-4-8"},
+			MCPServers: []anthropic.BetaManagedAgentsURLMCPServerParams{{
+				Name: "server", Type: anthropic.BetaManagedAgentsURLMCPServerParamsTypeURL, URL: addr,
+			}},
+			Tools: []anthropic.BetaAgentNewParamsToolUnion{{OfMCPToolset: &anthropic.BetaManagedAgentsMCPToolsetParams{
+				MCPServerName: "server", Type: anthropic.BetaManagedAgentsMCPToolsetParamsTypeMCPToolset,
+			}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(created.MCPServers) != 1 || created.MCPServers[0].URL != addr {
+			t.Errorf("server URL did not round trip: %+v", created.MCPServers)
+		}
+	}
+}
+
+// Deployments pin a version. Publishing a corrected agent does not change
+// what an existing deployment will resolve on its next run.
+func TestMCPStoredDeploymentRecordsShortNameFailure(t *testing.T) {
+	s := newTestServer(t)
+	agentID := mcpAgent(t, s, [2]string{"docs", "https://docs.example/mcp"})
+	envID := envWith(t, s, limited(nil, true))
+	manual := createDeployment(t, s, deploymentBody(agentID, envID))["id"].(string)
+	scheduled := createDeployment(t, s, scheduledBody(agentID, envID, "0 9 * * *", "UTC"))["id"].(string)
+	if code, res := s.do(http.MethodPost, "/v1/agents/"+agentID, map[string]any{"system": "v2"}); code != http.StatusOK {
+		t.Fatalf("publish v2: %d %v", code, res)
+	}
+	if _, err := s.pool.Exec(t.Context(),
+		`UPDATE agent_versions SET spec = jsonb_set(spec, '{mcp_servers,0,url}', '"https://docs/mcp"')
+		  WHERE agent_id = $1 AND version = 1`, agentID); err != nil {
+		t.Fatal(err)
+	}
+
+	const message = "mcp_servers.0.url: use a fully qualified domain name or an explicit IP address"
+	const failure = "mcp_egress_blocked_error"
+	code, res := s.do(http.MethodPost, "/v1/sessions", map[string]any{
+		"agent": map[string]any{"type": "agent", "id": agentID, "version": 1}, "environment_id": envID,
+	})
+	wantErrMsg(t, code, res, http.StatusBadRequest, "invalid_request_error", message)
+
+	t.Run("manual", func(t *testing.T) {
+		run := runDeployment(t, s, manual)
+		detail, _ := run["error"].(map[string]any)
+		if run["session_id"] != nil || detail["type"] != failure || detail["message"] != message {
+			t.Fatalf("manual run did not record the invalid MCP name: %v", run)
+		}
+		if ids := runIDs(t, listRuns(t, s, "deployment_id="+manual+"&has_error=true")); len(ids) != 1 || ids[0] != run["id"] {
+			t.Fatalf("recorded failures = %v", ids)
+		}
+	})
+	t.Run("scheduled", func(t *testing.T) {
+		at := time.Date(2026, 3, 12, 9, 0, 10, 0, time.UTC)
+		setResumedAt(t, s, scheduled, at.Add(-time.Hour))
+		for _, tick := range []time.Time{at, at.Add(time.Minute)} {
+			if err := api.SchedulerTick(t.Context(), s.pool, tick); err != nil {
+				t.Errorf("tick: %v", err)
+			}
+		}
+		runs := scheduledRuns(t, s, scheduled)
+		if len(runs) != 1 || runs[0].sessionID != nil || runs[0].errType == nil || *runs[0].errType != failure {
+			t.Fatalf("want one settled MCP failure, got %+v", runs)
+		}
+		if code, d := s.do(http.MethodGet, "/v1/deployments/"+scheduled, nil); code != http.StatusOK || d["status"] != "paused" {
+			t.Errorf("deployment did not pause: %d %v", code, d)
+		}
+	})
+	if n := sessionCount(t, s); n != 0 {
+		t.Fatalf("started %d sessions for a rejected host", n)
+	}
+	if code, res := s.do(http.MethodPost, "/v1/deployments/"+manual, map[string]any{"agent": agentID}); code != http.StatusOK {
+		t.Fatalf("repin: %d %v", code, res)
+	}
+	if run := runDeployment(t, s, manual); run["session_id"] == nil || run["error"] != nil {
+		t.Fatalf("run after repinning: %v", run)
+	}
 }

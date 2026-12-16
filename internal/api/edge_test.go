@@ -512,7 +512,7 @@ func TestNullFieldLeniency(t *testing.T) {
 		"agent": map[string]any{
 			"type": "agent_with_overrides", "id": agent["id"],
 			"skills":      []any{map[string]any{"type": "anthropic", "skill_id": "xlsx"}},
-			"mcp_servers": []any{map[string]any{"type": "url", "name": "d", "url": "https://x"}},
+			"mcp_servers": []any{map[string]any{"type": "url", "name": "d", "url": "https://x.example"}},
 			// The override spec must satisfy validateAgentSpec (#287): the
 			// server needs a referencing mcp_toolset.
 			"tools": []any{map[string]any{"type": "mcp_toolset", "mcp_server_name": "d"}},

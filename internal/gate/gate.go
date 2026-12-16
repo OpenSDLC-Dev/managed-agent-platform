@@ -95,9 +95,8 @@ var errBodyBudgetExhausted = errors.New("gate aggregate body buffer budget exhau
 // they replaced, with a missing refusal as the only symptom.
 type Config struct {
 	Networking domain.Networking
-	// MCPServerEndpoints are the `host:port` endpoints the session's agent
-	// declares MCP servers at. They widen a `limited` policy that sets
-	// allow_mcp_servers and nothing else — see newPolicy.
+	// Declared host:port pairs for absolute resolution. Only a limited
+	// policy with allow_mcp_servers gains access through this list.
 	MCPServerEndpoints []string
 	// IPAllowed checks every resolved address before the gate connects.
 	// Nil selects dialguard.IPAllowed. Tests can override it for loopback origins.
@@ -172,8 +171,8 @@ type Gate struct {
 	requests map[*activeRequest]struct{}
 }
 
-// admissionKey carries the host admission to the dialer, where the registry
-// class selects an absolute lookup without changing the HTTP Host or TLS name.
+// Registry and declared MCP admissions use absolute DNS lookups.
+// Preserve the original HTTP Host and TLS name.
 type admissionKey struct{}
 
 // withAdmission marks ctx with how the request was admitted.
@@ -187,68 +186,19 @@ func admissionOf(ctx context.Context) admission {
 	return a
 }
 
-// rootedName appends the trailing dot that makes a resolver answer a name
-// absolutely, skipping the `search` list and the `ndots` rule it would otherwise
-// try first (#596). It is applied to the dial address and nowhere else, so
-// nothing the origin sees changes.
-//
-// Everything that is not a resolvable multi-label DNS name is returned
-// untouched, because for those a trailing dot can only break:
-//   - what net.SplitHostPort refuses is left as it came. That is not a
-//     hypothetical branch: addrWithPort double-brackets an already-bracketed
-//     host, so a CONNECT to `[::1]` hands this `[[::1]]:443`, which
-//     SplitHostPort rejects and which the dial will fail on for its own
-//     reasons. Rooting must not be what turns that into a different failure.
-//   - an address literal has no name to resolve. A colon is the whole test for
-//     the IPv6 spellings — SplitHostPort has taken the brackets off by here, and
-//     a bracket cannot survive it — and it catches a zone-scoped `fe80::1%eth0`,
-//     which net.ParseIP rejects. What is left carrying a dot and no colon is
-//     IPv4, which ParseIP does answer for.
-//   - a name with no dot is left alone, which covers both a single label —
-//     where one resolves at all the search answer *is* the intended answer, so
-//     rooting it resolves nothing — and the empty host of an address like
-//     `:443`, which needs no test of its own.
-//   - a name already rooted is left alone, so this is idempotent.
-func rootedName(addr string) string {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr
-	}
-	if strings.HasSuffix(host, ".") || strings.Contains(host, ":") {
-		return addr
-	}
-	if !strings.Contains(host, ".") || net.ParseIP(host) != nil {
-		return addr
-	}
-	return net.JoinHostPort(host+".", port)
-}
-
-// rootedDial wraps the gate's one dialer so a dial the registry set alone
-// admitted resolves its name absolutely. It wraps the dialer rather than living
-// in the handlers because the transport under handlePlain dials on its own —
-// one wrapper is what covers both paths.
+// Both plain HTTP and CONNECT use this dialer.
 func rootedDial(base func(ctx context.Context, network, addr string) (net.Conn, error),
 ) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if admissionOf(ctx).rooted() {
-			addr = rootedName(addr)
+			addr = egress.AbsoluteDialAddress(addr)
 		}
 		return base(ctx, network, addr)
 	}
 }
 
-// newDialer is the one dialer the gate opens every socket through — both
-// handlers, and the transport under handlePlain.
-//
-// It resolves each name once and judges every address that came back before any
-// connect, so the address the floor admitted is the address the socket uses
-// (#601, docs/plan/44). What that does not change is which answer the resolver
-// gives: a `search` list still completes a relative name, and the floor still
-// admits the RFC 1918 address such a completion may return. Rooting is the only
-// thing here that touches that, and only for the one class it applies to.
-//
-// Host admission, including an explicit allowed_hosts entry, never overrides
-// the address floor.
+// Both handlers and the plain HTTP transport check every resolved address
+// before connecting. Host admission never overrides the address floor.
 func newDialer(ipAllowed func(net.IP) error) *dialguard.Dialer {
 	return &dialguard.Dialer{
 		Timeout: dialTimeout,
@@ -331,7 +281,12 @@ func New(cfg Config) *Gate {
 				dt.ar.withdrawn.Store(true)
 				return nil, errPolicyWithdrawn
 			}
-			ctx = withAdmission(ctx, curHow)
+			// A refresh may add or remove a declaration while the request
+			// waits for a connection. Keep absolute resolution if either
+			// the original or the current admission requires it.
+			if !admissionOf(ctx).rooted() {
+				ctx = withAdmission(ctx, curHow)
+			}
 			conn, err := baseDial(ctx, network, addr)
 			if err != nil {
 				return nil, err

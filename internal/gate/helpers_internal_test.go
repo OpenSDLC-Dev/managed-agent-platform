@@ -181,8 +181,6 @@ func UsePackageRegistries(t *testing.T, hosts ...string) {
 // set's normalization is — the set names real public registries, which a proxy
 // test can neither resolve nor dial. What the proxy does with the answer is
 // TestGateAdmitsAPackageRegistryOnlyUnderItsFlag's.
-//
-// Assert the class because only a registry match roots the DNS lookup.
 func TestThePackageRegistrySetOpensOnlyUnderItsFlag(t *testing.T) {
 	limited := func(flag bool) domain.Networking {
 		return domain.Networking{Type: domain.NetLimited, AllowPackageManagers: flag}
@@ -445,7 +443,7 @@ func TestAllowedHostsAddressFloor(t *testing.T) {
 	}
 }
 
-// rootedName is applied to a dial address and to nothing else, so every address
+// egress.AbsoluteDialAddress is applied to a dial address and to nothing else, so every address
 // shape that is not a resolvable multi-label DNS name has to come back byte for
 // byte — for those a trailing dot can only break the dial, and the gate opens
 // every socket through this one wrapper.
@@ -473,13 +471,11 @@ func TestRootedNameLeavesEverythingThatIsNotADNSNameAlone(t *testing.T) {
 		{"no-port", "no-port"},
 		// No host at all — caught by the same no-dot rule as a single label.
 		{":443", ":443"},
-		// A single label has no global identity — the search answer *is* the
-		// intended answer — which is why an in-cluster MCP declaration like
-		// `http://nexus:8080` must never be rooted.
+		// A short name is no longer a valid MCP declaration.
 		{"nexus:8080", "nexus:8080"},
 	} {
-		if got := rootedName(tc.addr); got != tc.want {
-			t.Errorf("rootedName(%q) = %q, want %q", tc.addr, got, tc.want)
+		if got := egress.AbsoluteDialAddress(tc.addr); got != tc.want {
+			t.Errorf("egress.AbsoluteDialAddress(%q) = %q, want %q", tc.addr, got, tc.want)
 		}
 	}
 }
@@ -489,11 +485,8 @@ func TestRootedNameLeavesEverythingThatIsNotADNSNameAlone(t *testing.T) {
 // connection.
 var errSpyDial = errors.New("the spy dialler opens no sockets")
 
-// The rooting is asked for by the admission and by nothing else. A dial the
-// operator's own list, an MCP declaration or `unrestricted` admitted reaches the
-// base dialler with the address the handler built, byte for byte — and so does
-// an unmarked context, which is every caller that never went through a handler.
-func TestOnlyARegistryDialIsRooted(t *testing.T) {
+// Only the admitted dial address changes. The original request stays intact.
+func TestRegistryAndMCPDialsAreRooted(t *testing.T) {
 	var saw string
 	dial := rootedDial(func(_ context.Context, _, addr string) (net.Conn, error) {
 		saw = addr
@@ -508,7 +501,7 @@ func TestOnlyARegistryDialIsRooted(t *testing.T) {
 		want string
 	}{
 		"a registry dial is rooted":                {marked(admitRegistry), "pypi.org.:443"},
-		"an MCP dial is not":                       {marked(admitMCP), "pypi.org:443"},
+		"an MCP dial is rooted":                    {marked(admitMCP), "pypi.org.:443"},
 		"nor is an operator's own host":            {marked(admitAllowedHost), "pypi.org:443"},
 		"nor is unrestricted":                      {marked(admitUnrestricted), "pypi.org:443"},
 		"and an unmarked context asks for nothing": {context.Background(), "pypi.org:443"},
@@ -560,11 +553,7 @@ func TestBothDialPathsCarryTheRooting(t *testing.T) {
 	}
 }
 
-// A host can sit in two sets at once, and the precedence decides which
-// treatment it gets. A curated registry an agent also declares an MCP server at
-// must stay the registry's: the two classes agree on the address floor and
-// differ only on the rooted lookup, so the other order let an agent author turn
-// #596's fix off on a host the operator's own flag had opened.
+// Registry and MCP admissions both use absolute DNS names.
 func TestARegistryAnAgentAlsoDeclaresIsStillTheRegistrys(t *testing.T) {
 	p := newPolicy(
 		domain.Networking{Type: domain.NetLimited, AllowMCPServers: true, AllowPackageManagers: true},
@@ -587,12 +576,7 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Each handler has to mark the context with the class the policy actually
-// returned, and the tests above cannot see that: they drive rootedDial with a
-// context a test wrote. A handler that marked every request admitMCP would keep
-// the address floor, so every floor test would stay green, and would silently
-// lose the rooting — so this drives real requests through both handlers and
-// reads the class back off the dial each one reaches.
+// Observe the admission each handler passes to its dialer.
 func TestEachHandlerMarksTheAdmissionItFound(t *testing.T) {
 	UsePackageRegistries(t, "pypi.org")
 	g := New(Config{
@@ -653,24 +637,17 @@ func TestEachHandlerMarksTheAdmissionItFound(t *testing.T) {
 	}
 }
 
-// The two tests above cover disjoint halves of one chain: the handler test
-// replaces both dial paths, so it sees a class and never an address, and
-// TestBothDialPathsCarryTheRooting calls Gate.dial with a context a test wrote.
-// Nothing yet watches an address leave a *handler* rooted — and the end-to-end
-// registry rows in gate_test.go cannot, because an httptest origin is reached
-// at 127.0.0.1 and rootedName leaves an address literal alone, so those rows
-// pass identically with the rooting deleted.
-//
-// So this drives both handlers with a curated host that is a multi-label name,
-// through the production wrapper around a dialler that opens nothing.
-func TestARegistryRequestLeavesAHandlerRooted(t *testing.T) {
+// Exercise both handlers with names. Loopback IPs would hide a missing
+// absolute lookup, since the dialer leaves literals alone.
+func TestRegistryAndMCPRequestsLeaveBothHandlersRooted(t *testing.T) {
 	const registry = "registry.example.com"
 	UsePackageRegistries(t, registry)
 	g := New(Config{Networking: domain.Networking{
 		Type:                 domain.NetLimited,
-		AllowedHosts:         []string{"listed.example.com"},
+		AllowedHosts:         []string{"listed.example.com", "both.example.com"},
 		AllowPackageManagers: true,
-	}})
+		AllowMCPServers:      true,
+	}, MCPServerEndpoints: []string{"docs.example.com:443", "both.example.com:443"}})
 
 	var saw, forwarded string
 	spy := rootedDial(func(_ context.Context, _, addr string) (net.Conn, error) {
@@ -689,7 +666,9 @@ func TestARegistryRequestLeavesAHandlerRooted(t *testing.T) {
 
 	for name, tc := range map[string]struct{ host, want string }{
 		"a curated registry is rooted on the way out": {registry, registry + ".:443"},
-		"the operator's own host is not":              {"listed.example.com", "listed.example.com:443"},
+		"an MCP endpoint":                          {"docs.example.com", "docs.example.com.:443"},
+		"an MCP endpoint also on the allowed list": {"both.example.com", "both.example.com.:443"},
+		"the operator's own host is not":           {"listed.example.com", "listed.example.com:443"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			connect := httptest.NewRequest(http.MethodGet, "http://"+tc.host+":443/", nil)
@@ -726,7 +705,7 @@ func TestARegistryRequestLeavesAHandlerRooted(t *testing.T) {
 // buys a promise the connection does not keep. handlePlain has no equivalent
 // row because it never calls Gate.dial with the request's authority —
 // net/http canonicalizes the address before the gate's dialler sees it, which
-// TestARegistryRequestLeavesAHandlerRooted already drives through both paths.
+// TestRegistryAndMCPRequestsLeaveBothHandlersRooted already drives through both paths.
 func TestConnectDialsTheNameItAdmitted(t *testing.T) {
 	g := New(Config{Networking: domain.Networking{
 		Type: domain.NetLimited,
@@ -832,5 +811,64 @@ func TestTheMCPSetAnswersAHostByItsCanonicalName(t *testing.T) {
 	// A different name is still a different name.
 	if got := p.admit("b\u00fccher.example.evil", "8443"); got != admitNone {
 		t.Errorf("a neighbouring name gave %v", got)
+	}
+}
+
+func TestMCPResolutionDoesNotGrantAccess(t *testing.T) {
+	const host = "docs.tools.svc.cluster.local"
+	for _, tc := range []struct {
+		name        string
+		network     domain.Networking
+		want, other admission
+	}{
+		{"unrestricted", domain.Networking{Type: domain.NetUnrestricted}, admitMCP, admitUnrestricted},
+		{"explicit", domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"*.tools.svc.cluster.local"}}, admitMCP, admitAllowedHost},
+		{"only the flag", domain.Networking{Type: domain.NetLimited, AllowMCPServers: true}, admitMCP, admitNone},
+		{"flag off", domain.Networking{Type: domain.NetLimited}, admitNone, admitNone},
+		{"invalid policy", domain.Networking{Type: "other", AllowMCPServers: true}, admitNone, admitNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPolicy(tc.network, []string{host + ":8443"})
+			if got := p.admit(host+".", "08443"); got != tc.want || got.rooted() != (tc.want == admitMCP) {
+				t.Fatalf("declared port: got %v, want %v", got, tc.want)
+			}
+			if got := p.admit(host, "443"); got != tc.other || got.rooted() {
+				t.Fatalf("other port: got %v, want %v", got, tc.other)
+			}
+		})
+	}
+	p := newPolicy(domain.Networking{Type: domain.NetLimited, AllowMCPServers: true}, []string{"local:443", "[2001:db8::2]:443"})
+	for _, host := range []string{"local", "2001:db8::2"} {
+		if got := p.admit(host, "443"); got != admitNone {
+			t.Errorf("unexpected grant on %q: %v", host, got)
+		}
+	}
+}
+
+func TestMCPResolutionAcrossPolicyChanges(t *testing.T) {
+	const host = "docs.example"
+	listed := Config{Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}}}
+	declared := listed
+	declared.MCPServerEndpoints = []string{host + ":443"}
+	for _, tc := range []struct {
+		name          string
+		before, after Config
+	}{
+		{"added", listed, declared},
+		{"removed but still listed", declared, listed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := New(tc.before)
+			ctx := withDialTarget(t.Context(), dialTarget{host: host, port: "443"})
+			ctx = withAdmission(ctx, g.snap.Load().policy.admit(host, "443"))
+			g.Update(tc.after)
+			// Use an invalid DNS label to observe the lookup name locally.
+			name := strings.Repeat("a", 64) + ".invalid"
+			_, err := g.dial(ctx, "tcp", name+":443")
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) || dnsErr.Name != name+"." {
+				t.Fatalf("expected absolute lookup across refresh, got %v", err)
+			}
+		})
 	}
 }

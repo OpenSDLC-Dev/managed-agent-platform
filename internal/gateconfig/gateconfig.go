@@ -31,14 +31,9 @@ const Path = "/internal/v1/gate/config"
 // endpoints the session's agent declares MCP servers at, and the resolved
 // credentials for egress substitution.
 //
-// The MCP endpoints ride beside the policy rather than folded into its
-// AllowedHosts, so the gate is told what an operator configured and what the
-// agent declared as two separate facts — which is what lets it treat them
-// differently, matching the port on one and holding its dial to the platform's
-// address floor. The control plane sends them only for the policy that can use
-// them (`limited` with `allow_mcp_servers`), and the gate admits them only
-// under the same condition — two ends of one rule, since a widening the agent
-// spec controls is worth failing closed twice.
+// Declared host:port pairs select absolute resolution, even when the
+// environment already allows the destination. They add access only under
+// limited networking with allow_mcp_servers.
 type Config struct {
 	Networking         domain.Networking `json:"networking"`
 	MCPServerEndpoints []string          `json:"mcp_server_endpoints,omitempty"`

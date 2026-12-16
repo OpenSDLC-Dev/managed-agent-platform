@@ -958,6 +958,9 @@ func mcpEndpointHost(endpoint string) (string, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", errors.New("the server's url is not an http or https URL")
 	}
+	if !egress.ValidMCPHost(u.Hostname()) {
+		return "", errors.New("the MCP server requires a fully qualified domain name or an explicit IP address")
+	}
 	return u.Hostname(), nil
 }
 

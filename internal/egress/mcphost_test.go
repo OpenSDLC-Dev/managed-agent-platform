@@ -20,6 +20,12 @@ func TestMCPServerAdmitted(t *testing.T) {
 		host string
 		want bool
 	}{
+		{"short, self hosted", domain.EnvironmentConfig{Type: domain.EnvSelfHosted}, "docs", false},
+		{"short, flagged", domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: limited(true)}, "docs", false},
+		{"short, listed", domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: limited(false, "docs")}, "docs", false},
+		{"short, unrestricted", domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: domain.Networking{Type: domain.NetUnrestricted}}, "docs", false},
+		{"IPv6 literal", domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: limited(true)}, "2001:db8::1", true},
+		{"absolute", domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: limited(false, "docs.example")}, "docs.example.", true},
 		{"self_hosted, no block", domain.EnvironmentConfig{Type: domain.EnvSelfHosted}, "mcp.example", true},
 		{"self_hosted, a limited block", domain.EnvironmentConfig{Type: domain.EnvSelfHosted, Networking: limited(false)}, "mcp.example", false},
 		{"unrestricted", domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: domain.Networking{Type: domain.NetUnrestricted}}, "mcp.example", true},

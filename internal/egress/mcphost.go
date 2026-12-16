@@ -1,8 +1,42 @@
 package egress
 
 import (
+	"net"
+	"strings"
+
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 )
+
+// ValidMCPHost accepts literal addresses and complete DNS names. Service
+// names must include the cluster domain. A trailing root dot is optional.
+func ValidMCPHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	name := strings.TrimSuffix(CanonicalHost(host), ".")
+	if len(name) > 253 || !strings.Contains(name, ".") || strings.HasSuffix(name, ".svc") ||
+		strings.Contains(name, "*") || net.ParseIP(name) != nil || ValidateHostEntry(name) != nil {
+		return false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) > 63 {
+			return false
+		}
+	}
+	return true
+}
+
+// AbsoluteDialAddress disables search suffixes for multi-label DNS names
+// only at the dial boundary. Leave IP literals, zones and the caller's HTTP
+// authority and TLS server name alone.
+func AbsoluteDialAddress(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || !strings.Contains(host, ".") || strings.HasSuffix(host, ".") ||
+		strings.Contains(host, ":") || net.ParseIP(host) != nil {
+		return addr
+	}
+	return net.JoinHostPort(host+".", port)
+}
 
 // MCPServerAdmitted reports whether the environment's networking policy admits
 // an MCP server the agent declares at host. Three places ask, and must never
@@ -40,6 +74,9 @@ import (
 // agent declared — every caller walks that array and nothing else — so under
 // the flag the host is admitted without a second list to check it against.
 func MCPServerAdmitted(cfg domain.EnvironmentConfig, host string) bool {
+	if !ValidMCPHost(host) {
+		return false
+	}
 	if cfg.Type == domain.EnvSelfHosted && cfg.Networking.Type == "" {
 		return true
 	}
