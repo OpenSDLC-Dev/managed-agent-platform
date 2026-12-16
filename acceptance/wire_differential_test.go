@@ -399,6 +399,9 @@ func TestWireDifferentialManagedAgentsSurfaces(t *testing.T) {
 			t.Fatalf("env id = %q, want env_*", cloudEnv.ID)
 		}
 		assertWireShape(t, "environment.create.cloud", cloudEnv)
+		if cloudEnv.Config.Packages.Type != anthropic.BetaPackagesTypePackages {
+			t.Errorf("cloud creation without packages returned packages.type = %q", cloudEnv.Config.Packages.Type)
+		}
 
 		byocEnv, err := client.Beta.Environments.New(ctx, anthropic.BetaEnvironmentNewParams{
 			Name: "wire-env-byoc",
@@ -410,6 +413,9 @@ func TestWireDifferentialManagedAgentsSurfaces(t *testing.T) {
 			t.Fatalf("create byoc env: %v", err)
 		}
 		assertWireShape(t, "environment.create.byoc", byocEnv)
+		if byocEnv.Config.JSON.Packages.Raw() != respjson.Omitted {
+			t.Error("self-hosted creation returned cloud packages")
+		}
 
 		got, err := client.Beta.Environments.Get(ctx, cloudEnv.ID, anthropic.BetaEnvironmentGetParams{})
 		if err != nil {
@@ -441,6 +447,14 @@ func TestWireDifferentialManagedAgentsSurfaces(t *testing.T) {
 			t.Fatalf("envs page 2 len=%d, want 1", len(p2.Data))
 		}
 		assertWireShape(t, "environment.list.item", p2.Data[0])
+		for _, env := range []anthropic.BetaEnvironment{p1.Data[0], p2.Data[0]} {
+			if env.ID == cloudEnv.ID && env.Config.Packages.Type != anthropic.BetaPackagesTypePackages {
+				t.Errorf("listed cloud packages.type = %q", env.Config.Packages.Type)
+			}
+			if env.ID == byocEnv.ID && env.Config.JSON.Packages.Raw() != respjson.Omitted {
+				t.Error("listed self-hosted environment includes cloud packages")
+			}
+		}
 		seen := map[string]bool{p1.Data[0].ID: true, p2.Data[0].ID: true}
 		if !seen[cloudEnv.ID] || !seen[byocEnv.ID] {
 			t.Errorf("environments pagination missed ids: seen=%v", seen)
