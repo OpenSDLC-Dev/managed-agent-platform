@@ -1,9 +1,5 @@
-{{/*
-The executor launches, execs into, and tears down one sandbox Pod per session in
-its own namespace via in-cluster config, so its ServiceAccount needs exactly the
-pod lifecycle + exec verbs the Kubernetes sandbox provider calls — nothing cluster
--wide. A namespaced Role keeps the blast radius to this release's namespace.
-*/}}
+{{/* The executor's identity stays with the platform. Only sandbox pods
+live in the namespace where its Role permits pod operations. */}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -26,6 +22,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "map.fullname" . }}-executor
+  namespace: {{ include "map.sandboxNamespace" . | quote }}
   labels:
     {{- include "map.labels" . | nindent 4 }}
     app.kubernetes.io/component: executor
@@ -45,6 +42,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "map.fullname" . }}-executor
+  namespace: {{ include "map.sandboxNamespace" . | quote }}
   labels:
     {{- include "map.labels" . | nindent 4 }}
     app.kubernetes.io/component: executor
@@ -55,4 +53,4 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "map.fullname" . }}-executor
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}

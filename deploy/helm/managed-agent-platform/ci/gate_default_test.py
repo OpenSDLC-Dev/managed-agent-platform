@@ -66,7 +66,7 @@ class GateDefaultTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 for key, value in [
                     ("EXECUTOR_GATE_IMAGE", image),
-                    ("CONTROLPLANE_URL", "http://t-managed-agent-platform-controlplane:8080"),
+                    ("CONTROLPLANE_URL", "http://t-managed-agent-platform-controlplane.default.svc:8080"),
                 ]:
                     self.assertEqual(result.stdout.count(f"- name: {key}\n"), 1)
                     self.assertRegex(result.stdout, rf'(?m)- name: {key}\n\s+value: "{re.escape(value)}"$')

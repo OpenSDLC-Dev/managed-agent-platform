@@ -106,6 +106,9 @@ image:
   registry: registry.invalid
   repository: your-project/map-images
 
+# The operator installs the CD basis Role here before the first rollout.
+sandboxNamespace: map-sandboxes
+
 # The switch that selects mode 2. Set, the chart renders NO Secret of its own and
 # every process reads its configuration from this one instead. The workflow's
 # "Assemble the mode-2 Secret" step creates it in namespace `map`. Direct

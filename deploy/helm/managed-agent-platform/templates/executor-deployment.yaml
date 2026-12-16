@@ -34,7 +34,7 @@ spec:
             - name: SANDBOX_BACKEND
               value: "k8s"
             - name: SANDBOX_K8S_NAMESPACE
-              value: {{ .Release.Namespace | quote }}
+              value: {{ include "map.sandboxNamespace" . | quote }}
             - name: EXECUTOR_IMAGE
               value: {{ .Values.executor.sandboxImage | quote }}
             - name: EXECUTOR_WORKDIR
@@ -78,9 +78,9 @@ spec:
               value: {{ toJson . | quote }}
             {{- end }}
             {{- /* Which Secrets sandbox pods pull images with (#199). Null
-                   inherits the top-level imagePullSecrets — sandbox pods run in
-                   the release namespace, where the same Secrets answer — and an
-                   explicit [] opts out. `,` is this encoding's separator, so a
+                   inherits only the names from imagePullSecrets. The Secrets must
+                   exist in the sandbox namespace. An explicit [] opts out.
+                   `,` is this encoding's separator, so a
                    name carrying one would render as TWO plausible names the
                    executor accepts silently; a missing or non-string `name` is
                    refused for the same reason the selector refuses non-strings:
@@ -212,13 +212,13 @@ spec:
             - name: EXECUTOR_GATE_IMAGE
               value: {{ $gate | quote }}
             - name: CONTROLPLANE_URL
-              value: {{ printf "http://%s-controlplane:%v" (include "map.fullname" .) .Values.controlplane.service.port | quote }}
+              value: {{ printf "http://%s-controlplane.%s.svc:%v" (include "map.fullname" .) .Release.Namespace .Values.controlplane.service.port | quote }}
             {{- include "map.commonEnv" . | nindent 12 }}
             {{- include "map.blobEnv" . | nindent 12 }}
             {{- include "map.secretsEnv" . | nindent 12 }}
             {{- with .Values.executor.extraEnv }}
             {{- range . }}
-            {{- if has .name (list "EXECUTOR_GATE_IMAGE" "CONTROLPLANE_URL") }}
+            {{- if has .name (list "EXECUTOR_GATE_IMAGE" "CONTROLPLANE_URL" "SANDBOX_K8S_NAMESPACE") }}
             {{- fail (printf "executor.extraEnv cannot override %s" .name) }}
             {{- end }}
             {{- end }}

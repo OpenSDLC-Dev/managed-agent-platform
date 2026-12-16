@@ -18,7 +18,7 @@ image:
   # tag defaults to the chart's appVersion when empty.
   tag: ""
   pullPolicy: IfNotPresent
-# -- imagePullSecrets referenced by every pod (list of {name: ...}).
+# -- Registry Secrets for the platform pods (list of {name: ...}).
 imagePullSecrets: []
 
 # -- OTLP/gRPC collector for traces, metrics, logs. Empty disables export.
@@ -228,8 +228,10 @@ executor:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-  # The executor runs sandbox pods in the release namespace via in-cluster config;
-  # the chart grants it the pods / pods/exec RBAC it needs there.
+
+# -- Empty creates a sandbox namespace unique to the release. To manage it
+# outside Helm, supply the name of an existing dedicated namespace.
+sandboxNamespace: ""
 
 # -- The model gateway (docs/plan/59_model-gateway.md): Anthropic Messages for the
 # platform's API keys, routed to the vendor deployments its catalogue holds, and
@@ -307,14 +309,9 @@ sandboxPlacement:
   #     value: "true"
   #     effect: NoSchedule
 
-# -- imagePullSecrets for the sandbox PODS the executor creates — the same
-# {name: ...} list shape as the top-level imagePullSecrets, which covers only
-# the platform's own pods (#199). Left null it inherits the top-level list:
-# sandbox pods run in the release namespace, where the same Secrets answer, and
-# an operator who pointed the platform at a private registry almost always
-# pulls the sandbox image from it too. An explicit [] opts sandbox pods out;
-# anything other than null or a list refuses to render.
-# The setting covers both the sandbox image and the gate sidecar.
+# -- The sandbox and gate use registry Secrets local to the sandbox namespace.
+# Null inherits the names in imagePullSecrets. Arrange those Secrets separately
+# or specify a different list of {name: ...} here. [] opts out.
 sandboxImagePullSecrets: null
 
 # -- In-cluster Postgres. For production, disable this and point externalDatabase

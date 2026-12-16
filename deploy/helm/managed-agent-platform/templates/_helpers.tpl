@@ -463,3 +463,25 @@ imagePullSecrets:
 {{- toYaml . | nindent 0 }}
 {{- end }}
 {{- end -}}
+
+{{/* Use the release identity, including its namespace, even with a fullname override. */}}
+{{- define "map.sandboxNamespace" -}}
+{{- $name := .Values.sandboxNamespace -}}
+{{- if not (kindIs "string" $name) -}}
+{{- fail "sandboxNamespace must be a string" -}}
+{{- end -}}
+{{- $hash := printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 16 -}}
+{{- $managed := printf "map-%s-sandbox-%s" (.Release.Name | replace "." "-" | trunc 32 | trimSuffix "-") $hash -}}
+{{- if eq $name "" -}}
+{{- $name = $managed -}}
+{{- else if eq $name $managed -}}
+{{- fail "sandboxNamespace cannot name the Helm-managed namespace. Leave it empty or choose a separate pre-created namespace." -}}
+{{- end -}}
+{{- if or (gt (len $name) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name)) -}}
+{{- fail "sandboxNamespace must be a DNS label of at most 63 characters" -}}
+{{- end -}}
+{{- if or (eq $name .Release.Namespace) (has $name (list "default" "kube-system" "kube-public" "kube-node-lease")) -}}
+{{- fail "sandboxNamespace must be dedicated to this release's sandboxes" -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}
