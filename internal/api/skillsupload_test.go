@@ -3,6 +3,7 @@ package api_test
 import (
 	"archive/zip"
 	"bytes"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 )
 
 // The create form's GA shape (plan 39 decisions 7 and 8), every case a byte the
@@ -236,5 +240,75 @@ func TestSkillUploadResolvesAMissingNameFromTheDirectory(t *testing.T) {
 	status, obj = s.doForm("POST", "/v1/skills/"+id+"/versions", ct, body)
 	if status != http.StatusOK || obj["name"] != "rec-followup-upload" || obj["description"] != "Missing required name." {
 		t.Fatalf("version with a nameless SKILL.md: %d %v", status, obj)
+	}
+}
+
+// The same zip reached both routes with text/plain and the console's
+// version endpoint as a .skill file (2026-09-12-followups, #630).
+func TestSkillArchiveThroughSDK(t *testing.T) {
+	s := newTestServer(t)
+	client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(s.managementKey()), option.WithMaxRetries(0))
+	// A small response lets net/http supply a missing Content-Length.
+	var rows strings.Builder
+	for i := range 4096 {
+		rows.WriteString(strconv.Itoa(i))
+		rows.WriteByte('\n')
+	}
+	archive := testZip(t, map[string]string{
+		"financial-skill/SKILL.md": testSkillMD,
+		"financial-skill/rows.csv": rows.String(),
+	})
+	if len(archive) <= 4<<10 {
+		t.Fatalf("archive too small to exercise streaming: %d bytes", len(archive))
+	}
+	upload := func(filename, mime string) []io.Reader {
+		return []io.Reader{sdk.File(bytes.NewReader(archive), filename, mime)}
+	}
+	created, err := client.Beta.Skills.New(t.Context(), sdk.BetaSkillNewParams{Files: upload("archive.zip", "text/plain")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == "" || created.LatestVersionID == "" || created.DisplayName != "financial-skill" {
+		t.Fatalf("unexpected skill %q (%q), latest version %q", created.DisplayName, created.ID, created.LatestVersionID)
+	}
+	versions := map[string]bool{created.LatestVersionID: true}
+	for _, tc := range []struct{ name, mime string }{
+		{"archive.zip", "text/plain"},
+		{"archive.skill", "application/octet-stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			version, err := client.Beta.Skills.Versions.New(t.Context(), created.ID, sdk.BetaSkillVersionNewParams{Files: upload(tc.name, tc.mime)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if version.ID == "" || version.SkillID != created.ID || version.Name != "financial-skill" {
+				t.Fatalf("unexpected version %q of %q (%q)", version.ID, version.SkillID, version.Name)
+			}
+			if versions[version.ID] {
+				t.Fatalf("upload reused version %q", version.ID)
+			}
+			versions[version.ID] = true
+			response, err := client.Beta.Skills.Versions.Download(t.Context(), version.ID, sdk.BetaSkillVersionDownloadParams{SkillID: created.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			for header, want := range map[string]string{
+				"Content-Type":        "application/zip",
+				"Content-Length":      strconv.Itoa(len(archive)),
+				"Content-Disposition": "attachment; filename*=utf-8''financial-skill.zip",
+			} {
+				if got := response.Header.Get(header); got != want {
+					t.Errorf("%s = %q, want %q", header, got, want)
+				}
+			}
+			got, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, archive) {
+				t.Error("download differs from the original archive")
+			}
+		})
 	}
 }

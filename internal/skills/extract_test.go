@@ -98,7 +98,8 @@ func TestExtractSkipsNonPlainEntries(t *testing.T) {
 		}
 	}
 	const unix, msdos = 3, 0
-	add("s/SKILL.md", 0o644, unix, "hello")
+	manifest := skillMD("s", "Shows the archive layout.")
+	add("s/SKILL.md", 0o644, unix, manifest)
 	add("s/link", 0o777|fs.ModeSymlink, unix, "SKILL.md")
 	add("s/pipe", 0o644|fs.ModeNamedPipe, unix, "")
 	add("s/dir", 0o755|fs.ModeDir, unix, "")
@@ -106,7 +107,11 @@ func TestExtractSkipsNonPlainEntries(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("close zip: %v", err)
 	}
-	files, err := Extract(buf.Bytes())
+	bundle, err := FromZip(buf.Bytes())
+	if err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	files, err := Extract(bundle.Zip)
 	if err != nil {
 		t.Fatalf("extract: %v", err)
 	}
@@ -114,7 +119,7 @@ func TestExtractSkipsNonPlainEntries(t *testing.T) {
 	for _, f := range files {
 		got[f.Path] = string(f.Data)
 	}
-	want := map[string]string{"SKILL.md": "hello", "other": "data"}
+	want := map[string]string{"SKILL.md": manifest, "other": "data"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("extracted = %v, want %v", got, want)
 	}

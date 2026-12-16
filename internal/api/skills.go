@@ -1064,10 +1064,6 @@ func (s *server) downloadSkillVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.Close()
-	// Content-Type and Content-Length are an inference (docs/DIVERGENCES.md):
-	// the SDK sends Accept: application/binary and treats the body as opaque
-	// bytes. Content-Disposition is not — it is the recorded reference header,
-	// on every observed content download.
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Content-Disposition", skillContentDisposition(name))
