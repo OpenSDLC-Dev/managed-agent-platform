@@ -133,7 +133,7 @@ def _report(record, verdict, observations=None, trailer=""):
         status_text = "pass" if result["passed"] else "fail"
         proof = ".verify/" + record["directory"] + "/" + result["log"]
         fields.append(f"- {result['id']}: {status_text} {result.get('note') or result.get('reason','')} [{proof}]")
-    for key, item in observations.get("review", {}).items():
+    for key, item in sorted(observations.get("review", {}).items()):
         fields.append(f"- {key}: {item['note']} [.verify/{record['directory']}/{item['proof']}]")
     fields.append("E2E: " + (", ".join(record["required_e2e"]) or "no runtime behavior in this change"))
     if "verifier" in observations:
