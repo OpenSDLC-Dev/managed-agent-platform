@@ -678,19 +678,6 @@ func containerExists(t *testing.T, sessionID string) bool {
 	return strings.TrimSpace(string(out)) == name
 }
 
-// reap removes the trial's container. Best effort by design: it runs from a
-// cleanup, where the container may never have existed (a text-only task, an
-// early failure), and where a docker hiccup must not turn a passing trial red.
-//
-// Only a run killed outright (SIGKILL of the test binary) skips these cleanups
-// and leaks a container; `docker ps --filter name=map-sesn_` lists the orphans
-// for a manual `docker rm`. There is no blanket sweep target, because a
-// developer's local compose stack names its session containers the same way and
-// a name filter cannot tell the two apart.
-func reap(sessionID string) {
-	_ = dockertest.CLI(context.Background(), "rm", "--force", "--volumes", containerName(sessionID)).Run()
-}
-
 // fill substitutes this trial's tokens into a prompt, a seed or an expectation.
 // It is the ONE substituter: every string a task author writes goes through it,
 // prompts and grader expectations alike, so a token can never be live on one

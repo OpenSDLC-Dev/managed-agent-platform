@@ -4,19 +4,23 @@ import (
 	"archive/tar"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/cert"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockerhost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
@@ -53,6 +57,7 @@ func KubeContext(t testing.TB) string {
 // fail on it.
 type KindLoad struct {
 	cluster, ref, index string
+	roots               []*x509.Certificate
 }
 
 // LoadIntoKind makes a locally built image visible to a kind cluster's nodes,
@@ -98,10 +103,14 @@ func LoadIntoKind(t testing.TB, kubeCtx, image string) *KindLoad {
 	if index == "" {
 		t.Logf("the archive of %s has no index.json (Docker before 25): the import record kind leaves for it cannot be named, and stays on the nodes", image)
 	}
-	if out, err := kindCommand("load", "image-archive", archive, "--name", cluster).CombinedOutput(); err != nil {
-		t.Fatalf("kind load image-archive: %v\n%s", err, out)
+	roots, err := kindRoots(kubeCtx)
+	if err != nil {
+		t.Fatalf("read cluster CA for %s: %v", kubeCtx, err)
 	}
-	l := &KindLoad{cluster: cluster, ref: ref, index: index}
+	l := &KindLoad{cluster: cluster, ref: ref, index: index, roots: roots}
+	if err := l.importArchive(archive); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { l.Remove(t) })
 	// Some kind setups leave no import record at all: kind 0.30.0 on node
 	// image 1.34.0 left the tag alone, where kind 0.33.0 on node image 1.37.0
@@ -322,19 +331,73 @@ func (l *KindLoad) on(node string, arg ...string) ([]byte, error) {
 	return dockertest.CLI(context.Background(), append([]string{"exec", node}, arg...)...).CombinedOutput()
 }
 
+// A kind name is local to a daemon. Check the nodes against the cluster
+// selected for Pods before importing an image or removing its records.
+func kindRoots(kubeCtx string) ([]*x509.Certificate, error) {
+	config, err := clientcmd.NewDefaultClientConfigLoadingRules().Load()
+	if err != nil {
+		return nil, err
+	}
+	selected := config.Contexts[kubeCtx]
+	if selected == nil || config.Clusters[selected.Cluster] == nil {
+		return nil, fmt.Errorf("no cluster for context %q", kubeCtx)
+	}
+	cluster := config.Clusters[selected.Cluster]
+	ca := cluster.CertificateAuthorityData
+	if len(ca) == 0 && cluster.CertificateAuthority != "" {
+		ca, err = os.ReadFile(cluster.CertificateAuthority)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return cert.ParseCertsPEM(ca)
+}
+
+func (l *KindLoad) importArchive(archive string) error {
+	if _, err := l.verifiedNodes(); err != nil {
+		return err
+	}
+	if out, err := kindCommand("load", "image-archive", archive, "--name", l.cluster).CombinedOutput(); err != nil {
+		return fmt.Errorf("kind load image-archive: %w\n%s", err, out)
+	}
+	return nil
+}
+
 func (l *KindLoad) nodes(t testing.TB) []string {
 	t.Helper()
+	nodes, err := l.verifiedNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nodes
+}
+
+func (l *KindLoad) verifiedNodes() ([]string, error) {
 	out, err := kindCommand("get", "nodes", "--name", l.cluster).Output()
 	if err != nil {
-		t.Fatalf("kind get nodes: %v", err)
+		return nil, fmt.Errorf("kind get nodes: %w", err)
 	}
-	return strings.Fields(string(out))
+	nodes := strings.Fields(string(out))
+	if len(nodes) == 0 {
+		return nil, fmt.Errorf("no nodes for kind-%s on the fixture daemon, check DOCKER_HOST", l.cluster)
+	}
+	for _, node := range nodes {
+		data, err := l.on(node, "cat", "/etc/kubernetes/pki/ca.crt")
+		if err != nil {
+			return nil, fmt.Errorf("read cluster CA on %s: %w", node, err)
+		}
+		actual, err := cert.ParseCertsPEM(data)
+		if err != nil || len(actual) != 1 || !slices.ContainsFunc(l.roots, actual[0].Equal) {
+			return nil, fmt.Errorf("node %s does not match the cluster CA for kind-%s, check DOCKER_HOST and kubeconfig", node, l.cluster)
+		}
+	}
+	return nodes, nil
 }
 
 // kind invokes Docker itself. Keep its node lookup and image import on
 // the same daemon as the provider without changing the test process.
 func kindCommand(args ...string) *exec.Cmd {
 	cmd := exec.Command("kind", args...)
-	cmd.Env = append(cmd.Environ(), "DOCKER_CONTEXT=", "DOCKER_HOST="+dockerhost.Resolve(""))
+	cmd.Env = append(cmd.Environ(), "KIND_EXPERIMENTAL_PROVIDER=docker", "DOCKER_CONTEXT=", "DOCKER_HOST="+dockerhost.Resolve(""))
 	return cmd
 }

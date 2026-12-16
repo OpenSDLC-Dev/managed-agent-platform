@@ -24,6 +24,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets/local"
 )
 
@@ -119,9 +120,13 @@ func newStack(t *testing.T, cfg modeltest.Config) *stack {
 	// Reap every session's container. Registered BEFORE the loop-stop cleanup so
 	// that LIFO runs it AFTER the loops have stopped — the moment when no
 	// executor can re-provision a container behind the reap (see runTrial).
-	// Idempotent: docker rm on an already-gone or never-created container is a
-	// no-op, so trials that never provisioned cost nothing here.
-	t.Cleanup(s.reapAll)
+	t.Cleanup(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := sandboxtest.ReapSessions(s.sbx, s.sessions); err != nil {
+			t.Error(err)
+		}
+	})
 
 	loopCtx, stop := context.WithCancel(ctx)
 	brainDone := runLoop(func() error {
@@ -149,16 +154,6 @@ func newStack(t *testing.T, cfg modeltest.Config) *stack {
 	})
 
 	return s
-}
-
-// reapAll removes the container of every session this stack created. It runs at
-// teardown, after the loops are stopped, so a re-provision cannot race it.
-func (s *stack) reapAll() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, id := range s.sessions {
-		reap(id)
-	}
 }
 
 func runLoop(run func() error) chan error {

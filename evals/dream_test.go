@@ -183,7 +183,7 @@ func (s *stack) awaitDream(t *testing.T, dreamID string, deadline time.Duration)
 		// the stack has never heard of it — and the container its first tool
 		// call provisions would outlive the run. Registering it the moment the
 		// dream names it puts that container on the same post-loop reap every
-		// other session's gets (stack.reapAll), whether the dream completes or
+		// other session's gets, whether the dream completes or
 		// fails.
 		if sessionID, _ := d["session_id"].(string); sessionID != "" && sessionID != tracked {
 			tracked = sessionID
