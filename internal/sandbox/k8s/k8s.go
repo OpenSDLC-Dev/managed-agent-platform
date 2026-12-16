@@ -1959,17 +1959,25 @@ cat "$f" || exit 1
 const readRangeScript = readFileProbe + `
 if [ "$4" -eq 0 ]; then printf 0; exit 0; fi
 export LC_ALL=C
-exec 3<"$f" || exit 1
-command head -c "$2" <&3 | command tail -n "+$3" | command head -n "$4" | command head -c "$5"
+# Observe EOF and the lookahead in one stream. A second read of the
+# file could see a later append or truncation. Unlike head, dd in
+# full-block mode leaves the lookahead in the pipe on all supported hosts.
+command head -c "$(($2 + 1))" <"$f" | (
+    block=32768
+    while (( $2 % block )); do block=$((block / 2)); done
+    command dd bs="$block" count="$(($2 / block))" iflag=fullblock 2>/dev/null |
+        command tail -n "+$3" | command head -n "$4" | command head -c "$5"
+    stages=("${PIPESTATUS[@]}")
+    [ "${stages[3]}" = 0 ] || exit 1
+    for code in "${stages[@]:0:3}"; do
+        case "$code" in 0|141) ;; *) exit 1 ;; esac
+    done
+    more=$(set -o pipefail; command head -c 1 | command wc -c) || exit 1
+    printf '%d' "$more" || exit 1
+)
 stages=("${PIPESTATUS[@]}")
-[ "${stages[3]}" = 0 ] || exit 1
-for code in "${stages[@]:0:3}"; do
-    case "$code" in 0|141) ;; *) exit 1 ;; esac
-done
-# Probe the same open file at the offset left by head. A size check
-# before the pipeline can miss growth or refer to a different file.
-more=$(set -o pipefail; command head -c 1 <&3 | command wc -c) || exit 1
-printf '%d' "$more" || exit 1
+[ "${stages[1]}" = 0 ] || exit 1
+case "${stages[0]}" in 0|141) ;; *) exit 1 ;; esac
 `
 
 func streams(out, msg *cappedBuffer, code int) sandbox.ExecResult {

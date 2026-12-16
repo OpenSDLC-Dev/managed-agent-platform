@@ -164,7 +164,8 @@ coreutils, which a BusyBox userland does not provide, and neither want is new:
 `glob` stamps each match with GNU `stat --printf`, so on BusyBox it is a tool
 error, and the memory sync hashes a store with GNU `sha256sum -z`, so on
 BusyBox its listing of a store that holds files fails. Kubernetes `read` with
-`view_range` also needs `head -c`, `tail -n +N` and `head -n` in the image.
+`view_range` also needs `head -c`, `head -n`, `tail -n +N`, `wc -c` and
+`dd iflag=fullblock` in the image.
 What the image's
 environment sets for a shell — an `ENV BASH_ENV` startup file, exported
 functions, `SHELLOPTS` — applies to every script that runs in the sandbox,

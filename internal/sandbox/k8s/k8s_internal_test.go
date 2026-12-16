@@ -3475,7 +3475,7 @@ func TestTheBatchesShedOutlivesTheCallerThatWentAway(t *testing.T) {
 }
 
 func TestReadRangeFrameAndLimits(t *testing.T) {
-	env := hookedEnv(t, gnuStatEnv(t))
+	env := hookedEnv(t, nil)
 	p := t.TempDir() + "/-file\t's name"
 	if err := os.WriteFile(p, []byte("a\nbb\nc"), 0600); err != nil {
 		t.Fatal(err)
@@ -3507,8 +3507,8 @@ func TestReadRangeFrameAndLimits(t *testing.T) {
 	}
 }
 
-// Change the file just after the first head inherits the open descriptor.
-// A prior stat may describe neither the data read nor the remaining bytes.
+// Change the open file before the source read or after its last byte.
+// Neither a prior stat nor a subsequent probe of the file is authoritative.
 func TestReadRangeChangingFile(t *testing.T) {
 	head, err := exec.LookPath("head")
 	if err != nil {
@@ -3517,11 +3517,17 @@ func TestReadRangeChangingFile(t *testing.T) {
 	dir := t.TempDir()
 	const shim = `#!/bin/sh
 set -e
-if [ "$1" = -c ] && [ "$2" = 4 ]; then
+if [ "$1" = -c ] && [ "$2" = 5 ]; then
     case "$CHANGE" in
         grow) printf 'b\000tail\n' >> "$SOURCE" ;;
         shrink) printf 'a\nbb' > "$SOURCE" ;;
         replace) printf 'a\nother\n' > "$SOURCE.next"; mv "$SOURCE.next" "$SOURCE" ;;
+    esac
+fi
+if [ "$1" = -c ] && [ "$2" = 1 ]; then
+    case "$CHANGE" in
+        appendAfterEOF) printf 'cdef\n' >> "$SOURCE" ;;
+        truncateAfterRead) printf 'a\nb' > "$SOURCE" ;;
     esac
 fi
 exec "$REAL_HEAD" "$@"
@@ -3537,19 +3543,55 @@ exec "$REAL_HEAD" "$@"
 		{"grow", "a\nb", "a\nbb\x00tail\n", "", sandbox.ErrRangeScanLimit},
 		{"shrink", "a\nbbXX\n", "a\nbb", "bb", nil},
 		{"replace", "a\nb", "a\nother\n", "b", nil},
+		{"appendAfterEOF", "a\nb", "a\nbcdef\n", "b", nil},
+		{"truncateAfterRead", "a\nbXYZ\n", "a\nb", "", sandbox.ErrRangeScanLimit},
 	} {
 		t.Run(tc.change, func(t *testing.T) {
 			p := t.TempDir() + "/source"
 			if err := os.WriteFile(p, []byte(tc.initial), 0600); err != nil {
 				t.Fatal(err)
 			}
-			env := append(hookedEnv(t, gnuStatEnv(t)), "REAL_HEAD="+head, "SOURCE="+p, "CHANGE="+tc.change)
+			env := append(hookedEnv(t, nil), "REAL_HEAD="+head, "SOURCE="+p, "CHANGE="+tc.change)
 			b, err := runRangeScript(t, env, p, sandbox.LineRange{Start: 2, End: 2}, 4, 8)
 			if !errors.Is(err, tc.err) || string(b) != tc.want {
 				t.Errorf("got %q, %v, want %q, %v", b, err, tc.want, tc.err)
 			}
 			if data, err := os.ReadFile(p); err != nil || string(data) != tc.after {
 				t.Fatalf("change did not land: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+// A filter can fail after it printed plausible data. Its own status 13
+// must not turn into either a successful read or a file size refusal.
+func TestReadRangePipelineFailure(t *testing.T) {
+	for _, tool := range []string{"head", "dd", "tail", "wc"} {
+		t.Run(tool, func(t *testing.T) {
+			real, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			const shim = `#!/bin/sh
+if [ "$TOOL" = head ] && [ "$2" != 5 ]; then exec "$REAL" "$@"; fi
+"$REAL" "$@" || exit 1
+exit 13
+`
+			if err := os.WriteFile(dir+"/"+tool, []byte(shim), 0755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			p := dir + "/source"
+			if err := os.WriteFile(p, []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			args := readRangeArgv(sandbox.NewFrame("read"), p, sandbox.LineRange{}, 4, 8)
+			cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
+			cmd.Env = append(hookedEnv(t, nil), "TOOL="+tool, "REAL="+real)
+			var failure *exec.ExitError
+			if err := cmd.Run(); !errors.As(err, &failure) || failure.ExitCode() != 1 {
+				t.Fatalf("got %v, want exit status 1", err)
 			}
 		})
 	}
