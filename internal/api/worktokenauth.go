@@ -21,8 +21,8 @@ import (
 // (workspace-global, as they are for the environment key, and the skill's own
 // read besides, which the reference refuses an environment key but was never
 // recorded answering this token), and the memories of the stores its session
-// attaches — list, create, get, update, delete, the five calls the worker's
-// memory sync makes. Every other route refuses it — the rest
+// attaches — list and get on any attachment, create, update and delete only
+// on read_write attachments. Every other route refuses it — the rest
 // of the work API stays the environment key's; a store's own read, its
 // versions, its lifecycle and every management route stay the management key's.
 // The lane is chosen by path family and token shape (isWorkTokenBearer): a wtk_
@@ -170,17 +170,24 @@ func requireWorkToken(pool *pgxpool.Pool, next http.Handler) http.Handler {
 				writeError(w, r, err)
 				return
 			}
-			// coalesce: a session deleted since Authenticate (its token row
-			// cascades with it) is the unattached store's not-found, not a 500.
-			var attached bool
+			// Count only the requested store's attachments. A session deleted
+			// since Authenticate also yields zero matches and the same 404.
+			var attached, writable bool
 			if err := pool.QueryRow(r.Context(),
-				`SELECT coalesce((SELECT resources @> jsonb_build_array(jsonb_build_object('type', 'memory_store', 'memory_store_id', $2::text))
-				                    FROM sessions WHERE id = $1 AND workspace_id = $3), false)`, principal.SessionID, storeID, principal.WorkspaceID).Scan(&attached); err != nil {
+				`SELECT count(*) > 0, count(*) FILTER (WHERE resource->>'access' = 'read_write') > 0
+				   FROM sessions CROSS JOIN LATERAL jsonb_array_elements(resources) AS resource
+				  WHERE id = $1 AND workspace_id = $3
+				    AND resource->>'type' = 'memory_store' AND resource->>'memory_store_id' = $2`,
+				principal.SessionID, storeID, principal.WorkspaceID).Scan(&attached, &writable); err != nil {
 				writeError(w, r, err)
 				return
 			}
 			if !attached {
 				writeError(w, r, errNotFound("memory store %s not found", storeID))
+				return
+			}
+			if r.Method != http.MethodGet && !writable {
+				writeError(w, r, errForbidden("writing memories requires read_write access to the memory store"))
 				return
 			}
 		default:

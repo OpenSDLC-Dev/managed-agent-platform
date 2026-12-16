@@ -332,6 +332,78 @@ func TestSessionsTokenAdmissionMatrix(t *testing.T) {
 	}
 }
 
+// One token can pull from both stores, but only the matching attachment
+// can grant permission to write.
+func TestSessionsTokenMemoryAccess(t *testing.T) {
+	s := newTestServer(t)
+	agentID, envID := selfHostedFixture(t, s)
+	readOnly := createMemoryStore(t, s, "Reference")
+	readWrite := createMemoryStore(t, s, "Notes")
+	session := createSession(t, s, map[string]any{
+		"agent": agentID, "environment_id": envID,
+		"resources": []any{
+			memoryElement(readOnly, map[string]any{"access": "read_only"}),
+			memoryElement(readWrite, map[string]any{"access": "read_write"}),
+		},
+	})
+	enqueueOn(t, s, envID, session["id"].(string))
+	_, _, token := pollItem(t, s, envID, issueKey(t, s.pool, envID, "access"))
+	tok := asBearer(token)
+
+	for _, tc := range []struct {
+		access, store string
+		wantWrite     int
+	}{
+		{"read_only", readOnly, http.StatusForbidden},
+		{"read_write", readWrite, http.StatusOK},
+	} {
+		t.Run(tc.access, func(t *testing.T) {
+			seed := createMemory(t, s, tc.store, "/existing.md", "original")
+			list := "/v1/memory_stores/" + tc.store + "/memories"
+			item := list + "/" + seed["id"].(string)
+			for _, op := range []struct {
+				method, path string
+				body         any
+			}{
+				{http.MethodPost, list, map[string]any{"path": "/new.md", "content": "new"}},
+				{http.MethodPost, item, map[string]any{"content": "changed"}},
+				{http.MethodDelete, item, nil},
+			} {
+				if st := status(t, s, op.method, op.path, op.body, tok); st != tc.wantWrite {
+					t.Errorf("%s %s = %d, want %d", op.method, op.path, st, tc.wantWrite)
+				}
+			}
+			if tc.store == readOnly {
+				if st, body := readJSON(t, s.doRaw(http.MethodGet, list, nil, tok)); st != http.StatusOK || len(memoryRows(t, body)) != 1 {
+					t.Errorf("list after refused writes = %d %v, want only the original memory", st, body)
+				}
+				if st, body := readJSON(t, s.doRaw(http.MethodGet, item+"?view=full", nil, tok)); st != http.StatusOK || body["content"] != "original" {
+					t.Errorf("get after refused writes = %d %v, want original content", st, body)
+				}
+			}
+		})
+	}
+}
+
+// Session creation stores an explicit default. An incomplete or unknown
+// stored value must never grant write access.
+func TestSessionsTokenRequiresStoredReadWrite(t *testing.T) {
+	s := newTestServer(t)
+	_, envID, sessionID, storeID, key := storeWorker(t, s, "access")
+	_, _, token := pollItem(t, s, envID, key)
+	for _, resource := range []map[string]any{
+		memoryElement(storeID, nil),
+		memoryElement(storeID, map[string]any{"access": "unknown"}),
+	} {
+		if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET resources = $2 WHERE id = $1`, sessionID, []map[string]any{resource}); err != nil {
+			t.Fatal(err)
+		}
+		st, body := readJSON(t, s.doRaw(http.MethodPost, "/v1/memory_stores/"+storeID+"/memories",
+			map[string]any{"path": "/new.md", "content": "new"}, asBearer(token)))
+		wantErr(t, st, body, http.StatusForbidden, "permission_error")
+	}
+}
+
 // TestSessionsTokenJoinConditions: the token authenticates only while the row
 // it names is a live item — ack keeps it, a lapsed lease ends it, a re-hand-out
 // supersedes it, an archived session ends it.
