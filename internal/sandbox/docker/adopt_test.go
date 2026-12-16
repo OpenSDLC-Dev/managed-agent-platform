@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
@@ -16,7 +17,7 @@ import (
 // exact value, so the test must read it from the daemon's own inspect.
 func effectiveNetworkMode(t *testing.T, id string) string {
 	t.Helper()
-	out, err := dockerCLI(context.Background(), "inspect", "-f", "{{.HostConfig.NetworkMode}}", id).Output()
+	out, err := dockertest.CLI(context.Background(), "inspect", "-f", "{{.HostConfig.NetworkMode}}", id).Output()
 	if err != nil {
 		t.Fatalf("docker inspect %s: %v", id, err)
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
-	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +20,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
 )
 
 // sandboxImage is the rehearsal's sandbox base — the platform default, already
@@ -86,16 +86,6 @@ func (s *stack) track(sessionID string) {
 	s.sessions = append(s.sessions, sessionID)
 }
 
-func (s *stack) reapAll() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, id := range s.sessions {
-		// Idempotent: rm --force on a never-created or already-gone container
-		// is a no-op. The name is the docker provider's convention.
-		_ = exec.Command("docker", "rm", "--force", "--volumes", "map-"+id).Run()
-	}
-}
-
 func newStack(t *testing.T, scripts [][]provider.Chunk) *stack {
 	t.Helper()
 	sbx, err := docker.New(docker.Config{})
@@ -141,7 +131,13 @@ func newStackWithProvider(t *testing.T, scripts [][]provider.Chunk, sbx sandbox.
 	s := &stack{url: srv.URL, key: apitest.SetupKey(t, pool, srv.URL)}
 	// Registered before the loop-stop cleanup so LIFO runs it after the loops
 	// have stopped — when no executor can re-provision behind the reap.
-	t.Cleanup(s.reapAll)
+	t.Cleanup(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := sandboxtest.ReapSessions(sbx, s.sessions); err != nil {
+			t.Error(err)
+		}
+	})
 
 	loopCtx, stop := context.WithCancel(ctx)
 	brainDone := runLoop(func() error {

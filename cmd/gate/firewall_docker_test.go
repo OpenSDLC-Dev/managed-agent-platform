@@ -11,6 +11,7 @@ package main
 // repo's testing conventions.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
 )
 
@@ -56,7 +58,7 @@ func TestGateImageOwnerMatchFirewall(t *testing.T) {
 		t.Fatalf("docker run: exit %d\n%s", code, out)
 	}
 	id := strings.TrimSpace(out)
-	t.Cleanup(func() { _, _ = exec.Command("docker", "rm", "-f", id).CombinedOutput() })
+	t.Cleanup(func() { _, _ = dockertest.CLI(context.Background(), "rm", "-f", id).CombinedOutput() })
 
 	waitHealthy(t, id)
 
@@ -167,7 +169,7 @@ func TestGateImageFirewallReconcilesForeignRules(t *testing.T) {
 		t.Fatalf("docker run: exit %d\n%s", code, out)
 	}
 	id := strings.TrimSpace(out)
-	t.Cleanup(func() { _, _ = exec.Command("docker", "rm", "-f", id).CombinedOutput() })
+	t.Cleanup(func() { _, _ = dockertest.CLI(context.Background(), "rm", "-f", id).CombinedOutput() })
 
 	waitHealthy(t, id)
 	assertReconciledShape(t, id)
@@ -283,7 +285,7 @@ func waitHealthy(t *testing.T, id string) {
 // code; only a failure to launch docker at all is fatal.
 func dockerCLI(t *testing.T, args ...string) (string, int) {
 	t.Helper()
-	out, err := exec.Command("docker", args...).CombinedOutput()
+	out, err := dockertest.CLI(context.Background(), args...).CombinedOutput()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {

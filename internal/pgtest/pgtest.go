@@ -98,7 +98,7 @@ func startReady() (string, error) {
 	// full_page_writes): this container is ephemeral and removed on exit, and
 	// skipping per-commit fsyncs keeps SQL/MVCC/isolation semantics identical
 	// while cutting migration and template-clone wall time dramatically (#499).
-	out, err := exec.Command("docker", dockertest.RunArgs("pgtest",
+	out, err := dockertest.CLI(context.Background(), dockertest.RunArgs("pgtest",
 		"--shm-size=128m",
 		"-e", "POSTGRES_PASSWORD=test",
 		"-p", "127.0.0.1:0:5432", pgImage,
@@ -142,7 +142,7 @@ func startReady() (string, error) {
 func removeContainer(containerID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "docker", "rm", "-f", "-v", containerID).CombinedOutput(); err != nil {
+	if out, err := dockertest.CLI(ctx, "rm", "-f", "-v", containerID).CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "pgtest: remove container %s: %v: %s\n",
 			containerID, err, strings.TrimSpace(string(out)))
 	}
@@ -155,7 +155,7 @@ func removeContainer(containerID string) {
 func containerState(containerID string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Status}}", containerID).Output()
+	out, _ := dockertest.CLI(ctx, "inspect", "-f", "{{.State.Status}}", containerID).Output()
 	return strings.TrimSpace(string(out))
 }
 
@@ -187,7 +187,7 @@ func containerDiag(containerID string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var tail diagnosticTail
-		cmd := exec.CommandContext(ctx, "docker", args...)
+		cmd := dockertest.CLI(ctx, args...)
 		cmd.WaitDelay = time.Second
 		cmd.Stdout, cmd.Stderr = &tail, &tail
 		err := cmd.Run()
@@ -204,7 +204,7 @@ func containerDiag(containerID string) string {
 }
 
 func hostPort(containerID string) (string, error) {
-	out, err := exec.Command("docker", "port", containerID, "5432/tcp").Output()
+	out, err := dockertest.CLI(context.Background(), "port", containerID, "5432/tcp").Output()
 	if err != nil {
 		return "", err
 	}

@@ -5,11 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp/mcptest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
@@ -670,25 +670,12 @@ func containerName(sessionID string) string { return "map-" + sessionID }
 func containerExists(t *testing.T, sessionID string) bool {
 	t.Helper()
 	name := containerName(sessionID)
-	out, err := exec.Command("docker", "ps", "--all",
+	out, err := dockertest.CLI(context.Background(), "ps", "--all",
 		"--filter", "name=^"+name+"$", "--format", "{{.Names}}").Output()
 	if err != nil {
 		t.Fatalf("ask docker whether %s exists: %v", name, err)
 	}
 	return strings.TrimSpace(string(out)) == name
-}
-
-// reap removes the trial's container. Best effort by design: it runs from a
-// cleanup, where the container may never have existed (a text-only task, an
-// early failure), and where a docker hiccup must not turn a passing trial red.
-//
-// Only a run killed outright (SIGKILL of the test binary) skips these cleanups
-// and leaks a container; `docker ps --filter name=map-sesn_` lists the orphans
-// for a manual `docker rm`. There is no blanket sweep target, because a
-// developer's local compose stack names its session containers the same way and
-// a name filter cannot tell the two apart.
-func reap(sessionID string) {
-	_ = exec.Command("docker", "rm", "--force", "--volumes", containerName(sessionID)).Run()
 }
 
 // fill substitutes this trial's tokens into a prompt, a seed or an expectation.

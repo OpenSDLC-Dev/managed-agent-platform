@@ -52,7 +52,7 @@ var (
 // an abandoned fake never does (#346; the rationale is in dockertest).
 func Main(m *testing.M) int {
 	dockertest.SweepStrays("gcstest")
-	out, err := exec.Command("docker", dockertest.RunArgs("gcstest", "--rm",
+	out, err := dockertest.CLI(context.Background(), dockertest.RunArgs("gcstest", "--rm",
 		"-p", "127.0.0.1:0:4443", Image,
 		"-scheme", "http", "-port", "4443")...).Output()
 	if err != nil {
@@ -68,7 +68,7 @@ func Main(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "docker run printed no container ID")
 		return 1
 	}
-	defer func() { _ = exec.Command("docker", "rm", "-f", "-v", containerID).Run() }()
+	defer func() { _ = dockertest.CLI(context.Background(), "rm", "-f", "-v", containerID).Run() }()
 
 	port, err := hostPort(containerID)
 	if err != nil {
@@ -84,7 +84,7 @@ func Main(m *testing.M) int {
 }
 
 func hostPort(containerID string) (string, error) {
-	out, err := exec.Command("docker", "port", containerID, "4443/tcp").Output()
+	out, err := dockertest.CLI(context.Background(), "port", containerID, "4443/tcp").Output()
 	if err != nil {
 		return "", err
 	}

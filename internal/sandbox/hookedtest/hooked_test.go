@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -146,7 +145,7 @@ func TestBackendScriptsAnswerThroughAnImageHook(t *testing.T) {
 func TestHookedImagesOfParallelPackagesAreTheirOwn(t *testing.T) {
 	kept := hookedtest.Backends(t)
 	id := func(image string) string {
-		out, err := exec.Command("docker", "--host", docker.DaemonHost(), "image", "inspect", "-f", "{{.Id}}", image).Output()
+		out, err := dockertest.CLI(context.Background(), "image", "inspect", "-f", "{{.Id}}", image).Output()
 		if err != nil {
 			t.Fatalf("inspect %s: %v", image, err)
 		}
@@ -323,7 +322,7 @@ func TestScriptPreambleUnderBusyBoxSh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("this test requires Docker: %v", err)
 	}
-	image := dockertest.ImageFrom(t, "busyboxsh", "FROM bash:3.2\nRUN ln -s /usr/local/bin/bash /bin/bash\n", "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "busyboxsh", "FROM bash:3.2\nRUN ln -s /usr/local/bin/bash /bin/bash\n")
 	sb, _ := hookedtest.Backend{Name: "docker", Provider: dp, Image: image}.Provision(t, sandbox.Hardening{})
 	ctx := context.Background()
 	exec := func(command string) sandbox.ExecResult {

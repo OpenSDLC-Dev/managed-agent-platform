@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path"
 	"regexp"
 	"slices"
@@ -526,8 +525,7 @@ func sameAnswers(t *testing.T, a, b toolset.Runner, an, bn string) {
 // volume there that is root's 0755 too, so the first bash call fails either
 // way.
 func TestGrepInstallsRipgrepWhereTheSandboxIsNotRoot(t *testing.T) {
-	image := dockertest.ImageFrom(t, "grep-nonroot", "FROM debian:stable-slim\nRUN useradd -m app && mkdir -p /workspace && chown app:app /workspace\nUSER app\n",
-		"--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "grep-nonroot", "FROM debian:stable-slim\nRUN useradd -m app && mkdir -p /workspace && chown app:app /workspace\nUSER app\n")
 	for _, tc := range []struct {
 		name, image string
 		h           sandbox.Hardening
@@ -568,11 +566,10 @@ func attached(t *testing.T, args ...string) toolset.Runner {
 	run := append([]string{"run", "-d", "--name", name,
 		"--label", "dev.opensdlc.managed-agent-platform.session-id=" + string(sid), "-w", "/workspace"}, args...)
 	run = append(run, testImage, "/bin/bash", "-c", "while :; do sleep 3600; done")
-	host := docker.DaemonHost()
-	if out, err := exec.Command("docker", append([]string{"--host", host}, run...)...).CombinedOutput(); err != nil {
+	if out, err := dockertest.CLI(context.Background(), run...).CombinedOutput(); err != nil {
 		t.Fatalf("docker run: %v\n%s", err, out)
 	}
-	t.Cleanup(func() { _ = exec.Command("docker", "--host", host, "rm", "-f", "-v", name).Run() })
+	t.Cleanup(func() { _ = dockertest.CLI(context.Background(), "rm", "-f", "-v", name).Run() })
 	provider, err := docker.New(docker.Config{})
 	if err != nil {
 		t.Fatalf("toolset tests require Docker: %v", err)
@@ -976,7 +973,7 @@ func TestGrepTakesNoInstallFromAStartupsExit(t *testing.T) {
 // searches there all the same. bash:3.2 is the official image, Alpine's
 // busybox under bash 3.2.57, given the /bin/bash the image contract asks for.
 func TestGlobOnBashThreeTwoSaysItNeedsBashFour(t *testing.T) {
-	image := dockertest.ImageFrom(t, "bash32", "FROM bash:3.2\nRUN ln -s /usr/local/bin/bash /bin/bash\n", "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "bash32", "FROM bash:3.2\nRUN ln -s /usr/local/bin/bash /bin/bash\n")
 	r := runner(t, fromImage(image))
 	ok(t, r, "write", `{"file_path":"b3/deep/a.go","content":"needle\n"}`)
 	for _, in := range []string{`{"pattern":"**/*.go","path":"b3"}`, `{"pattern":"*","path":"b3"}`, `{"pattern":"/workspace/b3/deep/a.go"}`} {

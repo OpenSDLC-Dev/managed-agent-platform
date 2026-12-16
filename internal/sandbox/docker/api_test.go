@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockerhost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
@@ -350,14 +351,14 @@ func TestNewResolvesDaemonAddress(t *testing.T) {
 // them.
 func TestDaemonHostFallsBackToTheWellKnownSocket(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "tcp://10.0.0.1:2375")
-	if got := daemonHost("unix:///explicit.sock"); got != "unix:///explicit.sock" {
+	if got := dockerhost.Resolve("unix:///explicit.sock"); got != "unix:///explicit.sock" {
 		t.Errorf("explicit host: %q", got)
 	}
-	if got := daemonHost(""); got != "tcp://10.0.0.1:2375" {
+	if got := dockerhost.Resolve(""); got != "tcp://10.0.0.1:2375" {
 		t.Errorf("DOCKER_HOST: %q", got)
 	}
 	t.Setenv("DOCKER_HOST", "")
-	if got := daemonHost(""); got != "unix:///var/run/docker.sock" {
+	if got := dockerhost.Resolve(""); got != "unix:///var/run/docker.sock" {
 		t.Errorf("fallback: %q", got)
 	}
 }

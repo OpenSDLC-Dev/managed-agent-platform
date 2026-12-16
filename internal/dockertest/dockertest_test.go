@@ -189,7 +189,7 @@ func TestGoneBeforeWaitsOutARemovalAnotherProcessHasUnderWay(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		time.Sleep(time.Second)
-		done <- exec.Command("docker", "rm", "-f", "-v", removed).Run()
+		done <- CLI(context.Background(), "rm", "-f", "-v", removed).Run()
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -266,6 +266,8 @@ func fakeDocker(t *testing.T, refusal string, listedFor int) (looks func() int) 
 	dir := t.TempDir()
 	calls := filepath.Join(dir, "ps-calls")
 	script := fmt.Sprintf(`#!/bin/sh
+[ "$1" = --host ] && [ "$2" = "${DOCKER_HOST:-unix:///var/run/docker.sock}" ] || exit 65
+shift 2
 case "$1" in
 rm)
 	echo %[3]q >&2
@@ -341,7 +343,7 @@ func plantWithOwner(t *testing.T, started time.Time, ownerTok string) string {
 		args = append(args, "--label", ownerProcLabel+"="+ownerTok)
 	}
 	args = append(args, plantImage)
-	out, err := exec.Command("docker", args...).Output()
+	out, err := CLI(context.Background(), args...).Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -352,4 +354,13 @@ func plantWithOwner(t *testing.T, started time.Time, ownerTok string) string {
 	id := strings.TrimSpace(string(out))
 	t.Cleanup(func() { removeContainer(context.Background(), "dockertest", id) })
 	return id
+}
+
+func TestCLISelectsFixtureDaemon(t *testing.T) {
+	t.Setenv("DOCKER_CONTEXT", "other")
+	t.Setenv("DOCKER_HOST", "unix:///fixture.sock")
+	args := CLI(t.Context(), "inspect", "test container").Args
+	if !reflect.DeepEqual(args, []string{"docker", "--host", "unix:///fixture.sock", "inspect", "test container"}) {
+		t.Fatalf("fixture command = %q", args)
+	}
 }

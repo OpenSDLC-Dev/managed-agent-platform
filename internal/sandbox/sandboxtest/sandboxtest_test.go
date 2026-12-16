@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -104,6 +105,22 @@ func TestBashToolHeader(t *testing.T) {
 	} {
 		if got := Scripted(c.command); got != c.want {
 			t.Errorf("Scripted(%q) = %v, want %v", c.command, got, c.want)
+		}
+	}
+}
+
+func TestKindUsesFixtureDaemon(t *testing.T) {
+	t.Setenv("DOCKER_CONTEXT", "other")
+	t.Setenv("KIND_EXPERIMENTAL_PROVIDER", "podman")
+	for _, host := range []string{"", "unix:///fixture.sock"} {
+		t.Setenv("DOCKER_HOST", host)
+		env := kindCommand("get", "nodes").Environ()
+		want := host
+		if want == "" {
+			want = "unix:///var/run/docker.sock"
+		}
+		if !slices.Contains(env, "KIND_EXPERIMENTAL_PROVIDER=docker") || !slices.Contains(env, "DOCKER_CONTEXT=") || !slices.Contains(env, "DOCKER_HOST="+want) {
+			t.Fatalf("kind did not select the fixture daemon for DOCKER_HOST=%q", host)
 		}
 	}
 }

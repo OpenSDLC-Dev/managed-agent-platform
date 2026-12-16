@@ -97,7 +97,7 @@ func BackendsFor(t *testing.T, hook string, env ...string) []Backend {
 func Image(t *testing.T, hook string, env ...string) string {
 	t.Helper()
 	image := DockerImage(t, hook, env...)
-	if l := sandboxtest.LoadIntoKind(t, sandboxtest.KubeContext(t), image, "--host", docker.DaemonHost()); l != nil {
+	if l := sandboxtest.LoadIntoKind(t, sandboxtest.KubeContext(t), image); l != nil {
 		loads.Store(image, l)
 	}
 	return image
@@ -146,7 +146,7 @@ func DockerImage(t *testing.T, hook string, env ...string) string {
 	for _, e := range env {
 		dockerfile += "ENV " + e + "\n"
 	}
-	return dockertest.ImageFrom(t, "hooked", dockerfile, "--host", docker.DaemonHost())
+	return dockertest.ImageFrom(t, "hooked", dockerfile)
 }
 
 // Provision provisions a sandbox from the hooked image on b, with h as its

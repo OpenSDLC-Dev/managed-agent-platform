@@ -2,6 +2,8 @@ package sandboxtest
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -102,4 +104,24 @@ func CheckDrain(t *testing.T, cancel context.CancelFunc, done <-chan error, a, b
 		t.Fatalf("Run exited before the last write returned: %v", err)
 	case <-time.After(150 * time.Millisecond):
 	}
+}
+
+// ReapSessions uses the same provider that created the fixtures. A session
+// that never ran a tool has nothing to reap. Report failures after trying all.
+func ReapSessions(p sandbox.Provider, sessions []string) error {
+	var failures error
+	for _, id := range sessions {
+		sid := domain.ID(id)
+		if !sid.Valid() || !sid.HasPrefix(domain.PrefixSession) {
+			failures = errors.Join(failures, fmt.Errorf("refusing to reap invalid session %q", id))
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := p.Reap(ctx, sid)
+		cancel()
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("reap test session %s: %w", sid, err))
+		}
+	}
+	return failures
 }

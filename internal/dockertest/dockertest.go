@@ -16,7 +16,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -80,7 +79,7 @@ const sweepBudget = time.Minute
 // container of the named harness, labelled so SweepStrays can find it once the
 // process that started it is gone:
 //
-//	exec.Command("docker", dockertest.RunArgs("pgtest",
+//	dockertest.CLI(ctx, dockertest.RunArgs("pgtest",
 //		"-e", "POSTGRES_PASSWORD=test", "-p", "127.0.0.1:0:5432", image)...)
 //
 // Every fixture starts its container through this, so none of them can start an
@@ -120,7 +119,7 @@ func RunArgs(harness string, rest ...string) []string {
 func SweepStrays(harness string) {
 	ctx, cancel := context.WithTimeout(context.Background(), sweepBudget)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "ps", "--all",
+	out, err := CLI(ctx, "ps", "--all",
 		"--filter", "label="+ownerLabel,
 		"--format", `{{.ID}} {{.Label "`+startedLabel+`"}} {{.Label "`+ownerProcLabel+`"}} {{.Label "`+ownerLabel+`"}}`).Output()
 	if err != nil {
@@ -175,7 +174,7 @@ func SweepStrays(harness string) {
 func removeContainer(ctx context.Context, harness, id string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "rm", "-f", "-v", id).CombinedOutput()
+	out, err := CLI(ctx, "rm", "-f", "-v", id).CombinedOutput()
 	if err == nil {
 		return true
 	}
@@ -212,7 +211,7 @@ func goneBefore(ctx context.Context, id string) bool {
 func gone(ctx context.Context, id string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "ps", "--all", "--quiet",
+	out, err := CLI(ctx, "ps", "--all", "--quiet",
 		"--filter", "id="+id).Output()
 	return err == nil && strings.TrimSpace(string(out)) == ""
 }

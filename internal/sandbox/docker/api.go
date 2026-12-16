@@ -11,12 +11,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockerhost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 )
 
@@ -29,28 +29,8 @@ type apiClient struct {
 	stallTimeout time.Duration
 }
 
-// daemonHost resolves the daemon address: the explicit host, else DOCKER_HOST,
-// else the well-known socket. It knows nothing of `docker context`, which only
-// the CLI reads — so a test that shells out to `docker` must hand it this
-// address, or the two can reach different daemons on the same machine (#627).
-func daemonHost(host string) string {
-	if host == "" {
-		host = os.Getenv("DOCKER_HOST")
-	}
-	if host == "" {
-		host = "unix:///var/run/docker.sock"
-	}
-	return host
-}
-
-// DaemonHost is the address a Provider built with an empty Config.Host
-// reaches (daemonHost). A test that also drives the `docker` CLI gives it this
-// as `--host`, and its provider this or nothing, so the two reach one daemon
-// whatever `docker context` the CLI would otherwise follow (#627).
-func DaemonHost() string { return daemonHost("") }
-
 func newAPIClient(host string, stallTimeout time.Duration) (*apiClient, error) {
-	host = daemonHost(host)
+	host = dockerhost.Resolve(host)
 	switch {
 	case strings.HasPrefix(host, "unix://"):
 		path := strings.TrimPrefix(host, "unix://")

@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 )
 
 // Removing the root cache exclusion must fail this test; excluding its whole
@@ -49,7 +50,7 @@ func TestDockerContextExcludesOnlyRootHookCache(t *testing.T) {
 	// A successful COPY, not a missing source or failed build, proves exclusion.
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "build", "--no-cache", "--network=none",
+	cmd := dockertest.CLI(ctx, "build", "--no-cache", "--network=none",
 		"--progress=plain", "--output", "type=local,dest="+outputDir, contextDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

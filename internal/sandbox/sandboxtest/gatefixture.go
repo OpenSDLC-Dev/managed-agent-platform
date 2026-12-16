@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -22,6 +21,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gateconfig"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
@@ -47,7 +47,7 @@ func BuildGateImage(t *testing.T) string {
 			return
 		}
 		root := filepath.Join(filepath.Dir(file), "..", "..", "..")
-		out, err := exec.Command("docker", "build", "--target", "gate", "-t", GateImageTag, root).CombinedOutput()
+		out, err := dockertest.CLI(context.Background(), "build", "--target", "gate", "-t", GateImageTag, root).CombinedOutput()
 		if err != nil {
 			gateImageErr = fmt.Errorf("docker build --target gate: %v\n%s", err, out)
 		}
@@ -86,7 +86,7 @@ func DockerHostAddr(t *testing.T) string {
 		// it says what actually happened.
 		return outboundAddr(t)
 	}
-	out, err := exec.Command("docker", "network", "inspect", "bridge",
+	out, err := dockertest.CLI(context.Background(), "network", "inspect", "bridge",
 		"--format", "{{(index .IPAM.Config 0).Gateway}}").Output()
 	if err != nil {
 		t.Fatalf("docker network inspect bridge: %v", err)
@@ -108,7 +108,7 @@ func DockerHostAddr(t *testing.T) string {
 // the pre-existing behaviour, and the caller's own error is the better one.
 func DockerDesktop(t *testing.T) bool {
 	t.Helper()
-	out, err := exec.Command("docker", "info", "--format", "{{.OperatingSystem}}").Output()
+	out, err := dockertest.CLI(context.Background(), "info", "--format", "{{.OperatingSystem}}").Output()
 	if err != nil {
 		return false
 	}

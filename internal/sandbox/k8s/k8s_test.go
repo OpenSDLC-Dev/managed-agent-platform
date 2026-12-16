@@ -343,7 +343,7 @@ func k8sHostAddr(t *testing.T, kubeCtx string) string {
 	}
 	// A kind node routes to the host through the kind network's gateway, the
 	// daemon holding that network being local by the check above.
-	out, err := exec.Command("docker", "network", "inspect", "kind",
+	out, err := dockertest.CLI(context.Background(), "network", "inspect", "kind",
 		"-f", `{{range .IPAM.Config}}{{.Gateway}}
 {{end}}`).CombinedOutput()
 	if err != nil {

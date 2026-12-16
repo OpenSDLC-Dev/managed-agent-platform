@@ -26,7 +26,7 @@ USER app
 
 // The image's named default user owns /workspace in both mount configurations.
 func TestBulkWriteOnANonRootImage(t *testing.T) {
-	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile, "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile)
 
 	for _, tc := range []struct {
 		name      string
@@ -47,7 +47,7 @@ RUN useradd -m app && mkdir /workspace && chown app:app /workspace && chmod 0755
 ENV BASH_ENV=/workspace/transfer-fixture
 USER app
 `
-	image := dockertest.ImageFrom(t, "nonroot-locked-tmp", dockerfile, "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "nonroot-locked-tmp", dockerfile)
 	t.Run("writable workdir", func(t *testing.T) {
 		bulkWriteOnANonRootImage(t, image, "/workspace", sandbox.Hardening{})
 	})
@@ -155,7 +155,7 @@ USER app
 // Record the effective UID of the image's own shell hook during an ordinary
 // write and a permission refusal. Every observed exec must use the image user.
 func TestTheRootShedRunsNoAgentCodeOnANonRootImage(t *testing.T) {
-	image := dockertest.ImageFrom(t, "hooked", hookedDockerfile, "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "hooked", hookedDockerfile)
 
 	p, err := docker.New(docker.Config{})
 	if err != nil {
@@ -202,7 +202,7 @@ func TestTheRootShedRunsNoAgentCodeOnANonRootImage(t *testing.T) {
 }
 
 func TestWriteIntoARootOwnedParentOnANonRootImage(t *testing.T) {
-	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile, "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile)
 
 	p, err := docker.New(docker.Config{})
 	if err != nil {
@@ -234,7 +234,7 @@ func TestWriteIntoARootOwnedParentOnANonRootImage(t *testing.T) {
 }
 
 func TestBulkWriteIntoARootOwnedParentOnANonRootImage(t *testing.T) {
-	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile, "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "nonroot", nonRootDockerfile)
 
 	p, err := docker.New(docker.Config{})
 	if err != nil {
@@ -294,7 +294,7 @@ USER app
 // A long path containing single quotes reaches the normal permission check.
 // A refused creation leaves the directory untouched.
 func TestWriteToAQuoteHeavyPathInARootOwnedParent(t *testing.T) {
-	image := dockertest.ImageFrom(t, "nonroot-quoted", quotedParentDockerfile, "--host", docker.DaemonHost())
+	image := dockertest.ImageFrom(t, "nonroot-quoted", quotedParentDockerfile)
 
 	p, err := docker.New(docker.Config{})
 	if err != nil {
