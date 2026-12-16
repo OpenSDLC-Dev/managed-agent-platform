@@ -34,7 +34,37 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 81
+const wantMigrations = 82
+
+func TestDeploymentDescriptionUpgrade(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, pgtest.FreshDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := store.MigrateThrough(ctx, pool, "0081_worker_dispatch.sql"); err != nil {
+		t.Fatal(err)
+	}
+	seedSessionChain(t, pool)
+	if _, err := pool.Exec(ctx, `INSERT INTO deployments(id,name,description,agent_id,agent_version,environment_id)
+  VALUES ('depl_unset','one','','agent_1',1,'env_1'), ('depl_text','two','kept','agent_1',1,'env_1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"depl_unset": "", "depl_text": "kept"} {
+		var description string
+		var empty bool
+		if err := pool.QueryRow(ctx, `SELECT description,description_explicitly_empty FROM deployments WHERE id=$1`, id).Scan(&description, &empty); err != nil {
+			t.Fatal(err)
+		}
+		if description != want || empty {
+			t.Errorf("legacy %s: description %q, explicit empty %t", id, description, empty)
+		}
+	}
+}
 
 func TestSessionBudgetUpgradePreservesExistingSessions(t *testing.T) {
 	ctx := t.Context()

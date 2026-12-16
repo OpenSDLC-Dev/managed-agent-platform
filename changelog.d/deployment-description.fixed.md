@@ -1,0 +1,1 @@
+- Deployment descriptions preserve an explicitly supplied empty string. Omitted descriptions and legacy empty values still return `null` (#78).
