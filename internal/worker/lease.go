@@ -369,6 +369,8 @@ const (
 	outcomeComplete
 )
 
+var errStartConflict = errors.New("worker: tool start conflict")
+
 // handleItem runs one acked work item under a heartbeat kept alive from before
 // the run through the end (so a slow tool cannot let the lease lapse and a second
 // worker reclaim the session). The heartbeat is started before the liveness
@@ -417,11 +419,15 @@ func (w *Worker) handleItem(ctx context.Context, work *workerClaim, parent map[s
 	// silence is bounded (#383).
 	prog := newProgress()
 	hbDone := make(chan struct{})
+	var checkStop chan struct{}
+	if work.reportsDispatch {
+		checkStop = make(chan struct{})
+	}
 	var hb hbExit
 	var extended bool
 	go func() {
 		defer close(hbDone)
-		hb, extended = w.heartbeat(sessCtx, cancel, work.ID, prog)
+		hb, extended = w.heartbeat(sessCtx, cancel, work, prog, checkStop)
 	}()
 
 	// Parent the tool-exec span on the turn that enqueued the work (its trace
@@ -436,6 +442,24 @@ func (w *Worker) handleItem(ctx context.Context, work *workerClaim, parent map[s
 			attribute.String("work.id", work.ID),
 		))
 	outcome, fault := w.runItem(runCtx, work, prog)
+	if errors.Is(fault, errStartConflict) {
+		// A graceful stop can reject the start before the claim's stopping
+		// reply reaches us. Let that beat finish, or wake an idle heartbeat
+		// for a read-only check. Poll never reoffers a stopping item.
+		close(checkStop)
+		select {
+		case <-hbDone:
+			if hb == hbExitStopRequested || hb.ownershipGone() {
+				fault = nil
+			}
+		case <-ctx.Done():
+			fault = nil
+		case <-time.After(stopTimeout):
+		}
+		if fault != nil {
+			slog.WarnContext(runCtx, "worker: tool start conflicted without a confirmed stop", "work", work.ID, "err", fault)
+		}
+	}
 	if fault != nil {
 		// Mirror the platform executor (internal/executor/executor.go): only the
 		// platform's own faults — the control plane unreachable for the liveness
@@ -518,6 +542,9 @@ func (w *Worker) runItem(ctx context.Context, work *workerClaim, prog *progress)
 		start = func(ctx context.Context, id domain.ID) error {
 			var receipt domain.WorkToolStart
 			if err := w.client.Post(ctx, path, domain.WorkToolStart{ToolUseID: id}, &receipt, option.WithMaxRetries(0)); err != nil {
+				if isStatus(err, http.StatusConflict) {
+					return fmt.Errorf("%w: %w", errStartConflict, err)
+				}
 				return fmt.Errorf("record tool start: %w", err)
 			}
 			if receipt.ToolUseID != id {
@@ -548,8 +575,10 @@ func (w *Worker) runItem(ctx context.Context, work *workerClaim, prog *progress)
 		// A tool backend-faulted (or the heartbeat cancelled the run): some tools
 		// may be unanswered. Leave the item live for reclaim, matching the
 		// executor's partial-fault semantics — do not force-stop it terminally.
-		slog.ErrorContext(ctx, "worker: session tools did not complete, leaving item for reclaim",
-			"session", sessionID, "work", work.ID, "err", err)
+		if !errors.Is(err, errStartConflict) {
+			slog.ErrorContext(ctx, "worker: session tools did not complete, leaving item for reclaim",
+				"session", sessionID, "work", work.ID, "err", err)
+		}
 		return outcomeReclaim, reclaimFault(ctx, err)
 	}
 	return outcomeComplete, nil
@@ -713,7 +742,8 @@ func (e hbExit) refused() bool { return e == hbExitRejected || e == hbExitLeaseD
 // The check sits before the beat, never after, so a wedged item's lease is never
 // bought another interval it cannot use. Detection costs up to one interval on
 // top of the budget, since both live on this loop.
-func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, workID string, prog *progress) (exit hbExit, extended bool) {
+func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, work *workerClaim, prog *progress, checkStop <-chan struct{}) (exit hbExit, extended bool) {
+	workID := work.ID
 	last := noHeartbeat
 	interval := heartbeatCap
 	if w.cfg.HeartbeatInterval > 0 {
@@ -801,10 +831,27 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, workI
 				wait = interval
 			}
 		}
-		if sleep(ctx, wait) != nil {
+		select {
+		case <-ctx.Done():
 			return hbExitCancelled, extended
+		case <-checkStop:
+			// A 409 alone can also mean lease loss. Never renew or replay a
+			// disputed start. Only finish a stop for this exact handout.
+			if w.stopRequested(ctx, work) {
+				return hbExitStopRequested, extended
+			}
+			return hbExitCancelled, extended
+		case <-time.After(wait):
 		}
 	}
+}
+
+func (w *Worker) stopRequested(ctx context.Context, work *workerClaim) bool {
+	current, err := w.client.Beta.Environments.Work.Get(ctx, work.ID, sdk.BetaEnvironmentWorkGetParams{
+		EnvironmentID: w.cfg.EnvironmentID,
+	}, option.WithMaxRetries(0))
+	return err == nil && current != nil && current.ID == work.ID && current.EnvironmentID == w.cfg.EnvironmentID &&
+		current.Data.ID == work.Data.ID && current.State == "stopping"
 }
 
 // leaseLapsed reports whether the lease has gone stale: the time since the last

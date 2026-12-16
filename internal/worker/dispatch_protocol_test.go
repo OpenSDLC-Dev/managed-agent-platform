@@ -2,11 +2,14 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	sdk "github.com/anthropics/anthropic-sdk-go"
@@ -21,6 +24,8 @@ func TestWorkerDispatchNegotiation(t *testing.T) {
 			wrapper := func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch {
+					case isWorkLookup(r) && mode != "conflict":
+						t.Error("unexpected stop check without a start conflict")
 					case legacy && strings.HasSuffix(r.URL.Path, "/work/poll"):
 						rr := httptest.NewRecorder()
 						next.ServeHTTP(rr, r)
@@ -112,6 +117,9 @@ func TestWorkerDispatchLateAnswerLeavesSiblingRunnable(t *testing.T) {
 	answer := make(chan func(context.Context) error, 1)
 	wrap := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isWorkLookup(r) {
+				t.Error("a confirmed answer should not trigger a stop check")
+			}
 			if strings.HasSuffix(r.URL.Path, "/tool-start") && starts.Add(1) == 1 {
 				if err := (<-answer)(r.Context()); err != nil {
 					t.Errorf("closing first use: %v", err)
@@ -135,5 +143,165 @@ func TestWorkerDispatchLateAnswerLeavesSiblingRunnable(t *testing.T) {
 	got := h.results(t)
 	if starts.Load() != 2 || len(got) != 1 || got[0].ToolUseID != uses[1].ID.String() || got[0].IsError || sb.files["/workspace/before.txt"] != "" || sb.files["/workspace/after.txt"] != "once" || h.liveModelTurns(t) != 1 {
 		t.Fatalf("starts=%d work=%s files=%v results=%v", starts.Load(), h.workState(t), sb.files, got)
+	}
+}
+
+func isWorkLookup(r *http.Request) bool {
+	return r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/work/") && !strings.HasSuffix(r.URL.Path, "/work/poll")
+}
+
+// A start can lose to a graceful stop on either side of the claim. Order the
+// two requests explicitly, without relying on a particular scheduler.
+func TestWorkerDispatchConflict(t *testing.T) {
+	for _, mode := range []string{"before-claim", "after-claim", "active", "lost-lease", "gone", "unavailable", "id", "environment_id", "data", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var logChecked sync.Once
+			var starts, beats, reads, stops atomic.Int32
+			claimed := make(chan struct{})
+			checked := make(chan struct{})
+			holdClaim := mode == "before-claim" || mode == "lost-lease"
+			stop := mode == "before-claim" || mode == "after-claim"
+			await := func(r *http.Request, ready <-chan struct{}) bool {
+				t.Helper()
+				select {
+				case <-ready:
+					return true
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Errorf("timed out at %s", r.URL.Path)
+				}
+				return false
+			}
+			wrap := func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					path := r.URL.Path
+					switch {
+					case strings.HasSuffix(path, "/heartbeat"):
+						if beats.Add(1) != 1 {
+							http.Error(w, "unexpected renewal", 412)
+							return
+						}
+						if holdClaim {
+							if !await(r, checked) {
+								return
+							}
+							if mode == "lost-lease" {
+								http.Error(w, "lost lease", 412)
+								return
+							}
+						}
+						next.ServeHTTP(w, r)
+						close(claimed)
+						return
+					case strings.HasSuffix(path, "/tool-start"):
+						starts.Add(1)
+						if !holdClaim && !await(r, claimed) {
+							return
+						}
+						if !stop {
+							http.Error(w, "conflict", http.StatusConflict)
+							return
+						}
+						req := httptest.NewRequest(http.MethodPost, strings.TrimSuffix(path, "/tool-start")+"/stop", strings.NewReader("{}"))
+						req.Header = r.Header.Clone()
+						rec := httptest.NewRecorder()
+						next.ServeHTTP(rec, req)
+						if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"state":"stopping"`) {
+							t.Errorf("graceful stop: %d %s", rec.Code, rec.Body.String())
+						}
+						rec = httptest.NewRecorder()
+						next.ServeHTTP(rec, r)
+						if rec.Code != http.StatusConflict {
+							t.Errorf("start: %d %s", rec.Code, rec.Body.String())
+						}
+						relay(w, rec)
+						return
+					case r.Method == http.MethodGet && strings.HasSuffix(path, "/events") && starts.Load() > 0:
+						logChecked.Do(func() { close(checked) })
+					case isWorkLookup(r):
+						reads.Add(1)
+						switch mode {
+						case "gone":
+							http.Error(w, "gone", 404)
+							return
+						case "unavailable":
+							http.Error(w, "unavailable", 503)
+							return
+						case "cancel":
+							cancel()
+							select {
+							case <-r.Context().Done():
+							case <-time.After(5 * time.Second):
+								t.Error("work lookup outlived worker cancellation")
+							}
+							return
+						case "id", "environment_id", "data":
+							rec := httptest.NewRecorder()
+							next.ServeHTTP(rec, r)
+							var body map[string]any
+							if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 200 {
+								t.Errorf("work lookup: %d %s", rec.Code, rec.Body.String())
+								return
+							}
+							body["state"] = "stopping"
+							if mode == "data" {
+								body[mode] = map[string]string{"id": "different", "type": "session"}
+							} else {
+								body[mode] = "different"
+							}
+							w.Header().Set("Content-Type", "application/json")
+							_ = json.NewEncoder(w).Encode(body)
+							return
+						}
+					case strings.HasSuffix(path, "/stop"):
+						stops.Add(1)
+					}
+					next.ServeHTTP(w, r)
+				})
+			}
+			sb := &fakeSandbox{}
+			h := newHarnessWrapped(t, sb, wrap)
+			h.suspend(t, writeUse("out.txt", "once"))
+			h.enqueueWork(t)
+			w, _ := h.newWorker(Config{HeartbeatInterval: time.Minute})
+			work, parent, err := w.pollAck(ctx, func(string) bool { return true })
+			if err != nil || work == nil || !work.reportsDispatch {
+				t.Fatalf("expected a negotiated handout: %v", err)
+			}
+			if w.handleItem(ctx, work, parent) {
+				t.Fatal("unexpected backoff for a dispatch conflict")
+			}
+			if (ctx.Err() != nil) != (mode == "cancel") {
+				t.Fatalf("worker cancellation: %v", ctx.Err())
+			}
+			if starts.Load() != 1 || beats.Load() != 1 || len(h.results(t)) != 0 {
+				t.Fatalf("starts=%d beats=%d results=%d", starts.Load(), beats.Load(), len(h.results(t)))
+			}
+			if _, ran := sb.files["/workspace/out.txt"]; ran {
+				t.Fatal("ran the tool after a refused start")
+			}
+			wantReads := int32(1)
+			if holdClaim {
+				wantReads = 0
+			}
+			if reads.Load() != wantReads {
+				t.Errorf("work lookups=%d, want %d", reads.Load(), wantReads)
+			}
+			wantState, wantStops := "active", int32(0)
+			if stop {
+				wantState, wantStops = "stopped", 1
+			} else if mode == "lost-lease" {
+				wantState = "starting"
+			}
+			var queued int32
+			if err := h.pool.QueryRow(t.Context(), "SELECT count(*) FROM work_items WHERE session_id=$1 AND kind='tool_exec' AND state='queued'", h.sid.String()).Scan(&queued); err != nil || queued != wantStops {
+				t.Errorf("rearmed items=%d want %d: %v", queued, wantStops, err)
+			}
+			if state := h.workState(t); stops.Load() != wantStops || state != wantState {
+				t.Fatalf("force stops=%d state=%s, want %d %s", stops.Load(), state, wantStops, wantState)
+			}
+		})
 	}
 }
