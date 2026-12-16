@@ -138,6 +138,8 @@ func TestOnlyInitSessionChecksTheWholePopulation(t *testing.T) {
 		idle                bool
 	}{
 		{"same PIDs in a different order", two, `{"Titles":["PID","SID"],"Processes":[["23","12"],["12","12"]]}`, true},
+		{"one-shot without ID", `{"pids_stats":{"current":2}}`, stable, true},
+		{"missing ID and count mismatch", `{"pids_stats":{"current":3}}`, stable, false},
 		{"missing process", `{"id":"ours","pids_stats":{"current":3}}`, stable, false},
 		{"unavailable count", `{"id":"ours"}`, stable, false},
 		{"different ID", `{"id":"other","pids_stats":{"current":2}}`, stable, false},

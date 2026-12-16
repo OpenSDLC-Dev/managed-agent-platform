@@ -1453,6 +1453,12 @@ func TestDetachedFlushWaitsForOldWrites(t *testing.T) {
 	}
 }
 
+func TestDetachedFlushSkipsReadOnlyMounts(t *testing.T) {
+	sb := &fakeSandbox{onIdleCheck: func() { t.Fatal("read-only flush checked sandbox activity") }}
+	mem := &memoryStores{sb: sb, mounts: []memoryRef{{Access: "read_only"}}}
+	mem.flush(t.Context(), func() {})
+}
+
 func TestDetachedFlushStopsWhenStillBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		checks := 0

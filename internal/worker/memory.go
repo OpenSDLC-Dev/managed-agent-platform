@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -502,7 +503,7 @@ func (m *memoryStores) waitForFlush(ctx context.Context) error {
 // which a stop has already cancelled — keeping the trace but bounded fresh by
 // memoryFlushTimeout; it is best-effort and never reported as a failure.
 func (m *memoryStores) flush(ctx context.Context, progress func()) {
-	if m == nil {
+	if m == nil || !slices.ContainsFunc(m.mounts, func(ref memoryRef) bool { return ref.Access != "read_only" }) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), memoryFlushTimeout)

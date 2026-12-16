@@ -1508,7 +1508,11 @@ func (c *container) onlyInitSession(ctx context.Context) bool {
 			Current int `json:"current"`
 		} `json:"pids_stats"`
 	}
-	if err := c.api.getJSON(ctx, "/containers/"+c.id+"/stats?stream=false&one-shot=true", &stats); err != nil || stats.ID != c.id || stats.PIDs.Current != len(before) {
+	if err := c.api.getJSON(ctx, "/containers/"+c.id+"/stats?stream=false&one-shot=true", &stats); err != nil || stats.PIDs.Current != len(before) {
+		return false
+	}
+	// Moby 28.5.2 omits the ID from successful one-shot responses.
+	if stats.ID != "" && stats.ID != c.id {
 		return false
 	}
 	return maps.Equal(before, c.initSessionPIDs(ctx, info.State.PID)) && ctx.Err() == nil

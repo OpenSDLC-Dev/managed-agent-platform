@@ -210,7 +210,7 @@ internal/queue/queue.go.FinalizeAbandoned	c9db827b527af744	The authenticated wor
 internal/queue/queue.go.ListAbandoned	c46f026fd5b4d15d	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/queue.go.PollOn	7b80a3abb127605f	Claim discovery locks the owner workspace and recovers acknowledged work only in its session and environment.
 internal/queue/queue.go.RequeueAsGrading	d4c92175fdf45d03	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.
-internal/queue/queue.go.claim	3fbe68ca6f05258d d440bdb2a3b0c637	Claim discovery selects live work and locks its owner workspace.
+internal/queue/queue.go.claim	9175ad341244a08b d440bdb2a3b0c637	Claim discovery selects live work and locks its owner workspace.
 internal/queue/queue.go.extend	e462aa50dc593f67	The internal claimant supplies the work ID, held state, claim generation, and last acknowledged expiry.
 internal/queue/stats.go.RecordPoll	b53f1043be3660da	The authenticated worker fixes its environment; a work item must belong to that environment.
 internal/queue/stats.go.Stats	19586d6345822788	The authenticated worker fixes its environment; a work item must belong to that environment.
