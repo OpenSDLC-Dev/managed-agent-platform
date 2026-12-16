@@ -381,15 +381,21 @@ func TestCommitFaultFailsTheCall(t *testing.T) {
 	}
 }
 
-// failOnHead writes everything but the head pointer.
+// failOnHead fails a selected write before or after applying it.
 type failOnHead struct {
 	fakeSandbox
 	err        error
 	headSuffix string
+	loseReply  bool
 }
 
 func (f *failOnHead) WriteFile(ctx context.Context, path string, data []byte) error {
 	if strings.HasSuffix(path, f.headSuffix) {
+		if f.loseReply {
+			if err := f.fakeSandbox.WriteFile(ctx, path, data); err != nil {
+				return err
+			}
+		}
 		return f.err
 	}
 	return f.fakeSandbox.WriteFile(ctx, path, data)
@@ -418,19 +424,26 @@ func TestBackgroundReceiptRequiresCommittedSnapshot(t *testing.T) {
 		{"invalid", label + "/../test", "", false, nil},
 		{"timeout", label, "", true, nil},
 		{"failed head", label, "/head", false, boom},
-		{"failed receipt", label, file, false, shell.ErrStateUnconfirmed},
+		{"failed receipt", label, file, false, nil},
+		{"lost receipt reply", label, file, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sb := &failOnHead{fakeSandbox: fakeSandbox{saves: true, done: []byte(tc.marker), execResult: sandbox.ExecResult{TimedOut: tc.timeout}}, err: boom, headSuffix: "/never"}
+			sb := &failOnHead{fakeSandbox: fakeSandbox{saves: true, done: []byte(tc.marker), execResult: sandbox.ExecResult{TimedOut: tc.timeout, Stdout: "result"}}, err: boom, headSuffix: "/never"}
 			if tc.fail != "" {
 				sb.headSuffix = tc.fail
+				sb.loseReply = tc.name == "lost receipt reply"
 			}
-			_, err := shell.Run(t.Context(), sb, session, id, shell.Request{Command: "sleep 60 &"})
+			res, err := shell.Run(t.Context(), sb, session, id, shell.Request{Command: "sleep 60 &"})
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got %v, want %v", err, tc.wantErr)
 			}
 			_, saved := sb.files[sandbox.ShellStateRoot+"/"+session.String()+file]
-			if saved != (tc.name == "committed") {
+			if tc.fail == file {
+				if res.Stdout != "result" || len(sb.files[sandbox.ShellStateRoot+"/"+session.String()+"/head"]) == 0 {
+					t.Fatal("a receipt fault discarded the committed command")
+				}
+			}
+			if saved != (tc.name == "committed" || sb.loseReply) {
 				t.Errorf("unexpected background receipt %v", saved)
 			}
 			if len(sb.execs) != 1 {

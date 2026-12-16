@@ -78,6 +78,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"log/slog"
 	"path"
 	"regexp"
 	"strings"
@@ -241,11 +242,13 @@ func Run(ctx context.Context, sb sandbox.Sandbox, session, id domain.ID, req Req
 	if err := setHead(ctx, sb, state, []byte(path.Base(snap))); err != nil {
 		return Result{}, err
 	}
-	// Never use the bytes of a marker as a path. A confirmed shell
-	// can leave jobs running, but a lost reply must still block adoption.
+	// Only a confirmed command and head commit can reach this point.
+	// The receipt lets the next observer ignore this invocation's background
+	// jobs. A lost rename reply cannot undo the commit. A missing receipt
+	// conservatively leaves those jobs blocking adoption until they exit.
 	if group := completedGroup.FindSubmatch(done); group != nil {
 		if err := sb.WriteFile(ctx, state+"/"+execgroup.BackgroundPrefix+string(group[1]), nil); err != nil {
-			return Result{}, errors.Join(ErrStateUnconfirmed, err)
+			slog.WarnContext(ctx, "background receipt not confirmed after shell commit", "session_id", session, "err", err)
 		}
 	}
 	return res, nil

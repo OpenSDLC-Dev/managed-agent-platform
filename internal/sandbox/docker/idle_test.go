@@ -23,6 +23,7 @@ func TestOnlyInitSessionNeedsCompleteEvidence(t *testing.T) {
 		idle           bool
 	}{
 		{"active init", inspect, initOnly, true},
+		{"duplicate PID", inspect, `{"Titles":["PID","SID"],"Processes":[["12","12"],["12","12"]]}`, false},
 		{"different container", strings.Replace(inspect, "ours", "other", 1), initOnly, false},
 		{"stopped", strings.Replace(inspect, "true", "false", 1), initOnly, false},
 		{"missing init PID", `{"Id":"ours","State":{"Running":true}}`, initOnly, false},
@@ -42,6 +43,8 @@ func TestOnlyInitSessionNeedsCompleteEvidence(t *testing.T) {
 				switch r.URL.Path {
 				case "/containers/ours/json":
 					data = tc.info
+				case "/containers/ours/stats":
+					data = `{"id":"ours","pids_stats":{"current":2}}`
 				case "/containers/ours/top":
 					if r.URL.Query().Get("ps_args") != "-eo pid,sid" {
 						t.Error("unexpected process fields")
@@ -122,6 +125,49 @@ func TestWaitIdleFallsBackWhenTopIsInconclusive(t *testing.T) {
 			}
 			if !checked.Load() {
 				t.Error("skipped the daemon check")
+			}
+		})
+	}
+}
+
+func TestOnlyInitSessionChecksTheWholePopulation(t *testing.T) {
+	const two = `{"id":"ours","pids_stats":{"current":2}}`
+	const stable = `{"Titles":["PID","SID"],"Processes":[["12","12"],["23","12"]]}`
+	for _, tc := range []struct {
+		name, stats, second string
+		idle                bool
+	}{
+		{"same PIDs in a different order", two, `{"Titles":["PID","SID"],"Processes":[["23","12"],["12","12"]]}`, true},
+		{"missing process", `{"id":"ours","pids_stats":{"current":3}}`, stable, false},
+		{"unavailable count", `{"id":"ours"}`, stable, false},
+		{"different ID", `{"id":"other","pids_stats":{"current":2}}`, stable, false},
+		{"changed PIDs", two, `{"Titles":["PID","SID"],"Processes":[["12","12"],["24","12"]]}`, false},
+		{"new session", two, `{"Titles":["PID","SID"],"Processes":[["12","12"],["23","23"]]}`, false},
+		{"lost second response", two, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scans atomic.Int32
+			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/containers/ours/json":
+					fmt.Fprint(w, `{"Id":"ours","State":{"Running":true,"Pid":12}}`)
+				case "/containers/ours/top":
+					if scans.Add(1) == 1 {
+						fmt.Fprint(w, stable)
+					} else {
+						fmt.Fprint(w, tc.second)
+					}
+				case "/containers/ours/stats":
+					if scans.Load() != 1 || r.URL.Query().Get("one-shot") != "true" || r.URL.Query().Get("stream") != "false" {
+						t.Error("expected a single count between snapshots")
+					}
+					fmt.Fprint(w, tc.stats)
+				default:
+					t.Errorf("unexpected route %s", r.URL.Path)
+				}
+			})
+			if got := p.attach("ours", "/workspace", "").onlyInitSession(t.Context()); got != tc.idle {
+				t.Errorf("idle=%v want %v", got, tc.idle)
 			}
 		})
 	}

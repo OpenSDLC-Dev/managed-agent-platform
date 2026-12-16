@@ -37,12 +37,15 @@ new owner changes the workspace. They wait about one second and bound
 the probe at two seconds. A busy workspace stays intact. The executor and
 built-in worker answer pending sandbox tools with an explicit error and
 never start or replay the old call. Normal cancellation still takes priority.
-A background job with a confirmed Bash snapshot can keep running.
-A missing reply or failed state commit leaves the group unconfirmed.
+Only a confirmed foreground result and shell snapshot can release
+background jobs. Losing the release reply leaves the result intact.
+Without the release marker, adoption waits for the jobs to finish.
 
 The same check protects checkpoint replacement, Gate migration, memory
-flush and final sync. Idle output collection can retry. Optional MCP
-file spill falls back to the inline result. See the shared
+flush and final sync. A stopped worker can retry the idle check within
+its existing shutdown budget. It skips the push if the check stays inconclusive.
+Idle output collection can retry. Optional MCP file spill falls back to
+the inline result. See the shared
 `WaitForIdleSandbox` contract.
 
 ## Limits

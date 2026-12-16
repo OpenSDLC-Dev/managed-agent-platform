@@ -10,6 +10,7 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/internal/execgroup"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/shell"
 )
 
@@ -107,6 +108,17 @@ func checkBackgroundAdoption(t *testing.T, ctx context.Context, sb sandbox.Sandb
 		t.Fatalf("a shell reset lost the confirmation: %v", err)
 	}
 	start := shell.Request{Command: nested, Timeout: 10 * time.Second}
+	// The foreground result and snapshot have already been confirmed
+	// when the background receipt is published. Lose only its reply.
+	pending := &lostReceiptReply{Sandbox: sb}
+	res, err := shell.Run(ctx, pending, sid, domain.NewID("sevt"), start)
+	if err != nil || res.ExitCode != 0 || res.TimedOut || !pending.lost {
+		t.Fatalf("lost receipt changed the completed command: %+v %v lost=%v", res, err, pending.lost)
+	}
+	if err := sb.WaitIdle(ctx); err != nil {
+		t.Fatalf("landed receipt blocked adoption: %v", err)
+	}
+
 	lost := errors.New("missing shell reply")
 	if _, err := shell.Run(ctx, lostShellReply{sb, lost}, sid, domain.NewID("sevt"), start); !errors.Is(err, lost) {
 		t.Fatalf("did not lose a completed command's reply: %v", err)
@@ -114,6 +126,22 @@ func checkBackgroundAdoption(t *testing.T, ctx context.Context, sb sandbox.Sandb
 	if err := sb.WaitIdle(ctx); !errors.Is(err, sandbox.ErrSandboxBusy) {
 		t.Fatalf("an unconfirmed group was treated as a known background job: %v", err)
 	}
+}
+
+type lostReceiptReply struct {
+	sandbox.Sandbox
+	lost bool
+}
+
+func (s *lostReceiptReply) WriteFile(ctx context.Context, path string, data []byte) error {
+	if err := s.Sandbox.WriteFile(ctx, path, data); err != nil {
+		return err
+	}
+	if strings.Contains(path, "/"+execgroup.BackgroundPrefix) {
+		s.lost = true
+		return errors.New("lost receipt reply")
+	}
+	return nil
 }
 
 type lostShellReply struct {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"strings"
 	"time"
 )
 
@@ -24,9 +25,14 @@ const Wrapper = "map-wrapper:"
 // could make an old timeout marker apply to an unrelated command.
 func State() string { return StatePrefix + nonce() }
 
+const probePrefix = "/tmp/.map-idle-"
+
+// ProbeCleanup comes out of the activity check's total time budget.
+const ProbeCleanup = 250 * time.Millisecond
+
 // ProbeState keeps an idle check cancellable, with a distinct label so two
 // concurrent observers cannot make each other look like active writers.
-func ProbeState() string { return "/tmp/.map-idle-" + nonce() }
+func ProbeState() string { return probePrefix + nonce() }
 
 func nonce() string {
 	var b [8]byte
@@ -67,7 +73,14 @@ const Budget = 1500 * time.Millisecond
 // closed. Keep the trace but never inherit a cancelled deadline, and leave
 // the caller's error intact if the sandbox is unreachable.
 func Cancel(ctx context.Context, state string, run func(context.Context, []string)) {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), Budget)
+	deadline := time.Now().Add(Budget)
+	if strings.HasPrefix(state, probePrefix) {
+		deadline = time.Now().Add(ProbeCleanup)
+		if end, ok := ctx.Deadline(); ok && end.Add(ProbeCleanup).Before(deadline) {
+			deadline = end.Add(ProbeCleanup)
+		}
+	}
+	cleanup, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	run(cleanup, []string{"/bin/bash", "-p", "-c", stop, "map-cancel", state})
 }

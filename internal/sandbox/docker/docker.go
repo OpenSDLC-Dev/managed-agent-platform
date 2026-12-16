@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	gopath "path"
 	"slices"
@@ -1494,25 +1495,46 @@ func (c *container) onlyInitSession(ctx context.Context) bool {
 	if err != nil || info.ID != c.id || !info.State.Running || info.State.PID <= 0 || len(info.ExecIDs) > 0 {
 		return false
 	}
-	var top processList
-	if err := c.api.getJSON(ctx, "/containers/"+c.id+"/top?ps_args=-eo+pid,sid", &top); err != nil || !slices.Equal(top.Titles, []string{"PID", "SID"}) {
+	// The daemon can omit a parent that exits during top, before
+	// listing its child. Bracket the cgroup task count with identical
+	// sets of init-session PIDs. Any extra task requires the full check.
+	before := c.initSessionPIDs(ctx, info.State.PID)
+	if len(before) == 0 {
 		return false
 	}
-	init := strconv.Itoa(info.State.PID)
-	seen := false
+	var stats struct {
+		ID   string `json:"id"`
+		PIDs struct {
+			Current int `json:"current"`
+		} `json:"pids_stats"`
+	}
+	if err := c.api.getJSON(ctx, "/containers/"+c.id+"/stats?stream=false&one-shot=true", &stats); err != nil || stats.ID != c.id || stats.PIDs.Current != len(before) {
+		return false
+	}
+	return maps.Equal(before, c.initSessionPIDs(ctx, info.State.PID)) && ctx.Err() == nil
+}
+
+func (c *container) initSessionPIDs(ctx context.Context, initPID int) map[int]struct{} {
+	var top processList
+	if err := c.api.getJSON(ctx, "/containers/"+c.id+"/top?ps_args=-eo+pid,sid", &top); err != nil || !slices.Equal(top.Titles, []string{"PID", "SID"}) {
+		return nil
+	}
+	init := strconv.Itoa(initPID)
+	pids := make(map[int]struct{}, len(top.Processes))
 	for _, row := range top.Processes {
 		if len(row) != 2 || row[1] != init {
-			return false
+			return nil
 		}
 		pid, err := strconv.Atoi(row[0])
 		if err != nil || pid <= 0 {
-			return false
+			return nil
 		}
-		if row[0] == init {
-			seen = true
-		}
+		pids[pid] = struct{}{}
 	}
-	return seen && ctx.Err() == nil
+	if _, seen := pids[initPID]; !seen || len(pids) != len(top.Processes) {
+		return nil
+	}
+	return pids
 }
 
 func (c *container) fileWriter() sandbox.ExecFileWriter {

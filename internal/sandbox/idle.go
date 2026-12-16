@@ -17,7 +17,8 @@ var ErrSandboxBusy = errors.New("could not confirm the sandbox was idle before t
 // hooks disabled. No extra utility or lock file is required. A lost or
 // incomplete answer must never count as proof the sandbox is idle.
 func CheckIdle(ctx context.Context, quick func(context.Context) bool, run func(context.Context, []string, io.Reader, string) (ExecResult, error)) error {
-	check, cancel := context.WithTimeout(ctx, 2*time.Second)
+	// Leave part of the two seconds for the detached cleanup exec.
+	check, cancel := context.WithTimeout(ctx, 2*time.Second-execgroup.ProbeCleanup)
 	defer cancel()
 	if quick != nil && quick(check) && check.Err() == nil {
 		return nil
@@ -61,20 +62,26 @@ acknowledged() {
 }
 other_running() {
   local dir pid record state parent group session field
-  for dir in /proc/[0-9]*; do
+  local -a before after
+  before=(/proc/[0-9]*)
+  for dir in "${before[@]}"; do
     pid=${dir##*/}
     [[ $pid != 1 && $pid != "$$" ]] || continue
-    IFS= read -r record <"$dir/stat" || continue
-    read -r state parent group session _ <<<"${record##*) }"
+    record=$(<"$dir/stat") || return 0
+    read -r state parent group session _ <<<"${record##*) }" || return 0
+    [[ -n $session ]] || return 0
     [[ $state != Z && $session == "$group" && $group != 1 && $group != "$$" ]] || continue
     while IFS= read -r -d '' field; do
       if [[ $field =~ ^"` + execgroup.Env + `"("` + execgroup.Wrapper + `")?"` + execgroup.StatePrefix + `"([0-9a-f]{16}):$group$ ]]; then
         [[ $pid != "$group" ]] && acknowledged "${BASH_REMATCH[2]}" && break
         return 0
       fi
-    done <"$dir/environ"
+    done <"$dir/environ" || return 0
   done
-  return 1
+  # A parent can fork and become a zombie between the glob and its
+  # stat read. Require the same set of PIDs around the whole scan.
+  after=(/proc/[0-9]*)
+  [[ "${before[*]}" != "${after[*]}" ]]
 }
 for ((i=0;i<20;i++)); do
   other_running || { printf idle; exit 0; }

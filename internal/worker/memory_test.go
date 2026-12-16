@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -1423,15 +1424,44 @@ func TestDetachedFlushWaitsForOldWrites(t *testing.T) {
 	sb.files[memMount+"/late.md"] = "partial"
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	sb.idleErr = sandbox.ErrSandboxBusy
-	mem.flush(ctx, func() {})
-	if _, ok := h.memoryContent(t, memStoreID, "/late.md"); ok {
-		t.Fatal("flushed a partial write")
+	checks := 0
+	sb.onIdleCheck = func() {
+		checks++
+		switch checks {
+		case 1:
+			sb.idleErr = sandbox.ErrSandboxBusy
+		case 2:
+			sb.idleErr = errors.New("probe response lost")
+		case 3:
+			if _, ok := h.memoryContent(t, memStoreID, "/late.md"); ok {
+				t.Fatal("flushed a partial write")
+			}
+			sb.files[memMount+"/late.md"] = "done"
+			sb.idleErr = nil
+		}
 	}
-	sb.files[memMount+"/late.md"] = "done"
-	sb.idleErr = nil
+	// A terminal stop has just one detached flush and no later reaper.
 	mem.flush(ctx, func() {})
+	if checks != 3 {
+		t.Fatalf("shutdown made %d idle checks", checks)
+	}
+	if got := h.versionsOf(t, memStoreID, "/late.md"); !equalStrings(got, []string{"created/session_actor"}) {
+		t.Errorf("versions: %v", got)
+	}
 	if got, ok := h.memoryContent(t, memStoreID, "/late.md"); !ok || got != "done" {
 		t.Fatalf("expected settled write, got %q %t", got, ok)
 	}
+}
+
+func TestDetachedFlushStopsWhenStillBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		checks := 0
+		sb := &fakeSandbox{idleErr: sandbox.ErrSandboxBusy, onIdleCheck: func() { checks++ }}
+		mem := &memoryStores{sb: sb, mounts: []memoryRef{{}}}
+		start := time.Now()
+		mem.flush(t.Context(), func() { t.Fatal("started store work while busy") })
+		if elapsed := time.Since(start); elapsed <= 0 || elapsed > memoryFlushTimeout/2 || checks < 2 {
+			t.Fatalf("%d idle checks took %v", checks, elapsed)
+		}
+	})
 }

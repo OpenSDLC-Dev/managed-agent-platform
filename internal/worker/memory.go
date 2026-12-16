@@ -469,6 +469,27 @@ func (m *memoryStores) sync(ctx context.Context, progress func()) {
 // inside the window the sessions token is still valid after a stop.
 const memoryFlushTimeout = 30 * time.Second
 
+// A stopped worker has no reaper. Retry only the observation, reserving
+// at least half the shutdown window for the single push-only pass.
+func (m *memoryStores) waitForFlush(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, memoryFlushTimeout/2)
+	defer cancel()
+	for {
+		err := m.sb.WaitIdle(ctx)
+		if err == nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, sandbox.ErrNotFound) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 // flush is the push-only shutdown pass — the reference worker's FlushWrites,
 // run once the tools are closed on every exit, clean or not. A run that ended
 // cleanly has already synced (its baseline names what the store holds, so the
@@ -488,8 +509,8 @@ func (m *memoryStores) flush(ctx context.Context, progress func()) {
 	defer cancel()
 	ctx, span := otel.GetTracerProvider().Tracer(tracerName).Start(ctx, "memory_flush")
 	defer span.End()
-	if err := m.sb.WaitIdle(ctx); err != nil {
-		slog.WarnContext(ctx, "memory flush deferred while sandbox activity is unresolved", "session_id", m.sessionID, "err", err)
+	if err := m.waitForFlush(ctx); err != nil {
+		slog.WarnContext(ctx, "memory not flushed: sandbox activity could not be confirmed", "session_id", m.sessionID, "err", err)
 		return
 	}
 	for _, ref := range m.mounts {
