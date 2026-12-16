@@ -719,37 +719,28 @@ deliberate — omitting a host the reference admits costs a build, while adding
 one it refuses widens your sandbox past the thing this platform exists to
 match.
 
-Neither flag reads `config.packages`; setting the flag is the whole grant — an
-environment declaring `npm: ["left-pad"]` opened and refused exactly what one
-declaring nothing did, across every host that arm probed. A
-request only a flag admits is held to the platform's own address floor (no
-loopback, no link-local, no cloud metadata) on the resolved address — which
-`allowed_hosts`, being your own list, deliberately is not. The registry list
-gets one thing more, because it is the list neither you nor an agent author
-wrote: its names are resolved **absolutely** — a trailing dot on the dial
-address alone, so nothing the origin sees changes — which keeps the gate's own
-`search` domains from sitting between the admission check and the connection,
-where a cluster answering `pypi.org.<search-domain>` out of an internal zone
-would turn a curated grant into reach the list never gave
-([#596](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/596)).
-Your `allowed_hosts` and an agent's MCP endpoints resolve through your resolver
-exactly as before, because an in-cluster name there that only your search list
-completes — `nexus.infra`, say — is one somebody meant. For MCP that leaves a
-residual you should know about: a declaration's public-looking spelling is not
-a promise about where the session connects, and a credential is chosen for that
-name and then delivered wherever the dial lands — by the gate, substituting on
-plain HTTP, and by the executor on its own dial to the same URL
-([#601](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/601)).
-Every one of those dials now resolves its name **once** and holds each address
-that came back to the floor before connecting, so where a connection goes is no
-longer decided below the check that admitted it. What that does not do is change
-which answer your resolver gives, and that is the whole of the residual: a
-declared name that resolves to a **private address** still receives the
-credential chosen for it. A `search` domain completing the name into your own
-network is one way to produce that answer; split-horizon DNS serving the name
-from an internal view, or a zone somebody controls publishing an RFC 1918 record
-for it outright, are others, and the floor admits all of them by the same
-deliberate rule — your own MCP servers live on those addresses.
+**MCP endpoint names**
+
+Use a fully qualified domain name or an explicit IP address. For example,
+use `https://docs.tools.svc.cluster.local/mcp` with your actual cluster
+domain. Replace short names in stored agents and session overrides before
+upgrading. The executor checks the name again before discovery and calls.
+
+The executor and gate resolve declared MCP names as absolute DNS names
+even when the environment already allows the destination. The URL, HTTP
+Host and TLS server name stay unchanged. The gate applies this rule to the
+declared port. Other ports still follow the environment's policy. Package
+registry grants also use absolute lookups.
+
+For `allow_mcp_servers` to grant sandbox access, use an ASCII hostname
+without a final dot or an IPv4 literal. Use the ASCII A-label spelling for
+internationalized names. The executor can use IPv6 literals directly.
+Declaring an IPv6 address adds no sandbox permission.
+
+All these connections remain subject to the platform's address checks.
+Absolute lookups skip DNS search suffixes. Private answers from your
+resolver remain possible, including split-horizon DNS.
+
 **The default `unrestricted` policy admits all hosts.** The gate still
 blocks loopback, link-local and other reserved destinations, including the
 metadata address `169.254.169.254`. RFC 1918 services remain reachable.

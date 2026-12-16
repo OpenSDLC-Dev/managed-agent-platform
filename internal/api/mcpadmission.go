@@ -10,6 +10,15 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/egress"
 )
 
+// Validate both incoming declarations and stored agents from earlier versions.
+func declaredMCPHost(raw, prefix string, index int) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || !egress.ValidMCPHost(u.Hostname()) {
+		return "", errInvalid("%smcp_servers.%d.url: use a fully qualified domain name or an explicit IP address", prefix, index)
+	}
+	return u.Hostname(), nil
+}
+
 // admitMCPServers is the reference's check on the hosts an agent declares MCP
 // servers at (#571): a session whose environment's networking does not admit one
 // is refused with a 400 and never exists, where the dial-time check alone would
@@ -21,24 +30,9 @@ import (
 //
 // The message is the reference's, recorded for one server; several are joined
 // with ", " in declaration order, which is ours (docs/DIVERGENCES.md). The
-// reference extracts the host from each url, so the host is judged whatever the
-// scheme: whether the dial can use the url is the dial's question. A url with no
-// host to judge is left to the executor, which under the same policy refuses it
-// before any dial — skipping it here admits nothing. Only the session's own agent is checked: a
-// coordinator's roster members dial under the executor's check alone.
-//
-// Only a `limited` policy refuses here, because it is the only one the
-// message's advice can fix. unrestricted and a self_hosted config with no
-// networking admit everything; a type nothing recognizes — a row the API cannot
-// have written — admits nothing at the dial, whose refusal says why, where this
-// message would send its owner to a list and a flag that are not consulted.
-//
-// It reads only the two fields it judges by, and only when a server is declared,
-// so a stored config some other field of which will not decode — a tolerated
-// corrupt row — creates sessions as it did before the check existed. A type or
-// networking block that will not decode is not judged either: the executor
-// cannot decode that row, so such a session fails its first work item, as it
-// did before, rather than every create on the environment becoming a 500.
+// reference judges the host independently of the transport scheme.
+// Check stored names under every policy, including older declarations.
+// Only a limited policy adds the environment allow-list check.
 func admitMCPServers(config []byte, servers []json.RawMessage) error {
 	if len(servers) == 0 {
 		return nil
@@ -47,24 +41,24 @@ func admitMCPServers(config []byte, servers []json.RawMessage) error {
 		Type       domain.EnvironmentKind `json:"type"`
 		Networking domain.Networking      `json:"networking"`
 	}
-	if json.Unmarshal(config, &judged) != nil || judged.Networking.Type != domain.NetLimited {
-		return nil
-	}
+	limited := json.Unmarshal(config, &judged) == nil && judged.Networking.Type == domain.NetLimited
 	cfg := domain.EnvironmentConfig{Type: judged.Type, Networking: judged.Networking}
 	var blocked []string
-	for _, raw := range servers {
+	for i, raw := range servers {
 		var server struct {
 			Name string `json:"name"`
 			URL  string `json:"url"`
 		}
 		if json.Unmarshal(raw, &server) != nil {
+			return errInvalid("mcp_servers.%d: expected an MCP server", i)
+		}
+		host, err := declaredMCPHost(server.URL, "", i)
+		if err != nil {
+			return err
+		}
+		if !limited {
 			continue
 		}
-		u, err := url.Parse(server.URL)
-		if err != nil || u.Hostname() == "" {
-			continue
-		}
-		host := u.Hostname()
 		if !egress.MCPServerAdmitted(cfg, host) {
 			blocked = append(blocked, fmt.Sprintf("%q (%s)", server.Name, host))
 		}

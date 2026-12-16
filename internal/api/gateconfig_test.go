@@ -110,10 +110,9 @@ func TestGateConfigServesNetworkingAndCredentials(t *testing.T) {
 	}
 }
 
-// The sandbox half of allow_mcp_servers: the gate is told the endpoints the
-// session's agent declares MCP servers at, and only when the policy can use
-// them. A gate that is never sent an endpoint cannot be made to admit it.
-func TestGateConfigServesTheAgentsMCPEndpointsUnderTheFlag(t *testing.T) {
+// A declared endpoint needs an absolute DNS lookup even when the
+// environment already authorizes the connection on another basis.
+func TestGateConfigServesDeclaredMCPNamesForResolution(t *testing.T) {
 	for name, tc := range map[string]struct {
 		networking map[string]any
 		want       []string
@@ -123,15 +122,11 @@ func TestGateConfigServesTheAgentsMCPEndpointsUnderTheFlag(t *testing.T) {
 				"allow_mcp_servers": true},
 			[]string{"mcp.example:443"},
 		},
-		// The server's host is on the operator's list, which is what admits the
-		// session at create (#571); the endpoint is still not sent, because the
-		// list reaches the gate as itself and only the flag widens it.
 		"limited without it": {
 			map[string]any{"type": "limited", "allowed_hosts": []string{"api.example.com", "mcp.example"}},
-			nil,
+			[]string{"mcp.example:443"},
 		},
-		// Nothing to widen: every host is admitted already.
-		"unrestricted": {map[string]any{"type": "unrestricted"}, nil},
+		"unrestricted": {map[string]any{"type": "unrestricted"}, []string{"mcp.example:443"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newTestServer(t)

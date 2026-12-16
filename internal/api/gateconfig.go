@@ -163,41 +163,11 @@ func (s *server) getGateConfig(r *http.Request) (any, error) {
 	}, nil
 }
 
-// mcpGateEndpoints is the sandbox-egress half of allow_mcp_servers: the
-// endpoints the session's resolved agent declares MCP servers at, as
-// `host:port`, so a process inside the sandbox can reach the same servers the
-// platform dials on its behalf. The platform's own dial is gated separately, in
-// the executor, because it happens outside the sandbox entirely
-// (egress.MCPServerAdmitted, asked at session create, on a session update that
-// names servers, and before each dial).
-//
-// Host **and** port, unlike `allowed_hosts`: the reference widens by "MCP server
-// endpoints configured on the agent", an endpoint is what an agent declares, and
-// the two lists have different authors. An operator writing `allowed_hosts`
-// opens every port on a host deliberately; an agent author naming one MCP
-// endpoint should not thereby open the SSH port beside it.
-//
-// Nothing is sent for a policy that cannot use it: `unrestricted` admits every
-// host already, an unrecognized policy admits none and must keep admitting none,
-// and `limited` without the flag is the case the flag exists to distinguish.
-// What the gate never receives, it cannot be made to admit.
-//
-// A declared array that will not decode — including the SQL NULL a resolved
-// agent with no mcp_servers projects to — yields nothing rather than an error:
-// the gate is blocking on this response for every host it may reach, and the
-// same bytes are decoded, and complained about, by the brain and the executor,
-// which is where a session with an unreadable agent actually fails. Wholesale
-// rather than per-entry, deliberately, because that is what every other reader
-// of the array does: the brain fails the turn on an unreadable mcp_servers
-// (internal/brain, TestACorruptMCPServerSpecFailsTheTurn) and the executor's
-// decode errors, so a document nothing else will act on grants no reach here
-// either.
-//
-// The second return is how many declarations were refused, for the caller to
-// say out loud — a refusal is invisible to the sandbox, which sees only the
-// ordinary 403.
+// The gate needs the exact endpoint even under unrestricted networking
+// or an explicit allowed_hosts entry. Only allow_mcp_servers adds access.
+// Keep the existing host grammar and address floor for that grant.
 func mcpGateEndpoints(net domain.Networking, declared []byte) ([]string, int) {
-	if net.Type != domain.NetLimited || !net.AllowMCPServers {
+	if net.Type != domain.NetLimited && net.Type != domain.NetUnrestricted {
 		return nil, 0
 	}
 	var servers []struct {
@@ -206,76 +176,47 @@ func mcpGateEndpoints(net domain.Networking, declared []byte) ([]string, int) {
 	if err := json.Unmarshal(declared, &servers); err != nil {
 		return nil, 0
 	}
-	endpoints := make([]string, 0, len(servers))
+	allowed := egress.NewHostSet(net.AllowedHosts)
+	var endpoints []string
+	refused := 0
 	for _, s := range servers {
-		if e, ok := mcpEndpoint(s.URL); ok {
-			endpoints = append(endpoints, e)
+		u, err := url.Parse(s.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !egress.ValidMCPHost(u.Hostname()) {
+			refused++
+			continue
 		}
+		host := u.Hostname()
+		port, ok := endpointPort(u)
+		if !ok {
+			refused++
+			continue
+		}
+		// Existing reach only needs DNS metadata. A literal needs no
+		// search suffix handling. The flag still admits IPv4 only.
+		existing := net.Type == domain.NetUnrestricted || allowed.Match(host)
+		if ip := stdnet.ParseIP(host); ip != nil {
+			if existing && !net.AllowMCPServers {
+				continue
+			}
+			if strings.Contains(host, ":") || dialguard.IPAllowed(ip) != nil {
+				refused++
+				continue
+			}
+		}
+		if !existing {
+			if !net.AllowMCPServers {
+				continue
+			}
+			if egress.ValidateHostEntry(host) != nil {
+				refused++
+				continue
+			}
+		}
+		endpoints = append(endpoints, egress.CanonicalLookup(host)+":"+port)
 	}
-	return endpoints, len(servers) - len(endpoints)
+	return endpoints, refused
 }
 
-// mcpEndpoint reduces one declared url to the `host:port` the gate matches on,
-// or refuses it. The refusals are the declarations that would widen the gate
-// past the server they name — which is the whole risk of this list, since an
-// `mcp_servers` url passes almost no grammar (parseMCPServers requires a
-// non-empty string free of non-ASCII, and nothing more).
-func mcpEndpoint(raw string) (string, bool) {
-	// A declaration this platform would refuse to dial is not a promise of reach
-	// either: admitting its host would hand the sandbox a host the flag never
-	// named.
-	//
-	// One consequence is worth naming rather than leaving to be rediscovered.
-	// A url holding a U-label is refused at the API, as the reference refuses
-	// it (#614), but a percent-encoded one is not, and url.Parse decodes it to
-	// the U-label. The grammar below refuses that host, so such a server never
-	// enters the set. What the reference's runtime does with that url under
-	// allow_mcp_servers is unrecorded (DIVERGENCES).
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", false
-	}
-	host := u.Hostname()
-	// A wildcard means one thing in a host set and nothing at all in a URL, so
-	// `https://*.example.com/` — which an author can write today — would open
-	// every subdomain of example.com while the platform's own dial of it merely
-	// failed to resolve. It is refused first because the grammar below is an
-	// operator's, in which a `*.` prefix is a legitimate entry.
-	if strings.Contains(host, "*") {
-		return "", false
-	}
-	// The rest of the grammar is the one an operator's allowed_hosts pass, asked
-	// of the same function rather than restated: a bare hostname or an IPv4
-	// literal, so an empty host, an empty DNS label, a malformed dotted-numeric
-	// address, and an IPv6 literal are all out. The IPv6 refusal matters on its
-	// own — the gate cannot match one consistently, since a CONNECT target always
-	// carries a port and loses its brackets while a plain-HTTP url on the default
-	// port keeps them — and it is worth nothing that the two lists reach it by
-	// the same rule.
-	if egress.ValidateHostEntry(host) != nil {
-		return "", false
-	}
-	// Use the same address floor as the platform's MCP client, including its
-	// cloud metadata refusals. The gate checks names after resolution at dial time.
-	if ip := stdnet.ParseIP(host); ip != nil && dialguard.IPAllowed(ip) != nil {
-		return "", false
-	}
-	port, ok := endpointPort(u)
-	if !ok {
-		return "", false
-	}
-	// The same spelling the gate's endpointKey produces, by the same function:
-	// a no-op beyond the fold today, because ValidateHostEntry above refuses a
-	// non-ASCII host and an empty label, so neither the conversion nor the
-	// de-rooting can move this string. The two sides must agree by construction
-	// rather than by both happening to see an ASCII host with no trailing dot.
-	return egress.CanonicalLookup(host) + ":" + port, true
-}
-
-// endpointPort is the port half of an endpoint: the url's own, or the one a
-// client assumes for its scheme. A port no server can listen on is refused
-// rather than keyed into the gate's set, and the digits are canonicalized —
-// `:0443` is the port Go's dialer will resolve it to, so the entry says 443.
 func endpointPort(u *url.URL) (string, bool) {
 	raw := u.Port()
 	if raw == "" {
@@ -296,7 +237,6 @@ func endpointPort(u *url.URL) (string, bool) {
 func hostsOf(endpoints []string) []string {
 	hosts := make([]string, 0, len(endpoints))
 	for _, e := range endpoints {
-		// mcpEndpoint proved the host colon-free, so the cut always splits.
 		host, _, _ := strings.Cut(e, ":")
 		hosts = append(hosts, host)
 	}

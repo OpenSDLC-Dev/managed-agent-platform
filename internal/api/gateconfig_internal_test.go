@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -107,10 +108,7 @@ func TestEmitUnreachableCredentialsNoConflict(t *testing.T) {
 	}
 }
 
-// Every declaration that would widen the gate past the server it names is
-// refused. The list is agent-controlled and passes almost no URL grammar
-// (parseMCPServers requires a non-empty string free of non-ASCII), so this
-// reader is where the shape is decided — which is why it is driven directly.
+// Read stored declarations directly, including those predating validation.
 func TestTheGatesMCPEndpointsRefuseWhatWouldWiden(t *testing.T) {
 	limited := domain.Networking{Type: domain.NetLimited, AllowMCPServers: true}
 	declared := []byte(`[
@@ -246,5 +244,40 @@ func TestACredentialOnAPackageRegistryHostIsNotUnreachable(t *testing.T) {
 	s.emitUnreachableCredentials(context.Background(), string(on), limited(true), nil, probes)
 	if n := unreachableEventCount(t, s, on); n != 0 {
 		t.Errorf("with the flag the emitter wrote %d events, want 0", n)
+	}
+}
+
+func TestMCPResolutionMetadataDoesNotExtendTheAllowList(t *testing.T) {
+	raw := []byte(`[
+        {"url":"https://one.example:8443/mcp"},
+        {"url":"http://two.example./mcp"},
+        {"url":"http://other.test:8080/"},
+        {"url":"http://short/"},
+        {"url":"http://[2001:db8::1]:8080/"}]`)
+	listed := domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"*.example"}}
+	got, _ := mcpGateEndpoints(listed, raw)
+	if !slices.Equal(got, []string{"one.example:8443", "two.example:80"}) {
+		t.Errorf("listed DNS endpoints: %v", got)
+	}
+	got, _ = mcpGateEndpoints(domain.Networking{Type: domain.NetUnrestricted}, raw)
+	if !slices.Equal(got, []string{"one.example:8443", "two.example:80", "other.test:8080"}) {
+		t.Errorf("unrestricted DNS endpoints: %v", got)
+	}
+	listed.AllowMCPServers = true
+	got, _ = mcpGateEndpoints(listed, raw)
+	if !slices.Equal(got, []string{"one.example:8443", "two.example:80", "other.test:8080"}) {
+		t.Errorf("flag changed address classes: %v", got)
+	}
+}
+
+func TestMCPStoredAgentNeedsAQualifiedName(t *testing.T) {
+	for _, cfg := range []string{
+		`{"type":"self_hosted"}`,
+		`{"type":"cloud","networking":{"type":"unrestricted"}}`,
+		`{"type":"cloud","networking":{"type":"limited","allow_mcp_servers":true}}`,
+	} {
+		if err := admitMCPServers([]byte(cfg), []json.RawMessage{json.RawMessage(`{"name":"docs","url":"http://docs/mcp"}`)}); err == nil {
+			t.Errorf("accepted stored short name under %s", cfg)
+		}
 	}
 }

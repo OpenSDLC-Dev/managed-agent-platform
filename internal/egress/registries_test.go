@@ -47,22 +47,17 @@ func TestNoPackageRegistryEntryIsAWildcard(t *testing.T) {
 	}
 }
 
-// Only the registry class is resolved absolutely at the dial, and policy.go
-// justifies doing it class-wide with "every entry is a public multi-label
-// FQDN": rootedName hands back a single-label name or an IP literal untouched,
-// so such an entry would be silently exempt from the rooting while looking like
-// it had it. ValidateHostEntry accepts an IPv4 literal as a host entry, and an
-// internal mirror's short name is exactly the kind of thing a later commit adds
-// — so the invariant the rooting rests on is asserted here rather than assumed
-// (#596).
 func TestEveryPackageRegistryEntryIsAMultiLabelName(t *testing.T) {
 	for _, host := range egress.PackageRegistryHosts() {
 		if net.ParseIP(host) != nil {
-			t.Errorf("%q is an IP literal, which rootedName leaves unrooted (#596)", host)
+			t.Errorf("%q must be a DNS name (#596)", host)
 			continue
 		}
 		if !strings.Contains(host, ".") {
-			t.Errorf("%q is a single label, which rootedName leaves unrooted (#596)", host)
+			t.Errorf("%q must have more than one label (#596)", host)
+		}
+		if got, want := egress.AbsoluteDialAddress(host+":443"), host+".:443"; got != want {
+			t.Errorf("registry dial address %q, want %q", got, want)
 		}
 	}
 }

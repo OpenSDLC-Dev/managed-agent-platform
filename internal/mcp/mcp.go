@@ -210,15 +210,20 @@ var CallClient = guardedClient(CallTimeout)
 // request may take. Everything a customer-supplied URL makes necessary is here
 // rather than at the call sites, so neither client can be built without it.
 func guardedClient(requestTimeout time.Duration) *http.Client {
+	return clientWithDialer(requestTimeout, &dialguard.Dialer{Timeout: DialTimeout})
+}
+
+func clientWithDialer(requestTimeout time.Duration, d *dialguard.Dialer) *http.Client {
 	return &http.Client{
 		Timeout: requestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
-			DialContext: (&dialguard.Dialer{
-				Timeout: DialTimeout,
-			}).DialContext,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				// Change only the dial address. Keep the HTTP authority and TLS name.
+				return d.DialContext(ctx, network, egress.AbsoluteDialAddress(addr))
+			},
 			ForceAttemptHTTP2:      true,
 			MaxIdleConnsPerHost:    2,
 			IdleConnTimeout:        90 * time.Second,
@@ -345,6 +350,9 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 			return nil, fmt.Errorf("mcp: the server url could not be parsed: %w", parseErr.Err)
 		}
 		return nil, fmt.Errorf("mcp: the server url could not be parsed")
+	}
+	if !egress.ValidMCPHost(endpoint.Hostname()) {
+		return nil, errors.New("mcp: use a fully qualified domain name or an explicit IP address")
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
