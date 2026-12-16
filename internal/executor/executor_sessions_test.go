@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -235,7 +236,18 @@ func TestBusyReapRetainsWorkspaceAndDefersSync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, sb := materialized(t, "read_write")
 			h.prov.owned = []domain.ID{h.sid}
-			putCheckpoint(t, h)
+			saved := map[string]string{"workspace/previous.txt": "before"}
+			key := checkpointBlob(t, h, saved)
+			setMarker(t, h, "consumed", key)
+			checkSaved := func() {
+				t.Helper()
+				if state, got := markerState(t, h); state != "consumed" || got != key {
+					t.Fatalf("checkpoint marker = (%q, %q), want consumed at %q", state, got, key)
+				}
+				if got := checkpointMembers(t, h); !maps.Equal(got, saved) {
+					t.Fatalf("checkpoint = %v, want %v", got, saved)
+				}
+			}
 			if tc.archive {
 				archiveSession(t, h)
 			} else {
@@ -249,9 +261,10 @@ func TestBusyReapRetainsWorkspaceAndDefersSync(t *testing.T) {
 				if err := h.exec.reapPass(t.Context()); !errors.Is(err, blocked) {
 					t.Fatalf("reap: %v, want %v", err, blocked)
 				}
-				if _, ok := h.memoryContent(t, memStoreID, path); ok || len(h.prov.reapedSnapshot()) != 0 || !hasCheckpoint(t, h) {
-					t.Fatal("stored a partial write or lost the sandbox or checkpoint")
+				if _, ok := h.memoryContent(t, memStoreID, path); ok || len(h.prov.reapedSnapshot()) != 0 {
+					t.Fatal("stored a partial write or lost the sandbox")
 				}
+				checkSaved()
 			}
 
 			if tc.deleteWhileBusy {
@@ -266,14 +279,17 @@ func TestBusyReapRetainsWorkspaceAndDefersSync(t *testing.T) {
 			if got := h.prov.reapedSnapshot(); !slices.Equal(got, []domain.ID{h.sid}) {
 				t.Fatalf("reaped %v, want only %s", got, h.sid)
 			}
-			if got := hasCheckpoint(t, h); got == tc.deleteWhileBusy {
-				t.Errorf("checkpoint present = %t, want %t", got, !tc.deleteWhileBusy)
-			}
 			if tc.deleteWhileBusy {
+				if state, _ := markerState(t, h); state != "" || hasCheckpoint(t, h) {
+					t.Error("kept a checkpoint after deletion")
+				}
 				if _, ok := h.memoryContent(t, memStoreID, path); ok {
 					t.Error("stored an unfinished write after deletion")
 				}
-			} else if got, ok := h.memoryContent(t, memStoreID, path); !ok || got != "done" {
+				return
+			}
+			checkSaved()
+			if got, ok := h.memoryContent(t, memStoreID, path); !ok || got != "done" {
 				t.Errorf("after release: %q, present = %t", got, ok)
 			}
 		})
