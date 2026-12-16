@@ -23,15 +23,7 @@ import (
 const (
 	defaultLimit = 20
 	maxLimit     = 100
-	// The session-events list accepts limit up to 1000, not maxLimit: the
-	// reference worker's SessionToolRunner reconciles a session by listing its
-	// events with limit=1000 (checked against anthropic-sdk-go v1.70.1 —
-	// betasessiontoolrunner.go SessionToolRunner.reconcile), which a 100 cap
-	// 400s before it can run a tool. 1000 is the value the worker requests and
-	// the reference's general list convention (1 to 1000 on several SDK list
-	// params); the event-list param itself documents no explicit maximum, so
-	// this is our compatible upper bound (some cap is needed — an unbounded
-	// limit is a query-cost risk), not a proven reference cap.
+	// The worker requests 1000 events. The pinned SDK gives no upper bound.
 	maxEventLimit = 1000
 	// The deployment-runs list publishes its own cap — "Default 20, maximum
 	// 1000" — so unlike maxEventLimit this one is the reference's stated

@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
+
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
@@ -688,6 +691,43 @@ func TestSendAcceptsSessionPrefix(t *testing.T) {
 
 // --- GET /v1/sessions/{id}/events ---
 
+func TestSDKEventReconciliationPages(t *testing.T) {
+	s := newTestServer(t)
+	sid := eventsFixture(t, s)
+	batch := make([]events.NewEvent, 1001)
+	for i := range batch {
+		batch[i] = events.NewEvent{Type: domain.EventUserMessage, Payload: []byte(`{"content":[{"type":"text","text":"x"}]}`)}
+	}
+	want, err := events.NewLog(s.pool).Append(t.Context(), domain.ID(sid), batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url),
+		option.WithAPIKey(s.managementKey()), option.WithMaxRetries(0))
+	page, err := client.Beta.Sessions.Events.List(t.Context(), sid, sdk.BetaSessionEventListParams{
+		Limit: sdk.Int(1000), Order: sdk.BetaSessionEventListParamsOrderAsc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Data) != 1000 || page.NextPage == "" {
+		t.Fatalf("first page has %d events, cursor %q", len(page.Data), page.NextPage)
+	}
+	for i, ev := range page.Data {
+		if ev.ID != string(want[i].ID) {
+			t.Fatalf("event %d = %q, want %q", i, ev.ID, want[i].ID)
+		}
+	}
+	last, err := page.GetNextPage()
+	if err != nil || last == nil || len(last.Data) != 1 || last.NextPage != "" {
+		t.Fatalf("expected one event on the final page: %v", err)
+	}
+	if got := last.Data[0].ID; got != string(want[1000].ID) {
+		t.Errorf("final event = %q, want %q", got, want[1000].ID)
+	}
+}
+
 func TestListEventsPagingAndFilters(t *testing.T) {
 	s := newTestServer(t)
 	sid := eventsFixture(t, s)
@@ -813,11 +853,6 @@ func TestListEventsPagingAndFilters(t *testing.T) {
 	wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
 	status, res = s.do(http.MethodGet, path+"?limit=0", nil)
 	wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
-	// The session-events list accepts limit up to 1000 — the reference worker's
-	// SessionToolRunner reconciles by listing with limit=1000 (checked against
-	// anthropic-sdk-go v1.70.1 — betasessiontoolrunner.go
-	// SessionToolRunner.reconcile) — unlike the other lists, which cap at 100.
-	// 1001 is rejected (our compatible upper bound; see maxEventLimit).
 	status, res = s.do(http.MethodGet, path+"?limit=1000", nil)
 	if status != http.StatusOK {
 		t.Errorf("limit=1000 on events: status %d, want 200: %s", status, res)

@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -373,6 +374,17 @@ func TestFileNotFound(t *testing.T) {
 	}
 }
 
+func wantEmptyFilePage(t *testing.T, s *tserver, query string) {
+	t.Helper()
+	status, body := s.do(http.MethodGet, "/v1/files?"+query, nil)
+	want := map[string]any{
+		"data": []any{}, "next_page": nil, "has_more": false, "first_id": nil, "last_id": nil,
+	}
+	if status != http.StatusOK || !reflect.DeepEqual(body, want) {
+		t.Errorf("files?%s: got %d %v, want 200 %v", query, status, body, want)
+	}
+}
+
 func TestFileList(t *testing.T) {
 	s := newTestServer(t)
 	oct := "application/octet-stream"
@@ -446,22 +458,9 @@ func TestFileList(t *testing.T) {
 		t.Fatalf("before page = %v, want [%s %s]", pageIDs(data), ids[4], ids[3])
 	}
 
-	// scope_id matches nothing (uploads have no scope in v1).
-	status, body = s.do("GET", "/v1/files?scope_id=sesn_0000000000000000000000ok", nil)
-	if status != http.StatusOK {
-		t.Fatalf("scope list: %d %v", status, body)
-	}
-	if data := listData(t, body); len(data) != 0 {
-		t.Errorf("scope_id filter returned %d files, want 0", len(data))
-	}
-	wantFields(t, body, "data", "next_page", "has_more", "first_id", "last_id")
-
-	// Unknown cursor → empty page. Bad limit / both cursors → 400.
-	status, body = s.do("GET", "/v1/files?after_id=file_0000000000000000000000ok", nil)
-	if status != http.StatusOK || len(listData(t, body)) != 0 {
-		t.Errorf("unknown cursor: status %d, data %v", status, body["data"])
-	}
-	wantFields(t, body, "data", "next_page", "has_more", "first_id", "last_id")
+	// The uploads have no scope and neither ID names an existing row.
+	wantEmptyFilePage(t, s, "scope_id=sesn_0000000000000000000000ok")
+	wantEmptyFilePage(t, s, "after_id=file_0000000000000000000000ok")
 
 	// A cursor that actually decodes, so the exclusivity arms below reach the
 	// guard they aim at. One that does not is refused before the handler ever
@@ -547,39 +546,9 @@ func TestFileListIDs(t *testing.T) {
 		t.Errorf("ids with misses = %v, want [%s]", got, ids[1])
 	}
 
-	// Every entry a miss is an empty page, not an error — the cost of the
-	// silent-omission rule, and a shape a cursor client already stops on.
-	status, body = s.do("GET", "/v1/files?ids="+absent, nil)
-	if status != http.StatusOK {
-		t.Fatalf("all-miss ids: %d %v", status, body)
-	}
-	if got := listData(t, body); len(got) != 0 {
-		t.Errorf("all-miss ids = %v, want []", pageIDs(got))
-	}
-	wantFields(t, body, "data", "next_page", "has_more", "first_id", "last_id")
-	if body["first_id"] != nil || body["last_id"] != nil {
-		t.Errorf("empty ids page first/last = %v/%v, want null", body["first_id"], body["last_id"])
-	}
-
-	// An all-malformed request is an empty page, not an unfiltered list. This is
-	// the one arm that separates "ids was supplied" from "ids resolved to
-	// something": drop the distinction and every entry being dropped reads as no
-	// filter at all.
-	status, body = s.do("GET", "/v1/files?ids=not-a-file-id&ids=also-bad", nil)
-	if status != http.StatusOK {
-		t.Fatalf("all-malformed ids: %d %v", status, body)
-	}
-	if got := listData(t, body); len(got) != 0 {
-		t.Errorf("all-malformed ids = %v, want []: a dropped entry is not an absent filter", pageIDs(got))
-	}
-	// Not just an empty array: a regression that matched rows and then truncated
-	// them away would leave has_more true behind the same empty data.
-	if body["has_more"] != false {
-		t.Errorf("all-malformed has_more = %v, want false", body["has_more"])
-	}
-	if np := nextPageOrNull(t, body); np != "" {
-		t.Errorf("all-malformed next_page = %q, want null", np)
-	}
+	// A filter with no matches still applies when every ID is malformed.
+	wantEmptyFilePage(t, s, "ids="+absent)
+	wantEmptyFilePage(t, s, "ids=not-a-file-id&ids=also-bad")
 
 	// An empty value is not an id: ?ids= is no filter, not a filter matching
 	// nothing, so the whole list comes back.

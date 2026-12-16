@@ -3,9 +3,13 @@ package api_test
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/login"
 )
@@ -414,24 +418,29 @@ func TestMemoryVersionList(t *testing.T) {
 		status, body := s.do(http.MethodGet, "/v1/memory_stores/"+store+"/memory_versions?"+q, nil)
 		wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
 	}
+}
 
-	// The default limit is 20, and the walk visits each row exactly once.
+func TestMemoryVersionPagination(t *testing.T) {
+	s := newTestServer(t)
+	// Keep one older version from a different memory past the first page.
 	bulk := createMemoryStore(t, s, "many")
-	id := createMemory(t, s, bulk, "/churn.md", "0")["id"].(string)
-	for i := 1; i < 25; i++ {
-		if status, body := s.do(http.MethodPost, "/v1/memory_stores/"+bulk+"/memories/"+id,
-			map[string]any{"content": fmt.Sprintf("%d", i)}); status != http.StatusOK {
-			t.Fatalf("churn %d: status %d (%v)", i, status, body)
+	other := createMemory(t, s, bulk, "/other.md", "older")
+	target := createMemory(t, s, bulk, "/churn.md", "0")
+	id := target["id"].(string)
+	all := []string{other["memory_version_id"].(string), target["memory_version_id"].(string)}
+	for i := 1; i < 24; i++ {
+		status, updated := s.do(http.MethodPost, "/v1/memory_stores/"+bulk+"/memories/"+id,
+			map[string]any{"content": fmt.Sprintf("%d", i)})
+		if status != http.StatusOK {
+			t.Fatalf("churn %d: status %d (%v)", i, status, updated)
 		}
+		all = append(all, updated["memory_version_id"].(string))
 	}
-	status, body := s.do(http.MethodGet, "/v1/memory_stores/"+bulk+"/memory_versions", nil)
-	if n := len(listData(t, body)); status != http.StatusOK || n != 20 {
-		t.Fatalf("default limit: status %d, %d rows", status, n)
-	}
-	wantCursor(t, body)
+	stampVersions(t, s, bulk, all...)
+	slices.Reverse(all)
 	// "Listing with view=full caps limit at 20" — silently, as it does on the
 	// memories list; view=basic keeps the caller's own limit.
-	status, body = s.do(http.MethodGet, "/v1/memory_stores/"+bulk+"/memory_versions?view=full&limit=100", nil)
+	status, body := s.do(http.MethodGet, "/v1/memory_stores/"+bulk+"/memory_versions?view=full&limit=100", nil)
 	if n := len(listData(t, body)); status != http.StatusOK || n != 20 {
 		t.Fatalf("view=full limit: status %d, %d rows — want 20 and a cursor", status, n)
 	}
@@ -440,24 +449,53 @@ func TestMemoryVersionList(t *testing.T) {
 	if n := len(listData(t, body)); status != http.StatusOK || n != 25 {
 		t.Fatalf("view=basic limit=100: status %d, %d rows, want 25", status, n)
 	}
-	seen := map[string]bool{}
-	query := "/v1/memory_stores/" + bulk + "/memory_versions?limit=7"
-	for page := 0; page < 5; page++ {
-		status, body = s.do(http.MethodGet, query, nil)
-		if status != http.StatusOK {
-			t.Fatalf("page %d: status %d (%v)", page, status, body)
-		}
-		for _, row := range listData(t, body) {
-			seen[row["id"].(string)] = true
-		}
-		cursor := nextPage(t, body)
-		if cursor == "" {
-			break
-		}
-		query = "/v1/memory_stores/" + bulk + "/memory_versions?limit=7&page=" + cursor
-	}
-	if len(seen) != 25 {
-		t.Errorf("the paged walk visited %d versions, want 25", len(seen))
+	client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url),
+		option.WithAPIKey(s.managementKey()), option.WithMaxRetries(0))
+	for _, tc := range []struct {
+		name   string
+		filter bool
+		limit  int
+	}{
+		{"default", false, 0},
+		{"filtered", true, 0},
+		{"filtered five", true, 5},
+		{"five", false, 5},
+		{"seven", false, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params sdk.BetaMemoryStoreMemoryVersionListParams
+			want := all
+			if tc.filter {
+				params.MemoryID = sdk.String(id)
+				want = all[:24]
+			}
+			size := 20
+			if tc.limit != 0 {
+				size = tc.limit
+				params.Limit = sdk.Int(int64(size))
+			}
+			page, err := client.Beta.MemoryStores.MemoryVersions.List(t.Context(), bulk, params)
+			offset := 0
+			for len(want) > 0 {
+				n := min(size, len(want))
+				if err != nil || page == nil || len(page.Data) != n {
+					t.Fatalf("after %d versions, wanted a page of %d: %v", offset, n, err)
+				}
+				for i, v := range page.Data {
+					if v.ID != want[i] || tc.filter && v.MemoryID != id {
+						t.Fatalf("unexpected version %q at offset %d", v.ID, offset)
+					}
+					offset++
+				}
+				want = want[n:]
+				if (page.NextPage != "") != (len(want) > 0) {
+					t.Fatalf("cursor %q with %d versions left", page.NextPage, len(want))
+				}
+				if len(want) > 0 {
+					page, err = page.GetNextPage()
+				}
+			}
+		})
 	}
 }
 

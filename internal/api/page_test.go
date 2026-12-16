@@ -434,37 +434,36 @@ func TestListTerminalPageEnvelope(t *testing.T) {
 		}
 		return body
 	}
-	// lastPage holds a page to its route's envelope; a sessions page reached
-	// through a cursor also carries the prev_page leading back.
-	lastPage := func(t *testing.T, env listEnvelope, body map[string]any, prev bool) {
+	checkPage := func(t *testing.T, env listEnvelope, body map[string]any, prev, more bool) {
 		t.Helper()
-		switch env {
-		case omitsNext:
-			keys := []string{"data"}
-			if prev {
-				keys = append(keys, "prev_page")
+		keys := []string{"data"}
+		if prev {
+			keys = append(keys, "prev_page")
+			if token, _ := body["prev_page"].(string); token == "" {
+				t.Error("missing previous page cursor")
 			}
-			wantExactKeys(t, body, keys...)
-			nextPage(t, body)
-		case memoriesNext:
-			wantExactKeys(t, body, "data", "prefixes")
-			nextPage(t, body)
+		}
+		if env == memoriesNext {
+			keys = append(keys, "prefixes")
 			wantEmptyPrefixes(t, body)
-		case nullNext:
-			wantExactKeys(t, body, "data", "next_page")
-		case filesNext:
-			wantExactKeys(t, body, "data", "next_page", "has_more", "first_id", "last_id")
-		case adminKeyIDs:
-			wantExactKeys(t, body, "data", "has_more", "first_id", "last_id")
-			if body["has_more"] != false {
-				t.Error("terminal Admin API key page has more results")
+		}
+		if env == filesNext || env == adminKeyIDs {
+			keys = append(keys, "has_more", "first_id", "last_id")
+			rows := listData(t, body)
+			if body["first_id"] != rows[0]["id"] || body["last_id"] != rows[len(rows)-1]["id"] {
+				t.Errorf("first_id and last_id must match the page boundaries")
+			}
+			if body["has_more"] != more {
+				t.Errorf("has_more = %v, want %v", body["has_more"], more)
 			}
 		}
-		if env == nullNext || env == filesNext {
-			if c := nextPageOrNull(t, body); c != "" {
-				t.Errorf("last page next_page = %q, want null", c)
+		if env == nullNext || env == filesNext || (more && env != adminKeyIDs) {
+			keys = append(keys, "next_page")
+			if !more && body["next_page"] != nil {
+				t.Errorf("last page next_page = %v, want null", body["next_page"])
 			}
 		}
+		wantExactKeys(t, body, keys...)
 	}
 
 	for pattern, env := range listRoutes {
@@ -474,28 +473,32 @@ func TestListTerminalPageEnvelope(t *testing.T) {
 				t.Fatalf("no fixture path for %s", pattern)
 			}
 			whole := get(t, pattern, path)
-			n := len(listData(t, whole))
+			all := listData(t, whole)
+			n := len(all)
 			if n < 2 || n >= 20 {
 				t.Fatalf("the fixture holds %d rows, want 2 to 19 so the default page is the last", n)
 			}
-			lastPage(t, env, whole, false)
+			checkPage(t, env, whole, false, false)
 			query := path + "?limit=1"
-			for i := range n {
+			for i, want := range all {
 				body := get(t, pattern, query)
-				if got := len(listData(t, body)); got != 1 {
-					t.Fatalf("page %d of %d holds %d rows, want 1: %v", i+1, n, got, body)
+				rows := listData(t, body)
+				if len(rows) != 1 {
+					t.Fatalf("page %d of %d holds %d rows, want 1", i+1, n, len(rows))
 				}
-				if i == n-1 {
-					lastPage(t, env, body, pattern == "/v1/sessions" && i > 0)
+				// Agent versions share the agent ID.
+				got := rows[0]
+				if id, _ := got["id"].(string); id == "" || id != want["id"] || got["version"] != want["version"] {
+					t.Fatalf("page %d got (%v, %v), want (%v, %v)", i+1, id, got["version"], want["id"], want["version"])
+				}
+				more := i+1 < n
+				checkPage(t, env, body, pattern == "/v1/sessions" && i > 0, more)
+				if !more {
 					break
-				}
-				if env == memoriesNext {
-					wantExactKeys(t, body, "data", "next_page", "prefixes")
-					wantEmptyPrefixes(t, body)
 				}
 				if env == adminKeyIDs {
 					lastID, _ := body["last_id"].(string)
-					if body["has_more"] != true || lastID == "" {
+					if lastID == "" {
 						t.Fatal("missing Admin API key cursor before the terminal page")
 					}
 					query = path + "?limit=1&after_id=" + url.QueryEscape(lastID)
