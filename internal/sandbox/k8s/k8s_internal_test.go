@@ -3495,25 +3495,79 @@ func TestReadRangeFrameAndLimits(t *testing.T) {
 		{sandbox.LineRange{Start: 2, End: 1}, 3, 1, "", nil},
 		{sandbox.LineRange{Start: 1<<63 - 1, End: 1<<63 - 1}, 6, 3, "", nil},
 	} {
-		f := sandbox.NewFrame("read")
-		args := readRangeArgv(f, p, tc.lines, tc.scan, tc.out)
-		cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
-		out, msg := &cappedBuffer{limit: readRoom}, &cappedBuffer{limit: readRoom}
-		cmd.Env, cmd.Stdout, cmd.Stderr = env, out, msg
-		if err := cmd.Run(); err != nil {
-			t.Fatal(err)
-		}
-		b, err := readAnswer(p, f, tc.out+1, 0, out, msg)
-		if err == nil {
-			b, err = readRangeData(b, tc.lines)
-		}
+		b, err := runRangeScript(t, env, p, tc.lines, tc.scan, tc.out)
 		if !errors.Is(err, tc.err) || string(b) != tc.want {
 			t.Errorf("%+v got %q, %v", tc, b, err)
 		}
 	}
-	for _, b := range [][]byte{nil, []byte("x")} {
+	for _, b := range [][]byte{nil, []byte("x"), []byte("0x")} {
 		if _, err := readRangeData(b, sandbox.LineRange{}); !errors.Is(err, sandbox.ErrOutputLost) {
-			t.Fatalf("bad prefix: %v", err)
+			t.Fatalf("bad scan marker: %v", err)
 		}
 	}
+}
+
+// Change the file just after the first head inherits the open descriptor.
+// A prior stat may describe neither the data read nor the remaining bytes.
+func TestReadRangeChangingFile(t *testing.T) {
+	head, err := exec.LookPath("head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	const shim = `#!/bin/sh
+set -e
+if [ "$1" = -c ] && [ "$2" = 4 ]; then
+    case "$CHANGE" in
+        grow) printf 'b\000tail\n' >> "$SOURCE" ;;
+        shrink) printf 'a\nbb' > "$SOURCE" ;;
+        replace) printf 'a\nother\n' > "$SOURCE.next"; mv "$SOURCE.next" "$SOURCE" ;;
+    esac
+fi
+exec "$REAL_HEAD" "$@"
+`
+	if err := os.WriteFile(dir+"/head", []byte(shim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		change, initial, after, want string
+		err                          error
+	}{
+		{"grow", "a\nb", "a\nbb\x00tail\n", "", sandbox.ErrRangeScanLimit},
+		{"shrink", "a\nbbXX\n", "a\nbb", "bb", nil},
+		{"replace", "a\nb", "a\nother\n", "b", nil},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			p := t.TempDir() + "/source"
+			if err := os.WriteFile(p, []byte(tc.initial), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := append(hookedEnv(t, gnuStatEnv(t)), "REAL_HEAD="+head, "SOURCE="+p, "CHANGE="+tc.change)
+			b, err := runRangeScript(t, env, p, sandbox.LineRange{Start: 2, End: 2}, 4, 8)
+			if !errors.Is(err, tc.err) || string(b) != tc.want {
+				t.Errorf("got %q, %v, want %q, %v", b, err, tc.want, tc.err)
+			}
+			if data, err := os.ReadFile(p); err != nil || string(data) != tc.after {
+				t.Fatalf("change did not land: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func runRangeScript(t *testing.T, env []string, p string, lines sandbox.LineRange, scan, limit int64) ([]byte, error) {
+	t.Helper()
+	f := sandbox.NewFrame("read")
+	args := readRangeArgv(f, p, lines, scan, limit)
+	cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
+	out, msg := &cappedBuffer{limit: readRoom}, &cappedBuffer{limit: readRoom}
+	cmd.Env, cmd.Stdout, cmd.Stderr = env, out, msg
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := readAnswer(p, f, limit+1, 0, out, msg)
+	if err != nil {
+		return nil, err
+	}
+	return readRangeData(b, lines)
 }

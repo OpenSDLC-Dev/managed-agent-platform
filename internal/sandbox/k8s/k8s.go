@@ -1700,14 +1700,21 @@ func readRangeArgv(f sandbox.Frame, path string, lines sandbox.LineRange, scanLi
 }
 
 func readRangeData(b []byte, lines sandbox.LineRange) ([]byte, error) {
-	if len(b) == 0 || (b[0] != '0' && b[0] != '1') {
+	if len(b) == 0 {
 		return nil, sandbox.ErrOutputLost
 	}
-	_, count := lines.Bounds()
-	if b[0] == '1' && int64(bytes.Count(b[1:], []byte{'\n'})) < count {
-		return nil, sandbox.ErrRangeScanLimit
+	data, more := b[:len(b)-1], b[len(b)-1]
+	switch more {
+	case '0':
+	case '1':
+		_, count := lines.Bounds()
+		if int64(bytes.Count(data, []byte{'\n'})) < count {
+			return nil, sandbox.ErrRangeScanLimit
+		}
+	default:
+		return nil, sandbox.ErrOutputLost
 	}
-	return b[1:], nil
+	return data, nil
 }
 
 func (pd *pod) readFramed(ctx context.Context, path string, f sandbox.Frame, maxBytes int64, argv []string) ([]byte, error) {
@@ -1938,10 +1945,10 @@ if [ -h "$f" ]; then exit 12; fi
 if [ ! -e "$f" ]; then __map_path_fault "$f"; exit 10; fi
 if [ -d "$f" ]; then exit 11; fi
 if [ ! -f "$f" ]; then exit 12; fi
-sz=$(stat -c %s "$f") || exit 1
 `
 
 const readScript = readFileProbe + `
+sz=$(stat -c %s "$f") || exit 1
 if [ "$sz" -gt "$2" ]; then exit 13; fi
 cat "$f" || exit 1
 `
@@ -1950,15 +1957,19 @@ cat "$f" || exit 1
 // writers may receive SIGPIPE (141) when a later head has all it needs.
 // Any other failure, including failure of the final writer, fails the read.
 const readRangeScript = readFileProbe + `
-if [ "$sz" -gt "$2" ]; then printf 1; else printf 0; fi
-if [ "$4" -eq 0 ]; then exit 0; fi
+if [ "$4" -eq 0 ]; then printf 0; exit 0; fi
 export LC_ALL=C
-command head -c "$2" <"$f" | command tail -n "+$3" | command head -n "$4" | command head -c "$5"
+exec 3<"$f" || exit 1
+command head -c "$2" <&3 | command tail -n "+$3" | command head -n "$4" | command head -c "$5"
 stages=("${PIPESTATUS[@]}")
 [ "${stages[3]}" = 0 ] || exit 1
 for code in "${stages[@]:0:3}"; do
     case "$code" in 0|141) ;; *) exit 1 ;; esac
 done
+# Probe the same open file at the offset left by head. A size check
+# before the pipeline can miss growth or refer to a different file.
+more=$(set -o pipefail; command head -c 1 <&3 | command wc -c) || exit 1
+printf '%d' "$more" || exit 1
 `
 
 func streams(out, msg *cappedBuffer, code int) sandbox.ExecResult {
