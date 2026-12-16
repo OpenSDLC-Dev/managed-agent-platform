@@ -42,7 +42,7 @@ func recoverBaseline(ctx context.Context, db rowQueryer, sb sandbox.Sandbox, sid
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errRefreshDB, err)
 	}
 	through, err := st.appliedThrough(ctx, sb)
 	if err != nil {
@@ -133,7 +133,7 @@ func (st *storeSync) withReceipts() []sandbox.FileWrite {
 
 // A database error can mean loss of the connection that owns the sandbox
 // lock. Neither a failed file write nor a superseded revision implies that.
-var errRefreshDB = errors.New("record memory refresh in database")
+var errRefreshDB = errors.New("memory refresh database operation")
 
 // A failed batch may stop between a rename and its receipt, or
 // midway through the removals. While still holding the sandbox lock,

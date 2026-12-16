@@ -1,0 +1,1 @@
+- A database error during the last memory sync now keeps the sandbox available before cleanup or Gate migration. Retrying saves outstanding changes without creating duplicate versions in other stores.
