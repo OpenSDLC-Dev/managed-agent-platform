@@ -9,7 +9,8 @@
 # depth-match, so nothing leaked — this is about context size and stale
 # artifacts (coverage.out below is root-only).
 .claude/worktrees
-# The local hook cache is not a build input.
+# Local verification results and hook cache.
+/.verify
 /.impeccable/hook.cache.json
 **/.env
 **/.env.*

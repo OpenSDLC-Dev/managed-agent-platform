@@ -12,10 +12,8 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 )
 
-// Removing the root cache exclusion must fail this test; excluding its whole
-// directory or matching the same path at every depth must fail it too. Only the
-// ignore rules come from the checkout. No local cache contents enter the probe.
-func TestDockerContextExcludesOnlyRootHookCache(t *testing.T) {
+// Only the ignore rules come from the checkout. The build uses synthetic files.
+func TestDockerContextExcludesLocalArtifacts(t *testing.T) {
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate the repo root")
@@ -27,11 +25,15 @@ func TestDockerContextExcludesOnlyRootHookCache(t *testing.T) {
 	contextDir, outputDir := t.TempDir(), t.TempDir()
 	const marker = "synthetic public context marker\n"
 	const cache = ".impeccable/hook.cache.json"
-	kept := []string{"context-marker.txt", ".impeccable/keep.txt", "nested/" + cache}
+	const proof = ".verify/proof/run/full.log"
+	excluded := []string{cache, ".verify/.verify-stamp.json", proof}
+	kept := []string{"context-marker.txt", ".impeccable/keep.txt", "nested/" + cache, "nested/" + proof, ".verify-example/keep.txt"}
 	files := map[string]string{
 		"Dockerfile":    "FROM scratch\nCOPY . /context/\n",
 		".dockerignore": string(ignore),
-		cache:           marker,
+	}
+	for _, name := range excluded {
+		files[name] = marker
 	}
 	for _, name := range kept {
 		files[name] = marker
@@ -57,8 +59,10 @@ func TestDockerContextExcludesOnlyRootHookCache(t *testing.T) {
 		t.Fatalf("build synthetic Docker context: %v\n%s", err, out)
 	}
 	t.Logf("synthetic Docker context %s exported to %s\n%s", contextDir, outputDir, out)
-	if _, err := os.Lstat(filepath.Join(outputDir, "context", filepath.FromSlash(cache))); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("COPY included root hook cache or could not check its absence: %v", err)
+	for _, name := range excluded {
+		if _, err := os.Lstat(filepath.Join(outputDir, "context", filepath.FromSlash(name))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("COPY included %s or could not check its absence: %v", name, err)
+		}
 	}
 	for _, name := range kept {
 		got, err := os.ReadFile(filepath.Join(outputDir, "context", filepath.FromSlash(name)))
