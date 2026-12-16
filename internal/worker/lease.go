@@ -764,13 +764,16 @@ beats:
 			cancel()
 			return hbExitStalled, extended
 		}
-		// Bound each call so a hung heartbeat cannot silently let the lease lapse,
-		// but never below a second: the derived interval is already clamped to
-		// [1s, 30s], so this floor only guards a very short configured interval
-		// (tests) from timing out a real HTTP+DB round trip.
-		callTimeout := interval
-		if callTimeout < time.Second {
-			callTimeout = time.Second
+		// A short configured interval still needs room for a round trip.
+		// A retry, however, can have less than a second left after backoff.
+		callTimeout := max(interval, time.Second)
+		if failures > 0 {
+			callTimeout = min(callTimeout, ttl-time.Since(lastSuccess))
+			if callTimeout <= 0 {
+				slog.Warn("worker: heartbeat stale beyond lease TTL, releasing", "work", workID)
+				cancel()
+				return hbExitLeaseLost, extended
+			}
 		}
 		opts := []option.RequestOption{option.WithRequestTimeout(callTimeout)}
 		if work.reportsDispatch {
@@ -858,13 +861,6 @@ beats:
 		case <-checkStop:
 			break beats
 		case <-time.After(wait):
-			if failures > 0 && time.Since(lastSuccess) >= ttl {
-				// A retry scheduled at or beyond expiry can no longer renew
-				// this lease in time. Release it without another request.
-				slog.Warn("worker: heartbeat stale beyond lease TTL, releasing", "work", workID, "err", err)
-				cancel()
-				return hbExitLeaseLost, extended
-			}
 		}
 	}
 	// A 409 alone can also mean lease loss. Only finish a stop for

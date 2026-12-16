@@ -312,65 +312,84 @@ func TestWorkerDispatchConflict(t *testing.T) {
 // Exercise the SDK's actual retry path on a virtual clock. A 503 can
 // arrive before or after we learn that a start was disputed.
 func TestWorkerHeartbeatDispatchRetry(t *testing.T) {
-	for _, mode := range []string{"claim", "renew", "retry-after", "backing-off", "disputed", "expiry", "legacy"} {
-		t.Run(mode, func(t *testing.T) {
+	type beat struct {
+		status         int
+		body           string
+		after, afterMS string
+		block          bool
+	}
+	active := func(ttl string) beat {
+		return beat{status: 200, body: `{"state":"active","lease_extended":true,"ttl_seconds":` + ttl + `,"last_heartbeat":"2026-01-01T00:00:00Z"}`}
+	}
+	stop := beat{status: 200, body: `{"state":"stopping","lease_extended":false}`}
+	transient := beat{status: 503}
+	hung := beat{block: true}
+	for _, tc := range []struct {
+		name                                string
+		beats                               []beat
+		legacy, extended, disputed, expired bool
+		signalAfter                         time.Duration
+		minTime, maxTime                    time.Duration
+	}{
+		{name: "claim", beats: []beat{transient, transient, stop}, minTime: 750 * time.Millisecond, maxTime: 2 * time.Second},
+		{name: "legacy", beats: []beat{transient, transient, stop}, legacy: true, minTime: time.Second, maxTime: 2 * time.Second},
+		{name: "renew", beats: []beat{active("2"), transient, stop}, extended: true, minTime: 1250 * time.Millisecond, maxTime: 1500 * time.Millisecond},
+		{name: "recovered", beats: []beat{transient, transient, active("6"), transient, transient, stop}, extended: true, minTime: 4500 * time.Millisecond, maxTime: 6 * time.Second},
+		{name: "retry-after", beats: []beat{{status: 503, after: "2"}, stop}, minTime: 2 * time.Second, maxTime: 2 * time.Second},
+		{name: "backing-off", beats: []beat{{status: 503, after: "20"}}, disputed: true, signalAfter: time.Second, minTime: time.Second, maxTime: time.Second},
+		{name: "disputed", beats: []beat{transient}, disputed: true},
+		{name: "expiry", beats: []beat{{status: 503, after: "60"}}, expired: true, minTime: heartbeatCap, maxTime: heartbeatCap},
+		{name: "claim-timeout", beats: []beat{{status: 503, after: "29"}, hung}, expired: true, minTime: heartbeatCap, maxTime: heartbeatCap},
+		{name: "renew-timeout", beats: []beat{active("2"), {status: 503, afterMS: "750"}, hung}, extended: true, expired: true, minTime: 2 * time.Second, maxTime: 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
 				defer cancel()
-				signal := make(chan struct{})
-				if mode == "legacy" {
-					signal = nil
+				var signal chan struct{}
+				if !tc.legacy {
+					signal = make(chan struct{})
 				}
-				work := &workerClaim{BetaSelfHostedWork: &sdk.BetaSelfHostedWork{ID: "work_a", Data: sdk.BetaSessionWorkData{ID: "session_a"}}, reportsDispatch: signal != nil}
+				work := &workerClaim{BetaSelfHostedWork: &sdk.BetaSelfHostedWork{ID: "work_a", Data: sdk.BetaSessionWorkData{ID: "session_a"}}, reportsDispatch: !tc.legacy}
 				start := time.Now()
 				beats, reads := 0, 0
 				client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL("http://worker.invalid/"),
 					option.WithMiddleware(func(r *http.Request, _ option.MiddlewareNext) (*http.Response, error) {
 						h := http.Header{"Content-Type": {"application/json"}}
-						reply := func(status int, body string) (*http.Response, error) {
+						response := func(status int, body string) (*http.Response, error) {
 							return &http.Response{Request: r, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 						}
 						switch r.Method + " " + r.URL.Path {
 						case "GET /v1/environments/env_a/work/work_a":
 							reads++
-							return reply(200, `{"id":"work_a","environment_id":"env_a","state":"stopping","data":{"id":"session_a","type":"session"}}`)
+							return response(200, `{"id":"work_a","environment_id":"env_a","state":"stopping","data":{"id":"session_a","type":"session"}}`)
 						case "POST /v1/environments/env_a/work/work_a/heartbeat":
+							if beats == len(tc.beats) {
+								t.Fatalf("unexpected heartbeat %d after %s", beats+1, time.Since(start))
+							}
+							b := tc.beats[beats]
 							beats++
-							switch mode {
-							case "disputed":
-								if beats == 1 {
+							if tc.disputed {
+								if tc.signalAfter == 0 {
 									close(signal)
-									return reply(503, "{}")
-								}
-							case "backing-off":
-								if beats == 1 {
-									h.Set("Retry-After", "20")
-									time.AfterFunc(time.Second, func() { close(signal) })
-									return reply(503, "{}")
-								}
-							case "expiry":
-								if beats == 1 {
-									h.Set("Retry-After", "60")
-									return reply(503, "{}")
-								}
-							case "renew":
-								if beats == 1 {
-									return reply(200, `{"state":"active","lease_extended":true,"ttl_seconds":2,"last_heartbeat":"2026-01-01T00:00:00Z"}`)
-								}
-								if beats == 2 {
-									return reply(503, "{}")
-								}
-							case "retry-after":
-								if beats == 1 {
-									h.Set("Retry-After", "2")
-									return reply(503, "{}")
-								}
-							case "claim", "legacy":
-								if beats <= 2 {
-									return reply(503, "{}")
+								} else {
+									time.AfterFunc(tc.signalAfter, func() { close(signal) })
 								}
 							}
-							return reply(200, `{"state":"stopping","lease_extended":false}`)
+							if b.block {
+								<-r.Context().Done()
+								return nil, r.Context().Err()
+							}
+							if b.after != "" {
+								h.Set("Retry-After", b.after)
+							}
+							if b.afterMS != "" {
+								h.Set("Retry-After-Ms", b.afterMS)
+							}
+							if b.status == 503 {
+								return response(503, "{}")
+							}
+							return response(b.status, b.body)
 						default:
 							t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
 							return nil, context.Canceled
@@ -379,28 +398,15 @@ func TestWorkerHeartbeatDispatchRetry(t *testing.T) {
 				w := NewWorker(client, nil, Config{WorkerID: "probe", EnvironmentID: "env_a"})
 				exit, extended := w.heartbeat(ctx, cancel, work, newProgress(), signal)
 				elapsed := time.Since(start)
-				if mode == "expiry" {
-					if exit != hbExitLeaseLost || extended || beats != 1 || reads != 0 || elapsed != heartbeatCap {
-						t.Fatalf("expired lease: exit %v extended %v, %d beats and %d reads after %s", exit, extended, beats, reads, elapsed)
-					}
-					return
+				wantExit, wantReads := hbExitStopRequested, 0
+				if tc.expired {
+					wantExit = hbExitLeaseLost
 				}
-				if exit != hbExitStopRequested || extended != (mode == "renew") {
-					t.Fatalf("exit=%v extended=%v", exit, extended)
+				if tc.disputed {
+					wantReads = 1
 				}
-				switch mode {
-				case "disputed", "backing-off":
-					if beats != 1 || reads != 1 || elapsed > time.Second {
-						t.Fatalf("disputed start: %d beats and %d reads after %s", beats, reads, elapsed)
-					}
-				case "retry-after":
-					if beats != 2 || reads != 0 || elapsed != 2*time.Second {
-						t.Fatalf("server wait: %d beats and %d reads after %s", beats, reads, elapsed)
-					}
-				default:
-					if beats != 3 || reads != 0 || elapsed <= 0 || elapsed >= 2*time.Second {
-						t.Fatalf("recovery: %d beats and %d reads after %s", beats, reads, elapsed)
-					}
+				if exit != wantExit || extended != tc.extended || beats != len(tc.beats) || reads != wantReads || elapsed < tc.minTime || elapsed > tc.maxTime {
+					t.Errorf("exit %v extended %v, %d beats and %d reads after %s, want %v %v, %d beats and %d reads in [%s, %s]", exit, extended, beats, reads, elapsed, wantExit, tc.extended, len(tc.beats), wantReads, tc.minTime, tc.maxTime)
 				}
 			})
 		})
