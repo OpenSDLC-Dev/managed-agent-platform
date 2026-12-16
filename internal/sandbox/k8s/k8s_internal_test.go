@@ -3473,3 +3473,152 @@ func TestTheBatchesShedOutlivesTheCallerThatWentAway(t *testing.T) {
 		t.Errorf("the exec ran %q, want it given a batch's bookkeeping paths", commands[0])
 	}
 }
+
+func TestReadRangeFrameAndLimits(t *testing.T) {
+	env := hookedEnv(t, nil)
+	p := t.TempDir() + "/-file\t's name"
+	if err := os.WriteFile(p, []byte("a\nbb\nc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		lines     sandbox.LineRange
+		scan, out int64
+		want      string
+		err       error
+	}{
+		{sandbox.LineRange{Start: 2, End: 2}, 5, 3, "bb\n", nil},
+		{sandbox.LineRange{Start: 2, End: 2}, 4, 3, "", sandbox.ErrRangeScanLimit},
+		{sandbox.LineRange{Start: 2, End: 2}, 4, 1, "", sandbox.ErrFileTooLarge},
+		{sandbox.LineRange{Start: 2, End: 2}, 4, 2, "", sandbox.ErrRangeScanLimit},
+		{sandbox.LineRange{Start: 2, End: 2}, 5, 2, "", sandbox.ErrFileTooLarge},
+		{sandbox.LineRange{Start: 2, End: -1}, 6, 4, "bb\nc", nil},
+		{sandbox.LineRange{Start: 2, End: 1}, 3, 1, "", nil},
+		{sandbox.LineRange{Start: 1<<63 - 1, End: 1<<63 - 1}, 6, 3, "", nil},
+	} {
+		b, err := runRangeScript(t, env, p, tc.lines, tc.scan, tc.out)
+		if !errors.Is(err, tc.err) || string(b) != tc.want {
+			t.Errorf("%+v got %q, %v", tc, b, err)
+		}
+	}
+	for _, b := range [][]byte{nil, []byte("x"), []byte("0x")} {
+		if _, err := readRangeData(b, sandbox.LineRange{}); !errors.Is(err, sandbox.ErrOutputLost) {
+			t.Fatalf("bad scan marker: %v", err)
+		}
+	}
+}
+
+// Change the open file before the source read or after its last byte.
+// Neither a prior stat nor a subsequent probe of the file is authoritative.
+func TestReadRangeChangingFile(t *testing.T) {
+	head, err := exec.LookPath("head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	const shim = `#!/bin/sh
+set -e
+if [ "$1" = -c ] && [ "$2" = 5 ]; then
+    case "$CHANGE" in
+        grow) printf 'b\000tail\n' >> "$SOURCE" ;;
+        shrink) printf 'a\nbb' > "$SOURCE" ;;
+        replace) printf 'a\nother\n' > "$SOURCE.next"; mv "$SOURCE.next" "$SOURCE" ;;
+    esac
+fi
+if [ "$1" = -c ] && [ "$2" = 1 ]; then
+    case "$CHANGE" in
+        appendAfterEOF) printf 'cdef\n' >> "$SOURCE" ;;
+        truncateAfterRead) printf 'a\nb' > "$SOURCE" ;;
+    esac
+fi
+exec "$REAL_HEAD" "$@"
+`
+	if err := os.WriteFile(dir+"/head", []byte(shim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		change, initial, after, want string
+		err                          error
+	}{
+		{"grow", "a\nb", "a\nbb\x00tail\n", "", sandbox.ErrRangeScanLimit},
+		{"shrink", "a\nbbXX\n", "a\nbb", "bb", nil},
+		{"replace", "a\nb", "a\nother\n", "b", nil},
+		{"appendAfterEOF", "a\nb", "a\nbcdef\n", "b", nil},
+		{"truncateAfterRead", "a\nbXYZ\n", "a\nb", "", sandbox.ErrRangeScanLimit},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			p := t.TempDir() + "/source"
+			if err := os.WriteFile(p, []byte(tc.initial), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := append(hookedEnv(t, nil), "REAL_HEAD="+head, "SOURCE="+p, "CHANGE="+tc.change)
+			b, err := runRangeScript(t, env, p, sandbox.LineRange{Start: 2, End: 2}, 4, 8)
+			if !errors.Is(err, tc.err) || string(b) != tc.want {
+				t.Errorf("got %q, %v, want %q, %v", b, err, tc.want, tc.err)
+			}
+			if data, err := os.ReadFile(p); err != nil || string(data) != tc.after {
+				t.Fatalf("change did not land: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+// A filter can fail after printing plausible data. Only a failure that
+// repeats on known input identifies an incompatible image. Never accept
+// the partial bytes or treat a utility's exit 13 as a size refusal.
+func TestReadRangePipelineFailure(t *testing.T) {
+	for _, tool := range []string{"head", "dd", "tail", "wc"} {
+		t.Run(tool, func(t *testing.T) {
+			real, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			const shim = `#!/bin/sh
+if [ "$TOOL" = head ] && [ "$2" != 5 ]; then exec "$REAL" "$@"; fi
+if [ -f "$ONCE" ]; then exec "$REAL" "$@"; fi
+"$REAL" "$@" || exit 1
+if [ -n "$ONCE" ]; then : >"$ONCE"; fi
+exit 13
+`
+			if err := os.WriteFile(dir+"/"+tool, []byte(shim), 0755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			p := dir + "/source"
+			if err := os.WriteFile(p, []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := append(hookedEnv(t, nil), "TOOL="+tool, "REAL="+real)
+			read := func(once string) ([]byte, error) {
+				return runRangeScript(t, append(env, "ONCE="+once), p, sandbox.LineRange{}, 4, 8)
+			}
+			if data, err := read(""); len(data) != 0 || !errors.Is(err, sandbox.ErrRangeUnsupported) {
+				t.Errorf("incompatible %s: %q %v", tool, data, err)
+			}
+			if data, err := read(dir + "/once"); len(data) != 0 || err == nil || !strings.Contains(err.Error(), "exit 1") {
+				t.Errorf("transient %s: %q %v", tool, data, err)
+			}
+		})
+	}
+}
+
+func runRangeScript(t *testing.T, env []string, p string, lines sandbox.LineRange, scan, limit int64) ([]byte, error) {
+	t.Helper()
+	f := sandbox.NewFrame("read")
+	args := readRangeArgv(f, p, lines, scan, limit)
+	cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
+	out, msg := &cappedBuffer{limit: readRoom}, &cappedBuffer{limit: readRoom}
+	cmd.Env, cmd.Stdout, cmd.Stderr = env, out, msg
+	if err := cmd.Run(); err != nil {
+		var failure *exec.ExitError
+		if !errors.As(err, &failure) {
+			t.Fatal(err)
+		}
+	}
+	b, err := readAnswer(p, f, limit+1, cmd.ProcessState.ExitCode(), out, msg)
+	if err != nil {
+		return nil, err
+	}
+	return readRangeData(b, lines)
+}

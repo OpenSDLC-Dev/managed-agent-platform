@@ -1442,12 +1442,8 @@ func ReadRangeRequested(path string, line int, class Class) Grader {
 	}
 }
 
-// ReadRangeBytes asserts that IF such a read was made, it returned the line's
-// bytes verbatim — the off-by-one guard for view_range slicing. A matching read
-// that returns the neighbouring line or a stray newline is unambiguously the
-// platform's slicer, which is why this is Platform. The "no such read" case is
-// the model's and belongs to ReadRangeRequested, so this passes when no matching
-// read exists rather than blaming the platform for a line the model never read.
+// ReadRangeBytes checks the exact numbered line. ReadRangeRequested
+// handles a missing request separately as a model failure.
 func ReadRangeBytes(path string, line int, want string, class Class) Grader {
 	return Grader{
 		Name:  fmt.Sprintf("read-range-bytes:%s:%d", path, line),
@@ -1465,7 +1461,7 @@ func ReadRangeBytes(path string, line int, want string, class Class) Grader {
 			if !okResult(res) {
 				return fmt.Errorf("read of %s line %d errored or malformed: %q", path, line, textOf(res))
 			}
-			if got, wantText := textOf(res), tr.fill(want); got != wantText {
+			if got, wantText := textOf(res), fmt.Sprintf("%d\t%s\n", line, tr.fill(want)); got != wantText {
 				return fmt.Errorf("read %s view_range [%d,%d] returned %q, want %q",
 					path, line, line, got, wantText)
 			}

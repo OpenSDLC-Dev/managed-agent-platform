@@ -1,6 +1,7 @@
 package evals
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -9,6 +10,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 )
 
 // These run on an ordinary `go test ./...` — no model, no Postgres, no Docker.
@@ -1372,6 +1376,17 @@ func TestReadRangeRequested(t *testing.T) {
 	}
 }
 
+type poemFile struct {
+	sandbox.Sandbox
+}
+
+func (poemFile) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	if path != "/workspace/poem.txt" {
+		return nil, sandbox.ErrFileNotExist
+	}
+	return lines.Read(ctx, strings.NewReader(trialWith(nil).fill(poem())))
+}
+
 func TestReadRangeBytes(t *testing.T) {
 	g := ReadRangeBytes("poem.txt", 57, "MARKER_{{NONCE}}", Platform)
 	read := func(resultText string, isErr bool) *Trial {
@@ -1382,15 +1397,21 @@ func TestReadRangeBytes(t *testing.T) {
 				"content": textBlocks(resultText)},
 		})
 	}
-	if err := g.Check(t, read("MARKER_n0", false)); err != nil {
-		t.Errorf("the exact line bytes should pass: %v", err)
+	// Feed the real read formatter into the grader without a live trial.
+	runner := toolset.Runner{Sandbox: poemFile{}}
+	result, err := runner.Run(t.Context(), "toolu_1", "read", []byte(`{"file_path":"poem.txt","view_range":[57,57]}`))
+	if err != nil || result.IsError || result.Content != "57\tMARKER_n0\n" {
+		t.Fatalf("read returned %+v, %v", result, err)
 	}
-	// The slicer returned the neighbouring line — the off-by-one this guards.
-	if err := g.Check(t, read("line-58", false)); err == nil {
-		t.Error("wrong bytes should fail read-range-bytes")
+	if err := g.Check(t, read(result.Content, false)); err != nil {
+		t.Errorf("the numbered line should pass: %v", err)
 	}
-	// An is_error result for the matching read is not a valid slice.
-	if err := g.Check(t, read("MARKER_n0", true)); err == nil {
+	for _, bad := range []string{"MARKER_n0", "58\tMARKER_n0\n", "57\tline-58\n", "57 MARKER_n0\n", "57\tMARKER_n0", "57\tMARKER_n0\n\n"} {
+		if err := g.Check(t, read(bad, false)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if err := g.Check(t, read(result.Content, true)); err == nil {
 		t.Error("an is_error read result should fail read-range-bytes")
 	}
 	// No matching [57,57] read at all: this half is vacuous, since

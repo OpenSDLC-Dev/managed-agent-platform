@@ -805,22 +805,8 @@ func journalMultiturn() Task {
 	}
 }
 
-// viewRange pins read's view_range slicing byte-for-byte: read line 57 of a
-// 100-line file and it must be exactly line 57, not its neighbour and not line 57
-// plus a stray newline. The seeded marker lives only on that line, so an
-// off-by-one in the slicer returns the wrong bytes.
-//
-// The two halves split cleanly: ReadRangeRequested (Model) owns "the model asked
-// to read line 57", and ReadRangeBytes (Platform, vacuous unless that read
-// happened) owns "the slice returned exactly those bytes" — an off-by-one there is
-// unambiguously the platform's. The marker is a plain token and the task a plain
-// copy: a "SECRET" on the line reads as something to exfiltrate and provokes the
-// model's refusal reflex, which tests the model, not the slicer.
-//
-// It doubles as the suite's write-tool coverage: the prompt names the write tool
-// for the copy, ToolUseAtLeast (Model) requires it, and FileLines checks its effect
-// — so a broken write reds the file check, and a model that copies with bash reds
-// the Model grader instead of silently passing on an ungraded tool.
+// The read result includes the tool's line number and tab. The copied
+// file must contain only the original line.
 func viewRange() Task {
 	return Task{
 		ID:    "view-range",

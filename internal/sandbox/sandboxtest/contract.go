@@ -802,6 +802,44 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
+	t.Run("ReadFileRange", func(t *testing.T) {
+		sb, _, _ := provision(t, unrestricted)
+		ctx := t.Context()
+		path := workdir + "/-range '文件\nreport"
+		// Both early and late ranges of a file over the whole-file
+		// limit must work, even around a single oversized source line.
+		data := "early\n" + strings.Repeat("x", 5<<20) + "\n\nlate\x00\r\nend"
+		if err := sb.WriteFileStream(ctx, path, strings.NewReader(data), int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			lo, hi int64
+			want   string
+			err    error
+		}{
+			{1, 1, "early\n", nil},
+			{2, 2, "", sandbox.ErrFileTooLarge},
+			{3, 4, "\nlate\x00\r\n", nil},
+			{5, -1, "end", nil},
+			{4, 1, "", nil},
+			{99, 100, "", nil},
+		} {
+			got, err := sb.ReadFileRange(ctx, path, sandbox.LineRange{Start: tc.lo, End: tc.hi})
+			if !errors.Is(err, tc.err) || string(got) != tc.want {
+				t.Errorf("[%d,%d] got %d bytes %.40q, %v", tc.lo, tc.hi, len(got), got, err)
+			}
+		}
+		link := workdir + "/range-link"
+		if res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "ln -s . " + link}); err != nil || res.ExitCode != 0 {
+			t.Fatalf("link: %+v %v", res, err)
+		}
+		for p, want := range map[string]error{link: sandbox.ErrNotRegularFile, workdir: sandbox.ErrIsDirectory, workdir + "/missing-range": sandbox.ErrFileNotExist} {
+			if _, err := sb.ReadFileRange(ctx, p, sandbox.LineRange{Start: 2, End: 1}); !errors.Is(err, want) {
+				t.Errorf("read %q got %v, want %v", p, err, want)
+			}
+		}
+	})
+
 	// ReadFileStream is the read-out counterpart: the deliverables harvest
 	// moves files above the fixed ReadFile cap out of the sandbox, so the
 	// ceiling is per-call. The payload is deliberately over MaxFileBytes —

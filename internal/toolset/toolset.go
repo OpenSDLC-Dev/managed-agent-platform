@@ -66,7 +66,7 @@ import (
 )
 
 const (
-	// MaxOutputBytes caps what a tool call returns to the model. The sandbox
+	// MaxOutputBytes caps tool previews except successful reads. The sandbox
 	// caps a command's output an order of magnitude higher (that cap is a
 	// memory guard on the executor); this one is the model's context budget,
 	// and it is the tool result that goes on the event log forever.
@@ -238,13 +238,11 @@ func (r Runner) dispatch(ctx context.Context, id domain.ID, name string, input j
 		return Result{}, err
 	}
 	res.Content = SanitizeText(res.Content)
-	// read never spills: its full content already sits in the sandbox at the
-	// very path the model just named, so a spill would only copy a file to a
-	// second file — and reading a spill file back would then mint another
-	// copy under a fresh id on every attempt, a chain with no fixed point.
-	// An oversized read truncates plainly; view_range and bash slicing reach
-	// the rest. Every other tool's output is ephemeral — the one place the
-	// spill earns its keep.
+	// A successful read already fits its character budget. A byte cap
+	// would cut valid responses, and a spill would just copy the source.
+	if name == "read" && !res.IsError {
+		return res, nil
+	}
 	if name != "read" {
 		if notice := r.spill(ctx, id, res.Content); notice != "" {
 			res.Content = TruncateRunes(res.Content, MaxOutputBytes) + "\n" + notice

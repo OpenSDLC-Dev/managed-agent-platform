@@ -1,13 +1,16 @@
 package toolset
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
@@ -30,7 +33,7 @@ type editInput struct {
 	ReplaceAll bool   `json:"replace_all"`
 }
 
-func (r Runner) read(ctx context.Context, raw json.RawMessage) (res Result, err error) {
+func (r Runner) read(ctx context.Context, raw json.RawMessage) (Result, error) {
 	var in readInput
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return failf("invalid read input: %v", err)
@@ -45,40 +48,85 @@ func (r Runner) read(ctx context.Context, raw json.RawMessage) (res Result, err 
 	if res, bad := pathTooLong("read", p, false); bad {
 		return res, nil
 	}
-	data, err := r.Sandbox.ReadFile(ctx, p)
-	if err != nil {
-		return fileFault("read", in.FilePath, err)
-	}
-	defer func() {
-		if err == nil && !res.IsError {
-			res.ReadPath = p
-		}
-	}()
-	if len(in.ViewRange) == 0 {
-		return succeed(string(data))
-	}
-	if len(in.ViewRange) != 2 {
+	var (
+		data  []byte
+		err   error
+		lines sandbox.LineRange
+	)
+	ranged := len(in.ViewRange) != 0
+	switch len(in.ViewRange) {
+	case 0:
+		data, err = r.Sandbox.ReadFile(ctx, p)
+	case 2:
+		lines = sandbox.LineRange{Start: in.ViewRange[0], End: in.ViewRange[1]}
+		data, err = r.Sandbox.ReadFileRange(ctx, p, lines)
+	default:
 		return failf("read: view_range must be [start_line, end_line]")
 	}
+	switch {
+	case errors.Is(err, sandbox.ErrFileTooLarge):
+		if ranged {
+			return failf("The requested range exceeds the %d-byte read buffer. Narrow the view_range to read a smaller portion.", sandbox.MaxFileBytes)
+		}
+		return failf("File content (at least %d bytes) exceeds the %d character limit. "+rangeAdvice, sandbox.MaxFileBytes, readCharacterLimit)
+	case errors.Is(err, sandbox.ErrRangeUnsupported):
+		return failf("read: view_range is unavailable in this sandbox image. It requires head -c, head -n, tail -n +N, dd iflag=fullblock and wc -c.")
+	case errors.Is(err, sandbox.ErrRangeScanLimit):
+		return failf("read: view_range extends past the %d-byte scan limit", sandbox.MaxRangeScanBytes)
+	case err != nil:
+		return fileFault("read", in.FilePath, err)
+	}
+	first, _ := lines.Bounds()
+	res, err := numberedRead(data, first, ranged)
+	if err == nil && !res.IsError {
+		res.ReadPath = p
+	}
+	return res, err
+}
 
-	// 1-indexed inclusive, and everything stays int64: a view_range the model
-	// picked out of thin air must not overflow an index on a 32-bit build.
-	lines := strings.Split(string(data), "\n")
-	start := max(in.ViewRange[0]-1, 0)
-	if start >= int64(len(lines)) {
-		return succeed("")
+const (
+	readCharacterLimit = 110000
+	rangeAdvice        = "Use the view_range parameter to read specific line ranges, e.g. view_range: [1, 500]."
+)
+
+// Cloud counts the rendered lines, including each decimal prefix, tab and
+// newline. The recording is ASCII. Counting Unicode code points is inferred.
+// Keep counting after overflow for the exact diagnostic, without building
+// the rest of a rejected response or splitting a large file into a list.
+func numberedRead(data []byte, first int64, ranged bool) (Result, error) {
+	var out strings.Builder
+	var digits [20]byte
+	chars, lines, longest := 0, 0, 0
+	for len(data) > 0 {
+		line, rest, _ := bytes.Cut(data, []byte{'\n'})
+		data = rest
+		if bytes.IndexByte(line, 0) >= 0 {
+			line = bytes.ReplaceAll(line, []byte{0}, nil)
+		}
+		prefix := strconv.AppendInt(digits[:0], first+int64(lines), 10)
+		size := len(prefix) + utf8.RuneCount(line) + 2
+		longest = max(longest, size)
+		lines++
+		chars += size
+		if chars <= readCharacterLimit {
+			out.Write(prefix)
+			out.WriteByte('\t')
+			out.Write(line)
+			out.WriteByte('\n')
+		}
 	}
-	end := int64(len(lines))
-	if e := in.ViewRange[1]; e > 0 && e < end {
-		end = e
+	if chars <= readCharacterLimit {
+		return succeed(out.String())
 	}
-	if end < start {
-		// An inverted range selects nothing — empty content, not an error, the
-		// reference toolset's answer since anthropic-sdk-go v1.63.0 — fs.go
-		// execRead.
-		return succeed("")
+	// The recorded errors count the empty line after the final newline.
+	if ranged {
+		return failf("The requested range produced %d characters (%d lines), exceeding the %d character limit. Narrow the view_range to read a smaller portion.", chars, lines+1, readCharacterLimit)
 	}
-	return succeed(strings.Join(lines[start:end], "\n"))
+	advice := rangeAdvice
+	if longest > readCharacterLimit {
+		advice = "The file has very long lines that cannot be split with view_range. The read tool cannot return part of a line, so it cannot show these lines; do not retry reading them with it."
+	}
+	return failf("File content (%d characters on %d line(s)) exceeds the %d character limit. %s", chars, lines+1, readCharacterLimit, advice)
 }
 
 func (r Runner) write(ctx context.Context, id domain.ID, raw json.RawMessage) (Result, error) {
@@ -251,7 +299,7 @@ func fileFault(verb, display string, err error) (Result, error) {
 	case errors.Is(err, sandbox.ErrNotWritable):
 		return failf("%s %s: %s", verb, display, notWritableReason(err))
 	case errors.Is(err, sandbox.ErrFileTooLarge):
-		return failf("%s: %s is over the %d-byte limit for files opened by read or edit; the read tool's view_range does not bypass it.",
+		return failf("%s: %s is over the %d-byte whole-file limit for this operation.",
 			verb, display, sandbox.MaxFileBytes)
 	default:
 		return Result{}, err

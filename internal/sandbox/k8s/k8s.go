@@ -1674,11 +1674,55 @@ const readRoom = sandbox.MaxOutputBytes
 // this call's frame (readArgv).
 func (pd *pod) readFileMax(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
 	f := sandbox.NewFrame("read")
+	return pd.readFramed(ctx, path, f, maxBytes, readArgv(f, path, maxBytes))
+}
+
+// Select lines in the pod. Only the bounded selection crosses the API
+// server, with the same stream-completeness check as a whole file.
+func (pd *pod) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	f := sandbox.NewFrame("read")
+	argv := readRangeArgv(f, path, lines, sandbox.MaxRangeScanBytes, sandbox.MaxFileBytes)
+	// One extra byte records whether the scan was bounded before EOF.
+	b, err := pd.readFramed(ctx, path, f, sandbox.MaxFileBytes+1, argv)
+	if err != nil {
+		return nil, err
+	}
+	return readRangeData(b, lines)
+}
+
+func readRangeArgv(f sandbox.Frame, path string, lines sandbox.LineRange, scanLimit, outputLimit int64) []string {
+	first, count := lines.Bounds()
+	number := func(n int64) string { return strconv.FormatInt(n, 10) }
+	// No scan of N bytes can supply a line beyond N. Keep even extreme
+	// int64 request values within the range of the image's utilities.
+	return []string{"/bin/bash", "-c", f.Wrap(readRangeScript), "map-read-range", path,
+		number(scanLimit), number(min(first, scanLimit+1)), number(min(count, scanLimit+1)), number(outputLimit + 1)}
+}
+
+func readRangeData(b []byte, lines sandbox.LineRange) ([]byte, error) {
+	if len(b) == 0 {
+		return nil, sandbox.ErrOutputLost
+	}
+	data, more := b[:len(b)-1], b[len(b)-1]
+	switch more {
+	case '0':
+	case '1':
+		_, count := lines.Bounds()
+		if int64(bytes.Count(data, []byte{'\n'})) < count {
+			return nil, sandbox.ErrRangeScanLimit
+		}
+	default:
+		return nil, sandbox.ErrOutputLost
+	}
+	return data, nil
+}
+
+func (pd *pod) readFramed(ctx context.Context, path string, f sandbox.Frame, maxBytes int64, argv []string) ([]byte, error) {
 	// Room for a file at the cap and what prints around it (readRoom); what
 	// the cap then makes of a stream is readStdout's to read.
 	out := cappedBuffer{limit: int(maxBytes) + readRoom}
 	msg := cappedBuffer{limit: sandbox.MaxOutputBytes}
-	res, err := pd.client.execWork(ctx, pd.name, readArgv(f, path, maxBytes), nil, &out, &msg)
+	res, err := pd.client.execWork(ctx, pd.name, argv, nil, &out, &msg)
 	if err != nil {
 		return nil, pd.execErr(ctx, err)
 	}
@@ -1728,6 +1772,8 @@ func readRefusal(path string, code int) error {
 		return fmt.Errorf("%s is not a regular file: %w", path, sandbox.ErrNotRegularFile)
 	case readTooLarge:
 		return fmt.Errorf("%s: %w", path, sandbox.ErrFileTooLarge)
+	case readRangeUnsupported:
+		return fmt.Errorf("%s: %w", path, sandbox.ErrRangeUnsupported)
 	case sandbox.ExitPathNotDirectory:
 		return fmt.Errorf("%s: %w", path, sandbox.ErrNotDirectory)
 	default:
@@ -1832,16 +1878,14 @@ func (pd *pod) fileExec(ctx context.Context, argv []string, stdin io.Reader) (sa
 // shellQuote makes a path a single, literal shell word.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// This backend's own script exit codes. 15, 16 and 19 are missing from the run
-// because they are not this backend's to assign: they are shared write-path codes
-// both backends embed (sandbox.ExitPathNotDirectory, sandbox.ExitPathIsDirectory
-// and sandbox.ExitPathNotReplaceable), and the scripts below spell them as
-// literals.
+// Keep the read statuses separate from the shared file operation
+// codes in sandbox/filefault.go and sandbox/execwrite.go.
 const (
-	readNotExist   = 10
-	readIsDir      = 11
-	readNotRegular = 12
-	readTooLarge   = 13
+	readNotExist         = 10
+	readIsDir            = 11
+	readNotRegular       = 12
+	readTooLarge         = 13
+	readRangeUnsupported = 22
 )
 
 // readScript classifies $1 and cats it on success, inside the read's frame
@@ -1895,15 +1939,53 @@ const (
 // than a parent computed here: the leaf not existing is this branch's premise, so
 // the walk steps over it either way — and a `$(dirname "$f")` would have eaten the
 // trailing newlines of a path that ends in one, asking about a different file (#71).
-const readScript = sandbox.PathFaultShell + `
+const readFileProbe = sandbox.PathFaultShell + `
 f="$1"
 if [ -h "$f" ]; then exit 12; fi
 if [ ! -e "$f" ]; then __map_path_fault "$f"; exit 10; fi
 if [ -d "$f" ]; then exit 11; fi
 if [ ! -f "$f" ]; then exit 12; fi
+`
+
+const readScript = readFileProbe + `
 sz=$(stat -c %s "$f") || exit 1
 if [ "$sz" -gt "$2" ]; then exit 13; fi
 cat "$f" || exit 1
+`
+
+// Limit input before skipping lines and output before transport. Upstream
+// writers may receive SIGPIPE (141) when a later head has all it needs.
+// Any other failure, including failure of the final writer, fails the read.
+const readRangeScript = readFileProbe + `
+if [ "$4" -eq 0 ]; then printf 0; exit 0; fi
+export LC_ALL=C
+# Observe EOF and the lookahead in one stream. A second read of the
+# file could see a later append or truncation. Unlike head, dd in
+# full-block mode leaves the lookahead in the pipe on all supported hosts.
+__map_range() {
+    local scan="$1" first="$2" count="$3" limit="$4"
+    command head -c "$((scan + 1))" | (
+        block=32768
+        while (( scan % block )); do block=$((block / 2)); done
+        command dd bs="$block" count="$((scan / block))" iflag=fullblock 2>/dev/null |
+            command tail -n "+$first" | command head -n "$count" | command head -c "$limit"
+        stages=("${PIPESTATUS[@]}")
+        [ "${stages[3]}" = 0 ] || exit 1
+        for code in "${stages[@]:0:3}"; do
+            case "$code" in 0|141) ;; *) exit 1 ;; esac
+        done
+        more=$(set -o pipefail; command head -c 1 | command wc -c) || exit 1
+        printf '%d' "$more" || exit 1
+    )
+    stages=("${PIPESTATUS[@]}")
+    [ "${stages[1]}" = 0 ] || return 1
+    case "${stages[0]}" in 0|141) return 0 ;; *) return 1 ;; esac
+}
+__map_range "$2" "$3" "$4" "$5" <"$f" && exit 0
+# Diagnose only a failed pipeline. Never reopen the requested file.
+sample=$(printf 'a\nb\nc' | __map_range 4 2 1 4) || exit 22
+[ "$sample" = $'b\n1' ] || exit 22
+exit 1
 `
 
 func streams(out, msg *cappedBuffer, code int) sandbox.ExecResult {

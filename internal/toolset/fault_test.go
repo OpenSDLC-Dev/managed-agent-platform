@@ -264,7 +264,7 @@ func TestFileSentinelsAreToolErrors(t *testing.T) {
 		{"non-regular", sandbox.ErrNotRegularFile, "not a regular file"},
 		{"not a directory", sandbox.ErrNotDirectory, "not a directory"},
 		{"not replaceable", sandbox.ErrNotReplaceable, "only replace a file whole"},
-		{"too large", sandbox.ErrFileTooLarge, "limit for files opened by read or edit; the read tool's view_range does not bypass it"},
+		{"too large", sandbox.ErrFileTooLarge, "4194304"},
 		// The unwritable-target refusal carries the sandbox's own strerror
 		// text, normalized the way the reference's fsErrorMessage table is:
 		// its one mapped case takes the reference's wording, everything else
@@ -834,11 +834,7 @@ func TestExecTruncatedGrepCarriesTheUpstreamMarker(t *testing.T) {
 	}
 }
 
-// read is exempt: its full content already sits in the sandbox at the very
-// path the model just named, and a spilled copy would chain — every read of
-// a spill file would mint another under a fresh id, with no fixed point. An
-// oversized read truncates plainly; view_range and bash slicing reach the
-// rest.
+// A valid formatted read can exceed the byte cap for other tools.
 func TestReadNeverSpills(t *testing.T) {
 	full := strings.Repeat("x", toolset.MaxOutputBytes+64)
 	sb := &fakeSandbox{files: map[string]string{"/big.txt": full}}
@@ -846,8 +842,8 @@ func TestReadNeverSpills(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("read: err=%v", err)
 	}
-	if !strings.HasSuffix(res.Content, "\n[output truncated]") || strings.Contains(res.Content, "/tmp/tool_outputs/") {
-		t.Errorf("content tail = %q, want plain truncation naming no spill file", tail(res.Content))
+	if res.Content != "1\t"+full+"\n" {
+		t.Errorf("content tail = %q, want the complete numbered line", tail(res.Content))
 	}
 	for _, w := range sb.writes {
 		if strings.HasPrefix(w, "/tmp/tool_outputs/") {
@@ -906,4 +902,12 @@ func TestUnknownShellStateWriteExcludesCommandStaging(t *testing.T) {
 			t.Fatalf("restart=%v: %+v, %v", restart, got, err)
 		}
 	}
+}
+
+func (f *fakeSandbox) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	data, err := f.ReadFile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return lines.Read(ctx, bytes.NewReader(data))
 }
