@@ -220,25 +220,25 @@ func TestReadWriteEdit(t *testing.T) {
 	})
 
 	t.Run("read returns the file", func(t *testing.T) {
-		if got := ok(t, r, "read", `{"file_path":"rw/deep/a.txt"}`); got != "one\ntwo\nthree\n" {
+		if got := ok(t, r, "read", `{"file_path":"rw/deep/a.txt"}`); got != "1\tone\n2\ttwo\n3\tthree\n" {
 			t.Fatalf("content = %q", got)
 		}
 	})
 
 	t.Run("an absolute path inside the workdir reads the same file", func(t *testing.T) {
-		if got := ok(t, r, "read", `{"file_path":"/workspace/rw/deep/a.txt"}`); got != "one\ntwo\nthree\n" {
+		if got := ok(t, r, "read", `{"file_path":"/workspace/rw/deep/a.txt"}`); got != "1\tone\n2\ttwo\n3\tthree\n" {
 			t.Fatalf("content = %q", got)
 		}
 	})
 
 	t.Run("view_range slices 1-indexed inclusive lines", func(t *testing.T) {
-		if got := ok(t, r, "read", `{"file_path":"rw/deep/a.txt","view_range":[2,3]}`); got != "two\nthree" {
+		if got := ok(t, r, "read", `{"file_path":"rw/deep/a.txt","view_range":[2,3]}`); got != "2\ttwo\n3\tthree\n" {
 			t.Fatalf("content = %q", got)
 		}
 	})
 
 	t.Run("a view_range end of 0 means to end of file", func(t *testing.T) {
-		if got := ok(t, r, "read", `{"file_path":"rw/deep/a.txt","view_range":[2,0]}`); got != "two\nthree\n" {
+		if got := ok(t, r, "read", `{"file_path":"rw/deep/a.txt","view_range":[2,0]}`); got != "2\ttwo\n3\tthree\n" {
 			t.Fatalf("content = %q", got)
 		}
 	})
@@ -308,7 +308,7 @@ func TestReadWriteEdit(t *testing.T) {
 			"edited rw/e.txt (1 replacement(s))" {
 			t.Fatalf("content = %q", got)
 		}
-		if got := ok(t, r, "read", `{"file_path":"rw/e.txt"}`); got != "alpha BETA gamma\n" {
+		if got := ok(t, r, "read", `{"file_path":"rw/e.txt"}`); got != "1\talpha BETA gamma\n" {
 			t.Fatalf("file = %q", got)
 		}
 	})
@@ -321,7 +321,7 @@ func TestReadWriteEdit(t *testing.T) {
 			"edited rw/m.txt (3 replacement(s))" {
 			t.Fatalf("content = %q", got)
 		}
-		if got := ok(t, r, "read", `{"file_path":"rw/m.txt"}`); got != "y y y\n" {
+		if got := ok(t, r, "read", `{"file_path":"rw/m.txt"}`); got != "1\ty y y\n" {
 			t.Fatalf("file = %q", got)
 		}
 	})
@@ -341,7 +341,7 @@ func TestReadWriteEdit(t *testing.T) {
 	t.Run("write overwrites", func(t *testing.T) {
 		ok(t, r, "write", `{"file_path":"rw/o.txt","content":"first"}`)
 		ok(t, r, "write", `{"file_path":"rw/o.txt","content":"second"}`)
-		if got := ok(t, r, "read", `{"file_path":"rw/o.txt"}`); got != "second" {
+		if got := ok(t, r, "read", `{"file_path":"rw/o.txt"}`); got != "1\tsecond\n" {
 			t.Fatalf("file = %q", got)
 		}
 	})
@@ -438,7 +438,7 @@ func filePathBounds(t *testing.T, r toolset.Runner) {
 			t.Fatalf("write at the bound = %q, want %q", got, want)
 		}
 		ok(t, r, "edit", `{"file_path":"`+p+`","old_string":"x","new_string":"two"}`)
-		if got := ok(t, r, "read", `{"file_path":"`+p+`"}`); got != "one two" {
+		if got := ok(t, r, "read", `{"file_path":"`+p+`"}`); got != "1\tone two\n" {
 			t.Fatalf("read at the bound = %q, want the edited file", got)
 		}
 	}
@@ -469,7 +469,7 @@ func quoteHeavyFilePath(t *testing.T, r toolset.Runner) {
 	in, _ = json.Marshal(map[string]string{"file_path": quotePath, "old_string": "x", "new_string": "two"})
 	ok(t, r, "edit", string(in))
 	in, _ = json.Marshal(map[string]string{"file_path": quotePath})
-	if got := ok(t, r, "read", string(in)); got != "one two" {
+	if got := ok(t, r, "read", string(in)); got != "1\tone two\n" {
 		t.Fatalf("read = %q, want the edited file", got)
 	}
 }

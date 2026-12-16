@@ -1410,6 +1410,15 @@ func (c *container) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	return data, nil
 }
 
+func (c *container) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	stream, _, err := c.ReadFileStream(ctx, path, math.MaxInt64)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+	return lines.Read(ctx, stream)
+}
+
 // ReadFileStream hands the archive entry's bytes through as they arrive from
 // the daemon, so a harvest-scale file never buffers here; closing the returned
 // reader closes the archive stream.

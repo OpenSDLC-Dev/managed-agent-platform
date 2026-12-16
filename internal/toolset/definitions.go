@@ -74,7 +74,7 @@ var definitions = []toolDef{
 	},
 	{
 		name:        "read",
-		description: "Read a UTF-8 text file. Relative paths resolve against the workdir.",
+		description: "Read a UTF-8 text file. Relative paths resolve against the workdir. Cloud and the built-in worker add a line number and tab for display.",
 		props: map[string]any{
 			"file_path": prop("string", "Path of the file to read."),
 			"view_range": map[string]any{

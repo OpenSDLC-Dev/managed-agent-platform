@@ -391,3 +391,11 @@ func (f *failOnHead) WriteFile(ctx context.Context, path string, data []byte) er
 	}
 	return f.fakeSandbox.WriteFile(ctx, path, data)
 }
+
+func (f *fakeSandbox) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	data, err := f.ReadFile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return lines.Read(ctx, bytes.NewReader(data))
+}

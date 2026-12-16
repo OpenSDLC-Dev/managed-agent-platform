@@ -1674,11 +1674,48 @@ const readRoom = sandbox.MaxOutputBytes
 // this call's frame (readArgv).
 func (pd *pod) readFileMax(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
 	f := sandbox.NewFrame("read")
+	return pd.readFramed(ctx, path, f, maxBytes, readArgv(f, path, maxBytes))
+}
+
+// Select lines in the pod. Only the bounded selection crosses the API
+// server, with the same stream-completeness check as a whole file.
+func (pd *pod) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	f := sandbox.NewFrame("read")
+	argv := readRangeArgv(f, path, lines, sandbox.MaxRangeScanBytes, sandbox.MaxFileBytes)
+	// One extra byte records whether the scan was bounded before EOF.
+	b, err := pd.readFramed(ctx, path, f, sandbox.MaxFileBytes+1, argv)
+	if err != nil {
+		return nil, err
+	}
+	return readRangeData(b, lines)
+}
+
+func readRangeArgv(f sandbox.Frame, path string, lines sandbox.LineRange, scanLimit, outputLimit int64) []string {
+	first, count := lines.Bounds()
+	number := func(n int64) string { return strconv.FormatInt(n, 10) }
+	// No scan of N bytes can supply a line beyond N. Keep even extreme
+	// int64 request values within the range of the image's utilities.
+	return []string{"/bin/bash", "-c", f.Wrap(readRangeScript), "map-read-range", path,
+		number(scanLimit), number(min(first, scanLimit+1)), number(min(count, scanLimit+1)), number(outputLimit + 1)}
+}
+
+func readRangeData(b []byte, lines sandbox.LineRange) ([]byte, error) {
+	if len(b) == 0 || (b[0] != '0' && b[0] != '1') {
+		return nil, sandbox.ErrOutputLost
+	}
+	_, count := lines.Bounds()
+	if b[0] == '1' && int64(bytes.Count(b[1:], []byte{'\n'})) < count {
+		return nil, sandbox.ErrRangeScanLimit
+	}
+	return b[1:], nil
+}
+
+func (pd *pod) readFramed(ctx context.Context, path string, f sandbox.Frame, maxBytes int64, argv []string) ([]byte, error) {
 	// Room for a file at the cap and what prints around it (readRoom); what
 	// the cap then makes of a stream is readStdout's to read.
 	out := cappedBuffer{limit: int(maxBytes) + readRoom}
 	msg := cappedBuffer{limit: sandbox.MaxOutputBytes}
-	res, err := pd.client.execWork(ctx, pd.name, readArgv(f, path, maxBytes), nil, &out, &msg)
+	res, err := pd.client.execWork(ctx, pd.name, argv, nil, &out, &msg)
 	if err != nil {
 		return nil, pd.execErr(ctx, err)
 	}
@@ -1895,15 +1932,33 @@ const (
 // than a parent computed here: the leaf not existing is this branch's premise, so
 // the walk steps over it either way — and a `$(dirname "$f")` would have eaten the
 // trailing newlines of a path that ends in one, asking about a different file (#71).
-const readScript = sandbox.PathFaultShell + `
+const readFileProbe = sandbox.PathFaultShell + `
 f="$1"
 if [ -h "$f" ]; then exit 12; fi
 if [ ! -e "$f" ]; then __map_path_fault "$f"; exit 10; fi
 if [ -d "$f" ]; then exit 11; fi
 if [ ! -f "$f" ]; then exit 12; fi
 sz=$(stat -c %s "$f") || exit 1
+`
+
+const readScript = readFileProbe + `
 if [ "$sz" -gt "$2" ]; then exit 13; fi
 cat "$f" || exit 1
+`
+
+// Limit input before skipping lines and output before transport. Upstream
+// writers may receive SIGPIPE (141) when a later head has all it needs.
+// Any other failure, including failure of the final writer, fails the read.
+const readRangeScript = readFileProbe + `
+if [ "$sz" -gt "$2" ]; then printf 1; else printf 0; fi
+if [ "$4" -eq 0 ]; then exit 0; fi
+export LC_ALL=C
+command head -c "$2" <"$f" | command tail -n "+$3" | command head -n "$4" | command head -c "$5"
+stages=("${PIPESTATUS[@]}")
+[ "${stages[3]}" = 0 ] || exit 1
+for code in "${stages[@]:0:3}"; do
+    case "$code" in 0|141) ;; *) exit 1 ;; esac
+done
 `
 
 func streams(out, msg *cappedBuffer, code int) sandbox.ExecResult {

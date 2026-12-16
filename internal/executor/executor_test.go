@@ -1671,8 +1671,8 @@ func TestNULToolOutputStillAnswersAndResumes(t *testing.T) {
 	if len(results) != 1 || results[0].IsError || results[0].ToolUseID != uses[0].ID.String() {
 		t.Fatalf("results = %+v, want one non-error answer to the read", results)
 	}
-	if len(results[0].Content) != 1 || results[0].Content[0].Text != "ab" {
-		t.Errorf("content = %+v, want one text block %q", results[0].Content, "ab")
+	if len(results[0].Content) != 1 || results[0].Content[0].Text != "1\tab\n" {
+		t.Errorf("content = %+v, want one text block %q", results[0].Content, "1\tab\n")
 	}
 	if n := h.liveOf(t, queue.ToolExec); n != 0 {
 		t.Errorf("live tool_exec = %d, want 0 - a NUL result must not reclaim-loop", n)
@@ -1690,4 +1690,32 @@ func (e *Executor) step(ctx context.Context) (bool, error) {
 	}
 	e.runItem(ctx, item)
 	return true, nil
+}
+
+func (f *fakeSandbox) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	data, err := f.ReadFile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return lines.Read(ctx, bytes.NewReader(data))
+}
+
+// Pin the actual event payload after the tool boundary, including a
+// successful result larger than the byte cap used for other tools.
+func TestNumberedReadResult(t *testing.T) {
+	body := strings.Repeat("🌙", 109997)
+	sb := &fakeSandbox{files: map[string]string{"/workspace/page": strings.Repeat("x", 5<<20) + "\n" + body + "\nz\n"}}
+	h := newHarness(t, sb)
+	uses := h.suspend(t, `{"name":"read","input":{"file_path":"page","view_range":[2,2]}}`, `{"name":"read","input":{"file_path":"page","view_range":[2,3]}}`)
+	h.stepOnce(t)
+	got := h.toolResults(t)
+	if len(got) != 2 || got[0].IsError || !got[1].IsError || got[0].ToolUseID != uses[0].ID.String() || got[1].ToolUseID != uses[1].ID.String() {
+		t.Fatalf("unexpected replies to reads: %d", len(got))
+	}
+	if text := resultText(got[0]); text != "2\t"+body+"\n" {
+		t.Fatalf("range at cap: %d bytes, %.42q", len(text), text)
+	}
+	if text := resultText(got[1]); !strings.HasPrefix(text, "The requested range produced 110004 characters (3 lines)") {
+		t.Fatalf("range over cap: %.90q", text)
+	}
 }

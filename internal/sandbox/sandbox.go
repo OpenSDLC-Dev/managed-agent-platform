@@ -672,6 +672,9 @@ type Sandbox interface {
 	Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	// ReadFile returns a file's bytes verbatim, binary included.
 	ReadFile(ctx context.Context, path string) ([]byte, error)
+	// ReadFileRange checks the same file type as ReadFile and caps the
+	// returned lines at MaxFileBytes independently of the scan budget.
+	ReadFileRange(ctx context.Context, path string, lines LineRange) ([]byte, error)
 	// ReadFileStream returns a regular file's bytes as a stream together with
 	// their exact count, refusing a file larger than maxBytes with
 	// ErrFileTooLarge and answering the same path sentinels as ReadFile. The

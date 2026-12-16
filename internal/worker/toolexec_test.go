@@ -1011,8 +1011,8 @@ func TestNULToolOutputIsSanitizedByTheWorker(t *testing.T) {
 	if len(results) != 1 || results[0].IsError || results[0].ToolUseID != uses[0].ID.String() {
 		t.Fatalf("results = %+v, want one non-error answer to the read", results)
 	}
-	if len(results[0].Content) != 1 || results[0].Content[0]["text"] != "ab" {
-		t.Errorf("content = %+v, want one text block %q", results[0].Content, "ab")
+	if len(results[0].Content) != 1 || results[0].Content[0]["text"] != "1\tab\n" {
+		t.Errorf("content = %+v, want one text block %q", results[0].Content, "1\tab\n")
 	}
 }
 
@@ -1801,5 +1801,35 @@ func TestTheAnsweredWalkPagesToReachTheAnswer(t *testing.T) {
 	}
 	if _, ran := sb.files["/workspace/later.txt"]; ran {
 		t.Error("the buried answer was missed: the answered call ran")
+	}
+}
+
+func (f *fakeSandbox) ReadFileRange(ctx context.Context, path string, lines sandbox.LineRange) ([]byte, error) {
+	data, err := f.ReadFile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return lines.Read(ctx, bytes.NewReader(data))
+}
+
+// Pin the actual event payload after the tool boundary, including a
+// successful result larger than the byte cap used for other tools.
+func TestNumberedReadResult(t *testing.T) {
+	body := strings.Repeat("🌙", 109997)
+	sb := &fakeSandbox{files: map[string]string{"/workspace/page": strings.Repeat("x", 5<<20) + "\n" + body + "\nz\n"}}
+	h := newHarness(t, sb)
+	uses := h.suspend(t, `{"name":"read","input":{"file_path":"page","view_range":[2,2]}}`, `{"name":"read","input":{"file_path":"page","view_range":[2,3]}}`)
+	if err := h.run(); err != nil {
+		t.Fatal(err)
+	}
+	got := h.results(t)
+	if len(got) != 2 || got[0].IsError || !got[1].IsError || got[0].ToolUseID != uses[0].ID.String() || got[1].ToolUseID != uses[1].ID.String() {
+		t.Fatalf("unexpected replies to reads: %d", len(got))
+	}
+	if text := got[0].Content[0]["text"].(string); text != "2\t"+body+"\n" {
+		t.Fatalf("range at cap: %d bytes, %.42q", len(text), text)
+	}
+	if text := got[1].Content[0]["text"].(string); !strings.HasPrefix(text, "The requested range produced 110004 characters (3 lines)") {
+		t.Fatalf("range over cap: %.90q", text)
 	}
 }

@@ -3473,3 +3473,47 @@ func TestTheBatchesShedOutlivesTheCallerThatWentAway(t *testing.T) {
 		t.Errorf("the exec ran %q, want it given a batch's bookkeeping paths", commands[0])
 	}
 }
+
+func TestReadRangeFrameAndLimits(t *testing.T) {
+	env := hookedEnv(t, gnuStatEnv(t))
+	p := t.TempDir() + "/-file\t's name"
+	if err := os.WriteFile(p, []byte("a\nbb\nc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		lines     sandbox.LineRange
+		scan, out int64
+		want      string
+		err       error
+	}{
+		{sandbox.LineRange{Start: 2, End: 2}, 5, 3, "bb\n", nil},
+		{sandbox.LineRange{Start: 2, End: 2}, 4, 3, "", sandbox.ErrRangeScanLimit},
+		{sandbox.LineRange{Start: 2, End: 2}, 4, 1, "", sandbox.ErrFileTooLarge},
+		{sandbox.LineRange{Start: 2, End: 2}, 4, 2, "", sandbox.ErrRangeScanLimit},
+		{sandbox.LineRange{Start: 2, End: 2}, 5, 2, "", sandbox.ErrFileTooLarge},
+		{sandbox.LineRange{Start: 2, End: -1}, 6, 4, "bb\nc", nil},
+		{sandbox.LineRange{Start: 2, End: 1}, 3, 1, "", nil},
+		{sandbox.LineRange{Start: 1<<63 - 1, End: 1<<63 - 1}, 6, 3, "", nil},
+	} {
+		f := sandbox.NewFrame("read")
+		args := readRangeArgv(f, p, tc.lines, tc.scan, tc.out)
+		cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
+		out, msg := &cappedBuffer{limit: readRoom}, &cappedBuffer{limit: readRoom}
+		cmd.Env, cmd.Stdout, cmd.Stderr = env, out, msg
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+		b, err := readAnswer(p, f, tc.out+1, 0, out, msg)
+		if err == nil {
+			b, err = readRangeData(b, tc.lines)
+		}
+		if !errors.Is(err, tc.err) || string(b) != tc.want {
+			t.Errorf("%+v got %q, %v", tc, b, err)
+		}
+	}
+	for _, b := range [][]byte{nil, []byte("x")} {
+		if _, err := readRangeData(b, sandbox.LineRange{}); !errors.Is(err, sandbox.ErrOutputLost) {
+			t.Fatalf("bad prefix: %v", err)
+		}
+	}
+}
