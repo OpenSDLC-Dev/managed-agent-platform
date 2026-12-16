@@ -216,6 +216,7 @@ func TestUsageActiveSecondsCountsRunningIntervals(t *testing.T) {
 		status(domain.EventSessionStatusRescheduled, at(11*s)),
 	}, events.AppendOptions{})
 	mustAppend(t, log, sid, []events.NewEvent{
+		status(domain.EventSessionStatusRescheduled, at(11*s+500*time.Millisecond)),
 		status(domain.EventSessionStatusRunning, at(12*s)),
 		status(domain.EventSessionStatusRunning, at(12*s+500*time.Millisecond)),
 	}, events.AppendOptions{})

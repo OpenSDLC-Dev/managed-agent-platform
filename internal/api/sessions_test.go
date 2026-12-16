@@ -17,6 +17,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob/blobtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 )
 
 // sessionRequiredFields is the BetaManagedAgentsSession wire surface; all
@@ -612,6 +613,69 @@ func TestSessionUsageRendersActiveSeconds(t *testing.T) {
 	usage, _ = got["usage"].(map[string]any)
 	if v, _ := usage["active_seconds"].(float64); v < 14.25 || v > 14.252+took {
 		t.Errorf("running: active_seconds = %v, want 4.25 + 10 s + at most the %.3f s the reads took", usage["active_seconds"], took)
+	}
+}
+
+// The public trace in #78 has two reschedules before the first visible
+// running interval. Only that interval contributes to local active time.
+func TestSessionUsageAfterRepeatedRescheduling(t *testing.T) {
+	s := newTestServer(t)
+	agentID, envID := fixture(t, s)
+	id := createSession(t, s, map[string]any{"agent": agentID, "environment_id": envID})["id"].(string)
+	log := events.NewLog(s.pool)
+	at := time.Date(2026, time.October, 31, 13, 25, 0, 0, time.UTC)
+	emit := func(typ domain.EventType, status domain.SessionStatus, ms int) {
+		t.Helper()
+		stamp := at.Add(time.Duration(ms) * time.Millisecond)
+		ev := events.NewEvent{Type: typ, ProcessedAt: &stamp}
+		if status == domain.SessionIdle {
+			ev.Payload = json.RawMessage(`{"stop_reason":{"type":"end_turn"}}`)
+		}
+		if _, err := log.AppendWith(t.Context(), domain.ID(id), []events.NewEvent{ev}, events.AppendOptions{SetStatus: &status}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(label string, obj map[string]any, want float64) {
+		t.Helper()
+		usage, _ := obj["usage"].(map[string]any)
+		if usage["active_seconds"] != want {
+			t.Errorf("%s active_seconds = %v, want %v", label, usage["active_seconds"], want)
+		}
+	}
+	for _, ms := range []int{9785, 13201} {
+		emit(domain.EventSessionStatusRescheduled, domain.SessionRescheduling, ms)
+		code, got := s.do(http.MethodGet, "/v1/sessions/"+id, nil)
+		if code != http.StatusOK || got["status"] != "rescheduling" {
+			t.Fatalf("rescheduling GET: %d %v", code, got)
+		}
+		check("rescheduling", got, 0)
+	}
+	emit(domain.EventSessionStatusRunning, domain.SessionRunning, 15450)
+	emit(domain.EventSessionStatusIdle, domain.SessionIdle, 17713)
+	const want = 2.263
+	code, got := s.do(http.MethodGet, "/v1/sessions/"+id, nil)
+	if code != http.StatusOK || got["status"] != "idle" {
+		t.Fatalf("idle GET: %d %v", code, got)
+	}
+	check("idle", got, want)
+	code, page := s.do(http.MethodGet, "/v1/sessions", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list sessions: %d %v", code, page)
+	}
+	rows := listData(t, page)
+	if len(rows) != 1 || rows[0]["id"] != id || rows[0]["status"] != "idle" {
+		t.Fatalf("sessions: %v", rows)
+	}
+	check("list", rows[0], want)
+	snapshots := 0
+	for _, ev := range eventList(t, s, id) {
+		if ev["type"] == "session.usage" {
+			check("event", ev, want)
+			snapshots++
+		}
+	}
+	if snapshots != 1 {
+		t.Fatalf("got %d usage events, want one", snapshots)
 	}
 }
 
