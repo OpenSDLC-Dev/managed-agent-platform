@@ -58,7 +58,7 @@ type MCPResolved struct {
 // defaulting it would run an unconfirmed tool (#26), so it is an error wherever
 // a live tool carries one.
 func ResolveMCP(raw json.RawMessage, tools []MCPTool) ([]MCPResolved, []string, error) {
-	var e entry
+	var e entry[toolConfig]
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", mcpToolsetType, err)
 	}

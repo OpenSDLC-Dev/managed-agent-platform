@@ -79,7 +79,7 @@ func ValidateMCPToolset(raw json.RawMessage) error {
 	// decodes typed on every resolve. Its own message names Go types, so it is
 	// replaced: by construction nothing else reaches here, since every shape
 	// the walk understands it has already accepted or named.
-	var e entry
+	var e entry[toolConfig]
 	if err := json.Unmarshal(raw, &e); err != nil {
 		// Deliberately vague about *which* field: the conflict may be on the
 		// repeated key itself or on something nested under one of its

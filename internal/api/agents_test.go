@@ -162,10 +162,7 @@ func TestAgentToolConfigRefusalsAreTheReferences(t *testing.T) {
 		})
 	}
 
-	// A web tool's own fields are refused by this platform's choice, not the
-	// reference's, which accepts them (docs/DIVERGENCES.md, the web tools
-	// entry; #481): no recording holds a refusal of them, so they keep this
-	// platform's words rather than borrowing the sentence above.
+	// Non-null web options retain the local refusal until #481.
 	for _, tc := range []struct{ tool, field string }{
 		{"web_fetch", "allowed_domains"}, {"web_fetch", "blocked_domains"}, {"web_fetch", "max_content_tokens"},
 		{"web_search", "allowed_domains"}, {"web_search", "blocked_domains"}, {"web_search", "user_location"},
@@ -1247,4 +1244,95 @@ func waitUntilBlockedOnALock(t *testing.T, pool *pgxpool.Pool, blocker int, done
 	}
 	t.Fatalf("no backend waited on a lock held by %d within 15s (0 is any)", blocker)
 	return 0
+}
+
+// Recorded updates in 2026-09-12/batch1.json [68,77,81] accepted null
+// and omitted the corresponding fields on the resolved configs (#481).
+func TestNullWebOptionsAreAbsent(t *testing.T) {
+	s := newTestServer(t)
+	tools := []any{map[string]any{
+		"type": "agent_toolset_20260401",
+		"configs": []any{
+			map[string]any{"name": "web_fetch", "enabled": false, "allowed_domains": nil, "max_content_tokens": nil},
+			map[string]any{"name": "web_search", "type": "web_search", "user_location": nil,
+				"permission_policy": map[string]any{"type": "always_ask"}},
+		},
+	}}
+	want := []any{
+		map[string]any{"name": "web_fetch", "type": "web_fetch", "enabled": false, "permission_policy": map[string]any{"type": "always_allow"}},
+		map[string]any{"name": "web_search", "type": "web_search", "enabled": true, "permission_policy": map[string]any{"type": "always_ask"}},
+	}
+	check := func(where string, got any) {
+		t.Helper()
+		list, _ := got.([]any)
+		if len(list) != 1 {
+			t.Fatalf("%s: tools = %v", where, got)
+		}
+		tool, _ := list[0].(map[string]any)
+		if !reflect.DeepEqual(tool["configs"], want) {
+			t.Errorf("%s: configs = %v, want %v", where, tool["configs"], want)
+		}
+	}
+	agent := createAgent(t, s, agentBody(map[string]any{"tools": tools}))
+	check("create", agent["tools"])
+	id := createAgent(t, s, agentBody(nil))["id"].(string)
+	status, updated := s.do(http.MethodPost, "/v1/agents/"+id, map[string]any{"tools": tools})
+	if status != http.StatusOK {
+		t.Fatalf("update: %d %v", status, updated)
+	}
+	check("update", updated["tools"])
+	env := createEnvironment(t, s, map[string]any{"name": "e"})
+	session := createSession(t, s, map[string]any{"agent": id, "environment_id": env["id"]})
+	check("session", session["agent"].(map[string]any)["tools"])
+}
+
+// The reference uses bracketed paths for empty lists, schema paths for
+// limits, and unprefixed paths for individual hosts even on update.
+// 2026-09-03/batch2 [28–30] and 2026-09-12/batch1 [67, 69–76, 79].
+func TestAgentWebOptionErrors(t *testing.T) {
+	s := newTestServer(t)
+	id := createAgent(t, s, agentBody(nil))["id"].(string)
+	hosts := make([]string, 65)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("site%d.example.com", i)
+	}
+	const parse = "Failed to parse request: "
+	const empty = "tools[1].configs[1].blocked_domains: Empty list of domains is ambiguous. Provide at least one domain or null."
+	const schema = "tools.1.agent_toolset_20260401.tool_configs.1.web_fetch"
+	const host = "tools.1.agent_toolset_20260401.configs.1.allowed_domains.1: "
+	const invalidHost = host + `entry is not a plain hostname; the host component must be ASCII letters, digits, hyphens, underscores, and dots only (no scheme, port, userinfo, brackets, wildcards, whitespace, or leading/trailing dot; use the xn-- punycode form for internationalized names) — provide a plain hostname like "example.com"`
+	const local = `agent_toolset_20260401: unknown field "allowed_domains" in configs[1]`
+	for _, tc := range []struct {
+		name   string
+		config map[string]any
+		want   string
+	}{
+		{"empty", map[string]any{"name": "web_search", "allowed_domains": nil, "blocked_domains": []string{}}, parse + empty},
+		{"exclusive", map[string]any{"name": "web_fetch", "allowed_domains": hosts[:1], "blocked_domains": hosts[1:2]}, schema + ": Only one of allowed_domains or blocked_domains may be set."},
+		{"over-limit", map[string]any{"name": "web_fetch", "blocked_domains": hosts}, schema + ".blocked_domains: must contain no more than 64 item(s)"},
+		{"zero", map[string]any{"name": "web_fetch", "max_content_tokens": 0}, schema + ".max_content_tokens: must be greater than 0"},
+		{"negative", map[string]any{"name": "web_fetch", "max_content_tokens": -1}, schema + ".max_content_tokens: must be greater than 0"},
+		{"at-limit", map[string]any{"name": "web_fetch", "allowed_domains": hosts[:64]}, local},
+		{"search-path", map[string]any{"name": "web_search", "allowed_domains": []string{"docs.example.com/path"}}, local},
+		{"wildcard", map[string]any{"name": "web_fetch", "allowed_domains": []string{hosts[0], "*.example.com"}}, invalidHost},
+		{"port", map[string]any{"name": "web_fetch", "allowed_domains": []string{hosts[0], "example.com:443"}}, invalidHost},
+		{"scheme", map[string]any{"name": "web_fetch", "allowed_domains": []string{hosts[0], "https://example.com"}}, host + `entry includes a URL scheme; provide a plain hostname like "example.com"`},
+		{"path", map[string]any{"name": "web_fetch", "allowed_domains": []string{hosts[0], "example.com/path"}}, host + `entry contains a path; the web_fetch hostname matcher compares bare hostnames only, provide a plain hostname like "example.com"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configs := []any{map[string]any{"name": "read"}, tc.config}
+			tools := []any{customTool("mine"), map[string]any{"type": "agent_toolset_20260401", "configs": configs}}
+			in := map[string]any{"tools": tools}
+			status, out := s.do(http.MethodPost, "/v1/agents", agentBody(in))
+			wantErrMsg(t, status, out, http.StatusBadRequest, "invalid_request_error", tc.want)
+			update := tc.want
+			switch {
+			case strings.HasPrefix(tc.want, parse):
+				update = parse + "agent." + strings.TrimPrefix(tc.want, parse)
+			case strings.HasPrefix(tc.want, schema):
+				update = "agent." + tc.want
+			}
+			wantUpdateRejected(t, s, id, in, update)
+		})
+	}
 }
