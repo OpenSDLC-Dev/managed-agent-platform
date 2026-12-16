@@ -16,6 +16,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"go.opentelemetry.io/otel/codes"
 )
 
 func TestWorkerDispatchNegotiation(t *testing.T) {
@@ -160,6 +161,7 @@ func TestWorkerDispatchConflict(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
+			ended := recordSpans(t)
 			var logChecked sync.Once
 			var starts, beats, reads, stops atomic.Int32
 			claimed := make(chan struct{})
@@ -278,6 +280,13 @@ func TestWorkerDispatchConflict(t *testing.T) {
 			}
 			if (ctx.Err() != nil) != (mode == "cancel") {
 				t.Fatalf("worker cancellation: %v", ctx.Err())
+			}
+			wantCode := codes.Error
+			if stop || mode == "lost-lease" || mode == "cancel" {
+				wantCode = codes.Unset
+			}
+			if got := toolExecSpan(t, ended()).Status().Code; got != wantCode {
+				t.Errorf("dispatch conflict span = %v, want %v", got, wantCode)
 			}
 			if starts.Load() != 1 || beats.Load() != 1 || len(h.results(t)) != 0 {
 				t.Fatalf("starts=%d beats=%d results=%d", starts.Load(), beats.Load(), len(h.results(t)))

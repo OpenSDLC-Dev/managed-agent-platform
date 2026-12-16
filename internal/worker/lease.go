@@ -453,9 +453,11 @@ func (w *Worker) handleItem(ctx context.Context, work *workerClaim, parent map[s
 				fault = nil
 			}
 		case <-ctx.Done():
-			fault = nil
 		case <-time.After(stopTimeout):
 		}
+		// Shutdown can race either of the other cases. Classify against
+		// the parent even when the heartbeat or the timeout won.
+		fault = reclaimFault(ctx, fault)
 		if fault != nil {
 			slog.WarnContext(runCtx, "worker: tool start conflicted without a confirmed stop", "work", work.ID, "err", fault)
 		}
