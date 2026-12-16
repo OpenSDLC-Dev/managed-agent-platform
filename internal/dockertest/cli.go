@@ -7,7 +7,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockerhost"
 )
 
-// CLI passes --host because DOCKER_CONTEXT overrides DOCKER_HOST.
+// CLI pins the fixture daemon even when a different Docker context is active.
 func CLI(ctx context.Context, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, "docker", append([]string{"--host", dockerhost.Resolve("")}, args...)...)
 }

@@ -1761,8 +1761,9 @@ jobs:
       # gate (denominator exclusions and the exact-percentage awk documented
       # there); the verifier runs the same targets via `make verify`.
       - name: test (-count=1) with coverage profile
-        # A fixture that runs a bare Docker CLI must fail instead of following the current context.
+        # A bare CLI can ignore a missing context when DOCKER_HOST is set.
         env:
+          DOCKER_HOST: ""
           DOCKER_CONTEXT: map-ci-no-such-context
         run: make test
       - name: coverage gate (>= 90%)

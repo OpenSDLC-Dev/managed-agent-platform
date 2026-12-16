@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockerhost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
@@ -135,11 +136,18 @@ func containerState(t *testing.T, id string) string {
 func TestTheHostFlagOutranksTheContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), cliBudget)
 	defer cancel()
-	t.Setenv("DOCKER_CONTEXT", "map-no-such-context")
-	if out, err := exec.CommandContext(ctx, "docker", "version").CombinedOutput(); err == nil {
+	// Exercise an explicit host even on a default-socket runner. Once the
+	// fixture has resolved it, clear the fallback for both children so
+	// the bare CLI cannot ignore the missing context via DOCKER_HOST.
+	t.Setenv("DOCKER_HOST", dockerhost.Resolve(""))
+	pinned := dockertest.CLI(ctx, "version")
+	bare := exec.CommandContext(ctx, "docker", "version")
+	env := append(os.Environ(), "DOCKER_CONTEXT=map-no-such-context", "DOCKER_HOST=")
+	bare.Env, pinned.Env = env, env
+	if out, err := bare.CombinedOutput(); err == nil {
 		t.Fatalf("a context that does not exist was ignored, so this test proves nothing: %s", out)
 	}
-	if out, err := dockertest.CLI(ctx, "version").CombinedOutput(); err != nil {
+	if out, err := pinned.CombinedOutput(); err != nil {
 		t.Fatalf("--host did not outrank DOCKER_CONTEXT: %v: %s", err, out)
 	}
 }
