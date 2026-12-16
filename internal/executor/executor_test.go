@@ -1681,3 +1681,13 @@ func TestNULToolOutputStillAnswersAndResumes(t *testing.T) {
 		t.Errorf("live model_turn = %d, want 1", n)
 	}
 }
+
+// step executes one iteration synchronously for single-item driver tests.
+func (e *Executor) step(ctx context.Context) (bool, error) {
+	item, err := e.claimNext(ctx, nil)
+	if err != nil || item == nil {
+		return false, err
+	}
+	e.runItem(ctx, item)
+	return true, nil
+}

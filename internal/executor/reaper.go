@@ -200,7 +200,7 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 	if tier != tierDeleted {
 		switch sb, err := e.provider.Attach(ctx, sid); {
 		case err == nil:
-			if err := e.syncMemoryStandalone(ctx, sb, sid); err != nil {
+			if err := e.syncMemoryStandalone(ctx, conn, sb, sid); err != nil {
 				return fmt.Errorf("memory sync: %w", err)
 			}
 		case !errors.Is(err, sandbox.ErrNotFound):

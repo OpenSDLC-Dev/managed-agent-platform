@@ -123,7 +123,7 @@ func TestClosedDreamReaperCannotWriteUnderANewHold(t *testing.T) {
 	h, sb := materialized(t, "read_write")
 	startMemoryDream(t, h)
 	sb.files[memMount+"/before.md"] = "still held"
-	if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+	if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, sb, h.sid); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := h.memoryContent(t, memStoreID, "/before.md"); got != "still held" {
@@ -184,7 +184,7 @@ func TestMemorySyncChecksOwnerAfterSandboxRead(t *testing.T) {
 					deleteSessionRow(t, h)
 				}
 			}}
-			if err := h.exec.syncMemoryStandalone(t.Context(), handoff, h.sid); err != nil {
+			if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, handoff, h.sid); err != nil {
 				t.Fatal(err)
 			}
 			if handoff.afterRead != nil {
@@ -606,7 +606,7 @@ func TestInterruptedMemoryStopsPreparedBatch(t *testing.T) {
 					resultText(results[1]) != events.InterruptResultText || h.liveOf(t, queue.ToolExec) != 0 {
 					t.Fatalf("interrupted tail: %+v", results)
 				}
-				if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+				if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, sb, h.sid); err != nil {
 					t.Fatal(err)
 				}
 			} else {

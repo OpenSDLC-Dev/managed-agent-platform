@@ -198,15 +198,8 @@ func TestDiscoveryStoresOnlyABoundedListing(t *testing.T) {
 	}
 }
 
-// TestTheMCPPassBudgetDefaultsToFiveMinutes pins the one number in this
-// driver's configuration that nothing else would notice changing. The budget is
-// what stands between a server that accepts a connection and never answers and
-// every other session's work on the host — whether the pass is listing that
-// server's tools or running one — and its default is quoted in three
-// places an operator reads — the Config comment, the Helm value and the compose
-// file — none of which a test can check. A non-positive value resolves to the
-// default rather than to "no bound", so an operator who unsets the variable, or
-// writes 0 expecting to disable it, gets the bound instead.
+// A non-positive timeout selects the default budget for both discovery
+// and execution. It must never disable the deadline.
 func TestTheMCPPassBudgetDefaultsToFiveMinutes(t *testing.T) {
 	for _, supplied := range []time.Duration{0, -time.Second} {
 		cfg := Config{MCPPassTimeout: supplied}.withDefaults()
@@ -1056,13 +1049,8 @@ func TestATarpitServerDoesNotStarveTheOnesDeclaredAfterIt(t *testing.T) {
 	}
 }
 
-// TestDiscoveryStopsWhenThePassRunsOutOfTime pins the aggregate budget. The
-// endpoints are third-party and this process runs one work item at a time, so
-// without a bound on the pass as a whole a tarpit server holds every other
-// session's tool calls on the host behind it for as long as it cares to. What
-// the fan-out changed is who pays: the bound is now one server's dial-and-list
-// rather than the sum of every declared server's, so the row a tarpit earns is
-// its own.
+// A slow dial consumes its own deadline. Other servers can complete
+// within the shared discovery budget.
 //
 // It costs about ten seconds of wall clock for a budget of a third of a second,
 // and that is the behaviour under test rather than a slow fixture: the SDK

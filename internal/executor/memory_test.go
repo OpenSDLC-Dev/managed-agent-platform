@@ -384,7 +384,7 @@ func TestMemorySyncWipeGuard(t *testing.T) {
 	delete(sb.files, memMount+"/notes.md")
 	delete(sb.files, memMount+"/a/b.md")
 	delete(sb.files, memMount+"/.anthropic-memory-store")
-	if err := h.exec.syncMemoryStandalone(context.Background(), sb, h.sid); err != nil {
+	if err := h.exec.syncMemoryStandalone(context.Background(), h.pool, sb, h.sid); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 
@@ -991,7 +991,7 @@ func TestASyncLandsOnlyADirectoryWithNoMarkerAtAll(t *testing.T) {
 			refs := []memoryRef{{Type: "memory_store", MemoryStoreID: memStoreID, Access: "read_write", MountPath: memMount}}
 			sync := func() {
 				t.Helper()
-				if err := h.exec.syncMemoryNow(workspace.WithID(context.Background(), workspace.Default), sb, h.sid, refs, func() {}); err != nil {
+				if err := h.exec.syncMemoryNow(workspace.WithID(context.Background(), workspace.Default), h.pool, sb, h.sid, refs, func() {}); err != nil {
 					t.Fatalf("sync: %v", err)
 				}
 			}
@@ -1145,7 +1145,7 @@ func TestMemorySyncSkipsAFaultedRun(t *testing.T) {
 	}
 	// A later healthy sync recovers the file without repeating the write.
 	sb.failPath = ""
-	if err := h.exec.syncMemoryStandalone(t.Context(), sb, h.sid); err != nil {
+	if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, sb, h.sid); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := h.memoryContent(t, memStoreID, "/new.md"); !ok {
@@ -1302,7 +1302,7 @@ func TestAMarkerReadTheStartupEndedSkipsTheStore(t *testing.T) {
 	h.seedMemoryStore(t, memStoreID, "Notes")
 	h.seedMemory(t, memStoreID, "/notes.md", "hello")
 	refs := []memoryRef{{Type: "memory_store", MemoryStoreID: memStoreID, Access: "read_write", MountPath: memMount}}
-	if err := h.exec.syncMemoryNow(workspace.WithID(context.Background(), workspace.Default), sb, h.sid, refs, func() {}); err != nil {
+	if err := h.exec.syncMemoryNow(workspace.WithID(context.Background(), workspace.Default), h.pool, sb, h.sid, refs, func() {}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	if _, ok := sb.files[memMount+"/notes.md"]; ok {

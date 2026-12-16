@@ -4,8 +4,7 @@
 // and posts the user.tool_result events back over the session API. It is the
 // customer-hosted twin of the executor — no inbound network access into the
 // customer's environment is required, and it reaches the control plane only
-// through the wire, authenticating with an environment key. One session at a
-// time; run as many worker processes as needed.
+// through the wire, authenticating with an environment key.
 //
 // Configuration is environment-driven:
 //

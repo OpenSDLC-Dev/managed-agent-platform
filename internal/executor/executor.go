@@ -54,6 +54,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -214,8 +215,8 @@ type Config struct {
 	// MCPPassTimeout bounds one mcp_exec pass — the discovery half across all of
 	// the session's MCP servers, and the execution half across all of a turn's
 	// outstanding calls — for the reason the clone budgets exist: both walk
-	// third-party endpoints serially, so an unbounded pass would hold this
-	// process's single work goroutine and disrupt unrelated sessions. Neither
+	// third-party endpoints serially, so an unbounded pass would occupy
+	// an execution slot indefinitely. Neither
 	// half fails the run when it runs out: a server discovery does not reach is
 	// a tolerated failed row, and a call execution does not make stays
 	// outstanding and keeps the item, which comes back to finish it.
@@ -317,7 +318,7 @@ type Executor struct {
 	// onFault, when set, receives every per-item fault. Left nil in production
 	// (the queue's reclaim is the recovery); tests set it to observe faults.
 	onFault func(*queue.Item, error)
-	// kindOffset rotates step's claim order across the kinds — see step.
+	// kindOffset rotates claim order across the kinds.
 	// Touched only by Run's single goroutine.
 	kindOffset int
 	// kick carries the reap wake from the listener to reapLoop. Capacity one
@@ -341,11 +342,15 @@ func New(pool *pgxpool.Pool, log *events.Log, q *queue.Queue, provider sandbox.P
 	return e
 }
 
-// Run polls until the context is cancelled. It claims one tool_exec item at a
-// time; an error processing one item is logged by returning it up to the caller
-// only for a fatal claim failure — a per-item fault is swallowed so the loop
-// keeps serving other sessions, and the faulted item is reclaimed after its
-// lease lapses.
+// One blocked session still leaves a slot for other sessions. Only the
+// polling goroutine claims items, advances the rotation and owns the busy set.
+const sessionSlots = 2
+
+// MinPoolConns reserves a session lock per execution slot, one for
+// the reaper and a connection for lease renewal. LISTEN is outside the pool.
+const MinPoolConns = sessionSlots + 2
+
+// Run drains in-flight work before releasing the provider and pool to its caller.
 func (e *Executor) Run(ctx context.Context) error {
 	// The reaper rides Run's lifetime: the derived cancel stops it when Run
 	// returns for any reason, not only a cancelled caller, and Run waits for
@@ -356,75 +361,86 @@ func (e *Executor) Run(ctx context.Context) error {
 	if e.cfg.SandboxIdleTTL > 0 && e.blobs == nil {
 		slog.Warn("idle-TTL sandbox reaping disabled: no object store configured to hold checkpoints")
 	}
-	reapCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
 	reapDone := make(chan struct{})
-	go func() { defer close(reapDone); e.reapLoop(reapCtx) }()
+	go func() { defer close(reapDone); e.reapLoop(runCtx) }()
 	// The kick listener rides the same lifetime for the same reason: it holds
 	// a connection of its own, and one outliving Run would race the caller's
 	// shutdown just as a reap pass would.
 	listenDone := make(chan struct{})
-	go func() { defer close(listenDone); e.listenReapKicks(reapCtx) }()
-	defer func() { cancel(); <-reapDone; <-listenDone }()
-	for {
-		if err := ctx.Err(); err != nil {
+	go func() { defer close(listenDone); e.listenReapKicks(runCtx) }()
+	busy := make(map[string]bool, sessionSlots)
+	done := make(chan string, sessionSlots)
+	defer func() {
+		cancel()
+		for len(busy) > 0 {
+			delete(busy, <-done)
+		}
+		<-reapDone
+		<-listenDone
+	}()
+	for ctx.Err() == nil {
+		var wait <-chan time.Time
+		if len(busy) < sessionSlots {
+			item, err := e.claimNext(ctx, slices.Collect(maps.Keys(busy)))
+			if err != nil {
+				// A claim racing shutdown can return a transport error (#282).
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			if item != nil {
+				sid := item.SessionID.String()
+				busy[sid] = true
+				go func() {
+					e.runItem(runCtx, item)
+					done <- sid
+				}()
+				continue
+			}
+			wait = time.After(e.cfg.PollInterval)
+		}
+		select {
+		case <-ctx.Done():
 			return nil
-		}
-		worked, err := e.step(ctx)
-		if err != nil {
-			// Checked against ctx, not errors.Is(err, context.Canceled): a claim
-			// racing shutdown can surface a transport-level error from the dying
-			// connection instead of the context error (#282). Mirrors worker.Run.
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		if !worked {
-			if err := sleep(ctx, e.cfg.PollInterval); err != nil {
-				return nil
-			}
+		case sid := <-done:
+			delete(busy, sid)
+		case <-wait:
 		}
 	}
+	return nil
 }
 
-// step claims and processes at most one item, reporting whether it found work.
-// The kinds are tried in rotating order across steps: a fixed order would be
-// strict cross-kind priority — under sustained load of one kind, another
-// session's queued work of a different kind could wait behind it indefinitely
-// — while rotation bounds the wait at one item of each other kind. Within a
-// kind the queue is FIFO by age. A per-item fault (sandbox gone, database
-// hiccup, lost lease) is not fatal to the loop: the item keeps its lease until
-// it lapses, then another claim reclaims and retries it. Only a claim failure
-// is returned up.
-func (e *Executor) step(ctx context.Context) (bool, error) {
-	// Faults are reported by the processors themselves, from inside their
-	// spans — see report. kindOffset is loop-local state: Run is one goroutine.
+// Rotate the first kind after each pass so steady traffic in one queue
+// cannot starve another. FIFO applies within each kind.
+func (e *Executor) claimNext(ctx context.Context, busy []string) (*queue.Item, error) {
 	kinds := [...]queue.Kind{queue.WebExec, queue.ToolExec, queue.OutputsHarvest, queue.MCPExec, queue.IdleOutputsHarvest}
 	start := e.kindOffset
-	e.kindOffset = (e.kindOffset + 1) % len(kinds)
+	e.kindOffset = (start + 1) % len(kinds)
 	for i := range kinds {
 		kind := kinds[(start+i)%len(kinds)]
-		item, err := e.queue.Claim(ctx, kind, e.cfg.LeaseTTL)
-		if err != nil {
-			return false, err
+		item, err := e.queue.ClaimOutside(ctx, kind, e.cfg.LeaseTTL, busy)
+		if err != nil || item != nil {
+			return item, err
 		}
-		if item == nil {
-			continue
-		}
-		ctx = workspace.WithID(ctx, item.WorkspaceID)
-		switch kind {
-		case queue.WebExec:
-			_ = e.processWeb(ctx, item)
-		case queue.OutputsHarvest, queue.IdleOutputsHarvest:
-			_ = e.processHarvest(ctx, item)
-		case queue.MCPExec:
-			_ = e.processMCP(ctx, item)
-		default:
-			_ = e.process(ctx, item)
-		}
-		return true, nil
 	}
-	return false, nil
+	return nil, nil
+}
+
+// Individual drivers report their own faults from inside their spans.
+func (e *Executor) runItem(ctx context.Context, item *queue.Item) {
+	ctx = workspace.WithID(ctx, item.WorkspaceID)
+	switch item.Kind {
+	case queue.WebExec:
+		_ = e.processWeb(ctx, item)
+	case queue.OutputsHarvest, queue.IdleOutputsHarvest:
+		_ = e.processHarvest(ctx, item)
+	case queue.MCPExec:
+		_ = e.processMCP(ctx, item)
+	default:
+		_ = e.process(ctx, item)
+	}
 }
 
 // process runs one tool_exec item to completion.
@@ -593,7 +609,7 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 	existing, unanswered, pending := e.materializeMemory(ctx, sb, item.SessionID, sess.memories, keeper)
 	synced := withoutStores(sess.memories, unanswered)
 	if len(existing) > 0 {
-		before := toolRun{memory: e.readMemory(ctx, sb, item.SessionID, existing, progress)}
+		before := toolRun{memory: readMemory(ctx, e.pool, sb, item.SessionID, existing, progress)}
 		need, err := e.commitMemoryRun(ctx, item, keeper, &before)
 		if err != nil {
 			pending = memoryMounts(sess.memories)
@@ -644,7 +660,7 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		if faultErr != nil || run.unknown.ID != "" || run.interruptedWrite {
 			return run, faultErr, nil
 		}
-		run.memory = e.readMemory(ctx, sb, item.SessionID, run.memoryScope(synced), progress)
+		run.memory = readMemory(ctx, e.pool, sb, item.SessionID, run.memoryScope(synced), progress)
 		if run.memory == nil && run.check == nil {
 			return run, nil, nil
 		}
@@ -801,14 +817,14 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 // marker before Reap removes the old sandbox, so a crash during Reap,
 // Provision, or restore leaves the `ready` marker standing and the next
 // provisionSandbox call replays Reap → Provision → restoreCheckpoint cleanly.
-func (e *Executor) migrateGateShape(ctx context.Context, conn rowQueryer, sessionID domain.ID, sess sessionRun, spec sandbox.Spec, progress func()) (sandbox.Sandbox, string, bool, error) {
+func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, sessionID domain.ID, sess sessionRun, spec sandbox.Spec, progress func()) (sandbox.Sandbox, string, bool, error) {
 	if e.blobs == nil {
 		return nil, "", false, fmt.Errorf("cannot migrate existing sandbox gate shape without an object store configured: %w", sandbox.ErrGateShapeMismatch)
 	}
 	if len(sess.memories) > 0 {
 		switch existing, err := e.provider.Attach(ctx, sessionID); {
 		case err == nil:
-			if err := e.syncMemoryNow(ctx, existing, sessionID, sess.memories, progress); err != nil {
+			if err := e.syncMemoryNow(ctx, conn, existing, sessionID, sess.memories, progress); err != nil {
 				return nil, "", false, fmt.Errorf("sync memory before gate-shape migration: %w", err)
 			}
 			progress()
@@ -1286,16 +1302,5 @@ func (e *Executor) report(ctx context.Context, item *queue.Item, err error) {
 		"kind", item.Kind, "item", item.ID, "session", item.SessionID, "error", err)
 	if e.onFault != nil {
 		e.onFault(item, err)
-	}
-}
-
-func sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
 	}
 }

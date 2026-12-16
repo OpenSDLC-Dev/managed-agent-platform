@@ -200,8 +200,7 @@ func TestKeepLeaseLostCancelsAndReports(t *testing.T) {
 // One: the stall check and the renewal share a ticker, so a lease far longer
 // than the budget used to push detection out with it — at a three-hour TTL the
 // tick is an hour, and a wedge the budget says costs half an hour would cost an
-// hour and a half, during which a consumer that processes one item at a time
-// runs nothing else. The tick is the shorter of the two now.
+// hour and a half. The tick is the shorter of the two now.
 //
 // Two: the check runs BEFORE the renewal on that tick. Move it after and the
 // keeper buys the wedged item one more lease interval it cannot use — which

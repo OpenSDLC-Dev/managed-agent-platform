@@ -354,7 +354,7 @@ type memorySyncCounts struct{ pulled, pushed, deleted, conflict, refused, withhe
 // bytes of what changed. Nil when the session has no stores. The span and
 // the duration it opens end in apply — or in end, whichever the caller
 // reaches — so they cover the settlement too.
-func (e *Executor) readMemory(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) *memorySync {
+func readMemory(ctx context.Context, db rowQueryer, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) *memorySync {
 	mounts := memoryMounts(refs)
 	if len(mounts) == 0 {
 		return nil
@@ -366,7 +366,7 @@ func (e *Executor) readMemory(ctx context.Context, sb sandbox.Sandbox, sid domai
 		progress()
 		st := &storeSync{ref: m, retryPull: true}
 		ms.stores = append(ms.stores, st)
-		if err := e.readStore(ctx, sb, sid, st); err != nil {
+		if err := readStore(ctx, db, sb, sid, st); err != nil {
 			st.skipped = true
 			slog.WarnContext(ctx, "memory store not synced: its directory could not be read",
 				"session_id", sid, "memory_store_id", m.MemoryStoreID, "mount_path", m.MountPath, "err", err)
@@ -401,7 +401,7 @@ func memoryTree(ctx context.Context, sb sandbox.Sandbox, mount string) (map[stri
 	return memsync.ParseHashTree([]byte(res.Stdout))
 }
 
-func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
+func readStore(ctx context.Context, db rowQueryer, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
 	mount, id := st.ref.MountPath, st.ref.MemoryStoreID
 	marker, err := sb.ReadFile(ctx, path.Join(mount, memsync.MarkerName))
 	if errors.Is(err, sandbox.ErrImageStartup) {
@@ -433,7 +433,7 @@ func (e *Executor) readStore(ctx context.Context, sb sandbox.Sandbox, sid domain
 			"memory_store_id", id, "err", err)
 		st.baseline, _ = memsync.DecodeBaseline(nil)
 	}
-	if err := e.recoverBaseline(ctx, sb, sid, st); err != nil {
+	if err := recoverBaseline(ctx, db, sb, sid, st); err != nil {
 		return fmt.Errorf("recover memory baseline: %w", err)
 	}
 	st.contents = map[string][]byte{}
@@ -813,19 +813,25 @@ func insertSessionVersion(ctx context.Context, tx pgx.Tx, versionID, storeID, me
 	return err
 }
 
+type memoryApplyResult struct {
+	pending []memoryRef
+	dbErr   error
+}
+
 // Remove deleted files before landing updates, with the baseline last.
 // A failed batch may leave a prefix on disk. Keep its refresh record,
 // even if only the baseline failed, until the sandbox acknowledges it.
-func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) []memoryRef {
+func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) (result memoryApplyResult) {
 	if ms == nil {
-		return nil
+		return result
 	}
-	var pending []memoryRef
 	defer ms.end(ctx)
 	for _, st := range ms.stores {
-		if st.skipped {
-			if st.retryPull || len(st.removals) != 0 {
-				pending = append(pending, st.ref)
+		// Do not touch more files after a database failure on the lock
+		// connection. A tool run can retry outstanding pulls under a new lock.
+		if st.skipped || result.dbErr != nil {
+			if st.retryPull || len(st.removals) != 0 || st.revision != "" {
+				result.pending = append(result.pending, st.ref)
 			}
 			continue
 		}
@@ -850,22 +856,27 @@ func applyMemory(ctx context.Context, db queue.DB, ms *memorySync) []memoryRef {
 				break
 			}
 		}
+		var err error
 		if !removed {
-			if err := st.recordPartial(ctx, db, ms.sb, ms.sid); err != nil {
-				slog.WarnContext(ctx, "memory deletion progress not recorded", "session_id", ms.sid, "memory_store_id", id, "err", err)
+			err = st.recordPartial(ctx, db, ms.sb, ms.sid)
+		} else {
+			if st.revision == "" {
+				continue
 			}
-			pending = append(pending, st.ref)
-			continue
+			err = st.writeRefresh(ctx, db, ms.sb, ms.sid)
+			if err == nil {
+				continue
+			}
 		}
-		if st.revision == "" {
-			continue
-		}
-		if err := st.writeRefresh(ctx, db, ms.sb, ms.sid); err != nil {
-			pending = append(pending, st.ref)
+		result.pending = append(result.pending, st.ref)
+		if err != nil {
 			slog.WarnContext(ctx, "memory refresh not acknowledged", "session_id", ms.sid, "memory_store_id", id, "err", err)
+			if errors.Is(err, errRefreshDB) {
+				result.dbErr = err
+			}
 		}
 	}
-	return pending
+	return result
 }
 
 func (st *storeSync) writeRefresh(ctx context.Context, db queue.DB, sb sandbox.Sandbox, sid domain.ID) error {
@@ -923,10 +934,10 @@ func (ms *memorySync) end(ctx context.Context) {
 // session's sandbox (decision 11), so what the agent wrote after its last run
 // — nothing, unless that run faulted — reaches the store before the sandbox
 // goes. The resources are read here, since the reaper holds no session.
-func (e *Executor) syncMemoryStandalone(ctx context.Context, sb sandbox.Sandbox, sid domain.ID) error {
+func (e *Executor) syncMemoryStandalone(ctx context.Context, db runDB, sb sandbox.Sandbox, sid domain.ID) error {
 	var resourcesJSON []byte
 	var space string
-	err := e.pool.QueryRow(ctx, `SELECT resources, workspace_id FROM sessions WHERE id = $1`, sid.String()).Scan(&resourcesJSON, &space)
+	err := db.QueryRow(ctx, `SELECT resources, workspace_id FROM sessions WHERE id = $1`, sid.String()).Scan(&resourcesJSON, &space)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -937,18 +948,20 @@ func (e *Executor) syncMemoryStandalone(ctx context.Context, sb sandbox.Sandbox,
 	if err := json.Unmarshal(resourcesJSON, &refs); err != nil {
 		return err
 	}
-	return e.syncMemoryNow(workspace.WithID(ctx, space), sb, sid, refs, func() {})
+	return e.syncMemoryNow(workspace.WithID(ctx, space), db, sb, sid, refs, func() {})
 }
 
 // Reaping and sandbox replacement already hold the session lock.
-// Only the database settlement holds a row lock.
-func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) error {
-	ms := e.readMemory(ctx, sb, sid, refs, progress)
+// Reuse that connection through the read, settlement and refresh. A
+// separate transaction waiting on a shared store can take the last pool
+// slot from the writer that needs to renew its lease before it commits.
+func (e *Executor) syncMemoryNow(ctx context.Context, db runDB, sb sandbox.Sandbox, sid domain.ID, refs []memoryRef, progress func()) error {
+	ms := readMemory(ctx, db, sb, sid, refs, progress)
 	if ms == nil {
 		return nil
 	}
 	defer ms.end(ctx)
-	tx, err := e.pool.Begin(ctx)
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -965,6 +978,5 @@ func (e *Executor) syncMemoryNow(ctx context.Context, sb sandbox.Sandbox, sid do
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	applyMemory(ctx, e.pool, ms)
-	return nil
+	return applyMemory(ctx, db, ms).dbErr
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"strconv"
 	"strings"
@@ -31,10 +32,10 @@ type refreshPaths map[string]refreshPoint
 // If a pull did not land, the observed file still needs to follow the
 // store. Otherwise compare later edits against the confirmed target,
 // including edits back to the bytes in the old on-disk baseline.
-func (e *Executor) recoverBaseline(ctx context.Context, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
+func recoverBaseline(ctx context.Context, db rowQueryer, sb sandbox.Sandbox, sid domain.ID, st *storeSync) error {
 	st.disk = st.baseline.Synced
 	var paths refreshPaths
-	err := e.pool.QueryRow(ctx, `SELECT revision::text, paths FROM session_memory_refreshes
+	err := db.QueryRow(ctx, `SELECT revision::text, paths FROM session_memory_refreshes
         WHERE session_id=$1 AND memory_store_id=$2 AND workspace_id=$3`,
 		sid.String(), st.ref.MemoryStoreID, workspace.ID(ctx)).Scan(&st.readRevision, &paths)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -130,6 +131,10 @@ func (st *storeSync) withReceipts() []sandbox.FileWrite {
 	return writes
 }
 
+// A database error can mean loss of the connection that owns the sandbox
+// lock. Neither a failed file write nor a superseded revision implies that.
+var errRefreshDB = errors.New("record memory refresh in database")
+
 // A failed batch may stop between a rename and its receipt, or
 // midway through the removals. While still holding the sandbox lock,
 // record whatever can be confirmed. Keep the same revision fence.
@@ -156,7 +161,10 @@ func (st *storeSync) recordPartial(ctx context.Context, db queue.DB, sb sandbox.
 	}
 	_, err = db.Exec(ctx, `UPDATE session_memory_refreshes SET paths=$5
  WHERE session_id=$1 AND memory_store_id=$2 AND workspace_id=$3 AND revision=$4`, sid.String(), st.ref.MemoryStoreID, workspace.ID(ctx), st.revision, paths)
-	return err
+	if err != nil {
+		return fmt.Errorf("%w: %w", errRefreshDB, err)
+	}
+	return nil
 }
 
 // Save only the paths involved in this apply, never the file contents.
@@ -186,7 +194,7 @@ func finishRefresh(ctx context.Context, db queue.DB, sid domain.ID, st *storeSyn
         WHERE session_id=$1 AND memory_store_id=$2 AND workspace_id=$3 AND revision=$4`,
 		sid.String(), st.ref.MemoryStoreID, workspace.ID(ctx), st.revision)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errRefreshDB, err)
 	}
 	if tag.RowsAffected() != 1 {
 		return errors.New("memory refresh superseded")

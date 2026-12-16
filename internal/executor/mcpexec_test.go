@@ -901,12 +901,8 @@ func TestMCPCallAnsweredWithANon2xxIsReportedAsAConnectionFailure(t *testing.T) 
 	}
 }
 
-// The calls in a turn are run one after another, so without a bound on the pass
-// a turn holding several slow servers owns this process's single work goroutine
-// for as long as they care to take, and every other session on the replica waits
-// behind it. Discovery is bounded for exactly this reason; execution is bounded
-// the same way, and hands the rest back rather than dropping it — the calls it
-// already made are committed, so nothing with a side effect runs twice.
+// A slow server should only hold its slot for one pass budget. Preserve
+// completed results and hand back the calls that have yet to start.
 func TestMCPPassStopsAtItsBudgetAndHandsTheRestBack(t *testing.T) {
 	url := mcptest.Server(t, mcptest.Tool{Name: "search", Result: "answered", While: func() {
 		time.Sleep(120 * time.Millisecond)

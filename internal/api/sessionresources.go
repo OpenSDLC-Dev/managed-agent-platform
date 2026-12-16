@@ -65,9 +65,7 @@ const defaultRepoMountRoot = "/workspace/"
 const maxAuthorizationTokenBytes = 8192
 
 // maxReposPerSession caps github_repository resources per session (INFERRED,
-// plan 25 decision 1 — ours: no repo cap is documented; files cap at 500). With
-// the serial executor loop and per-clone spool cleanup this bounds a session's
-// aggregate clone time and disk at count × the per-repo budget.
+// plan 25 decision 1 — ours: no repo cap is documented; files cap at 500).
 const maxReposPerSession = 8
 
 // memoryMountParent is the directory every attached memory store mounts under

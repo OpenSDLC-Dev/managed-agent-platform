@@ -78,8 +78,7 @@ func (q *Queue) KeepLease(ctx context.Context, item *Item, ttl, stall time.Durat
 	// The stall check rides this same tick, so a lease far longer than the stall
 	// budget would push detection out with it: at a three-hour TTL the tick is an
 	// hour, and a wedge that the budget says costs half an hour would cost an hour
-	// and a half — during which this consumer, which processes one item at a time,
-	// runs nothing else. The two knobs are independently tunable and neither
+	// and a half, tying up a slot. The two knobs are independently tunable and neither
 	// binary can validate a relation the queue is free to change, so the tick
 	// takes the shorter of the two instead. Renewing more often than a third of a
 	// lease is only extra UPDATEs; detecting a wedge later than the budget says is
