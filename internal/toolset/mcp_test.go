@@ -34,6 +34,11 @@ func TestResolveMCPEnable(t *testing.T) {
 		want  []string
 	}{
 		{
+			name:  "legacy MCP config with an unknown web option",
+			entry: `{"type":"mcp_toolset","mcp_server_name":"docs","configs":[{"name":"fetch","allowed_domains":["example.com"],"enabled":false}]}`,
+			want:  []string{"search", "index"},
+		},
+		{
 			name:  "bare entry enables every reported tool",
 			entry: `{"type":"mcp_toolset","mcp_server_name":"docs"}`,
 			want:  []string{"search", "fetch", "index"},

@@ -1,6 +1,7 @@
 package toolset
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -371,6 +372,40 @@ func resolveToolset(raw json.RawMessage) ([]resolved, error) {
 	return out, nil
 }
 
+// Check built-in fields before a map or JSONB can collapse duplicate names.
+// The typed decode has already validated the JSON and the object shapes.
+// MCP has separate rules for repeated members.
+func configObject(kind, path string, raw json.RawMessage) (map[string]json.RawMessage, error) {
+	if kind != agentToolsetType || len(raw) == 0 {
+		obj, _ := jsonObject(raw)
+		return obj, nil
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return nil, err // null
+	}
+	obj := make(map[string]json.RawMessage)
+	for d.More() {
+		tok, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		key := tok.(string)
+		if _, duplicate := obj[key]; duplicate {
+			if path == "" {
+				return nil, fmt.Errorf("%s: duplicate field %q", kind, key)
+			}
+			return nil, fmt.Errorf("%s: duplicate field %q in %s", kind, key, path)
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, err
+		}
+		obj[key] = value
+	}
+	return obj, nil
+}
+
 // rejectUnknownToolsetKeys fails on any key outside the pinned toolset wire
 // schema — at the toolset object and every nested default_config, configs[]
 // entry, and permission_policy. kind names the entry's type in the error and
@@ -384,27 +419,24 @@ func resolveToolset(raw json.RawMessage) ([]resolved, error) {
 // boundary (issue #26). It is eager, not lazy like policyType: a malformed stored
 // object is the defect, so a typo on a disabled tool — a latent fail-open that
 // activates when the tool is enabled — is rejected too. Errors name the field's
-// path so a client can find the typo. It runs after resolveToolset's typed
-// unmarshal, so every object it revisits has already parsed as the right JSON shape.
+// path so a client can find the typo.
 //
 // The accepted keys are those of the SDK's request (*Params) types:
 // type/configs/default_config on the toolset, enabled/permission_policy on its
 // default_config, name/type/enabled/permission_policy on the eight per-tool
 // variants of the union, and type only on the always_allow/always_ask policy
-// params, checked against anthropic-sdk-go v1.66.0 — betaagent.go
+// params, checked against anthropic-sdk-go v1.70.1 — betaagent.go
 // BetaManagedAgentsAgentToolset20260401Params and
 // BetaManagedAgentsAgentToolsetDefaultConfigParams and
 // BetaManagedAgentsAgentToolConfigParamsUnion and
 // BetaManagedAgentsAlwaysAllowPolicyParam and
 // BetaManagedAgentsAlwaysAskPolicyParam. The two web variants carry
 // allowed_domains / blocked_domains and max_content_tokens / user_location as
-// well; those four stay refused, because this platform's egress allow-list is
-// operator-side configuration (WEBTOOL_ALLOWED_DOMAINS) and accepting the field
-// would promise a per-agent policy nothing enforces (docs/DIVERGENCES.md).
+// well. Only null is accepted until these settings are enforced (#481).
 func rejectUnknownToolsetKeys(kind string, raw json.RawMessage) error {
-	top, ok := jsonObject(raw)
-	if !ok {
-		return nil // not an object: the typed unmarshal already reported it
+	top, err := configObject(kind, "", raw)
+	if err != nil {
+		return err
 	}
 	allowed := []string{"type", "configs", "default_config"}
 	if kind == mcpToolsetType {
@@ -413,31 +445,29 @@ func rejectUnknownToolsetKeys(kind string, raw json.RawMessage) error {
 	if err := rejectKeysOutside(kind, top, "", allowed...); err != nil {
 		return err
 	}
-	if dc, ok := jsonObject(top["default_config"]); ok {
-		if err := rejectConfigKeys(kind, dc, "default_config", false); err != nil {
-			return err
-		}
+	if err := rejectConfigKeys(kind, top["default_config"], -1); err != nil {
+		return err
 	}
 	for i, item := range jsonArray(top["configs"]) {
-		if c, ok := jsonObject(item); ok {
-			if err := rejectConfigKeys(kind, c, fmt.Sprintf("configs[%d]", i), true); err != nil {
-				return err
-			}
+		if err := rejectConfigKeys(kind, item, i); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// rejectConfigKeys checks a default_config or configs[] object and its nested
-// permission_policy. perTool adds "name", accepted only on a configs[] entry,
-// and — on the built-in kind alone — "type": the SDK split
-// AgentToolConfigParams into a union whose eight variants each tag themselves
-// with the tool's own name in both keys (since anthropic-sdk-go v1.66.0 —
-// betaagent.go BetaManagedAgentsAgentToolConfigParamsUnion). It is optional on
-// the request and required on the response, so a client of that version may or
-// may not send it. Neither kind's default_config gained one, and
-// BetaManagedAgentsMCPToolConfigParams did not either.
-func rejectConfigKeys(kind string, obj map[string]json.RawMessage, path string, perTool bool) error {
+// A negative index selects default_config. Only configs[] admit name,
+// and only built-in configs admit the matching type discriminator.
+func rejectConfigKeys(kind string, raw json.RawMessage, index int) error {
+	path := "default_config"
+	perTool := index >= 0
+	if perTool {
+		path = fmt.Sprintf("configs[%d]", index)
+	}
+	obj, err := configObject(kind, path, raw)
+	if err != nil || obj == nil {
+		return err
+	}
 	allowed := []string{"enabled", "permission_policy"}
 	builtinTool := perTool && kind == agentToolsetType
 	if perTool {
@@ -446,34 +476,45 @@ func rejectConfigKeys(kind string, obj map[string]json.RawMessage, path string, 
 	if builtinTool {
 		allowed = append(allowed, "type")
 	}
-	if k, ok := unknownkey.Least(obj, allowed...); ok {
+	// A null web option is unset only on its own tool. Resolve the
+	// name once, and keep the first remaining error in byte order.
+	k, extra := unknownkey.Least(obj, allowed...)
+	var name string
+	var named bool
+	if extra && builtinTool {
+		name, named = builtinName(obj["name"])
+		for _, option := range webToolFields[name] {
+			if string(obj[option]) == "null" {
+				allowed = append(allowed, option)
+			}
+		}
+		if len(webToolFields[name]) > 0 {
+			k, extra = unknownkey.Least(obj, allowed...)
+		}
+	}
+	if extra {
 		ours := fmt.Errorf("%s: unknown field %q in %s", kind, k, path)
-		// A built-in entry whose name selects one of the eight variants is
-		// refused in the reference's words (2026-09-02 batch2
-		// `agent.create.config-unknown-key`, #540). One with no such name is
-		// a different refusal there, and unrecorded. So is a web tool's own
-		// field: the reference accepts it, so no recording holds a refusal
-		// of it, and refusing it is this platform's choice
-		// (docs/DIVERGENCES.md, the web tools entry) — said in its words.
-		name, named := builtinName(obj["name"])
-		if builtinTool && named && slices.Contains(webToolFields[name], k) {
+		if slices.Contains(webToolFields[name], k) {
+			return webOptionError(obj, index, name, k, ours)
+		}
+		if !named {
 			return ours
 		}
-		if builtinTool && named {
-			return &ConfigError{Path: path + "." + k,
-				Reason: fmt.Sprintf("Extra inputs are not permitted for name %q", name), msg: ours.Error()}
-		}
-		return ours
+		// 2026-09-02 batch2 agent.create.config-unknown-key (#540).
+		return &ConfigError{Path: path + "." + k,
+			Reason: fmt.Sprintf("Extra inputs are not permitted for name %q", name), msg: ours.Error()}
 	}
 	if builtinTool {
 		if err := checkToolType(kind, obj, path); err != nil {
 			return err
 		}
 	}
-	if pp, ok := jsonObject(obj["permission_policy"]); ok {
-		return rejectKeysOutside(kind, pp, path+".permission_policy", "type")
+	path += ".permission_policy"
+	pp, err := configObject(kind, path, obj["permission_policy"])
+	if err != nil {
+		return err
 	}
-	return nil
+	return rejectKeysOutside(kind, pp, path, "type")
 }
 
 // checkToolType requires a built-in configs[] entry's discriminator to name the
@@ -520,18 +561,35 @@ func checkToolType(kind string, obj map[string]json.RawMessage, path string) err
 	return nil
 }
 
-// ConfigError is a refusal of one agent_toolset_20260401 configs[] entry that
-// the reference was recorded answering (#540). Error() is this package's own
-// sentence, which every caller keeps but the agent create and update routes:
-// those answer in the reference's words, built from Path — the refused field
-// inside the toolset entry, such as configs[0].bogus — and Reason, the
-// sentence the reference puts after it (internal/api parseAgentTools).
+// ConfigError keeps the local Error text for session overrides. Agent
+// routes use AgentMessage for the recorded field path and reason.
 type ConfigError struct {
 	Path, Reason string
 	msg          string
+	stage        configStage
 }
 
 func (e *ConfigError) Error() string { return e.msg }
+
+type configStage uint8
+
+const (
+	configParse configStage = iota
+	configSchema
+	configDomain
+)
+
+// AgentMessage renders the observed paths for agent create and update.
+// Domain entry validation omits the update prefix even on an agent patch.
+func (e *ConfigError) AgentMessage(prefix string, index int) string {
+	switch e.stage {
+	case configParse:
+		return fmt.Sprintf("Failed to parse request: %stools[%d].%s: %s", prefix, index, e.Path, e.Reason)
+	case configDomain:
+		prefix = ""
+	}
+	return fmt.Sprintf("%stools.%d.%s.%s: %s", prefix, index, agentToolsetType, e.Path, e.Reason)
+}
 
 // builtinName reports the tool a raw name or type value selects: a string
 // naming one of the eight built-ins.
@@ -546,8 +604,8 @@ func builtinName(raw json.RawMessage) (string, bool) {
 // webToolFields are the config fields the SDK gave each web tool (checked
 // against anthropic-sdk-go v1.70.1 — betaagent.go
 // BetaManagedAgentsWebFetchToolConfigParams and
-// BetaManagedAgentsWebSearchToolConfigParams). The reference accepts them;
-// this platform refuses them until #481 honors them.
+// BetaManagedAgentsWebSearchToolConfigParams). Null means unset, as on
+// 2026-09-12/batch1.json [68,77,81]. Other values still require #481.
 var webToolFields = map[string][]string{
 	"web_fetch":  {"allowed_domains", "blocked_domains", "max_content_tokens"},
 	"web_search": {"allowed_domains", "blocked_domains", "user_location"},
