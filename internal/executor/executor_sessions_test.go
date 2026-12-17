@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -223,22 +224,74 @@ func TestExecutorRotatesKindsWhileSessionBusy(t *testing.T) {
 }
 
 func TestBusyReapRetainsWorkspaceAndDefersSync(t *testing.T) {
-	h, sb := materialized(t, "read_write")
-	sb.files[memMount+"/late.md"] = "partial"
-	setStatus(t, h, "terminated")
-	sb.idleErr = sandbox.ErrSandboxBusy
-	if err := h.exec.reapSession(t.Context(), h.sid); !errors.Is(err, sandbox.ErrSandboxBusy) {
-		t.Fatalf("reap: %v", err)
-	}
-	if _, ok := h.memoryContent(t, memStoreID, "/late.md"); ok || len(h.prov.reapedSnapshot()) != 0 {
-		t.Fatal("reaped or stored a partial write")
-	}
-	sb.idleErr = nil
-	sb.files[memMount+"/late.md"] = "done"
-	if err := h.exec.reapSession(t.Context(), h.sid); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := h.memoryContent(t, memStoreID, "/late.md"); !ok || got != "done" || !slices.Contains(h.prov.reapedSnapshot(), h.sid) {
-		t.Fatalf("after release: %q %t", got, ok)
+	for _, tc := range []struct {
+		name                     string
+		archive, deleteWhileBusy bool
+	}{
+		{"terminated", false, false},
+		{"archived", true, false},
+		{"terminated then deleted", false, true},
+		{"archived then deleted", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, sb := materialized(t, "read_write")
+			h.prov.owned = []domain.ID{h.sid}
+			saved := map[string]string{"workspace/previous.txt": "before"}
+			key := checkpointBlob(t, h, saved)
+			setMarker(t, h, "consumed", key)
+			checkSaved := func() {
+				t.Helper()
+				if state, got := markerState(t, h); state != "consumed" || got != key {
+					t.Fatalf("checkpoint marker = (%q, %q), want consumed at %q", state, got, key)
+				}
+				if got := checkpointMembers(t, h); !maps.Equal(got, saved) {
+					t.Fatalf("checkpoint = %v, want %v", got, saved)
+				}
+			}
+			if tc.archive {
+				archiveSession(t, h)
+			} else {
+				setStatus(t, h, "terminated")
+			}
+
+			const path = "/late.md"
+			sb.files[memMount+path] = "partial"
+			for _, blocked := range []error{errors.New("activity unknown"), sandbox.ErrSandboxBusy} {
+				sb.idleErr = blocked
+				if err := h.exec.reapPass(t.Context()); !errors.Is(err, blocked) {
+					t.Fatalf("reap: %v, want %v", err, blocked)
+				}
+				if _, ok := h.memoryContent(t, memStoreID, path); ok || len(h.prov.reapedSnapshot()) != 0 {
+					t.Fatal("stored a partial write or lost the sandbox")
+				}
+				checkSaved()
+			}
+
+			if tc.deleteWhileBusy {
+				deleteSessionRow(t, h)
+			} else {
+				sb.files[memMount+path] = "done"
+				sb.idleErr = nil
+			}
+			if err := h.exec.reapPass(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.prov.reapedSnapshot(); !slices.Equal(got, []domain.ID{h.sid}) {
+				t.Fatalf("reaped %v, want only %s", got, h.sid)
+			}
+			if tc.deleteWhileBusy {
+				if state, _ := markerState(t, h); state != "" || hasCheckpoint(t, h) {
+					t.Error("kept a checkpoint after deletion")
+				}
+				if _, ok := h.memoryContent(t, memStoreID, path); ok {
+					t.Error("stored an unfinished write after deletion")
+				}
+				return
+			}
+			checkSaved()
+			if got, ok := h.memoryContent(t, memStoreID, path); !ok || got != "done" {
+				t.Errorf("after release: %q, present = %t", got, ok)
+			}
+		})
 	}
 }
