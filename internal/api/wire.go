@@ -521,13 +521,8 @@ func parseTools(raw json.RawMessage, prefix string) ([]json.RawMessage, error) {
 	return parseToolsWith(raw, false, prefix)
 }
 
-// parseAgentTools is parseTools on agent create and update, which answer a
-// refused agent_toolset_20260401 configs[] entry the reference was recorded
-// refusing (toolset.ConfigError) in its words, the path opened by prefix — as
-// agentUpdatePath does on update — and the entry's tools[] index (2026-09-02
-// batch2 `agent.create.config-unknown-key`, `.config-type-only`,
-// `.config-name-type-mismatch`, #540). A session override's configs[] entry
-// keeps parseTools' sentence, the reference's being unrecorded there.
+// Agent routes use the recorded field paths for config errors (#540, #481).
+// Session overrides retain local messages.
 func parseAgentTools(raw json.RawMessage, prefix string) ([]json.RawMessage, error) {
 	return parseToolsWith(raw, true, prefix)
 }
@@ -556,7 +551,7 @@ func parseToolsWith(raw json.RawMessage, agentRoute bool, prefix string) ([]json
 			if err := toolset.Validate(item); err != nil {
 				var cfg *toolset.ConfigError
 				if agentRoute && errors.As(err, &cfg) {
-					return nil, errInvalid("Failed to parse request: %stools[%d].%s: %s", prefix, i, cfg.Path, cfg.Reason)
+					return nil, errInvalid("%s", cfg.AgentMessage(prefix, i))
 				}
 				return nil, errInvalid("%s", err)
 			}

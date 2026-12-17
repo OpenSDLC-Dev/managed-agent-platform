@@ -194,13 +194,7 @@ func TestValidateRejectsUnknownFields(t *testing.T) {
 			wantIn: []string{`unknown field "type"`, "default_config"},
 		},
 		{
-			// The SDK also put the web tools' domain lists on the wire (since
-			// anthropic-sdk-go v1.66.0 — betaagent.go
-			// BetaManagedAgentsWebFetchToolConfigParams and
-			// BetaManagedAgentsWebSearchToolConfigParams). This platform
-			// configures them operator-side (WEBTOOL_ALLOWED_DOMAINS), so
-			// accepting the field would promise a per-agent policy nothing here
-			// enforces — the refusal is registered in docs/DIVERGENCES.md.
+			// Operator policy remains in force until #481 supports these settings.
 			name:   "web_fetch allowed_domains is refused",
 			entry:  `{"type":"agent_toolset_20260401","configs":[{"name":"web_fetch","type":"web_fetch","allowed_domains":["docs.example.com"]}]}`,
 			wantIn: []string{"allowed_domains", "configs[0]"},
@@ -283,9 +277,7 @@ func TestValidateConfigErrorsForTheRecordedCases(t *testing.T) {
 		t.Errorf("ValidateMCPToolset with an unknown configs[] key = %v, want a plain error", err)
 	}
 
-	// A web tool's own fields are refused by this platform's choice; the
-	// reference accepts them, so no recorded sentence applies and the refusal
-	// stays a plain error in this package's words (#540, #481).
+	// Values outside the recorded errors still use the local refusal.
 	for tool, fields := range map[string][]string{
 		"web_fetch":  {"allowed_domains", "blocked_domains", "max_content_tokens"},
 		"web_search": {"allowed_domains", "blocked_domains", "user_location"},
@@ -331,6 +323,10 @@ func TestValidateNamesTheLeastUnknownKey(t *testing.T) {
 	err := toolset.Validate(json.RawMessage(`{"type":"agent_toolset_20260401","configs":[{"name":"bash","zeta":1,"alpha":1}]}`))
 	if !errors.As(err, &cfg) || cfg.Path != "configs[0].alpha" {
 		t.Errorf("ConfigError = %v, want the path to name alpha", err)
+	}
+	err = toolset.Validate(json.RawMessage(`{"type":"agent_toolset_20260401","configs":[{"name":"web_fetch","zzz":1,"blocked_domains":null,"allowed_domains":null,"max_content_tokens":null,"typo":1}]}`))
+	if !errors.As(err, &cfg) || cfg.Path != "configs[0].typo" {
+		t.Errorf("ConfigError after null options = %v, want the path to name typo", err)
 	}
 }
 
@@ -431,5 +427,52 @@ func TestReadUsable(t *testing.T) {
 				t.Errorf("ReadUsable = %v, %v; want %v, error %v", usable, err, c.usable, c.wantErr)
 			}
 		})
+	}
+}
+
+func TestNullWebOptionsAreScoped(t *testing.T) {
+	for tool, keys := range map[string][]string{
+		"web_fetch":  {"allowed_domains", "blocked_domains", "max_content_tokens"},
+		"web_search": {"allowed_domains", "blocked_domains", "user_location"},
+	} {
+		for _, key := range keys {
+			entry := fmt.Sprintf(`{"type":"agent_toolset_20260401","configs":[{"name":%q,%q: null }]}`, tool, key)
+			if err := toolset.Validate(json.RawMessage(entry)); err != nil {
+				t.Errorf("Validate(%s) = %v", entry, err)
+			}
+		}
+	}
+	for _, spec := range []string{
+		`"default_config":{"blocked_domains":null}`,
+		`"configs":[{"name":"read","allowed_domains":null}]`,
+		`"configs":[{"name":"web_fetch","user_location":null}]`,
+		`"configs":[{"name":"web_search","max_content_tokens":null}]`,
+		`"configs":[{"name":"web_fetch","allowed_domains":null,"type":"web_search"}]`,
+		`"configs":[{"name":"web_search","allowed_domains":null,"blocked_domains":[]}]`,
+		`"configs":[{"name":"web_fetch","allowed_domains":"null"}]`,
+		`"configs":[{"name":"web_search","blocked_domains":["example.com"],"blocked_domains":null}]`,
+		`"configs":[{"name":"web_fetch","max_content_tokens":12,"max_content_tokens":null}]`,
+		`"configs":[{"name":"web_search","user_location":{},"user_location":null}]`,
+		`"configs":[{"name":"web_fetch","allowed_domains":["example.com"]}],"configs":[]`,
+		`"configs":[{"name":"web_fetch","allowed_domains":null,"max_content_tokens":64}]`,
+		`"configs":[{"name":"web_search","allowed_domains":null,"user_location":{"type":"approximate"}}]`,
+	} {
+		entry := json.RawMessage(`{"type":"agent_toolset_20260401",` + spec + `}`)
+		if err := toolset.Validate(entry); err == nil {
+			t.Errorf("accepted %s", entry)
+		}
+	}
+	mcp := json.RawMessage(`{"type":"mcp_toolset","mcp_server_name":"srv","configs":[{"name":"web_fetch","allowed_domains":null}]}`)
+	if err := toolset.ValidateMCPToolset(mcp); err == nil {
+		t.Errorf("accepted %s", mcp)
+	}
+}
+
+func TestBuiltinTypeErrorsDoNotExposeGoPackagePaths(t *testing.T) {
+	for _, fields := range []string{`"default_config":[]`, `"configs":false`, `"configs":[1]`} {
+		raw := json.RawMessage(`{"type":"agent_toolset_20260401",` + fields + `}`)
+		if err := toolset.Validate(raw); err == nil || strings.Contains(err.Error(), "github.com/") {
+			t.Errorf("Validate(%s) = %v, want a type error without a module path", raw, err)
+		}
 	}
 }
