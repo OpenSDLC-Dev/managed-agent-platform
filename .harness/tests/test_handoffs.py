@@ -75,6 +75,19 @@ class Handoffs(unittest.TestCase):
         self.handoff.write_text("altered")
         self.assertIn("handoff", self.hook()["reason"])
 
+    def test_expired_failure_cannot_count_or_finish_an_automatic_handoff(self):
+        failed = self.attempt()
+        self.assertIn("1/3", self.hook()["reason"])
+        self.assertIn("2/3", self.hook()["reason"])
+        with (patch.dict(os.environ, {"VERIFY_STAMP_MAX_AGE": "3600"}),
+              patch.object(v.time, "time", return_value=failed["time"] + 4000)):
+            for _ in range(3):
+                self.assertIn("expired", self.hook().get("reason", ""))
+            with self.assertRaisesRegex(ValueError, "expired"):
+                v.block(self.root, self.session, failed_run=failed["run"])
+        self.assertFalse(self.handoff.exists())
+        self.assertIn("1/3", self.hook()["reason"])
+
     def test_stale_or_modified_evidence_interrupts_the_streak(self):
         failed = self.attempt()
         self.assertIn("1/3", self.hook()["reason"])

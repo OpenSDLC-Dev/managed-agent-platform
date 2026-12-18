@@ -532,6 +532,8 @@ def block(root, session, *, reason=None, failed_run=None):
                 raise ValueError("The failed verification run was superseded.")
             if receipt["verdict"] != "FAIL":
                 raise ValueError("Only a failed delivery run can be converted to BLOCKED.")
+            if failed_run is not None:
+                _fresh(record)  # The run may have expired since Stop counted it.
         else:
             # A known missing prerequisite can prevent even a first run. Never
             # attribute results from an earlier tree to this untested snapshot.
@@ -552,6 +554,7 @@ def status(root, purpose, session):
         record, receipt, report = _load_receipt(root, snap, session)
         directory = record["directory"]
         if receipt["verdict"] == "FAIL":
+            _fresh(record)
             raise FailedRun(record["run"])
         worktree_handoff = None
         if receipt["verdict"] == "PASS":
