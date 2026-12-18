@@ -70,6 +70,7 @@ func main() {
 		log.Fatal("session did not resolve the pinned prompt after the update")
 	}
 	investigate(ctx, client, id)
+	checkIncidentOutput(ctx, client, id)
 }
 
 // Adapted from cwc-workshops/ship-your-first-managed-agent/cleanup.py.
@@ -110,6 +111,7 @@ func investigate(ctx context.Context, client sdk.Client, id string) {
 	defer stream.Close()
 	const prompt = `Triage a usage invoice question. Take the routing team from your system instructions.
 Use the read tool on /mnt/session/uploads/app.log to find the deploy hash for INC-2277.
+After reading, use write to save only that hash to /mnt/session/outputs/deploy.txt.
 Reply with one raw JSON object containing exactly two string fields, "team" and "deploy". No Markdown or prose.`
 	must(events.Send(ctx, id, sdk.BetaSessionEventSendParams{
 		Events: []sdk.BetaManagedAgentsEventParamsUnion{{
@@ -164,12 +166,48 @@ Reply with one raw JSON object containing exactly two string fields, "team" and 
 	log.Fatalf("stream closed before idle: %v", stream.Err())
 }
 
-func createSession(ctx context.Context, args ...string) string {
-	cmd := exec.CommandContext(ctx, "./ant", append([]string{"--base-url", os.Getenv("ANTHROPIC_BASE_URL"),
-		"--format", "json", "beta:sessions", "create"}, args...)...)
+// Adapted from the workshop's download_outputs. Idle can precede the output harvest.
+func checkIncidentOutput(ctx context.Context, client sdk.Client, id string) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		page := must(client.Beta.Files.List(ctx, sdk.BetaFileListParams{
+			ScopeID: sdk.String(id), Betas: []sdk.AnthropicBeta{sdk.AnthropicBetaManagedAgents2026_04_01},
+		}))
+		for _, file := range page.Data {
+			if file.Filename != "deploy.txt" {
+				continue
+			}
+			if file.ID == "" || file.Scope.Type != "session" || file.Scope.ID != id || !file.Downloadable {
+				log.Fatal("wrong incident file scope or availability")
+			}
+			data := ant(ctx, "beta:files", "download", "--file-id", file.ID, "--output", "-")
+			if int64(len(data)) != file.SizeBytes {
+				log.Fatalf("deploy.txt size mismatch: SDK reported %d bytes, ant downloaded %d", file.SizeBytes, len(data))
+			}
+			if strings.TrimSuffix(string(data), "\n") != "a3f9c21" {
+				log.Fatal("deploy.txt contains the wrong deployment hash")
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			log.Fatal("missing incident file after idle")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func ant(ctx context.Context, args ...string) []byte {
+	cmd := exec.CommandContext(ctx, "./ant", append([]string{"--base-url", os.Getenv("ANTHROPIC_BASE_URL")}, args...)...)
 	cmd.Stderr = os.Stderr
+	return must(cmd.Output())
+}
+
+func createSession(ctx context.Context, args ...string) string {
+	out := ant(ctx, append([]string{"--format", "json", "beta:sessions", "create"}, args...)...)
 	var result struct{ ID string }
-	if err := json.Unmarshal(must(cmd.Output()), &result); err != nil || result.ID == "" {
+	if err := json.Unmarshal(out, &result); err != nil || result.ID == "" {
 		log.Fatalf("ant returned no session ID: %v", err)
 	}
 	return result.ID
