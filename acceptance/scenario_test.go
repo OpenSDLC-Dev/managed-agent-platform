@@ -120,33 +120,52 @@ func (s *scenario) toolAgent(name string) string {
 	})
 }
 
-// Match a successful result to the call for this path, even with overlapping calls.
+type toolStep struct {
+	name, target, evidence string
+	failed                 bool
+}
+
 func (turn scenarioTurn) requireFileTool(t *testing.T, name, path, evidence string) {
 	t.Helper()
-	pending := map[string]bool{}
-	for _, e := range turn.events {
-		switch e.Type {
-		case "agent.tool_use":
-			call := e.AsAgentToolUse()
-			if call.ID != "" && call.Name == name && call.Input["file_path"] == path {
-				pending[call.ID] = true
-			}
-		case "agent.tool_result":
-			r := e.AsAgentToolResult()
-			if !pending[r.ToolUseID] {
-				continue
-			}
-			delete(pending, r.ToolUseID)
-			if !r.IsError {
+	turn.requireSteps(t, toolStep{name: name, target: path, evidence: evidence})
+}
+
+// A step must start after the preceding result, even if tools run in parallel.
+func (turn scenarioTurn) requireSteps(t *testing.T, steps ...toolStep) {
+	t.Helper()
+nextStep:
+	for _, step := range steps {
+		field := "file_path"
+		if step.name == "bash" {
+			field = "command"
+		}
+		pending := map[string]bool{}
+		for i, e := range turn.events {
+			switch e.Type {
+			case "agent.tool_use":
+				call := e.AsAgentToolUse()
+				if call.ID != "" && call.Name == step.name && call.Input[field] == step.target {
+					pending[call.ID] = true
+				}
+			case "agent.tool_result":
+				r := e.AsAgentToolResult()
+				if !pending[r.ToolUseID] {
+					continue
+				}
+				delete(pending, r.ToolUseID)
+				if r.IsError != step.failed {
+					continue
+				}
 				for _, block := range r.Content {
-					if strings.Contains(block.Text, evidence) {
-						return
+					if strings.Contains(block.Text, step.evidence) {
+						turn.events = turn.events[i+1:]
+						continue nextStep
 					}
 				}
 			}
 		}
+		t.Fatalf("missing %s result for %s (is_error=%t, want %q)", step.name, step.target, step.failed, step.evidence)
 	}
-	t.Fatalf("no successful %s result for %s with expected content", name, path)
 }
 
 func (turn scenarioTurn) pendingTool(t *testing.T, name string) sdk.BetaManagedAgentsAgentCustomToolUseEvent {
