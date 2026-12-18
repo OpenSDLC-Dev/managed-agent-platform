@@ -68,11 +68,17 @@ func TestScenarioSpecialistStream(t *testing.T) {
 		t.Fatalf("coordinator received=%q answer=%q", received, resumed.answer)
 	}
 
+	matchesReport := func(sent sdk.BetaManagedAgentsAgentThreadMessageSentEvent) bool {
+		return sent.ToSessionThreadID == thread.ParentThreadID && len(sent.Content) == 1 && sent.Content[0].Text == received
+	}
 	var previewID, preview, sentID string
-	var reconciled bool
+	var delivered, reconciled bool
 	for stream.Next() {
 		e := stream.Current()
 		switch e.Type {
+		case "user.custom_tool_result":
+			r := e.AsUserCustomToolResult()
+			delivered = r.CustomToolUseID == call.ID && !r.IsError && len(r.Content) == 1 && r.Content[0].Text == result
 		case "event_start":
 			previewID = e.AsEventStart().Event.ID
 			preview = ""
@@ -94,7 +100,7 @@ func TestScenarioSpecialistStream(t *testing.T) {
 			reconciled = true
 		case "agent.thread_message_sent":
 			sent := e.AsAgentThreadMessageSent()
-			if sent.ToSessionThreadID != thread.ParentThreadID || len(sent.Content) != 1 || sent.Content[0].Text != received {
+			if !matchesReport(sent) {
 				t.Fatal("specialist reported to the wrong thread or sent the wrong result")
 			}
 			sentID = sent.ID
@@ -103,8 +109,8 @@ func TestScenarioSpecialistStream(t *testing.T) {
 			break
 		}
 	}
-	if sentID == "" || !reconciled {
-		t.Fatalf("missing specialist report or preview: sent=%q reconciled=%t err=%v", sentID, reconciled, stream.Err())
+	if !delivered || !reconciled || sentID == "" {
+		t.Fatalf("specialist stream: delivered=%t reconciled=%t sent=%q err=%v", delivered, reconciled, sentID, stream.Err())
 	}
 	log := threads.Events.ListAutoPaging(s.ctx, tid, sdk.BetaSessionThreadEventListParams{SessionID: session.id})
 	var persisted bool
@@ -114,6 +120,9 @@ func TestScenarioSpecialistStream(t *testing.T) {
 			t.Fatal("history contains transient previews")
 		}
 		if e.Type == "agent.thread_message_sent" && e.ID == sentID {
+			if !matchesReport(e.AsAgentThreadMessageSent()) {
+				t.Fatal("specialist report changed in history")
+			}
 			persisted = true
 		}
 	}
