@@ -44,6 +44,10 @@ func clientStack(t *testing.T) *stack {
 			toolUseChunk("toolu_other", "read", `{"file_path":"/mnt/session/uploads/app.log","view_range":[2,2]}`),
 			doneChunk("tool_use", 10),
 		},
+		{
+			toolUseChunk("toolu_summary", "write", `{"file_path":"/mnt/session/outputs/deploy.txt","content":"a3f9c21\n"}`),
+			doneChunk("tool_use", 6),
+		},
 		{textChunk(0, `{"team":"billing","deploy":"a3f9c21"}`), doneChunk("end_turn", 8)},
 	})
 }
