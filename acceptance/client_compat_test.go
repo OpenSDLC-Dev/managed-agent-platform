@@ -11,11 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
 )
 
 //go:embed testdata/client.go
@@ -42,29 +38,14 @@ func TestClientCompatibility(t *testing.T) {
 
 func clientStack(t *testing.T) *stack {
 	t.Helper()
-	const live = "RUN_LIVE_CLIENTS"
-	if !modeltest.TierEnabled(live) {
-		return newStack(t, [][]provider.Chunk{
-			{
-				toolUseChunk("toolu_log", "read", `{"file_path":"/mnt/session/uploads/app.log","view_range":[1,1]}`),
-				toolUseChunk("toolu_other", "read", `{"file_path":"/mnt/session/uploads/app.log","view_range":[2,2]}`),
-				doneChunk("tool_use", 10),
-			},
-			{textChunk(0, `{"team":"billing","deploy":"a3f9c21"}`), doneChunk("end_turn", 8)},
-		})
-	}
-	cfg := modeltest.Endpoint(t, live)
-	registry, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{
-		Protocol: cfg.Protocol, Model: cfg.Model, BaseURL: cfg.BaseURL, APIKey: cfg.APIKey,
-	}}}, map[string]provider.Factory{"anthropic": anthropic.New, "openai": openai.New})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sbx, err := docker.New(docker.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return newStackWithRegistry(t, registry, sbx)
+	return modelStack(t, "RUN_LIVE_CLIENTS", [][]provider.Chunk{
+		{
+			toolUseChunk("toolu_log", "read", `{"file_path":"/mnt/session/uploads/app.log","view_range":[1,1]}`),
+			toolUseChunk("toolu_other", "read", `{"file_path":"/mnt/session/uploads/app.log","view_range":[2,2]}`),
+			doneChunk("tool_use", 10),
+		},
+		{textChunk(0, `{"team":"billing","deploy":"a3f9c21"}`), doneChunk("end_turn", 8)},
+	})
 }
 
 // Each client has its own module graph. Only the import path changes for Go v2.
