@@ -34,7 +34,10 @@ func TestScenarioSalesReport(t *testing.T) {
 		Type: "file", FileID: file.ID, MountPath: sdk.String("sales.csv"),
 	}})
 	turn := session.turn(message("Use read on "+input+". Sum units by region. Use write to create "+output+" with one region=total per line in alphabetical order. No header or spaces. Then reply done."), "end_turn")
-	turn.requireFileTool(t, "read", input, "north,23")
+	for _, row := range strings.Split(strings.TrimSpace(csv), "\n") {
+		// The read tool prefixes each line with its number and a tab.
+		turn.requireFileTool(t, "read", input, "\t"+row+"\n")
+	}
 	turn.requireFileTool(t, "write", output, "")
 	report := session.output("summary.txt")
 	if strings.TrimSpace(report) != "north=42\nsouth=7" {
