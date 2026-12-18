@@ -33,14 +33,18 @@ const sandboxImage = "debian:stable-slim"
 type scriptedModel struct {
 	mu      sync.Mutex
 	scripts [][]provider.Chunk
+	inputs  []provider.Message
 	call    int
 }
 
-func (p *scriptedModel) Generate(_ context.Context, _ provider.Request) (provider.Stream, error) {
+func (p *scriptedModel) Generate(_ context.Context, req provider.Request) (provider.Stream, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.call >= len(p.scripts) {
 		return nil, fmt.Errorf("scripted model: no script for call %d", p.call)
+	}
+	if len(req.Messages) > 0 {
+		p.inputs = append(p.inputs, req.Messages[len(req.Messages)-1])
 	}
 	s := p.scripts[p.call]
 	p.call++
@@ -65,8 +69,9 @@ func (s *scriptedStream) Close() error          { return nil }
 
 // Each stack owns its database, worker loops and sandbox sessions.
 type stack struct {
-	url string
-	key string
+	url      string
+	key      string
+	scripted *scriptedModel
 }
 
 func modelStack(t *testing.T, live string, scripts [][]provider.Chunk) *stack {
@@ -119,7 +124,9 @@ func newStackWithProvider(t *testing.T, scripts [][]provider.Chunk, sbx sandbox.
 		t.Fatalf("build the provider registry: %v", err)
 	}
 
-	return newStackWithRegistry(t, registry, sbx)
+	s := newStackWithRegistry(t, registry, sbx)
+	s.scripted = scripted
+	return s
 }
 
 func newStackWithRegistry(t *testing.T, registry *provider.Registry, sbx sandbox.Provider) *stack {

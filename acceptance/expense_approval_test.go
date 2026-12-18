@@ -31,28 +31,17 @@ func TestScenarioExpenseApproval(t *testing.T) {
 			})
 			session := s.start(agent)
 			wait := session.turn(message("Call escalate once for receipt R-47. Wait for the human decision. Reply with the exact tool result and nothing else."), "requires_action")
-			var calls []sdk.BetaManagedAgentsAgentCustomToolUseEvent
-			for _, e := range wait.events {
-				if e.Type == "agent.custom_tool_use" {
-					calls = append(calls, e.AsAgentCustomToolUse())
-				}
+			call := wait.pendingTool(t, "escalate")
+			if call.Input["receipt_id"] != "R-47" || call.SessionThreadID != "" {
+				t.Fatal("expected a primary-thread escalation for R-47")
 			}
-			if len(calls) != 1 || calls[0].Name != "escalate" || calls[0].Input["receipt_id"] != "R-47" ||
-				calls[0].ID == "" || len(wait.pending) != 1 || wait.pending[0] != calls[0].ID {
-				t.Fatalf("expected one pending escalation for R-47, got %d calls and %v", len(calls), wait.pending)
-			}
-			id := wait.pending[0]
+			id := call.ID
 			err := session.send(message("Continue without a decision."))
 			var rejected *sdk.Error
 			if !errors.As(err, &rejected) || rejected.StatusCode != http.StatusBadRequest || !strings.Contains(err.Error(), id) {
 				t.Fatalf("expected a refusal naming the pending escalation, got %v", err)
 			}
-			reply := sdk.BetaManagedAgentsEventParamsOfUserCustomToolResult(id)
-			reply.OfUserCustomToolResult.Type = "user.custom_tool_result"
-			reply.OfUserCustomToolResult.Content = []sdk.BetaManagedAgentsUserCustomToolResultEventParamsContentUnion{
-				{OfText: &sdk.BetaManagedAgentsTextBlockParam{Type: "text", Text: result}},
-			}
-			resumed := session.turn(reply, "end_turn")
+			resumed := session.answerTool(id, result)
 			var matched int
 			for _, e := range resumed.events {
 				if e.Type == "user.custom_tool_result" {

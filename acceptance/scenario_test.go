@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -14,10 +15,11 @@ import (
 )
 
 type scenario struct {
-	t      *testing.T
-	ctx    context.Context
-	client sdk.Client
-	envID  string
+	t        *testing.T
+	ctx      context.Context
+	client   sdk.Client
+	envID    string
+	scripted *scriptedModel
 }
 
 func newScenario(t *testing.T, scripts ...[]provider.Chunk) *scenario {
@@ -30,7 +32,7 @@ func newScenario(t *testing.T, scripts ...[]provider.Chunk) *scenario {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &scenario{t: t, ctx: ctx, client: client, envID: env.ID}
+	return &scenario{t: t, ctx: ctx, client: client, envID: env.ID, scripted: stack.scripted}
 }
 
 func (s *scenario) agent(p sdk.BetaAgentNewParams) string {
@@ -145,4 +147,59 @@ func (turn scenarioTurn) requireFileTool(t *testing.T, name, path, evidence stri
 		}
 	}
 	t.Fatalf("no successful %s result for %s with expected content", name, path)
+}
+
+func (turn scenarioTurn) pendingTool(t *testing.T, name string) sdk.BetaManagedAgentsAgentCustomToolUseEvent {
+	t.Helper()
+	var calls []sdk.BetaManagedAgentsAgentCustomToolUseEvent
+	for _, e := range turn.events {
+		if e.Type == "agent.custom_tool_use" {
+			calls = append(calls, e.AsAgentCustomToolUse())
+		}
+	}
+	if len(calls) != 1 || calls[0].Name != name || calls[0].ID == "" || len(turn.pending) != 1 || turn.pending[0] != calls[0].ID {
+		t.Fatalf("expected one pending %s, got %d calls and %v", name, len(calls), turn.pending)
+	}
+	return calls[0]
+}
+
+func (s *scenarioSession) answerTool(id, result string) scenarioTurn {
+	s.t.Helper()
+	reply := sdk.BetaManagedAgentsEventParamsOfUserCustomToolResult(id)
+	reply.OfUserCustomToolResult.Type = "user.custom_tool_result"
+	reply.OfUserCustomToolResult.Content = []sdk.BetaManagedAgentsUserCustomToolResultEventParamsContentUnion{
+		{OfText: &sdk.BetaManagedAgentsTextBlockParam{Type: "text", Text: result}},
+	}
+	turn := s.turn(reply, "end_turn")
+	if s.scripted != nil {
+		s.scripted.requireToolReply(s.t, id, result)
+	}
+	return turn
+}
+
+// The script can give the right answer even when replay loses the tool result.
+func (p *scriptedModel) requireToolReply(t *testing.T, id, result string) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, msg := range p.inputs {
+		var blocks []struct {
+			Type      string
+			ToolUseID string `json:"tool_use_id"`
+			IsError   bool   `json:"is_error"`
+			Content   json.RawMessage
+		}
+		if msg.Role != "user" || json.Unmarshal(msg.Content, &blocks) != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.Type == "tool_result" && b.ToolUseID == id && !b.IsError {
+				var content []sdk.BetaManagedAgentsTextBlock
+				if json.Unmarshal(b.Content, &content) == nil && len(content) == 1 && content[0].Text == result {
+					return
+				}
+			}
+		}
+	}
+	t.Fatalf("model never received the expected tool result for %s", id)
 }
