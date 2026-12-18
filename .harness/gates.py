@@ -13,6 +13,7 @@ from doctor_fs import find_root, git as run_git
 from hook import HOSTS, SHELL_TOOLS, deny, native_event, role_denial
 import proof_store
 import snapshots
+import verification
 
 
 _MODES = {"off", "observe", "enforce"}
@@ -29,8 +30,7 @@ _COMMIT_ACTIVITY = "commit-activity.json"
 
 
 def proof_status(root, purpose, session):
-    from verification import status
-    return status(root, purpose, session)
+    return verification.status(root, purpose, session)
 
 
 def session_token(host, payload):
@@ -69,8 +69,28 @@ def session_mode(root, token):
     return delivery["mode"] if delivery is not None else _mode(root)
 
 
+def _tracking(root):
+    refs = run_git(root, "rev-parse", "--symbolic-full-name", "HEAD", "@{upstream}", check=False)
+    names = refs.stdout.splitlines()
+    if (not refs.returncode and len(names) == 2 and names[0].startswith(b"refs/heads/")
+            and names[1].startswith(b"refs/remotes/")):
+        return list(map(os.fsdecode, names))
+    return None
+
+
+def _only_sync(work):
+    return not (work["changed"] or work["touched"] or work["owned"] or work["unproven"])
+
+
+def _at_upstream(root, work, head):
+    tracking = work.get("tracking")
+    return (tracking is not None and _tracking(root) == tracking
+            and snapshots.git(root, "rev-parse", "--verify", tracking[1]).strip() == head.encode())
+
+
 def _new_root(root):
-    return {"baseline": snapshots.observe(root), "touched": {}, "changed": False, "unproven": {}, "owned": {}}
+    return {"baseline": snapshots.observe(root), "tracking": _tracking(root),
+            "touched": {}, "changed": False, "unproven": {}, "owned": {}}
 
 
 def _publish_delivery(root, token, mode, work):
@@ -371,13 +391,24 @@ def _matches(expected, previous, tree, parents, trailer):
             and trailer == expected["trailer"])
 
 
-def _reconcile_commits(root, token, work, note, after, *, final):
+def _reconcile_commits(root, token, work, note, view, *, final):
     before = note["before"]["head"]
+    after = view["head"]
     admission = note.get("admission")
     moved = before != after and "paths" not in note
     if not moved and not (admission and final):
         return set()
-    commits = _new_commits(root, before, after, explicit=bool(note.get("expected"))) if moved else []
+    commits, pulls = [], False
+    if moved:
+        commits, pulls = _head_moves(root, before, after, explicit=bool(note.get("expected")))
+    if (pulls and not note.get("commit_attempt") and _only_sync(work)
+            and not work["baseline"]["entries"] and not note["before"]["entries"] and not view["entries"]
+            and before in {work["baseline"]["head"], work.get("pull_head")}
+            and _at_upstream(root, work, after)
+            and run_git(root, "merge-base", "--is-ancestor", before, after, check=False).returncode == 0):
+        # Keep the candidate until Stop so later edits or upstream drift still require proof.
+        work["pull_head"] = after
+        return set()
     peer_paths = set()
     with proof_store.locked(root, _COMMIT_ACTIVITY):
         book = _commit_activity(root)
@@ -432,7 +463,7 @@ def _settle(state, key, *, final=True, views=None):
                 views[location] = snapshots.observe(root)
             after = views[location]
         token = state["session"]
-        peer_paths = _reconcile_commits(root, token, work, note, after["head"], final=final)
+        peer_paths = _reconcile_commits(root, token, work, note, after, final=final)
         if before == after:
             continue
         for name in _attributed(root, token, note, after["entries"], peer_paths):
@@ -505,16 +536,20 @@ def _post(host, payload, state):
     _settle(state, key)
 
 
-def _new_commits(root, before, after, *, explicit):
+def _head_moves(root, before, after, *, explicit):
+    """Return local commit candidates and whether every observed move was a fast-forward pull."""
     raw = snapshots.git(root, "reflog", "show", "-z", "--format=%H%x00%gs", "HEAD")
     fields = iter(raw.rstrip(b"\0").split(b"\0"))
     rows = [(row.decode("ascii"), action) for row, action in zip(fields, fields)]
     commits = []
+    pulls = not explicit
     active = False
     for (oid, action), (previous, _) in zip(rows, rows[1:]):
         active |= oid == after
         if not active:
             continue
+        if not re.fullmatch(rb"pull(?: .*)?: Fast-forward", action):
+            pulls = False
         # Git permits callers to name their reflog action. Confirm a known
         # commit's resulting HEAD even if the process selected a custom label.
         established_move = action.startswith((b"checkout:", b"reset:", b"pull:", b"pull ", b"merge ",
@@ -522,9 +557,9 @@ def _new_commits(root, before, after, *, explicit):
         if not established_move or (explicit and oid == after):
             commits.append((oid, previous))
         if previous == before:
-            return commits
+            return commits, pulls
     # Disabled, truncated and rotated reflogs cannot establish the source of the new HEAD.
-    return commits or [(after, before)]
+    return commits or [(after, before)], False
 
 
 def _stop_exempt(host, payload):
@@ -536,6 +571,12 @@ def _stop_exempt(host, payload):
 
 
 def _require_done(root, token, work):
+    if pulled := work.get("pull_head"):
+        view = snapshots.observe(root)
+        if (_only_sync(work) and view["head"] == pulled and not view["entries"]
+                and _at_upstream(root, work, pulled)):
+            return True
+        work["changed"] = True
     if work["unproven"]:
         admitted = _commit_activity(root)["admitted"]
         # Another overlapping callback may have since resolved the exact OID.
@@ -554,6 +595,8 @@ def _require_done(root, token, work):
         return True
     try:
         proof = proof_status(root, "done", token)
+    except verification.FailedRun:
+        raise
     except (OSError, ValueError) as exc:
         raise ValueError(f"{exc}. Run verify run --for done and verify stamp --for done for this session.") from exc
     if proof["verdict"] == "BLOCKED":
@@ -593,6 +636,9 @@ def _carry_legacy_shells(state, views, locations):
 
 
 def _stop(root, token, state):
+    # Only consecutive refusals of the same completed failure count. Any other
+    # Stop decision (including an outstanding shell) breaks the streak.
+    prior = state.pop("stop_failure", {})
     if state["mode"] == "off":
         return
     # Reconciliation records current edits without closing an outstanding
@@ -610,11 +656,27 @@ def _stop(root, token, state):
     if any(shell.get("required") for shell in shells.values()):
         raise ValueError("Codex has not reported shell completion. Poll its process with write_stdin. "
                          "If approval was canceled before launch and there is no process, restart the project session.")
-    cleared = [location for location, work in state["roots"].items() if _require_done(Path(location), token, work)]
+    cleared = []
+    for location, work in state["roots"].items():
+        try:
+            if _require_done(Path(location), token, work):
+                cleared.append(location)
+        except verification.FailedRun as failure:
+            if state["mode"] != "enforce":
+                raise
+            same = prior.get("worktree") == location and prior.get("run") == failure.run_id
+            count = prior["count"] + 1 if same else 1
+            if count < 3:
+                state["stop_failure"] = {"worktree": location, "run": failure.run_id, "count": count}
+                raise ValueError(f"{failure} Stop {count}/3. {verification.END_OPTION}") from failure
+            # Revalidate the exact run under the proof lock. A handoff leaves
+            # this delivery pending and cannot clear another worktree's gate.
+            verification.block(Path(location), token, failed_run=failure.run_id)
+
     # A new question in this session now starts from a discharged delivery.
     for location in cleared:
         work = state["roots"][location]
-        if work["changed"] or work["touched"] or work["unproven"]:
+        if work["changed"] or work["touched"] or work["unproven"] or work.get("pull_head"):
             new = _new_root(Path(location))
             new["owned"] = {name: first for name, first in work["owned"].items() if name in new["baseline"]["entries"]}
             state["roots"][location] = new

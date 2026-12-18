@@ -21,6 +21,17 @@ import reviews
 
 
 VERSION = 1
+END_OPTION = ("If an environment prerequisite is unavailable, offer the user a choice to fix it or "
+              "end verification (结束验证). Only after explicit confirmation use "
+              'python3 .harness verify block --for done --session SESSION --user-confirmed --reason "..."')
+
+
+class FailedRun(ValueError):
+    """A completed failure with intact evidence for this exact delivery."""
+
+    def __init__(self, run_id):
+        self.run_id = run_id
+        super().__init__(f"Verification run {run_id} failed. Inspect its log before retrying.")
 
 
 def _verifier_header(fields):
@@ -51,8 +62,10 @@ def _subject(snap, session):
             "base": snap.base, "head": snap.head, "tree": snap.tree, "fingerprint": snap.fingerprint}
 
 
-def _current(root, purpose, session):
+def _current(root, purpose, session, *, optional=False):
     pointer = read_json(root, _prefix(session, purpose) + "-run.json")
+    if optional and pointer is None:
+        return None, None
     if not isinstance(pointer, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(pointer.get("fingerprint"))):
         raise ValueError(f"no verification run for {session} ({purpose})")
     run_id = pointer.get("run")
@@ -129,13 +142,18 @@ def _report(record, verdict, observations=None, trailer=""):
               f"BASE: {record['base']}", f"SESSION: {record['session']}", f"RUN: {record['run']}",
               f"TESTS: {counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} required skipped",
               "TRIGGERED:"]
+    if verdict == "BLOCKED":
+        fields.insert(1, f"HANDOFF: .verify/{record['directory']}/NEEDS-HUMAN.md")
+    if not results:
+        fields.append("- Verification stopped before checks ran for this snapshot.")
     for result in results:
         status_text = "pass" if result["passed"] else "fail"
         proof = ".verify/" + record["directory"] + "/" + result["log"]
         fields.append(f"- {result['id']}: {status_text} {result.get('note') or result.get('reason','')} [{proof}]")
     for key, item in sorted(observations.get("review", {}).items()):
         fields.append(f"- {key}: {item['note']} [.verify/{record['directory']}/{item['proof']}]")
-    fields.append("E2E: " + (", ".join(record["required_e2e"]) or "no runtime behavior in this change"))
+    e2e = ", ".join(record["required_e2e"]) or "no runtime behavior in this change"
+    fields.append("E2E: " + (e2e if results else "not run"))
     if "verifier" in observations:
         verifier = observations["verifier"]
         fields.append(f"VERIFIER: {verifier['session']} {verifier['model']} {verifier['effort']} "
@@ -148,7 +166,9 @@ def _report(record, verdict, observations=None, trailer=""):
         fields.append("- " + json.dumps(item, ensure_ascii=False, sort_keys=True))
     extra = observations.get("not_checked", [])
     fields.extend("- " + reason for reason in extra)
-    if not excluded and not extra:
+    if not results:
+        fields.append("- All required checks and probes for this snapshot.")
+    elif not excluded and not extra:
         fields.append("- none declared")
     if trailer:
         fields.append(trailer)
@@ -174,6 +194,10 @@ def _publish(root, receipt, report, worktree_handoff=None):
     write_json(root, _prefix(receipt["session"], receipt["purpose"]) + "-stamp.json", receipt)
     with locked(root, "latest-report"):
         _write_current(root, receipt, report, worktree_handoff)
+
+
+def _failures(results):
+    return [r for r in results if not r["passed"] or r["counts"].get("failed") or r["counts"].get("skipped")]
 
 
 def _record_failure(root, session, record, failures, note):
@@ -254,14 +278,13 @@ def run(root, purpose, session, change, probes=None, note=""):
                                for r in results}
     with capture(root, purpose, session) as current:
         _unchanged(current, record, session)
-    failures = [r for r in results if not r["passed"] or r["counts"].get("failed") or r["counts"].get("skipped")]
+    failures = _failures(results)
     with locked(root, prefix):
         if read_json(root, prefix + "-run.json") != pointer:
             raise ValueError("a newer verification run superseded this one")
         blocker = _record_failure(root, session, record, failures, checks.redact(note))
         verdict = "BLOCKED" if blocker else "FAIL" if failures else "UNSTAMPED"
         write_json(root, directory + "/run.json", record)
-        write_json(root, prefix + "-run.json", {**pointer, "state": verdict, "record": digest(encoded(record))})
         template = {"review": {key: {"note": "", "proof": ""} for key in record["required_review"] if key not in probes},
                     "not_checked": []}
         if purpose == "done":
@@ -276,16 +299,25 @@ def run(root, purpose, session, change, probes=None, note=""):
             header = "\n".join(_verifier_header(template["verifier"])) + "\n\n"
             write_bytes(root, directory + "/verifier-template.md", header.encode())
         write_json(root, directory + "/observations.json", template)
-        report = _report(record, verdict)
-        receipt = {**subject, "run": run_id, "directory": directory, "verdict": verdict, "trailer": "",
-                   "record": digest(encoded(record)), "report": digest(report), "time": record["time"]}
-        worktree_handoff = None
-        if blocker:
-            archived, worktree_handoff, attachments = blocker
-            receipt.update(blocker=digest(archived), worktree_blocker=digest(worktree_handoff),
-                           blocker_artifacts=attachments)
-            write_bytes(root, directory + "/NEEDS-HUMAN.md", archived)
-        _publish(root, receipt, report, worktree_handoff)
+        return _finish(root, subject, record, verdict, blocker)
+
+
+def _finish(root, subject, record, verdict, blocker=None):
+    """Publish a non-passing outcome under the session/purpose lock."""
+    directory = record["directory"]
+    report = _report(record, verdict)
+    receipt = {**subject, "run": record["run"], "directory": directory, "verdict": verdict, "trailer": "",
+               "record": digest(encoded(record)), "report": digest(report), "time": record["time"]}
+    worktree_handoff = None
+    if blocker:
+        archived, worktree_handoff, attachments = blocker
+        receipt.update(blocker=digest(archived), worktree_blocker=digest(worktree_handoff),
+                       blocker_artifacts=attachments)
+        write_bytes(root, directory + "/NEEDS-HUMAN.md", archived)
+    _publish(root, receipt, report, worktree_handoff)
+    prefix = _prefix(subject["session"], subject["purpose"])
+    write_json(root, prefix + "-run.json", {"run": record["run"], "fingerprint": subject["fingerprint"],
+                                           "state": verdict, "record": receipt["record"]})
     return receipt
 
 
@@ -293,6 +325,8 @@ def _load_run(root, snap, session):
     pointer, directory = _current(root, snap.purpose, session)
     if pointer["fingerprint"] != snap.fingerprint:
         raise ValueError("verification target changed; rerun verify")
+    if pointer.get("state") == "running":
+        raise ValueError(f"verification run {pointer['run']} is still running. Wait for its results.")
     record = read_json(root, directory + "/run.json")
     if not record or digest(encoded(record)) != pointer.get("record"):
         raise ValueError("verification run is incomplete or its record changed")
@@ -381,21 +415,33 @@ def _fresh(record):
         raise ValueError("verification proof expired; rerun verify")
 
 
+def _passing_run(root, snap, session):
+    pointer, record = _load_run(root, snap, session)
+    if not record["results"] or pointer["state"] not in {"UNSTAMPED", "PASS"}:
+        raise ValueError("completed passing checks are required before stamping")
+    _fresh(record)
+    for result in record["results"]:
+        if not result["passed"] or result["counts"]["failed"] or result["counts"]["skipped"]:
+            raise ValueError(f"{result['id']}: required check failed or skipped")
+    missing = set(record["required_e2e"]) - set(record["probes"])
+    if missing:
+        raise ValueError("run the required real probes using --probes: " + ", ".join(sorted(missing)))
+    return pointer, record
+
+
+def inspect_run(root, purpose, session):
+    """Check the parent's evidence before independent review without publishing a stamp."""
+    with capture(root, purpose, session) as snap, locked(root, _prefix(session, purpose)):
+        _, record = _passing_run(root, snap, session)
+        return _report(record, "CHECKS ONLY")
+
+
 def stamp(root, purpose, session, observations=None):
     from gates import session_mode
     if session_mode(root, session) != "enforce":
         raise ValueError("A verification stamp requires an enforcing session.")
     with capture(root, purpose, session) as snap, locked(root, _prefix(session, purpose)):
-        pointer, record = _load_run(root, snap, session)
-        if pointer["state"] not in {"UNSTAMPED", "PASS"}:
-            raise ValueError("completed passing checks are required before stamping")
-        _fresh(record)
-        for result in record["results"]:
-            if not result["passed"] or result["counts"]["failed"] or result["counts"]["skipped"]:
-                raise ValueError(f"{result['id']}: required check failed or skipped")
-        missing = set(record["required_e2e"]) - set(record["probes"])
-        if missing:
-            raise ValueError("run the required real probes using --probes: " + ", ".join(sorted(missing)))
+        pointer, record = _passing_run(root, snap, session)
         notes = _observations(root, record, observations)
         proof_id = digest(encoded([pointer["record"], notes]))
         count = len(record["results"]) + len(notes["review"])
@@ -409,24 +455,109 @@ def stamp(root, purpose, session, observations=None):
         return receipt
 
 
+def _check_current(root, receipt, report):
+    """Check the shared copy when this run is the latest. Caller holds latest-report."""
+    latest = read_json(root, ".verify-stamp.json")
+    if not isinstance(latest, dict):
+        raise ValueError("missing current worktree stamp")
+    if latest.get("run") != receipt["run"]:
+        return False
+    if latest != receipt or safe(root, "evidence.md").read_bytes() != report:
+        raise ValueError("worktree evidence differs from its sealed report")
+    if receipt["verdict"] == "BLOCKED":
+        published = safe(root, "NEEDS-HUMAN.md").read_bytes()
+        if digest(published) != receipt.get("worktree_blocker", receipt["blocker"]):
+            raise ValueError("worktree human handoff differs from the recorded blocker")
+    return True
+
+
+def _load_receipt(root, snap, session):
+    pointer, record = _load_run(root, snap, session)
+    receipt = read_json(root, _prefix(session, snap.purpose) + "-stamp.json")
+    if not isinstance(receipt, dict) or receipt.get("verdict") not in {"PASS", "BLOCKED", "FAIL"}:
+        raise ValueError("a passing verification stamp is required")
+    _unchanged(snap, receipt, session)
+    directory = record["directory"]
+    if (receipt != read_json(root, directory + "/stamp.json") or receipt["record"] != pointer["record"]
+            or receipt["run"] != record["run"] or receipt["directory"] != directory):
+        raise ValueError("verification stamp does not match the recorded run")
+    report = safe(root, directory + "/evidence.md").read_bytes()
+    if digest(report) != receipt["report"] or receipt["verdict"] != pointer["state"]:
+        raise ValueError("verification evidence was modified")
+    if receipt["verdict"] == "FAIL":
+        if not _failures(record["results"]) or report != _report(record, "FAIL"):
+            raise ValueError("failure evidence does not match the completed checks")
+        with locked(root, "latest-report"):
+            _check_current(root, receipt, report)
+    return record, receipt, report
+
+
+def _handoff(record, reason):
+    failures = _failures(record["results"])
+    attachments = {record["directory"] + "/" + r["log"]: record["artifacts"][r["log"]] for r in failures}
+
+    def render(directory):
+        lines = ["# Verification needs human input", "", f"Session {record['session']}",
+                 f"Git tree {record['tree']}", f"Run {record['run']}", "", reason, ""]
+        if not failures:
+            lines.append("No checks ran for this snapshot. The environment prerequisite is unresolved.")
+        for result in failures:
+            link = posixpath.relpath(record["directory"] + "/" + result["log"], directory)
+            lines.append(f"- {result['id']} [output]({link}) {result['reason'][:500]}")
+        lines.extend(["", "Resolve the prerequisite or failing checks and run verification again.",
+                      "This handoff grants no approval to commit or merge."])
+        return ("\n".join(lines) + "\n").encode()
+
+    return render(record["directory"]), render("."), attachments
+
+
+def block(root, session, *, reason=None, failed_run=None):
+    """Stop a delivery by user decision or on the third Stop for the same failed run."""
+    from gates import session_mode
+    if session_mode(root, session) != "enforce":
+        raise ValueError("A delivery handoff requires an enforcing session.")
+    if failed_run is None:
+        reason = "User chose to end verification (结束验证). " + _one_line(reason, "environment reason")
+    else:
+        reason = "Three consecutive Stop attempts encountered the same failed verification run."
+    prefix = _prefix(session, "done")
+    with capture(root, "done", session) as snap, locked(root, prefix):
+        subject = _subject(snap, session)
+        pointer, _ = _current(root, "done", session, optional=True)
+        if pointer and pointer["state"] == "running":
+            raise ValueError("Verification is still running. Wait for it to finish.")
+        if failed_run is not None or (pointer and pointer["fingerprint"] == snap.fingerprint):
+            record, receipt, _ = _load_receipt(root, snap, session)
+            if failed_run is not None and record["run"] != failed_run:
+                raise ValueError("The failed verification run was superseded.")
+            if receipt["verdict"] != "FAIL":
+                raise ValueError("Only a failed delivery run can be converted to BLOCKED.")
+        else:
+            # A known missing prerequisite can prevent even a first run. Never
+            # attribute results from an earlier tree to this untested snapshot.
+            plan = checks.plan(snap)
+            run_id = uuid.uuid4().hex
+            directory = f"proof/{snap.fingerprint[:12]}/{run_id}"
+            record = {**subject, "run": run_id, "directory": directory, "time": int(time.time()),
+                      "scope": plan["scope"], "change": "Verification stopped before execution",
+                      "plan_hash": digest(encoded(plan)), "results": [], "artifacts": {}, "probes": [],
+                      "required_e2e": [x["id"] for x in plan["e2e"]],
+                      "required_review": [x["id"] for x in plan["review"]]}
+            write_json(root, directory + "/run.json", record)
+        return _finish(root, subject, record, "BLOCKED", _handoff(record, reason))
+
+
 def status(root, purpose, session):
     with capture(root, purpose, session) as snap, locked(root, _prefix(session, purpose)):
-        pointer, record = _load_run(root, snap, session)
-        receipt = read_json(root, _prefix(session, purpose) + "-stamp.json")
-        if not isinstance(receipt, dict) or receipt.get("verdict") not in {"PASS", "BLOCKED"}:
-            raise ValueError("a passing verification stamp is required")
-        _unchanged(snap, receipt, session)
+        record, receipt, report = _load_receipt(root, snap, session)
         directory = record["directory"]
-        if receipt != read_json(root, directory + "/stamp.json") or receipt["record"] != pointer["record"]:
-            raise ValueError("verification stamp does not match the recorded run")
-        report = safe(root, directory + "/evidence.md").read_bytes()
-        if digest(report) != receipt["report"] or receipt["verdict"] != pointer["state"]:
-            raise ValueError("verification evidence was modified")
+        if receipt["verdict"] == "FAIL":
+            raise FailedRun(record["run"])
         worktree_handoff = None
         if receipt["verdict"] == "PASS":
             _fresh(record)
             notes = _observations(root, record, receipt.get("observations"))
-            proof_id = digest(encoded([pointer["record"], notes]))
+            proof_id = digest(encoded([receipt["record"], notes]))
             count = len(record["results"]) + len(notes["review"])
             expected = f"Verified-by: {record['scope']},checks({count}),proof({proof_id[:16]}) (fp:{snap.fingerprint[:12]})"
             if receipt["trailer"] != expected or report != _report(record, "PASS", notes, expected):
@@ -442,17 +573,7 @@ def status(root, purpose, session):
             if digest(worktree_handoff) != receipt["worktree_blocker"]:
                 raise ValueError("archived worktree handoff differs from its sealed result")
         with locked(root, "latest-report"):
-            latest = read_json(root, ".verify-stamp.json")
-            if not isinstance(latest, dict):
-                raise ValueError("missing current worktree stamp")
-            if latest.get("run") == record["run"]:
-                if latest != receipt or safe(root, "evidence.md").read_bytes() != report:
-                    raise ValueError("worktree evidence differs from its sealed report")
-                if receipt["verdict"] == "BLOCKED":
-                    published = safe(root, "NEEDS-HUMAN.md").read_bytes()
-                    if digest(published) != receipt.get("worktree_blocker", receipt["blocker"]):
-                        raise ValueError("worktree human handoff differs from the recorded blocker")
-            elif purpose == "done":
+            if not _check_current(root, receipt, report) and purpose == "done":
                 # A parallel session published since this delivery was signed.
                 # Put the report just verified back at the path named in AGENTS.md.
                 _write_current(root, receipt, report, worktree_handoff)
@@ -469,9 +590,11 @@ def main(argv):
         epilog="Example probe file for the project-entry check:\n" + json.dumps({"project-entry": {
             "argv": ["python3", ".harness", "doctor", "check"], "expect": "harness-doctor: OK",
             "note": "The registered adapters match their sources."}}, indent=2))
-    parser.add_argument("action", choices=("triggers","run","stamp","status"))
+    parser.add_argument("action", choices=("triggers","run","inspect","stamp","status","block"))
     parser.add_argument("--for", dest="purpose", choices=("commit","done"), default="done")
     parser.add_argument("--session", help="session token from the native startup receipt")
+    parser.add_argument("--user-confirmed", action="store_true", help="the user explicitly chose to end verification")
+    parser.add_argument("--reason", help="unavailable environment prerequisite for a blocked delivery")
     parser.add_argument("--change", default="Verify the current project changes")
     parser.add_argument("--note", default="", help="repair hypothesis for this verification run")
     parser.add_argument("--probes", metavar="PATH", help="JSON file keyed by triggered probe IDs")
@@ -480,19 +603,32 @@ def main(argv):
     try:
         root = find_root(Path.cwd())
         session = _session(args.session)
+        if args.action != "block" and (args.user_confirmed or args.reason is not None):
+            raise ValueError("--user-confirmed and --reason are only valid with verify block")
         if args.action == "triggers":
             with capture(root, args.purpose, session) as snap:
                 print(json.dumps({**_subject(snap, session), **checks.plan(snap)}, indent=2, ensure_ascii=False))
             return 0
+        if args.action == "inspect":
+            print(inspect_run(root, args.purpose, session).decode(), end="")
+            return 0
         if args.action == "run":
             receipt = run(root, args.purpose, session, args.change, _input(args.probes), args.note)
+        elif args.action == "block":
+            if args.purpose != "done" or not args.user_confirmed:
+                raise ValueError("verify block requires --for done and --user-confirmed after a user decision")
+            receipt = block(root, session, reason=args.reason)
         elif args.action == "stamp":
             receipt = stamp(root, args.purpose, session, _input(args.observations))
         else:
             receipt = status(root, args.purpose, session)
         print(f"VERDICT: {receipt['verdict']} ({receipt['purpose']}, fp:{receipt['fingerprint'][:12]})")
         print(f"Evidence: .verify/{receipt['directory']}/evidence.md")
-        if receipt["trailer"]:
+        if receipt["verdict"] == "BLOCKED":
+            print("Handoff: .verify/NEEDS-HUMAN.md. Report BLOCKED and stop retrying.")
+        elif receipt["verdict"] == "FAIL" and args.purpose == "done":
+            print(END_OPTION)
+        elif receipt["trailer"]:
             print(receipt["trailer"])
         elif receipt["verdict"] == "UNSTAMPED":
             print(f"Complete .verify/{receipt['directory']}/observations.json and run verify stamp --for {args.purpose}.")
