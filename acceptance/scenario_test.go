@@ -57,7 +57,6 @@ func (s *scenario) start(agent string, resources ...sdk.BetaSessionNewParamsReso
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	// Keep the same stream across pauses. Reconnecting without a cursor replays earlier turns.
 	stream := s.client.Beta.Sessions.Events.StreamEvents(s.ctx, session.ID, sdk.BetaSessionEventStreamParams{})
 	s.t.Cleanup(func() { stream.Close() })
 	return &scenarioSession{scenario: s, id: session.ID, stream: stream}
@@ -109,4 +108,41 @@ func (s *scenarioSession) turn(input sdk.BetaManagedAgentsEventParamsUnion, want
 	}
 	s.t.Fatalf("stream ended before idle: %v", s.stream.Err())
 	return turn
+}
+
+func (s *scenario) toolAgent(name string) string {
+	s.t.Helper()
+	return s.agent(sdk.BetaAgentNewParams{
+		Name:  name,
+		Tools: []sdk.BetaAgentNewParamsToolUnion{{OfAgentToolset20260401: &sdk.BetaManagedAgentsAgentToolset20260401Params{Type: "agent_toolset_20260401"}}},
+	})
+}
+
+// Match a successful result to the call for this path, even with overlapping calls.
+func (turn scenarioTurn) requireFileTool(t *testing.T, name, path, evidence string) {
+	t.Helper()
+	pending := map[string]bool{}
+	for _, e := range turn.events {
+		switch e.Type {
+		case "agent.tool_use":
+			call := e.AsAgentToolUse()
+			if call.ID != "" && call.Name == name && call.Input["file_path"] == path {
+				pending[call.ID] = true
+			}
+		case "agent.tool_result":
+			r := e.AsAgentToolResult()
+			if !pending[r.ToolUseID] {
+				continue
+			}
+			delete(pending, r.ToolUseID)
+			if !r.IsError {
+				for _, block := range r.Content {
+					if strings.Contains(block.Text, evidence) {
+						return
+					}
+				}
+			}
+		}
+	}
+	t.Fatalf("no successful %s result for %s with expected content", name, path)
 }
