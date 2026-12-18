@@ -1,0 +1,1 @@
+- Deleting an environment, skill or skill version now returns its resource-specific ID alongside `id`, so newer clients receive the same identifier as older clients.

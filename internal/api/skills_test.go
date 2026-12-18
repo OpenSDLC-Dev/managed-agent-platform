@@ -764,7 +764,7 @@ func TestSkillVersionDeleteRecomputesLatest(t *testing.T) {
 	// Deleting the newest version rolls latest_version_id back to the next one,
 	// and the response echoes the deleted version's own id.
 	status, del := s.do("DELETE", "/v1/skills/"+id+"/versions/"+v3, nil)
-	if status != http.StatusOK || del["id"] != v3 || del["type"] != "skill_version_deleted" {
+	if status != http.StatusOK || del["id"] != v3 || del["skill_version_id"] != v3 || del["type"] != "skill_version_deleted" {
 		t.Fatalf("delete version: %d %v", status, del)
 	}
 	status, skill := s.do("GET", "/v1/skills/"+id, nil)
@@ -861,8 +861,9 @@ func TestSkillVersionDeleteLatestIsNumericMax(t *testing.T) {
 	seed("skillver_m2big", "99999999999999999999", "2 hours")
 	seed("skillver_m2recent", "1700000000000000", "1 minute")
 
-	status, del := s.do("DELETE", "/v1/skills/"+id+"/versions/"+v1, nil)
-	if status != http.StatusOK || del["type"] != "skill_version_deleted" {
+	number := s.versionNumber(t, id, v1)
+	status, del := s.do("DELETE", "/v1/skills/"+id+"/versions/"+number, nil)
+	if status != http.StatusOK || del["id"] != v1 || del["skill_version_id"] != v1 || del["type"] != "skill_version_deleted" {
 		t.Fatalf("delete version: %d %v", status, del)
 	}
 	// created_at DESC would pick "1700000000000000"; numeric order must pick the
@@ -1430,7 +1431,7 @@ func TestSkillDeleteCascadesOverVersions(t *testing.T) {
 	}
 
 	status, obj := s.do("DELETE", "/v1/skills/"+id, nil)
-	if status != http.StatusOK || obj["id"] != id || obj["type"] != "skill_deleted" {
+	if status != http.StatusOK || obj["id"] != id || obj["skill_id"] != id || obj["type"] != "skill_deleted" {
 		t.Fatalf("delete skill: %d %v", status, obj)
 	}
 	// Every route then answers the skill's 404 in the reference's words: the

@@ -904,7 +904,7 @@ func TestEnvironmentDelete(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("delete: %d %v", status, res)
 	}
-	if res["id"] != id || res["type"] != "environment_deleted" {
+	if res["id"] != id || res["environment_id"] != id || res["type"] != "environment_deleted" {
 		t.Errorf("delete response = %v", res)
 	}
 	// The reference's words for a deleted environment (2026-09-05 batch1

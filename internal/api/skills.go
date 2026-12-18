@@ -630,7 +630,7 @@ func (s *server) deleteSkill(r *http.Request) (any, error) {
 	}
 	s.objectDeletes.Wake()
 	slog.InfoContext(ctx, "skill deleted", "skill_id", id, "versions", len(versions))
-	return map[string]string{"id": id, "type": "skill_deleted"}, nil
+	return map[string]string{"id": id, "skill_id": id, "type": "skill_deleted"}, nil
 }
 
 func (s *server) createSkillVersion(r *http.Request) (any, error) {
@@ -971,10 +971,8 @@ func (s *server) deleteSkillVersion(r *http.Request) (any, error) {
 	}
 	s.objectDeletes.Wake()
 	slog.InfoContext(ctx, "skill version deleted", "skill_id", id, "version", version)
-	// The deleted object's id, like every other id on this surface since the GA
-	// convergence, is the version row's — the numeric no longer appears on the
-	// wire at all (decision 3), whichever form the caller addressed it by.
-	return map[string]string{"id": vid, "type": "skill_version_deleted"}, nil
+	// Numeric paths also return the version row's public ID.
+	return map[string]string{"id": vid, "skill_version_id": vid, "type": "skill_version_deleted"}, nil
 }
 
 // skillContentDisposition renders the archive download's Content-Disposition

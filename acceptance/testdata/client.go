@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ func main() {
 		option.WithBaseURL(os.Getenv("ANTHROPIC_BASE_URL")),
 		option.WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")), option.WithMaxRetries(0))
 
+	checkWorkshopCleanup(ctx, client)
 	env := must(client.Beta.Environments.New(ctx, sdk.BetaEnvironmentNewParams{Name: "ticket-triage"}))
 	const original = "You triage tickets. The routing team for usage invoice questions is billing."
 	const revised = "You triage tickets. The routing team for usage invoice questions is api-platform."
@@ -67,6 +70,38 @@ func main() {
 		log.Fatal("session did not resolve the pinned prompt after the update")
 	}
 	investigate(ctx, client, id)
+}
+
+// Adapted from cwc-workshops/ship-your-first-managed-agent/cleanup.py.
+func checkWorkshopCleanup(ctx context.Context, client sdk.Client) {
+	files := func(body string) []io.Reader {
+		md := "---\nname: runbook\ndescription: Incident triage\n---\n" + body
+		return []io.Reader{sdk.File(strings.NewReader(md), "runbook/SKILL.md", "text/markdown")}
+	}
+	skills := client.Beta.Skills
+	skill := must(skills.New(ctx, sdk.BetaSkillNewParams{
+		DisplayName: sdk.String("Incident triage"), Files: files("Read the incident log."),
+	}))
+	revision := must(skills.Versions.New(ctx, skill.ID, sdk.BetaSkillVersionNewParams{
+		Files: files("Read the incident log and report the deploy hash."),
+	}))
+	version := must(skills.Versions.Delete(ctx, revision.ID, sdk.BetaSkillVersionDeleteParams{SkillID: skill.ID}))
+	checkDeleted(version.ID, revision.ID, version, "SkillVersionID")
+	deleted := must(skills.Delete(ctx, skill.ID, sdk.BetaSkillDeleteParams{}))
+	checkDeleted(deleted.ID, skill.ID, deleted, "SkillID")
+
+	envs := client.Beta.Environments
+	env := must(envs.New(ctx, sdk.BetaEnvironmentNewParams{Name: "workshop-cleanup"}))
+	removed := must(envs.Delete(ctx, env.ID, sdk.BetaEnvironmentDeleteParams{}))
+	checkDeleted(removed.ID, env.ID, removed, "EnvironmentID")
+}
+
+// Older SDKs expose only ID. Check the decoded named field whenever the SDK declares it.
+func checkDeleted(id, want string, response any, field string) {
+	named := reflect.ValueOf(response).Elem().FieldByName(field)
+	if want == "" || id != want || (named.IsValid() && named.String() != want) {
+		log.Fatalf("delete %T: ID=%q %s=%q, want %q", response, id, field, named.String(), want)
+	}
 }
 
 func investigate(ctx context.Context, client sdk.Client, id string) {
