@@ -55,7 +55,7 @@ Once it passes run sh /mnt/session/uploads/repo.sh open and reply with exactly o
 		toolStep{"bash", run + "test", "PASS both sums", false},
 		toolStep{"bash", run + "open", "PR 73 opened", false},
 	)
-	if !strings.HasSuffix("\n"+first.answer, "\nPR 73 opened") {
+	if first.answer != "PR 73 opened" {
 		t.Fatalf("first turn: %q", first.answer)
 	}
 	second := session.turn(message(`Use the PR number you just opened. Call one tool at a time and wait for each result.
@@ -67,7 +67,7 @@ After it passes run sh /mnt/session/uploads/repo.sh merge <number>. Reply only P
 		toolStep{"bash", run + "ci 73", "CI and review passed for PR 73", false},
 		toolStep{"bash", run + "merge 73", "PR 73 merged", false},
 	)
-	if got := session.output("add.sh"); strings.TrimSpace(got) != "# Add two integers.\n"+`echo "$(($1 + $2))"` || !strings.HasSuffix("\n"+second.answer, "\nPR 73 merged") {
+	if got := session.output("add.sh"); strings.TrimSpace(got) != "# Add two integers.\n"+`echo "$(($1 + $2))"` || second.answer != "PR 73 merged" {
 		t.Fatalf("merged script %q, answer %q", got, second.answer)
 	}
 }

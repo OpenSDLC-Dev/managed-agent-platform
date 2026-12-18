@@ -31,7 +31,9 @@ BUG
     ci)
         test -f "pr-$2"
         check
-        grep -Fqx '# Add two integers.' add.sh || {
+        awk 'NR == 1 { comment = ($0 == "# Add two integers.") }
+             NR == 2 { calculation = /^echo / }
+             END { exit !(NR == 2 && comment && calculation) }' add.sh || {
             echo "Review requested: add the comment '# Add two integers.' above the calculation"
             exit 1
         }
