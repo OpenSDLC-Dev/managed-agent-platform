@@ -182,8 +182,11 @@ func checkIncidentOutput(ctx context.Context, client sdk.Client, id string) {
 				log.Fatal("wrong incident file scope or availability")
 			}
 			data := ant(ctx, "beta:files", "download", "--file-id", file.ID, "--output", "-")
-			if int64(len(data)) != file.SizeBytes || strings.TrimSuffix(string(data), "\n") != "a3f9c21" {
-				log.Fatalf("incorrect incident file from ant (%d bytes)", len(data))
+			if int64(len(data)) != file.SizeBytes {
+				log.Fatalf("deploy.txt size mismatch: SDK reported %d bytes, ant downloaded %d", file.SizeBytes, len(data))
+			}
+			if strings.TrimSuffix(string(data), "\n") != "a3f9c21" {
+				log.Fatal("deploy.txt contains the wrong deployment hash")
 			}
 			return
 		}
