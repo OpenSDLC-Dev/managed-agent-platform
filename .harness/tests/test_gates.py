@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -403,14 +404,80 @@ class NativeGatesTests(TestCase):
         self.certify("done", host="codex")
         self.assertEqual(self.call("stop", "codex"), {})
 
+    def resolve_shell(self, *args, sid="a"):
+        with (contextlib.chdir(self.root), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": sid}),
+              contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+            code = gates.verification.main(["resolve-shell", *args])
+        return code, out.getvalue() + err.getvalue()
+
+    def shell_confirmation(self):
+        reason = self.call("stop", "codex", stop_hook_active=True)["reason"]
+        match = re.search(r"--confirm-no-process ([a-f0-9]{32})\b", reason)
+        self.assertIsNotNone(match, reason)
+        return match[1]
+
     def test_codex_missing_approval_callback_stays_with_its_own_session(self):
         self.call("session-start", "codex")
         tool = {"tool_name": "Bash", "tool_use_id": "rejected", "tool_input": {"command": "python3 task.py"}}
         self.call("pre-tool-use", "codex", **tool)
         self.assertIn("write_stdin", self.call("stop", "codex", stop_hook_active=False)["reason"])
-        self.assertIn("restart the project session", self.call("stop", "codex", stop_hook_active=True)["reason"])
+        confirmation = self.shell_confirmation()
+        for _ in range(3):
+            self.assertEqual(self.shell_confirmation(), confirmation)
         self.call("session-start", "codex", "restarted")
         self.assertEqual(self.call("stop", "codex", "restarted"), {})
+        args = ("--confirm-no-process", confirmation)
+        self.assertEqual(self.resolve_shell()[0], 1)
+        self.assertEqual(self.resolve_shell(*args, sid="restarted")[0], 1)
+        self.assertEqual(self.resolve_shell(*args, "--session", "codex:a", sid="restarted")[0], 1)
+        self.assertEqual(self.shell_confirmation(), confirmation)
+        self.assertEqual(self.resolve_shell(*args)[0], 0)
+        self.assertEqual(self.call("stop", "codex"), {})
+        self.call("pre-tool-use", "codex", **tool)
+        self.assertNotEqual(self.shell_confirmation(), confirmation)
+        self.assertEqual(self.resolve_shell(*args)[0], 1)
+
+    def test_shell_confirmation_preserves_edits_and_other_calls(self):
+        self.call("session-start", "codex")
+        for name in ("one", "two"):
+            self.call("pre-tool-use", "codex", tool_name="Bash", tool_use_id=name,
+                      tool_input={"command": "python3 task.py"})
+        first = self.shell_confirmation()
+        (self.root / "late").write_text("work after Stop")
+        self.assertEqual(self.resolve_shell("--confirm-no-process", first)[0], 0)
+        second = self.shell_confirmation()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.resolve_shell("--confirm-no-process", second)[0], 0)
+        self.assertIn("missing done proof", self.call("stop", "codex")["reason"])
+        self.certify("done", host="codex")
+        self.assertEqual(self.call("stop", "codex"), {})
+
+    def test_shell_confirmation_cannot_close_a_delayed_process_handle(self):
+        self.call("session-start", "codex")
+        tool = {"tool_name": "exec_command", "tool_call_id": "late", "tool_input": {"cmd": "make test"}}
+        self.call("pre-tool-use", "codex", **tool)
+        confirmation = self.shell_confirmation()
+        self.call("post-tool-use", "codex", tool_response={"session_id": 52}, **tool)
+        self.assertEqual(self.resolve_shell("--confirm-no-process", confirmation)[0], 1)
+        reason = self.call("stop", "codex")["reason"]
+        self.assertIn("52", reason)
+        self.assertNotIn("--confirm-no-process", reason)
+        self.call("post-tool-use", "codex", tool_name="write_stdin", tool_input={"session_id": 52},
+                  tool_response={"exit_code": 1})
+        self.assertEqual(self.call("stop", "codex"), {})
+
+    def test_shell_confirmation_retires_unused_commit_admission(self):
+        self.call("session-start", "codex")
+        (self.root / "new").write_text("staged")
+        self.git("add", "new")
+        trailer = self.certify("commit", host="codex")
+        tool = {"tool_name": "exec_command", "tool_call_id": "cancel",
+                "tool_input": {"workdir": str(self.root), "cmd": f"git commit -m example -m '{trailer}'"}}
+        self.assertEqual(self.call("pre-tool-use", "codex", **tool), {})
+        self.assertTrue(gates._commit_activity(self.root)["pending"])
+        self.assertEqual(self.resolve_shell("--confirm-no-process", self.shell_confirmation())[0], 0)
+        self.assertFalse(gates._commit_activity(self.root)["pending"])
+        self.assertFalse(gates._commit_activity(self.root)["admitted"])
 
     def test_codex_nonzero_shell_exit_and_readonly_process_do_not_fence_stop(self):
         self.call("session-start", "codex")
@@ -434,6 +501,11 @@ class NativeGatesTests(TestCase):
                         "tool_input": {"cmd": "python3 delayed.py", "workdir": str(target)}}
                 self.call("pre-tool-use", "codex", **tool)
                 self.call("post-tool-use", "codex", tool_response={"session_id": process, "output": "ready"}, **tool)
+            for _ in range(4):
+                reason = self.call("stop", "codex")["reason"]
+                self.assertIn("write_stdin", reason)
+                self.assertIn("41", reason)
+                self.assertIn("42", reason)
             poll = {"tool_name": "write_stdin", "tool_use_id": "distinct-poll", "tool_input": {"session_id": 42, "chars": ""}}
             self.call("post-tool-use", "codex", "peer", tool_response={"exit_code": 0, "output": ""}, **poll)
             self.assertEqual(self.call("stop", "codex", "peer"), {})

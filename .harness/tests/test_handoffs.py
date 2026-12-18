@@ -182,6 +182,21 @@ class Handoffs(unittest.TestCase):
         self.assertIn("No checks ran", self.handoff.read_text())
         self.assert_blocked()
 
+    def test_missing_shell_callback_after_block_preserves_failure_evidence(self):
+        failed = self.attempt()
+        self.hook("pre-tool-use", tool_name="Bash", tool_use_id="orphan",
+                  tool_input={"command": "python3 task.py"})
+        v.block(self.root, self.session, reason="Missing cluster")
+        original = self.handoff.read_bytes()
+        reason = self.hook()["reason"]
+        code = reason.split("--confirm-no-process ")[1]
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "owner"}):
+            gates.resolve_shell(self.root, self.session, code)
+        self.assertEqual(self.assert_blocked()["run"], failed["run"])
+        self.assertEqual(self.handoff.read_bytes(), original)
+        (self.root / "a.txt").write_text("changed after recovery")
+        self.assertIn("target changed", self.hook()["reason"])
+
     def test_passing_checks_without_stamp_are_not_a_failure(self):
         self.check["argv"] = [sys.executable, "-c", "print('OK')"]
         self.assertEqual(v.run(self.root, "done", self.session, "Successful check")["verdict"], "UNSTAMPED")

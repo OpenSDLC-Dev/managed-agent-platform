@@ -24,6 +24,8 @@ Use separate verifier and reviewer conversations. Read the effective model and e
 
 ## Ending verification
 
+If Codex reports an unfinished shell, poll the listed process IDs with `write_stdin`. Bash can also be running without a reported ID. If approval was canceled or a terminal callback was lost, check the host's process list and exit records. Only after the user confirms no process remains, run `python3 .harness verify resolve-shell --confirm-no-process CODE` in the same Codex session and worktree with the code from Stop. Each code reconciles one call, including its file changes and any unused commit permission. A process with a known ID still requires a terminal event. The command does not approve a commit or change any verification result.
+
 When an environment prerequisite needs a decision, offer the user **Fix the environment** or **End verification (结束验证)**. Only use `verify block` after the user chooses to end verification. Replace `SESSION` with the startup token and describe the missing prerequisite. Wait for any active run to finish. A completed failure keeps its original results and log links. If the prerequisite prevents a run on the current tree, the handoff explicitly records that no checks ran for that snapshot.
 
 Stop also hands off automatically on the third consecutive attempt blocked by the same failed delivery run in the same session and worktree. A different run or intervening Stop decision resets the count. Missing, stale, damaged, running or unsigned successful evidence cannot trigger this path. Stop attempts do not count as repairs. Three distinct failed repair attempts for the same check still trigger the original handoff.

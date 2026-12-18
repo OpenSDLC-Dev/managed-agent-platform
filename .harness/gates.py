@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 import re
 import sys
+import uuid
 
 import commands
 from doctor_fs import find_root, git as run_git
@@ -635,6 +636,41 @@ def _carry_legacy_shells(state, views, locations):
         state.setdefault("shells", {})[key] = {"required": False}
 
 
+def _check_shells(shells):
+    pending = [shell for shell in shells.values() if shell.get("required")]
+    running = sorted(shell["process"] for shell in pending if "process" in shell)
+    if running:
+        raise ValueError("Poll the outstanding Codex processes with write_stdin. Session IDs: " + ", ".join(running))
+    if pending:
+        # A Bash call can still be running even when the host never provided a handle.
+        # Issue one confirmation per call. Retries alone never establish completion.
+        code = pending[0].setdefault("confirmation", uuid.uuid4().hex)
+        raise ValueError("Codex has not reported shell completion. Poll outstanding processes with write_stdin. "
+                         "Only after the user confirms no process remains, run "
+                         f"python3 .harness verify resolve-shell --confirm-no-process {code}")
+
+
+def resolve_shell(root, token, code):
+    """Reconcile one missing Codex callback without granting delivery or commit approval."""
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if not thread or token != "codex:" + thread:
+        raise ValueError("Shell recovery requires the current Codex session.")
+    if not code or not re.fullmatch(r"[0-9a-f]{32}", code):
+        raise ValueError("After user confirmation, supply --confirm-no-process with the code from Stop.")
+    with proof_store.locked(root, "native:" + token):
+        state = _state(root, token)
+        shells = state.get("shells", {})
+        if any("process" in shell for shell in shells.values()):
+            raise ValueError("Poll outstanding processes with write_stdin before shell recovery.")
+        for key, shell in shells.items():
+            if shell.get("required") and shell.get("confirmation") == code and state["pending"].get(key):
+                # Use the normal terminal path to observe late edits and retire unused commit admissions.
+                _settle(state, key)
+                proof_store.write_json(root, _record(token), state)
+                return
+        raise ValueError("No matching pending shell in this session. Check the latest Stop message.")
+
+
 def _stop(root, token, state):
     # Only consecutive refusals of the same completed failure count. Any other
     # Stop decision (including an outstanding shell) breaks the streak.
@@ -653,9 +689,7 @@ def _stop(root, token, state):
                 legacy.update(p for p, note in state["pending"][key].items() if "paths" not in note)
             _settle(state, key, views=views)
     _carry_legacy_shells(state, views, legacy)
-    if any(shell.get("required") for shell in shells.values()):
-        raise ValueError("Codex has not reported shell completion. Poll its process with write_stdin. "
-                         "If approval was canceled before launch and there is no process, restart the project session.")
+    _check_shells(shells)
     cleared = []
     for location, work in state["roots"].items():
         try:
