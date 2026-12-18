@@ -27,9 +27,9 @@ import (
 // docs/DIVERGENCES.md entry. Any extra key absent here fails the wire
 // differential suite so accidental wire drift cannot land unrecorded.
 var approvedWireExtras = map[string]map[string]string{
-	// Deliberately empty by default: every typed SDK surface exercised below
-	// must decode without undocumented extra keys unless explicitly justified
-	// in docs/DIVERGENCES.md.
+	"environment.delete":   {"environment_id": "Delete response IDs"},
+	"skill.delete":         {"skill_id": "Delete response IDs"},
+	"skill.version.delete": {"skill_version_id": "Delete response IDs"},
 }
 
 // approvedNullableRequired enumerates the specific `api:"required"` SDK fields
@@ -474,6 +474,12 @@ func TestWireDifferentialManagedAgentsSurfaces(t *testing.T) {
 			t.Fatalf("archive env: %v", err)
 		}
 		assertWireShape(t, "environment.archive", archived)
+
+		deleted, err := client.Beta.Environments.Delete(ctx, cloudEnv.ID, anthropic.BetaEnvironmentDeleteParams{})
+		if err != nil {
+			t.Fatalf("delete environment: %v", err)
+		}
+		assertWireShape(t, "environment.delete", deleted)
 	})
 
 	t.Run("SessionsAndEvents", func(t *testing.T) {

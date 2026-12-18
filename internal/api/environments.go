@@ -994,5 +994,5 @@ func (s *server) deleteEnvironment(r *http.Request) (any, error) {
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return map[string]string{"id": id, "type": "environment_deleted"}, nil
+	return map[string]string{"id": id, "environment_id": id, "type": "environment_deleted"}, nil
 }
