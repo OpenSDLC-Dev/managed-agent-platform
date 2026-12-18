@@ -593,10 +593,12 @@ def main(argv):
         epilog="Example probe file for the project-entry check:\n" + json.dumps({"project-entry": {
             "argv": ["python3", ".harness", "doctor", "check"], "expect": "harness-doctor: OK",
             "note": "The registered adapters match their sources."}}, indent=2))
-    parser.add_argument("action", choices=("triggers","run","inspect","stamp","status","block"))
+    parser.add_argument("action", choices=("triggers","run","inspect","stamp","status","block","resolve-shell"))
     parser.add_argument("--for", dest="purpose", choices=("commit","done"), default="done")
     parser.add_argument("--session", help="session token from the native startup receipt")
     parser.add_argument("--user-confirmed", action="store_true", help="the user explicitly chose to end verification")
+    parser.add_argument("--confirm-no-process", metavar="CODE",
+                        help="the user confirmed no Codex shell remains for this Stop code")
     parser.add_argument("--reason", help="unavailable environment prerequisite for a blocked delivery")
     parser.add_argument("--change", default="Verify the current project changes")
     parser.add_argument("--note", default="", help="repair hypothesis for this verification run")
@@ -608,6 +610,13 @@ def main(argv):
         session = _session(args.session)
         if args.action != "block" and (args.user_confirmed or args.reason is not None):
             raise ValueError("--user-confirmed and --reason are only valid with verify block")
+        if args.action == "resolve-shell":
+            from gates import resolve_shell
+            resolve_shell(root, session, args.confirm_no_process)
+            print("Reconciled one missing shell callback. Verification requirements are unchanged.")
+            return 0
+        if args.confirm_no_process is not None:
+            raise ValueError("--confirm-no-process is only valid with verify resolve-shell")
         if args.action == "triggers":
             with capture(root, args.purpose, session) as snap:
                 print(json.dumps({**_subject(snap, session), **checks.plan(snap)}, indent=2, ensure_ascii=False))
