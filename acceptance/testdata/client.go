@@ -39,14 +39,18 @@ func main() {
 		log.Fatal("agent update did not produce the revised version")
 	}
 
-	pages := client.Beta.Agents.Versions.ListAutoPaging(ctx, agent.ID, sdk.BetaAgentVersionListParams{Limit: sdk.Int(1)})
+	page := must(client.Beta.Agents.Versions.List(ctx, agent.ID, sdk.BetaAgentVersionListParams{Limit: sdk.Int(1)}))
 	for i, system := range []string{revised, original} {
-		if !pages.Next() || pages.Current().Version != int64(2-i) || pages.Current().System != system {
-			log.Fatalf("wrong snapshot on page %d: %v", i+1, pages.Err())
+		if page == nil || len(page.Data) != 1 {
+			log.Fatalf("expected one revision on page %d", i+1)
 		}
+		if snapshot := page.Data[0]; snapshot.Version != int64(2-i) || snapshot.System != system {
+			log.Fatalf("wrong snapshot on page %d", i+1)
+		}
+		page = must(page.GetNextPage())
 	}
-	if pages.Next() || pages.Err() != nil {
-		log.Fatalf("version history did not end after two pages: %v", pages.Err())
+	if page != nil {
+		log.Fatal("version history did not end after two pages")
 	}
 
 	pin := fmt.Sprintf(`{"type":"agent","id":%q,"version":1}`, agent.ID)
