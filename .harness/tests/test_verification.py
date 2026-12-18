@@ -99,6 +99,49 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(run["verdict"], "UNSTAMPED")
         self.assertEqual((self.root / "a.txt").read_text(), "unstaged\n")
 
+    def test_inspect_reuses_only_current_passing_evidence_without_stamping(self):
+        self.probes["happy"]["expect"] = "unstaged"
+        run = v.run(self.root, "done", self.session, "Inspect delivery", self.probes)
+        report = v.inspect_run(self.root, "done", self.session).decode()
+        self.assertIn("VERDICT: CHECKS ONLY", report)
+        self.assertIn("RUN: " + run["run"], report)
+        self.assertIn("GIT-TREE: " + run["tree"], report)
+        self.assertIn("test.log", report)
+        with self.assertRaisesRegex(ValueError, "passing verification stamp"):
+            v.status(self.root, "done", self.session)
+        with self.assertRaisesRegex(ValueError, "no verification run"):
+            v.inspect_run(self.root, "done", "codex:other")
+        with patch.object(time, "time", return_value=run["time"] + 4000):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                v.inspect_run(self.root, "done", self.session)
+        (self.root / ".verify" / run["directory"] / "test.log").write_text("edited")
+        with self.assertRaisesRegex(ValueError, "artifact"):
+            v.inspect_run(self.root, "done", self.session)
+        (self.root / "a.txt").write_text("different tree")
+        with self.assertRaisesRegex(ValueError, "target changed"):
+            v.inspect_run(self.root, "done", self.session)
+        v.checks.execute.assert_called_once()
+
+    def test_inspect_while_parent_is_running_does_not_launch_checks(self):
+        execute = v.checks.execute.side_effect
+
+        def during_run(*args):
+            with self.assertRaisesRegex(ValueError, "still running"):
+                v.inspect_run(self.root, "done", self.session)
+            return execute(*args)
+
+        v.checks.execute.side_effect = during_run
+        v.run(self.root, "done", self.session, "Observe parent in progress")
+        v.checks.execute.assert_called_once()
+
+    def test_inspect_rejects_incomplete_or_failed_probes(self):
+        v.run(self.root, "done", self.session, "Missing probe")
+        with self.assertRaisesRegex(ValueError, "required real probes"):
+            v.inspect_run(self.root, "done", self.session)
+        v.run(self.root, "done", self.session, "Failing probe", self.probes)
+        with self.assertRaisesRegex(ValueError, "completed passing checks"):
+            v.inspect_run(self.root, "done", self.session)
+
     def test_done_requires_an_independent_report_and_fresh_attachments(self):
         self.probes["happy"]["expect"] = "unstaged"
         run = v.run(self.root, "done", self.session, "Verify the delivery", self.probes)

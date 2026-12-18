@@ -150,6 +150,108 @@ class NativeGatesTests(TestCase):
         self.assertEqual(self.call("stop"), {})
         self.assertEqual(self.call("stop", sid="b")["decision"], "block")
 
+    def incoming(self):
+        remote = tempfile.TemporaryDirectory()
+        self.addCleanup(remote.cleanup)
+        self.git("clone", "-q", "--no-local", ".", remote.name)
+        branch = self.git("branch", "--show-current")
+        self.git("remote", "add", "upstream", remote.name)
+        self.git("fetch", "-q", "upstream")
+        self.git("branch", "--set-upstream-to", "upstream/" + branch)
+        for name in ("one", "two"):
+            Path(remote.name, name).write_text("incoming\n")
+            self.git("-C", remote.name, "add", name)
+            self.git("-C", remote.name, "commit", "-qm", name)
+
+    def pull(self, host="claude"):
+        tool = {"tool_name": "Bash", "tool_use_id": "pull",
+                "tool_input": {"command": "git pull --ff-only --no-stat"}}
+        self.assertEqual(self.call("pre-tool-use", host, **tool), {})
+        self.git("pull", "--ff-only", "--no-stat")
+        self.assertEqual(self.call("post-tool-use", host, **tool), {})
+
+    def test_clean_pull_discharges_only_the_sync(self):
+        self.incoming()
+        self.call("session-start", "codex")
+        self.pull("codex")
+        self.assertEqual(self.call("stop", "codex"), {})
+        gates.proof_status.assert_not_called()
+        self.assertFalse((self.root / ".verify/.verify-stamp.json").exists())
+        state = proof_store.read_json(self.root, gates._record("codex:a"))
+        self.assertEqual(state["roots"][str(self.root)]["baseline"]["head"], self.git("rev-parse", "HEAD"))
+        tool = {"tool_name": "Bash", "tool_input": {"command": "touch local"}}
+        self.call("pre-tool-use", "codex", **tool)
+        (self.root / "local").touch()
+        self.call("post-tool-use", "codex", **tool)
+        self.assertIn("missing done proof", self.call("stop", "codex")["reason"])
+
+    def test_pull_with_existing_index_worktree_or_untracked_changes_needs_proof(self):
+        self.incoming()
+        (self.root / "before").write_text("staged\n")
+        self.git("add", "before")
+        (self.root / "before").write_text("working\n")
+        (self.root / "untracked").touch()
+        self.call("session-start")
+        self.pull()
+        self.assertIn("missing done proof", self.call("stop")["reason"])
+
+    def test_pull_followed_by_edit_in_same_delivery_needs_proof(self):
+        self.incoming()
+        self.call("session-start")
+        self.pull()
+        self.edit("one")
+        self.assertIn("missing done proof", self.call("stop")["reason"])
+
+    def test_pull_rechecks_upstream_at_stop(self):
+        self.incoming()
+        self.call("session-start")
+        self.pull()
+        upstream = self.git("rev-parse", "--symbolic-full-name", "@{upstream}")
+        self.git("update-ref", upstream, "HEAD^")
+        self.assertIn("missing done proof", self.call("stop")["reason"])
+
+    def test_pull_merge_needs_proof(self):
+        self.incoming()
+        self.git("commit", "--allow-empty", "-qm", "divergent")
+        self.call("session-start")
+        tool = {"tool_name": "Bash", "tool_input": {"command": "git pull --no-rebase"}}
+        self.call("pre-tool-use", **tool)
+        self.git("pull", "--no-rebase", "--no-edit")
+        self.call("post-tool-use", **tool)
+        self.assertIn("missing done proof", self.call("stop")["reason"])
+
+    def test_pull_without_remote_tracking_needs_proof(self):
+        self.incoming()
+        branch = self.git("branch", "--show-current")
+        self.git("branch", "--unset-upstream")
+        self.call("session-start")
+        tool = {"tool_name": "Bash", "tool_input": {"command": "git pull upstream " + branch}}
+        self.call("pre-tool-use", **tool)
+        self.git("pull", "--ff-only", "upstream", branch)
+        self.call("post-tool-use", **tool)
+        self.assertIn("missing done proof", self.call("stop")["reason"])
+
+    def test_other_fast_forward_to_upstream_is_not_a_pull(self):
+        self.incoming()
+        self.call("session-start")
+        tool = {"tool_name": "Bash", "tool_input": {"command": "git fetch upstream && git merge --ff-only @{u}"}}
+        self.call("pre-tool-use", **tool)
+        self.git("fetch", "-q", "upstream")
+        self.git("merge", "--ff-only", "@{upstream}")
+        self.call("post-tool-use", **tool)
+        self.assertIn("missing done proof", self.call("stop")["reason"])
+
+    def test_local_commit_pushed_to_tracking_tip_still_requires_commit_admission(self):
+        self.incoming()
+        self.call("session-start")
+        self.delegate("a")
+        self.git("commit", "--allow-empty", "-qm", "local")
+        self.git("push", "-q", "upstream", "HEAD:refs/heads/other")
+        self.git("branch", "--set-upstream-to", "upstream/other")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "@{upstream}"))
+        self.certify("done")
+        self.assertIn("admitted commit proof", self.call("stop")["reason"])
+
     def test_unmerged_index_allows_resolution_tools_and_blocks_proof(self):
         branch = self.git("branch", "--show-current")
         self.git("switch", "-qc", "incoming")
