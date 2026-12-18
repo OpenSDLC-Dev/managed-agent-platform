@@ -34,7 +34,7 @@ For migration 0080, drain in-flight calls and stop all old writers before migrat
 
 ## Wire-compatibility model
 
-Anthropic Claude Managed Agents defines the public wire contract. Use the public documentation, the SDK pinned in `go.mod`, and observed `ant` behavior to resolve questions. Record intentional differences and unconfirmed inferences in the compatibility register. [Reference authority](./REFERENCE_PROJECTS.md) · [divergence register](./DIVERGENCES.md) · [wire differential tests](../acceptance/wire_differential_test.go)
+The public API follows the Managed Agents wire contract. Interpret request fields and protocol features independently of SDK and CLI release strings. Prefer a shared response that preserves existing fields when clients add new ones. [Reference sources and client matrix](./REFERENCE_PROJECTS.md) · [Protocol differences](./DIVERGENCES.md)
 
 The domain uses Anthropic-native types and the Go standard library. Protocol conversion belongs at the provider or gateway boundary. An Anthropic Messages route can target an operator-configured endpoint. Only a route configured for delegated inference receives the claim token. [Domain dependency contract](../internal/domain/dependencies_test.go) · [provider contracts](../internal/provider/providertest) · [delegated route tests](../internal/modelgateway/inference_token_test.go)
 

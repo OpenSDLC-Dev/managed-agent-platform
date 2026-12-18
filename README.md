@@ -30,9 +30,7 @@ This project is that platform, self-hosted:
 
 ## Relationship to Claude Managed Agents
 
-We take Anthropic's **Claude Managed Agents** as our **reference implementation**: we adopt its domain model and keep our public REST API **wire-compatible** with it, so the real `ant` CLI and the Anthropic SDKs can drive this server unchanged.
-
-This is a deliberate compatibility and design choice, not an attempt to reproduce that product. Where our goals — self-hosting, pluggable model backends, first-class OTel — call for something different, we diverge on purpose and document why.
+Our public REST API follows Anthropic's Managed Agents contract. The [client matrix](./acceptance/client_compat_test.go) tests selected Go SDK and `ant` CLI releases against the same server. See the [compatibility register](./docs/DIVERGENCES.md) for differences.
 
 `model.inference_geo` is preserved as protocol-compatible configuration metadata. It does not change provider requests or routing: inference geography is determined by your deployment and upstream configuration. Its echoed value is not a geographic execution guarantee; the platform does not implement workspace geo policies or regional enforcement. See [DIVERGENCES](docs/DIVERGENCES.md).
 

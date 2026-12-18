@@ -27,41 +27,9 @@ const maxFileListLimit = 1000
 // docs count it — "at most 100 entries (after de-duplication)".
 const maxFileListIDs = 100
 
-// fileJSON is the BetaFileMetadata wire shape (checked against anthropic-sdk-go
-// v1.70.1 — betafile.go BetaFileMetadata):
-// id/created_at/filename/mime_type/size_bytes all api:"required"; type is the
-// constant "file"; downloadable a plain bool.
-//
-// The last two fields are both api:"nullable", which says the value may be
-// null and nothing about whether the server sends the key at all. The SDK does
-// answer that, but at runtime rather than in the tags — respjson.Field.Raw()
-// reads "null" for a null and "" for an omitted key — so the schema alone
-// cannot decide which of these two we owe. The recorded bytes can, and they
-// split: all 24 file objects in the archive carry expires_at, and the unscoped
-// ones carry no scope key. Those readings check each other, because the files
-// that omit scope still spell out expires_at: null — so the absence is the
-// reference's and not the recorder's.
-//
-// Where a scoped file shows its scope is gated on the reference by the
-// managed-agents beta header, not by the path: session-scoped files read or
-// listed under that header carry scope (2026-09-02 batch2 idx 396 and 408;
-// 2026-09-12-console-141 ui-network idx 243–300), and the same kind of file
-// read on ?beta=true without it does not (ui-network idx 236 and 269). This
-// platform accepts and ignores that header (docs/DIVERGENCES.md, the
-// anthropic-version / anthropic-beta entry), so renderFile — the only
-// renderer — sends scope on every surface whenever the file has one.
-//
-// omitempty is not what enforces "only when it has one" — it omits a nil
-// pointer and nothing else, so a non-nil pointer to a zero-value scope would
-// still marshal (as would omitzero: for a pointer the two behave alike).
-// renderFile's both-non-nil guard is the actual contract; the tag only carries
-// out what it decides.
-//
-// expires_at is the upload time plus expires_in_seconds, null when the upload
-// asked for no lifetime (#655, plan 49). It is sent either way: the key is
-// always present, and null is the value that says "does not expire". Like the
-// skills registry, the shape is api-local (no domain.File) — the registry is
-// metadata-only.
+// File metadata distinguishes explicit null from omission (#651). Without a
+// lifetime, expires_at is null. Unscoped files omit scope. Scoped files include
+// it regardless of beta headers. See TestFileUploadRoundTrip and TestFileScopeRendered.
 type fileJSON struct {
 	ID           string         `json:"id"`
 	CreatedAt    time.Time      `json:"created_at"`
@@ -74,8 +42,6 @@ type fileJSON struct {
 	Scope        *fileScopeJSON `json:"scope,omitempty"`
 }
 
-// fileScopeJSON is BetaFileScope (checked against anthropic-sdk-go v1.70.1 —
-// betafile.go BetaFileScope): the scoping resource id and its type ("session").
 type fileScopeJSON struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
@@ -83,9 +49,6 @@ type fileScopeJSON struct {
 
 func renderFile(id, filename, mimeType string, sizeBytes int64, downloadable bool, scopeType, scopeID *string, createdAt time.Time, expiresAt *time.Time) fileJSON {
 	var scope *fileScopeJSON
-	// Both-or-neither is enforced in the schema since 0036, so this is a
-	// restatement rather than the only thing holding it (#659). It still has to
-	// ask, because it is building a pointer.
 	if scopeID != nil && scopeType != nil {
 		scope = &fileScopeJSON{ID: *scopeID, Type: *scopeType}
 	}
@@ -263,14 +226,7 @@ func (s *server) listFiles(r *http.Request) (any, error) {
 		return nil, errInvalid("after_id and before_id are mutually exclusive")
 	}
 
-	// ?ids[] restricts the result set to the files named. listParam reads both
-	// wire spellings; the bracketed one is what the SDK sends, since
-	// BetaFileListParams.URLQuery pins ArrayQueryFormatBrackets and that encoder
-	// appends "[]" to the key once per element.
-	//
-	// An empty value is not an id, so ?ids= reads as no filter at all rather than
-	// as a filter matching nothing — the same way every other empty parameter on
-	// this route reads.
+	// Accept ids and ids[]. An all-empty list leaves the result unfiltered.
 	idsParam := listParam(q, "ids")
 	idsSupplied := false
 	for _, id := range idsParam {
@@ -281,11 +237,8 @@ func (s *server) listFiles(r *http.Request) (any, error) {
 	}
 	var ids []string
 	if idsSupplied {
-		// "Mutually exclusive with page and limit", and the docs name the id
-		// cursors in the same breath: before_id/after_id are "not combinable with
-		// page or ids[]". Ask whether a value was sent rather than reading the
-		// first one: parsePageWith cannot tell a defaulted limit from a sent one,
-		// and q.Get would let ?limit=&limit=5 past a guard that ?limit=5 trips.
+		// Inspect all values before defaulting the limit so ?limit=&limit=5
+		// cannot bypass the exclusion.
 		sent := func(key string) bool {
 			for _, v := range q[key] {
 				if v != "" {
@@ -297,11 +250,7 @@ func (s *server) listFiles(r *http.Request) (any, error) {
 		if sent("page") || sent("limit") || sent("after_id") || sent("before_id") {
 			return nil, errInvalid("ids is not combinable with page, limit, after_id or before_id")
 		}
-		// The cap is checked as the set grows, so a caller sending far more
-		// entries than it allows pays for the rejection rather than for all of
-		// them. It counts entries the caller sent, de-duplicated — which is what
-		// the docs bound — so a malformed entry still consumes cap, and 100 good
-		// ids plus one typo is a 400 rather than a silently-shortened page.
+		// Malformed IDs count toward the distinct-ID cap even though they match no files.
 		seen := make(map[string]bool, min(len(idsParam), maxFileListIDs+1))
 		for _, id := range idsParam {
 			if id == "" || seen[id] {
@@ -383,12 +332,7 @@ func (s *server) listFiles(r *http.Request) (any, error) {
 		haveCursor = true
 	}
 
-	// Every entry dropped is a filter that can match nothing, so answer it here
-	// rather than asking Postgres to agree. Leaving it to the query would work —
-	// pgx binds a nil slice as a NULL array and `id = ANY(NULL)` is NULL for every
-	// row — but that makes the empty page depend on the driver's nil mapping and
-	// on three-valued logic, where the terminal-page argument below ("at most
-	// len(ids) rows can match") says nothing at all for a set of size zero.
+	// A non-empty filter containing only malformed IDs matches nothing.
 	if idsSupplied && len(ids) == 0 {
 		return filePageJSON{Data: []any{}}, nil
 	}
@@ -409,14 +353,7 @@ func (s *server) listFiles(r *http.Request) (any, error) {
 		query += ` AND scope_id IS NULL`
 	}
 	if idsSupplied {
-		// scope_id is not on the exclusivity list, so the two filters intersect.
-		// The page size becomes the set's own size, which is what makes this page
-		// terminal without a second rule: id is the primary key and the set is
-		// de-duplicated, so at most len(ids) rows can match, the limit+1 probe
-		// below never sees an extra, has_more is false, and the next_page branch
-		// mints nothing — "the response is always a single page". The empty set is
-		// not an exception to that argument but a case it cannot speak to, which
-		// is why it returned above instead.
+		// The primary key bounds the result to one page, even with a scope filter.
 		args = append(args, ids)
 		query += fmt.Sprintf(` AND id = ANY($%d)`, len(args))
 		limit = len(ids)
@@ -478,35 +415,9 @@ func (s *server) listFiles(r *http.Request) (any, error) {
 	if len(files) > 0 {
 		first, last := files[0].ID, files[len(files)-1].ID
 		out.FirstID, out.LastID = &first, &last
-		// next_page is the position after this page in the list's own
-		// newest-first order — "an opaque page cursor returned in a prior list
-		// response's next_page", passed back as ?page= (checked against
-		// anthropic-sdk-go v1.70.1 — betafile.go BetaFileListParams.Page). One
-		// meaning on every arm, so the two lanes read as one walk: on a forward
-		// page null is exactly has_more, while a non-empty before_id page
-		// always carries a cursor, continuing into the row its own cursor named
-		// — which is why has_more, answering whether rows remain the way that
-		// page was fetched, does not decide it there. The list is always
-		// filtered by scope (scope_id's, or none at all), so that continuation
-		// can be one further request that comes back empty, the boundary row
-		// being resolved unfiltered.
-		//
-		// An empty page still sends the key, null: this branch is inside
-		// len(files) > 0, so no value is minted, not that none is sent — the
-		// reference's own empty page is next_page:null too. That reads as
-		// end-of-list on the one arm where it is
-		// not: an empty before_id page sits at the TOP of the list. No cursor
-		// client can act on the difference either way, because
-		// pagination.PageCursor.GetNextPage stops on an empty data array before
-		// it looks at the cursor at all.
-		//
-		// A cursor handed out on an id-seeded page cannot be replayed the way
-		// that pager replays one: GetNextPage clones the seed request and only
-		// adds ?page=, so a client that seeded with after_id sends
-		// after_id=…&page=… and meets the refusal above. That is the reference's
-		// shape too — it sends next_page on every page while refusing the same
-		// combination — so the cursor is emitted here rather than withheld on
-		// the arms a legacy client seeds.
+		// next_page always continues newest-first. On a non-empty before_id
+		// page, has_more describes the opposite direction, so the forward
+		// cursor is still needed when has_more is false (TestFileListBeforeIDCursor).
 		if hasMore || beforeID != "" {
 			c := encodeTimeCursor(page.space, cursorFiles, dirNext, files[len(files)-1].CreatedAt, last)
 			out.NextPage = &c
