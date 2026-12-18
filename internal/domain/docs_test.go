@@ -58,10 +58,6 @@ var modVerbs = map[string]bool{
 	"ignore": true, "require": true, "exclude": true, "replace": true, "retract": true,
 }
 
-// whitespaceRun collapses a document to one line so an anchor phrase survives a
-// reflow that rewraps it.
-var whitespaceRun = regexp.MustCompile(`\s+`)
-
 // pinnedSDK returns the anthropic-sdk-go version go.mod requires, or "".
 //
 // It walks the file rather than matching one line, because the module path can
@@ -115,18 +111,14 @@ func undatedVersions(line string, markersDate bool) []string {
 	return bare
 }
 
-// Keep the SDK pin in go.mod. The verifier points to the reference guide,
-// where historical version citations carry dates.
+// The guide links to the build pin and client matrix. Only dated citations may name versions.
 func TestSteeringDocsDoNotPinTheSDKVersion(t *testing.T) {
 	root := repoRoot()
 	if root == "" {
 		t.Fatal("repo root not found")
 	}
 
-	// The tripwire: the fact must have exactly one home, and this is it. The pin
-	// is read for the log line rather than compared against anything — comparing
-	// would legalise a literal that happens to equal today's pin, which is the
-	// half of #724 that had not gone wrong yet.
+	// A copied pin goes stale even if it matches today (#724).
 	gomod, err := os.ReadFile(filepath.Join(root, "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
@@ -141,21 +133,18 @@ func TestSteeringDocsDoNotPinTheSDKVersion(t *testing.T) {
 	t.Logf("go.mod pins anthropic-sdk-go %s", pin)
 
 	for _, doc := range []struct {
-		path string
-		// anchor is the sentence that sends a reader to go.mod, which the
-		// document must still carry somewhere.
-		anchor string
-		// dated reports whether a temporal marker makes naming a tag legal here.
+		path  string
+		links []string
 		dated bool
 	}{
 		{
-			path:   ".harness/agents/verifier.md",
-			anchor: "(../../docs/REFERENCE_PROJECTS.md)",
+			path:  ".harness/agents/verifier.md",
+			links: []string{"](../../docs/REFERENCE_PROJECTS.md)"},
 		},
 		{
-			path:   "docs/REFERENCE_PROJECTS.md",
-			anchor: "Wire-compat is judged against the SDK version pinned in `go.mod`",
-			dated:  true,
+			path:  "docs/REFERENCE_PROJECTS.md",
+			links: []string{"](../go.mod)", "](../acceptance/client_compat_test.go)"},
+			dated: true,
 		},
 	} {
 		body, err := os.ReadFile(filepath.Join(root, doc.path))
@@ -164,8 +153,10 @@ func TestSteeringDocsDoNotPinTheSDKVersion(t *testing.T) {
 			continue
 		}
 
-		if !strings.Contains(whitespaceRun.ReplaceAllString(string(body), " "), doc.anchor) {
-			t.Errorf("%s is missing its SDK authority reference %q", doc.path, doc.anchor)
+		for _, link := range doc.links {
+			if !strings.Contains(string(body), link) {
+				t.Errorf("%s is missing the reference link %q", doc.path, link)
+			}
 		}
 
 		for i, line := range strings.Split(string(body), "\n") {
