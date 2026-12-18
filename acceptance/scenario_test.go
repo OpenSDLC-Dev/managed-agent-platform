@@ -53,8 +53,13 @@ type scenarioSession struct {
 
 func (s *scenario) start(agent string, resources ...sdk.BetaSessionNewParamsResourceUnion) *scenarioSession {
 	s.t.Helper()
+	return s.startAgent(sdk.BetaSessionNewParamsAgentUnion{OfString: sdk.String(agent)}, resources...)
+}
+
+func (s *scenario) startAgent(agent sdk.BetaSessionNewParamsAgentUnion, resources ...sdk.BetaSessionNewParamsResourceUnion) *scenarioSession {
+	s.t.Helper()
 	session, err := s.client.Beta.Sessions.New(s.ctx, sdk.BetaSessionNewParams{
-		Agent: sdk.BetaSessionNewParamsAgentUnion{OfString: sdk.String(agent)}, EnvironmentID: s.envID, Resources: resources,
+		Agent: agent, EnvironmentID: s.envID, Resources: resources,
 	})
 	if err != nil {
 		s.t.Fatal(err)

@@ -34,12 +34,16 @@ type scriptedModel struct {
 	mu      sync.Mutex
 	scripts [][]provider.Chunk
 	inputs  []provider.Message
+	respond func(provider.Request) []provider.Chunk
 	call    int
 }
 
 func (p *scriptedModel) Generate(_ context.Context, req provider.Request) (provider.Stream, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.respond != nil {
+		return &scriptedStream{chunks: p.respond(req)}, nil
+	}
 	if p.call >= len(p.scripts) {
 		return nil, fmt.Errorf("scripted model: no script for call %d", p.call)
 	}
