@@ -55,8 +55,10 @@ func main() {
 
 	pin := fmt.Sprintf(`{"type":"agent","id":%q,"version":1}`, agent.ID)
 	// Adapted from cwc-workshops/ship-your-first-managed-agent/solutions/agent.py.
+	const incidentLog = "INC-2277 checkout deploy=a3f9c21 latency=high\n" +
+		"INC-2276 inventory deploy=c81d4e7 latency=high\n"
 	file := must(client.Beta.Files.Upload(ctx, sdk.BetaFileUploadParams{
-		File: sdk.File(strings.NewReader("INC-2277 checkout deploy=a3f9c21 latency=high\n"), "app.log", "text/plain"),
+		File: sdk.File(strings.NewReader(incidentLog), "app.log", "text/plain"),
 	}))
 	resource := fmt.Sprintf(`{"type":"file","file_id":%q,"mount_path":"app.log"}`, file.ID)
 	id := createSession(ctx, "--agent", pin, "--environment-id", env.ID, "--resource", resource)
@@ -84,18 +86,23 @@ Reply with one raw JSON object containing exactly two string fields, "team" and 
 			},
 		}},
 	}))
-	var readID, answer string
+	pendingReads := make(map[string]bool)
+	var answer string
 	var sawLog bool
 	for stream.Next() {
 		event := stream.Current()
 		switch event.Type {
 		case "agent.tool_use":
-			if use := event.AsAgentToolUse(); use.Name == "read" {
-				readID = use.ID
+			if use := event.AsAgentToolUse(); use.Name == "read" && use.ID != "" {
+				pendingReads[use.ID] = true
 			}
 		case "agent.tool_result":
 			result := event.AsAgentToolResult()
-			if readID != "" && result.ToolUseID == readID && !result.IsError {
+			if !pendingReads[result.ToolUseID] {
+				continue
+			}
+			delete(pendingReads, result.ToolUseID)
+			if !result.IsError {
 				for _, block := range result.Content {
 					if strings.Contains(block.Text, "deploy=a3f9c21") {
 						sawLog = true

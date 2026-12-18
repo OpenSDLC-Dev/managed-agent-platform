@@ -45,7 +45,11 @@ func clientStack(t *testing.T) *stack {
 	const live = "RUN_LIVE_CLIENTS"
 	if !modeltest.TierEnabled(live) {
 		return newStack(t, [][]provider.Chunk{
-			{toolUseChunk("toolu_log", "read", `{"file_path":"/mnt/session/uploads/app.log"}`), doneChunk("tool_use", 10)},
+			{
+				toolUseChunk("toolu_log", "read", `{"file_path":"/mnt/session/uploads/app.log","view_range":[1,1]}`),
+				toolUseChunk("toolu_other", "read", `{"file_path":"/mnt/session/uploads/app.log","view_range":[2,2]}`),
+				doneChunk("tool_use", 10),
+			},
 			{textChunk(0, `{"team":"billing","deploy":"a3f9c21"}`), doneChunk("end_turn", 8)},
 		})
 	}
