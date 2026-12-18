@@ -99,6 +99,7 @@ enabled, a tier fails if its configuration is missing.
 |---|---|---|
 | Unit & contract | — | logic, wire shapes, scripted provider streams |
 | Dependency integration | — | real Postgres, Docker, and Kubernetes (hard-fail without them) |
+| [Managed Agent scenarios](./acceptance/scenario_test.go) | `RUN_LIVE_SCENARIOS=1` | `go test -count=1 -timeout 30m -run '^TestScenario' ./acceptance` uses scripted turns by default. Opt in to run the same scenarios with a real model from `MODEL_*` and incur model charges. |
 | [Client compatibility](./acceptance/client_compat_test.go) | — | `go test -tags=clientcompat -count=1 -timeout 20m -run '^TestClientCompatibility$' ./acceptance` runs pinned Go SDK and CLI pairs against the local stack with scripted model turns |
 | Live client compatibility | `RUN_LIVE_CLIENTS=1` | Run the same command with a real model from `MODEL_*`. Each pair opens one session and investigates a synthetic incident log in Docker. |
 | Live-model contract | `RUN_LIVE_MODEL_TESTS=1` | one real turn against your endpoint, through the adapter whose protocol it speaks (the other adapter's test skips); on an `anthropic` endpoint, also a brain tool loop of up to four requests that checks thinking replay, against the test Postgres |
