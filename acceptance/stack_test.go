@@ -21,17 +21,12 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
+	"github.com/jackc/pgx/v5"
 )
 
-// sandboxImage is the rehearsal's sandbox base — the platform default, already
-// pulled by every Docker suite in the gate, so the rehearsal adds no new pull.
 const sandboxImage = "debian:stable-slim"
 
-// scriptedModel plays a fixed sequence of provider streams, one per Generate
-// call, in the order the brain makes them. The rehearsal's sequence is
-// deterministic — agent tool turn, agent closing turn, grader verdict — because
-// the whole pipeline between the calls (queue, executor, harvest) is serial
-// for a single session.
+// scriptedModel plays one provider stream per Generate call.
 type scriptedModel struct {
 	mu      sync.Mutex
 	scripts [][]provider.Chunk
@@ -65,25 +60,10 @@ func (s *scriptedStream) Chunk() provider.Chunk { return s.chunks[s.i-1] }
 func (s *scriptedStream) Err() error            { return nil }
 func (s *scriptedStream) Close() error          { return nil }
 
-// stack is the platform in one process, mirroring evals' construction (which
-// mirrors cmd/*/main.go): real control plane over real Postgres, real executor
-// over real Docker sandboxes, and a brain whose provider registry routes every
-// model string to the scripted model above. Only main()'s glue is absent.
+// Each stack owns its database, worker loops and sandbox sessions.
 type stack struct {
 	url string
 	key string
-
-	mu       sync.Mutex
-	sessions []string
-}
-
-// track records a session for container reaping at teardown. The SDK creates
-// sessions, so the harness reports them here rather than the stack minting
-// them itself.
-func (s *stack) track(sessionID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sessions = append(s.sessions, sessionID)
 }
 
 func newStack(t *testing.T, scripts [][]provider.Chunk) *stack {
@@ -98,17 +78,6 @@ func newStack(t *testing.T, scripts [][]provider.Chunk) *stack {
 
 func newStackWithProvider(t *testing.T, scripts [][]provider.Chunk, sbx sandbox.Provider) *stack {
 	t.Helper()
-	ctx := context.Background()
-
-	pool := pgtest.NewPool(t)
-
-	// One in-memory blob store shared by the API (file uploads, downloads),
-	// the brain (rubric snapshots) and the executor (deliverable harvest) —
-	// the same sharing the compose stack gets from MinIO.
-	blobs := blobtest.Mem()
-	srv := httptest.NewServer(api.NewHandler(pool, blobs, nil, nil, apitest.PasswordLogin(pool)))
-	t.Cleanup(srv.Close)
-
 	scripted := &scriptedModel{scripts: scripts}
 	registry, err := provider.NewRegistry(
 		[]provider.Route{{
@@ -128,13 +97,39 @@ func newStackWithProvider(t *testing.T, scripts [][]provider.Chunk, sbx sandbox.
 		t.Fatalf("build the provider registry: %v", err)
 	}
 
+	return newStackWithRegistry(t, registry, sbx)
+}
+
+func newStackWithRegistry(t *testing.T, registry *provider.Registry, sbx sandbox.Provider) *stack {
+	t.Helper()
+	ctx := context.Background()
+
+	pool := pgtest.NewPool(t)
+
+	// One in-memory blob store shared by the API (file uploads, downloads),
+	// the brain (rubric snapshots) and the executor (deliverable harvest) —
+	// the same sharing the compose stack gets from MinIO.
+	blobs := blobtest.Mem()
+	srv := httptest.NewServer(api.NewHandler(pool, blobs, nil, nil, apitest.PasswordLogin(pool)))
+	t.Cleanup(srv.Close)
+
 	s := &stack{url: srv.URL, key: apitest.SetupKey(t, pool, srv.URL)}
 	// Registered before the loop-stop cleanup so LIFO runs it after the loops
 	// have stopped — when no executor can re-provision behind the reap.
 	t.Cleanup(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if err := sandboxtest.ReapSessions(sbx, s.sessions); err != nil {
+		// This database belongs to the test. Include sessions created by
+		// external clients even when they fail before returning their IDs.
+		rows, err := pool.Query(ctx, "SELECT id FROM sessions")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := sandboxtest.ReapSessions(sbx, ids); err != nil {
 			t.Error(err)
 		}
 	})

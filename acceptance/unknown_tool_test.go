@@ -70,7 +70,6 @@ func TestSDKUnknownToolWaitsForNewInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stack.track(session.ID)
 	send := func(text string) {
 		t.Helper()
 		if _, err := client.Beta.Sessions.Events.Send(ctx, session.ID, anthropic.BetaSessionEventSendParams{Events: []anthropic.BetaManagedAgentsEventParamsUnion{{OfUserMessage: &anthropic.BetaManagedAgentsUserMessageEventParams{
