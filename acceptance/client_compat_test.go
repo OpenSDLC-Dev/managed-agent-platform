@@ -5,17 +5,17 @@ package acceptance
 import (
 	_ "embed"
 	"fmt"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api/apitest"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob/blobtest"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
 )
 
 //go:embed testdata/client.go
@@ -29,19 +29,38 @@ func TestClientCompatibility(t *testing.T) {
 	} {
 		t.Run("sdk-"+pair.sdk+"/ant-"+pair.cli, func(t *testing.T) {
 			dir := buildClients(t, pair.sdk, pair.cli)
-			pool := pgtest.NewPool(t)
-			server := httptest.NewServer(api.NewHandler(pool, blobtest.Mem(), nil, nil, apitest.PasswordLogin(pool)))
-			t.Cleanup(server.Close)
-			key := apitest.SetupKey(t, pool, server.URL)
-
+			s := clientStack(t)
 			cmd := exec.CommandContext(t.Context(), filepath.Join(dir, "client"))
 			cmd.Dir = dir
-			cmd.Env = []string{"HOME=" + dir, "ANTHROPIC_BASE_URL=" + server.URL, "ANTHROPIC_API_KEY=" + key}
+			cmd.Env = []string{"HOME=" + dir, "ANTHROPIC_BASE_URL=" + s.url, "ANTHROPIC_API_KEY=" + s.key}
 			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("client: %v\n%s", err, strings.ReplaceAll(string(out), key, "[redacted]"))
+				t.Fatalf("client: %v\n%s", err, strings.ReplaceAll(string(out), s.key, "[redacted]"))
 			}
 		})
 	}
+}
+
+func clientStack(t *testing.T) *stack {
+	t.Helper()
+	const live = "RUN_LIVE_CLIENTS"
+	if !modeltest.TierEnabled(live) {
+		return newStack(t, [][]provider.Chunk{
+			{toolUseChunk("toolu_log", "read", `{"file_path":"/mnt/session/uploads/app.log"}`), doneChunk("tool_use", 10)},
+			{textChunk(0, `{"team":"billing","deploy":"a3f9c21"}`), doneChunk("end_turn", 8)},
+		})
+	}
+	cfg := modeltest.Endpoint(t, live)
+	registry, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{
+		Protocol: cfg.Protocol, Model: cfg.Model, BaseURL: cfg.BaseURL, APIKey: cfg.APIKey,
+	}}}, map[string]provider.Factory{"anthropic": anthropic.New, "openai": openai.New})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbx, err := docker.New(docker.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newStackWithRegistry(t, registry, sbx)
 }
 
 // Each client has its own module graph. Only the import path changes for Go v2.

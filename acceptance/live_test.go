@@ -64,7 +64,7 @@ func TestLiveDefineOutcomesAcceptance(t *testing.T) {
 		{"text-rubric", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run := runDCF(t, client, nil, model, tc.fileRubric, 25*time.Minute)
+			run := runDCF(t, client, model, tc.fileRubric, 25*time.Minute)
 			t.Logf("session %s: outcome %s reached %q after %d evaluation cycle(s); %d deliverable(s); ongoing heartbeat seen: %v",
 				run.SessionID, run.OutcomeID, run.Terminal, len(run.EndResults), len(run.Files), run.SawOngoing)
 			for _, fm := range run.Files {

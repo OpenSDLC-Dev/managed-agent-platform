@@ -67,9 +67,8 @@ var terminalResults = map[string]bool{
 // evaluation, poll the session resource to its terminal result, then list and
 // download the session-scoped deliverables. It asserts every structural
 // invariant common to both legs; leg-specific expectations (exact bytes, a
-// specific verdict) belong to the caller. track, when non-nil, receives the
-// session id for teardown.
-func runDCF(t *testing.T, client anthropic.Client, track func(string), agentModel string, fileRubric bool, deadline time.Duration) *dcfRun {
+// specific verdict) belong to the caller.
+func runDCF(t *testing.T, client anthropic.Client, agentModel string, fileRubric bool, deadline time.Duration) *dcfRun {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
@@ -126,9 +125,6 @@ func runDCF(t *testing.T, client anthropic.Client, track func(string), agentMode
 	})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
-	}
-	if track != nil {
-		track(session.ID)
 	}
 
 	// Subscribe before sending: the stream is a live tail (the handler
@@ -434,7 +430,7 @@ func rehearse(t *testing.T, fileRubric bool) {
 	s := newStack(t, scripts)
 	client := anthropic.NewClient(option.WithAPIKey(s.key), option.WithBaseURL(s.url))
 
-	run := runDCF(t, client, s.track, "acceptance-scripted", fileRubric, 2*time.Minute)
+	run := runDCF(t, client, "acceptance-scripted", fileRubric, 2*time.Minute)
 
 	if run.Terminal != "satisfied" {
 		t.Fatalf("terminal result = %q (explanation %q), want satisfied", run.Terminal, run.Explanation)

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
@@ -15,18 +16,21 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	client := sdk.NewClient(option.WithoutEnvironmentDefaults(),
 		option.WithBaseURL(os.Getenv("ANTHROPIC_BASE_URL")),
 		option.WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")), option.WithMaxRetries(0))
 
 	env := must(client.Beta.Environments.New(ctx, sdk.BetaEnvironmentNewParams{Name: "ticket-triage"}))
-	const original = "Route usage invoice questions to billing."
-	const revised = "Route usage invoice questions to api-platform."
+	const original = "You triage tickets. The routing team for usage invoice questions is billing."
+	const revised = "You triage tickets. The routing team for usage invoice questions is api-platform."
 	agent := must(client.Beta.Agents.New(ctx, sdk.BetaAgentNewParams{
 		Name: "triage", Model: sdk.BetaManagedAgentsModelConfigParams{ID: "triage-model"},
 		System: sdk.String(original),
+		Tools: []sdk.BetaAgentNewParamsToolUnion{{
+			OfAgentToolset20260401: &sdk.BetaManagedAgentsAgentToolset20260401Params{Type: "agent_toolset_20260401"},
+		}},
 	}))
 	updated := must(client.Beta.Agents.Update(ctx, agent.ID, sdk.BetaAgentUpdateParams{
 		Version: sdk.Int(agent.Version), System: sdk.String(revised),
@@ -46,11 +50,72 @@ func main() {
 	}
 
 	pin := fmt.Sprintf(`{"type":"agent","id":%q,"version":1}`, agent.ID)
-	id := createSession(ctx, "--agent", pin, "--environment-id", env.ID)
+	// Adapted from cwc-workshops/ship-your-first-managed-agent/solutions/agent.py.
+	file := must(client.Beta.Files.Upload(ctx, sdk.BetaFileUploadParams{
+		File: sdk.File(strings.NewReader("INC-2277 checkout deploy=a3f9c21 latency=high\n"), "app.log", "text/plain"),
+	}))
+	resource := fmt.Sprintf(`{"type":"file","file_id":%q,"mount_path":"app.log"}`, file.ID)
+	id := createSession(ctx, "--agent", pin, "--environment-id", env.ID, "--resource", resource)
 	session := must(client.Beta.Sessions.Get(ctx, id, sdk.BetaSessionGetParams{}))
 	if session.Agent.ID != agent.ID || session.Agent.Version != 1 || session.Agent.System != original {
 		log.Fatal("session did not resolve the pinned prompt after the update")
 	}
+	investigate(ctx, client, id)
+}
+
+func investigate(ctx context.Context, client sdk.Client, id string) {
+	events := client.Beta.Sessions.Events
+	stream := events.StreamEvents(ctx, id, sdk.BetaSessionEventStreamParams{})
+	defer stream.Close()
+	const prompt = `Triage a usage invoice question. Take the routing team from your system instructions.
+Use the read tool on /mnt/session/uploads/app.log to find the deploy hash for INC-2277.
+Reply with one raw JSON object containing exactly two string fields, "team" and "deploy". No Markdown or prose.`
+	must(events.Send(ctx, id, sdk.BetaSessionEventSendParams{
+		Events: []sdk.BetaManagedAgentsEventParamsUnion{{
+			OfUserMessage: &sdk.BetaManagedAgentsUserMessageEventParams{
+				Type: "user.message",
+				Content: []sdk.BetaManagedAgentsUserMessageEventParamsContentUnion{{
+					OfText: &sdk.BetaManagedAgentsTextBlockParam{Type: "text", Text: prompt},
+				}},
+			},
+		}},
+	}))
+	var readID, answer string
+	var sawLog bool
+	for stream.Next() {
+		event := stream.Current()
+		switch event.Type {
+		case "agent.tool_use":
+			if use := event.AsAgentToolUse(); use.Name == "read" {
+				readID = use.ID
+			}
+		case "agent.tool_result":
+			result := event.AsAgentToolResult()
+			if readID != "" && result.ToolUseID == readID && !result.IsError {
+				for _, block := range result.Content {
+					if strings.Contains(block.Text, "deploy=a3f9c21") {
+						sawLog = true
+					}
+				}
+			}
+		case "agent.message":
+			answer = ""
+			for _, block := range event.AsAgentMessage().Content {
+				answer += block.Text
+			}
+		case "session.status_idle":
+			stop := event.AsSessionStatusIdle().StopReason.Type
+			var verdict struct{ Team, Deploy string }
+			if err := json.Unmarshal([]byte(answer), &verdict); err != nil || stop != "end_turn" ||
+				!sawLog || verdict.Team != "billing" || verdict.Deploy != "a3f9c21" {
+				log.Fatalf("incident result: stop=%s read=%t answer=%q", stop, sawLog, answer)
+			}
+			return
+		case "session.error", "session.status_terminated":
+			log.Fatalf("unexpected event %s", event.Type)
+		}
+	}
+	log.Fatalf("stream closed before idle: %v", stream.Err())
 }
 
 func createSession(ctx context.Context, args ...string) string {
