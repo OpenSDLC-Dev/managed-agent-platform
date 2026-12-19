@@ -255,6 +255,14 @@ name, never pinned; see "A second stack beside the first" — so it can fetch it
 `http://controlplane:8080`. Gate containers are siblings on the host daemon,
 same as the sandboxes that join their network namespace.
 
+At startup the executor asks the daemon to inspect the gate network. Compose
+sets `SANDBOX_DOCKER_GATE_REQUIRE_MEMBER=true` to check that the executor is
+attached to it. Keep the default container hostname for this check. A standalone
+executor can use a separate network and optionally set
+`SANDBOX_DOCKER_GATE_NETWORK_ID` to the full ID from `docker network inspect`.
+Restart the executor if you replace the network. The check pins the network
+identity. It does not test control plane readiness or DNS.
+
 ## Traces (optional)
 
 ```sh

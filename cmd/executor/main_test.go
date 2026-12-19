@@ -1,8 +1,14 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/backend"
 )
 
 // The third allowed-hosts list goes through the front end the two API lists
@@ -52,5 +58,50 @@ func TestExecutorRequiresGate(t *testing.T) {
 				t.Fatalf("startup error = %v, want missing %s", err, tc.missing)
 			}
 		})
+	}
+}
+
+func TestExecutorGateNetworkSettings(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/networks/bridge" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"Id":"` + id + `","Driver":"bridge","Name":"bridge","Containers":{}}`))
+	}))
+	defer server.Close()
+	for _, tc := range []struct{ membership, pin, want string }{
+		{"", "", ""}, {"false", id, ""}, {"true", "", "attached"}, {"", "another", "SANDBOX_DOCKER_GATE_NETWORK_ID"}, {"invalid", "", "SANDBOX_DOCKER_GATE_REQUIRE_MEMBER"},
+	} {
+		t.Setenv("SANDBOX_DOCKER_GATE_REQUIRE_MEMBER", tc.membership)
+		t.Setenv("SANDBOX_DOCKER_GATE_NETWORK_ID", tc.pin)
+		p, err := backend.New(backend.Config{DockerHost: "tcp://" + strings.TrimPrefix(server.URL, "http://")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = checkGateNetwork(t.Context(), p)
+		if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("membership %q pin %q: %v, want %q", tc.membership, tc.pin, err, tc.want)
+		}
+	}
+	// The non-Docker control must work without a developer kubeconfig.
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: test, cluster: {server: "http://127.0.0.1:1"}}]
+contexts: [{name: test, context: {cluster: test}}]
+current-context: test
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDBOX_DOCKER_GATE_REQUIRE_MEMBER", "invalid")
+	k, err := backend.New(backend.Config{Backend: "k8s", K8sKubeconfig: kubeconfig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkGateNetwork(t.Context(), k); err != nil {
+		t.Fatalf("Docker settings affected Kubernetes: %v", err)
 	}
 }
