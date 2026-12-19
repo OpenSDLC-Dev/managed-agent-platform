@@ -626,9 +626,19 @@ to enforce against a hostile in-sandbox actor.
 
 ### Rolling out a change to any of this
 
-Existing sandboxes keep their hardening and environment until they are
-recreated. New sessions pick up the new settings immediately. The gate
-refreshes network policy independently.
+Existing sandboxes keep their hardening until recreated. Cloud sessions keep
+their network policy even across sandbox recreation. Migration 0083 captures
+the current policy for existing sessions. Keep environment networking unchanged
+from before migration until all old API and executor replicas have retired.
+Old replicas read live policy and can repeat a credential warning on a Gate
+refresh. If a policy changed during rollout, an existing Gate may still hold
+a different policy. Confirm a successful refresh from the upgraded API or
+replace the Gate before relying on the captured policy. Vault credentials
+continue to refresh.
+
+After rollout, changes to environment networking apply only to new Cloud sessions.
+Create a new session to use newly allowed MCP hosts. Retire old sessions
+when tightening access.
 
 Before enabling the gate on a deployment with ungated sandboxes, finish
 those sessions or configure object storage for a checkpoint. Without storage,

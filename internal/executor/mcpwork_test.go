@@ -97,7 +97,7 @@ func (h *harness) listMCPServer(t *testing.T, server, url string) {
 	}
 }
 
-// setNetworking rewrites the session's environment config networking block.
+// setNetworking seeds a session snapshot in the direct SQL fixture.
 func (h *harness) setNetworking(t *testing.T, net domain.Networking) {
 	t.Helper()
 	raw, err := json.Marshal(net)
@@ -105,9 +105,9 @@ func (h *harness) setNetworking(t *testing.T, net domain.Networking) {
 		t.Fatal(err)
 	}
 	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE environments SET config = jsonb_set(config, '{networking}', $2::jsonb) WHERE id = $1`,
-		h.envID.String(), raw); err != nil {
-		t.Fatalf("set environment networking: %v", err)
+		`UPDATE sessions SET networking = $2::jsonb WHERE id = $1`,
+		h.sid.String(), raw); err != nil {
+		t.Fatalf("set session networking: %v", err)
 	}
 }
 
@@ -320,12 +320,8 @@ func TestLimitedNetworkingRefusesAnMCPServerItDoesNotName(t *testing.T) {
 	if got.status != "failed" {
 		t.Fatalf("row = %+v, want the dial refused by the networking policy", got)
 	}
-	// The `limited` wording specifically, not merely "networking policy": the
-	// other refusal this check can produce says that too, and a test that
-	// accepted either would let the two swap places unnoticed.
-	if !strings.Contains(got.reason, "`limited` networking policy") ||
-		!strings.Contains(got.reason, "allowed_hosts") {
-		t.Errorf("reason = %q, want it to name `limited` and the list that would admit the host", got.reason)
+	if want := wantCloudMCPRefusal(t, ts.URL); got.reason != want {
+		t.Errorf("reason = %q, want %q", got.reason, want)
 	}
 	if len(got.tools) != 0 {
 		t.Errorf("tools = %v, want none: the server was never reached", got.tools)
@@ -333,6 +329,21 @@ func TestLimitedNetworkingRefusesAnMCPServerItDoesNotName(t *testing.T) {
 	if n := reached.Load(); n != 0 {
 		t.Errorf("the refused server was contacted %d times; the check must run before the dial", n)
 	}
+}
+
+func wantCloudMCPRefusal(t *testing.T, endpoint string) string {
+	t.Helper()
+	host, err := mcpEndpointHost(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := fmt.Sprintf("host %q is not admitted by this environment's `limited` networking policy "+
+		"(add it to allowed_hosts, or set allow_mcp_servers)", host)
+	cfg := domain.EnvironmentConfig{Type: domain.EnvSelfHosted, Networking: domain.Networking{Type: domain.NetLimited}}
+	if got := egressRefusal(cfg, host); got != original {
+		t.Errorf("self-hosted reason = %q, want %q", got, original)
+	}
+	return original + ". Then create a new Cloud session to use the updated network policy."
 }
 
 // TestACloudEnvironmentNamingNoPolicyRefusesRatherThanAdmits pins the direction
@@ -353,8 +364,8 @@ func TestACloudEnvironmentNamingNoPolicyRefusesRatherThanAdmits(t *testing.T) {
 	url := mcptest.Server(t, mcptest.Tool{Name: "ok_tool"})
 	h := mcpHarness(t)
 	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE environments SET config = $2::jsonb WHERE id = $1`, h.envID.String(),
-		`{"type":"cloud","networking":{"allowed_hosts":["127.0.0.1"],"allow_mcp_servers":true}}`); err != nil {
+		`UPDATE sessions SET networking = $2::jsonb WHERE id = $1`, h.sid.String(),
+		`{"allowed_hosts":["127.0.0.1"],"allow_mcp_servers":true}`); err != nil {
 		t.Fatalf("write the malformed config: %v", err)
 	}
 	h.declareMCPServers(t, [2]string{"github", url})

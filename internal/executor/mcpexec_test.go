@@ -515,9 +515,10 @@ func TestMCPCallRefusedByEgressPolicyIsAnsweredAndReported(t *testing.T) {
 	if results[0]["is_error"] != true {
 		t.Errorf("is_error = %v, want true", results[0]["is_error"])
 	}
+	want := wantCloudMCPRefusal(t, url)
 	if blocks := blocksOf(t, results[0]); len(blocks) != 1 ||
-		!strings.Contains(blocks[0]["text"].(string), "allow_mcp_servers") {
-		t.Errorf("content = %v, want the refusal to name what would admit the host", blocks)
+		blocks[0]["text"] != `MCP server "docs" could not be reached: `+want {
+		t.Errorf("unexpected refusal content = %v", blocks)
 	}
 	errs, err := h.log.List(context.Background(), h.sid, events.ListQuery{
 		Types: []string{string(domain.EventSessionError)}})
@@ -527,14 +528,10 @@ func TestMCPCallRefusedByEgressPolicyIsAnsweredAndReported(t *testing.T) {
 	if len(errs) != 1 {
 		t.Fatalf("session.error count = %d, want 1", len(errs))
 	}
-	// retrying, and truthfully so: the union is about the session — the SDK
-	// documents terminal as the session transitioning to terminated, and this
-	// session carries on with the call answered is_error — and a refusal is in
-	// any case healable while the session runs, since an environment's
-	// networking and an agent's mcp_servers are both patchable mid-session and
-	// this driver re-reads them every pass.
+	// The refusal answers the call without terminating the session.
 	var e struct {
 		Error struct {
+			Message     string `json:"message"`
 			RetryStatus struct {
 				Type string `json:"type"`
 			} `json:"retry_status"`
@@ -542,6 +539,9 @@ func TestMCPCallRefusedByEgressPolicyIsAnsweredAndReported(t *testing.T) {
 	}
 	if err := json.Unmarshal(errs[0].Body, &e); err != nil {
 		t.Fatalf("decode session.error: %v", err)
+	}
+	if e.Error.Message != want {
+		t.Errorf("session error = %q, want %q", e.Error.Message, want)
 	}
 	if e.Error.RetryStatus.Type != "retrying" {
 		t.Errorf("retry_status = %q, want retrying — this session does not terminate",

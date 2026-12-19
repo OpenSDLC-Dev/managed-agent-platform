@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1012,6 +1013,12 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 			"session_id", id, "repos", len(repoIDs))
 	}
 
+	warnings, err := credentialWarnings(ctx, tx, envConfig, agent.MCPServers, in.vaultIDs)
+	if err != nil {
+		return createdSession{}, err
+	}
+	batch := warnings
+	var opts events.AppendOptions
 	if len(initialEvents) > 0 {
 		if err := validateEventFileSources(ctx, tx, initialEvents); err != nil {
 			return createdSession{}, err
@@ -1031,23 +1038,17 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 		if err := s.snapshotRubrics(ctx, tx, defs); err != nil {
 			return createdSession{}, err
 		}
-		// The log announces the status the session was born into, then the
-		// initial events its first turn consumes, in order: processing order,
-		// which a recorded deployment run's list shows (#793 — 2026-09-12
-		// console-141 `deployment.run.final-events`, the pair at 0-1 and the
-		// message at 2). Both rows were inserted running above, so the
-		// transition moves nothing and Reemit is what emits the pair.
+		// The running pair brackets creation warnings, followed by initial
+		// input (2026-09-03 batch2, session.events.list.cred-host-conflict).
 		pair, _, err := events.TransitionThread(ctx, tx, domain.ID(id), events.ThreadTransition{
 			Status: domain.SessionRunning, Reemit: true})
 		if err != nil {
 			return createdSession{}, err
 		}
-		batch := append(pair, initialEvents...)
-		opts := events.AppendOptions{
-			Then: func(ctx context.Context, tx pgx.Tx) error {
-				_, err := s.queue.Enqueue(ctx, tx, domain.ID(in.envID), domain.ID(id), queue.ModelTurn)
-				return err
-			},
+		batch = slices.Concat(pair[:1], warnings, pair[1:], initialEvents)
+		opts.Then = func(ctx context.Context, tx pgx.Tx) error {
+			_, err := s.queue.Enqueue(ctx, tx, domain.ID(in.envID), domain.ID(id), queue.ModelTurn)
+			return err
 		}
 		if len(defs) > 0 {
 			opts.MutateOutcomes = func(evals []domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
@@ -1056,6 +1057,18 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 				}
 				return evals, nil
 			}
+		}
+	}
+	if len(batch) > 0 {
+		// The number of credential warnings is unbounded. Keep each INSERT
+		// below PostgreSQL's bind limit, in this transaction. The last append
+		// owns the thread event, all initial input (at most 50) and callbacks.
+		const chunk = 1024
+		for len(batch) > chunk+len(initialEvents) {
+			if _, err := s.log.AppendInTx(ctx, tx, domain.ID(id), batch[:chunk], events.AppendOptions{}); err != nil {
+				return createdSession{}, err
+			}
+			batch = batch[chunk:]
 		}
 		if _, err := s.log.AppendInTx(ctx, tx, domain.ID(id), batch, opts); err != nil {
 			return createdSession{}, err
@@ -1313,18 +1326,16 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 		}
 		// A patch that names servers meets the check session create runs, in the
 		// order create runs it (#1017). It judges the whole list, because a patch
-		// replaces the whole list. A patch to tools alone judges nothing: no
-		// recording sent one on a stored host the policy no longer admits, and the
-		// dial still refuses that host. The read takes no lock, because a policy
-		// that changes just after it is one that changes just after the patch,
-		// which is what the dial is there for.
+		// replaces the whole list. Check the same policy the dial will use.
 		if _, named := patch["mcp_servers"]; named {
 			var envConfig []byte
-			if err := tx.QueryRow(ctx, `SELECT config FROM environments WHERE environments.workspace_id = $2 AND id = $1`,
-				row.environmentID, workspace.ID(ctx)).Scan(&envConfig); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT session_environment_config(e.config, s.networking)
+                FROM sessions s JOIN environments e ON (e.workspace_id, e.id) = (s.workspace_id, s.environment_id)
+                WHERE s.workspace_id = $2 AND s.id = $1`,
+				row.id, workspace.ID(ctx)).Scan(&envConfig); err != nil {
 				return nil, err
 			}
-			if err := admitMCPServers(envConfig, agent.MCPServers); err != nil {
+			if err := checkMCPServers(envConfig, agent.MCPServers, true); err != nil {
 				return nil, err
 			}
 		}

@@ -1050,16 +1050,15 @@ func TestIdleHarvestOnCorruptAgentStateDrains(t *testing.T) {
 
 // The decode-skip is gated to idle harvests alone: a grading harvest provisions
 // a fresh sandbox and needs the full run state, so it must still decode it. Pin
-// that its provision carries the environment's networking, which only a decode
+// that its provision carries the session's networking, which only a decode
 // surfaces — an over-broad skip would provision with an empty spec. Guards the
 // `!item.ChainGrading` half of the sessionForRun carve-out (removing it fails
 // this test).
 func TestGradingHarvestStillDecodesTheRunState(t *testing.T) {
 	sb := &fakeSandbox{files: map[string]string{outputsDir + "/report.json": "v1"}}
 	h := newHarness(t, sb)
-	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE environments SET config = '{"type":"cloud","networking":{"type":"limited","allowed_hosts":["example.com"]}}'
-		   WHERE id = $1`, h.envID.String()); err != nil {
+	h.setNetworking(t, domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"example.com"}})
+	if _, err := h.pool.Exec(t.Context(), `UPDATE environments SET config='{"type":"cloud","networking":{"type":"unrestricted"}}' WHERE id=$1`, h.envID); err != nil {
 		t.Fatal(err)
 	}
 	h.seedOutcome(t, domain.OutcomeResultEvaluating)

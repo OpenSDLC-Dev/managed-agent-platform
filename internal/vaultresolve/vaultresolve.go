@@ -4,7 +4,7 @@
 // cache), so rotation and archive propagate without a session restart
 // (docs/plan/12_vaults-credentials.md, D5).
 //
-// Two resolutions share one selection rule (winnersFor, first-vault-wins), so
+// All resolutions share one selection rule (winnersFor, first-vault-wins), so
 // they can never disagree on which credential a secret_name resolves to.
 // Bindings yields the sandbox-visible half: each active environment_variable
 // credential's secret_name paired with an opaque placeholder derived per
@@ -56,7 +56,7 @@ type Binding struct {
 // derived per (session, secret_name), so resolution is fully deterministic — a
 // re-provision or the egress gate recovers the exact tokens already injected.
 func Bindings(ctx context.Context, q Querier, sessionID string, vaultIDs []string) ([]Binding, error) {
-	winners, err := winnersFor(ctx, q, vaultIDs)
+	winners, err := winnersFor(ctx, q, vaultIDs, false)
 	if err != nil {
 		return nil, err
 	}

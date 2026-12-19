@@ -34,7 +34,84 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 82
+const wantMigrations = 83
+
+func TestSessionNetworkingUpgrade(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, pgtest.FreshDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := store.MigrateThrough(ctx, pool, "0082_deployment_description.sql"); err != nil {
+		t.Fatal(err)
+	}
+	seedSessionChain(t, pool)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE environments SET config='{"type":"cloud","networking":{"type":"limited","allowed_hosts":["old.example"],"allow_package_managers":true}}'
+          WHERE id='env_1'`)
+	if err := store.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE environments SET config='{"type":"cloud","networking":{"type":"unrestricted"}}' WHERE id='env_1'`)
+	// An older writer names no snapshot column.
+	exec(`INSERT INTO sessions(id, agent_id, agent_version, resolved_agent, environment_id)
+          VALUES ('sesn_2','agent_1',1,'{}','env_1')`)
+	exec(`UPDATE environments SET config='{"type":"cloud","packages":{"pip":["attrs"]},"networking":{"type":"limited","allowed_hosts":[]}}'
+          WHERE id='env_1'`)
+	if err := store.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	for sid, want := range map[string]string{
+		"sesn_1": `{"type":"limited","allowed_hosts":["old.example"],"allow_package_managers":true}`,
+		"sesn_2": `{"type":"unrestricted"}`,
+	} {
+		var ok bool
+		if err := pool.QueryRow(ctx, `SELECT s.networking=$2::jsonb AND
+            session_environment_config(e.config,s.networking)=jsonb_set(e.config,'{networking}',$2::jsonb)
+            FROM sessions s JOIN environments e ON s.environment_id=e.id WHERE s.id=$1`, sid, want).Scan(&ok); err != nil || !ok {
+			t.Errorf("%s: want networking %s and live packages, got match %v, err %v", sid, want, ok, err)
+		}
+	}
+}
+
+// An insert by a pre-upgrade API process has no networking column. Its
+// trigger must see the winning edit, even when the insert started earlier.
+func TestSessionNetworkingWaitsForEnvironmentEdit(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.NewPool(t)
+	seedSessionChain(t, pool)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE environments SET config='{"type":"cloud","networking":{"type":"limited"}}' WHERE id='env_1'`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := pool.Exec(ctx, `INSERT INTO sessions(id,agent_id,agent_version,resolved_agent,environment_id)
+            VALUES ('sesn_new','agent_1',1,'{}','env_1')`)
+		done <- err
+	}()
+	awaitLockWaiters(t, pool, 1, done)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := pool.QueryRow(ctx, `SELECT networking->>'type' FROM sessions WHERE id='sesn_new'`).Scan(&got); err != nil || got != "limited" {
+		t.Fatalf("captured policy %q, err %v", got, err)
+	}
+}
 
 func TestDeploymentDescriptionUpgrade(t *testing.T) {
 	ctx := t.Context()
