@@ -76,6 +76,8 @@
 //	                         (falls back to the well-known socket)
 //	SANDBOX_DOCKER_GATE_NETWORK   Docker network a session's egress-gate
 //	                         container joins (default "bridge")
+//	SANDBOX_DOCKER_GATE_NETWORK_ID   optional full Docker network ID
+//	SANDBOX_DOCKER_GATE_REQUIRE_MEMBER   verify executor membership (Compose)
 //	SANDBOX_K8S_KUBECONFIG   kubeconfig path for the k8s backend; empty, together
 //	                         with an empty SANDBOX_K8S_CONTEXT, uses in-cluster
 //	                         config, then the default loading rules
@@ -142,6 +144,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/ripgrep"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/backend"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
 	secretsbackend "github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets/backend"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/telemetry"
@@ -188,6 +191,30 @@ func main() {
 	}, run) {
 		os.Exit(1)
 	}
+}
+
+func checkGateNetwork(ctx context.Context, provider sandbox.Provider) error {
+	d, ok := provider.(*docker.Provider)
+	if !ok {
+		return nil
+	}
+	var member string
+	if v := os.Getenv("SANDBOX_DOCKER_GATE_REQUIRE_MEMBER"); v != "" {
+		required, err := strconv.ParseBool(v)
+		if err != nil {
+			return errors.New("SANDBOX_DOCKER_GATE_REQUIRE_MEMBER must be a boolean")
+		}
+		if required {
+			member, err = os.Hostname()
+			if err != nil || member == "" {
+				return errors.New("SANDBOX_DOCKER_GATE_REQUIRE_MEMBER could not determine the executor hostname")
+			}
+		}
+	}
+	if err := d.ResolveGateNetwork(ctx, os.Getenv("SANDBOX_DOCKER_GATE_NETWORK_ID"), member); err != nil {
+		return fmt.Errorf("SANDBOX_DOCKER_GATE_NETWORK: %w", err)
+	}
+	return nil
 }
 
 func run(ctx context.Context) error {
@@ -345,6 +372,10 @@ func run(ctx context.Context) error {
 		K8sImagePullSecrets: os.Getenv("SANDBOX_K8S_IMAGE_PULL_SECRETS"),
 	})
 	if err != nil {
+		return err
+	}
+
+	if err := checkGateNetwork(ctx, provider); err != nil {
 		return err
 	}
 
