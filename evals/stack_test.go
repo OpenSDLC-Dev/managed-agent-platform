@@ -19,9 +19,6 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/executor"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
@@ -87,26 +84,7 @@ func newStack(t *testing.T, cfg modeltest.Config) *stack {
 	srv := httptest.NewServer(api.NewHandler(pool, blobs, cipher, nil, api.WithDreamRunner(), apitest.PasswordLogin(pool)))
 	t.Cleanup(srv.Close)
 
-	// One default route. Config.Model is the id the *endpoint* receives, so it
-	// must be MODEL_ID: left empty, the agent's own model string would be
-	// passed upstream verbatim and a gateway would reject a name it has never
-	// heard of. Both factories are registered because NewRegistry hard-errors
-	// on a protocol with no factory, and .env decides which one is in play.
-	registry, err := provider.NewRegistry(
-		[]provider.Route{{
-			Model: "*",
-			Config: provider.Config{
-				Protocol: cfg.Protocol,
-				Model:    cfg.Model,
-				BaseURL:  cfg.BaseURL,
-				APIKey:   cfg.APIKey,
-			},
-		}},
-		map[string]provider.Factory{"anthropic": anthropic.New, "openai": openai.New},
-	)
-	if err != nil {
-		t.Fatalf("build the provider registry: %v", err)
-	}
+	registry := cfg.Registry(t)
 
 	// docker.New does not dial the daemon, so a missing Docker surfaces inside
 	// the first trial rather than here.

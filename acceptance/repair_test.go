@@ -47,7 +47,9 @@ Run each command exactly as given in a separate bash call. Make only one tool ca
 Start with sh /mnt/session/uploads/repo.sh test to reproduce.
 Use read and edit on /tmp/add.sh to fix just the arithmetic operator.
 After edit returns, repeat sh /mnt/session/uploads/repo.sh test.
-Once it passes run sh /mnt/session/uploads/repo.sh open and reply with exactly one line: PR <number> opened. No explanation or formatting.`), "end_turn")
+Once it passes run sh /mnt/session/uploads/repo.sh open.
+Reply with exactly one plain text line using the PR number from the output. No summary, formatting or trailing punctuation.
+PR <number> opened`), "end_turn")
 	first.requireSteps(t,
 		toolStep{"bash", run + "test", "FAIL 3 + 4 expected 7 got -1", true},
 		toolStep{"read", path, "$1 - $2", false},
@@ -60,7 +62,9 @@ Once it passes run sh /mnt/session/uploads/repo.sh open and reply with exactly o
 	}
 	second := session.turn(message(`Use the PR number you just opened. Call one tool at a time and wait for each result.
 In separate bash calls, run sh /mnt/session/uploads/repo.sh ci <number>, address any review feedback using edit on /tmp/add.sh, and repeat CI.
-After it passes run sh /mnt/session/uploads/repo.sh merge <number>. Reply only PR <number> merged.`), "end_turn")
+After it passes run sh /mnt/session/uploads/repo.sh merge <number>.
+Reply with exactly one plain text line using the PR number from the output. No summary, formatting or trailing punctuation.
+PR <number> merged`), "end_turn")
 	second.requireSteps(t,
 		toolStep{"bash", run + "ci 73", "Review requested", true},
 		toolStep{"edit", path, "", false},

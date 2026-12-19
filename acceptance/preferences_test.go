@@ -47,7 +47,7 @@ func TestScenarioReturningShopper(t *testing.T) {
 	if second.id == first.id {
 		t.Fatal("the return visit reused the first session")
 	}
-	recall := second.turn(message("Use read on "+path+" to find my favorite color code. Reply with only that exact code."), "end_turn")
+	recall := second.turn(message("Use read on "+path+" to find my favorite color code. Reply with the complete file contents, including the prefix and punctuation. Omit line numbers and explanations."), "end_turn")
 	recall.requireFileTool(t, "read", path, color)
 	if recall.answer != color {
 		t.Fatalf("return visit recalled %q, want %q", recall.answer, color)

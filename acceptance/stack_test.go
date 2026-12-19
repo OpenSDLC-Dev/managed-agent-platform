@@ -18,8 +18,6 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
@@ -84,12 +82,7 @@ func modelStack(t *testing.T, live string, scripts [][]provider.Chunk) *stack {
 		return newStack(t, scripts)
 	}
 	cfg := modeltest.Endpoint(t, live)
-	registry, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{
-		Protocol: cfg.Protocol, Model: cfg.Model, BaseURL: cfg.BaseURL, APIKey: cfg.APIKey,
-	}}}, map[string]provider.Factory{"anthropic": anthropic.New, "openai": openai.New})
-	if err != nil {
-		t.Fatal(err)
-	}
+	registry := cfg.Registry(t)
 	sbx, err := docker.New(docker.Config{})
 	if err != nil {
 		t.Fatal(err)

@@ -200,6 +200,23 @@ func TestEndpointReturnsConfigWhenOptedIn(t *testing.T) {
 	}
 }
 
+func TestEndpointRejectsInvalidThinkingSettings(t *testing.T) {
+	for _, tc := range []struct{ protocol, thinking, effort, key string }{
+		{"anthropic", "on", "", "MODEL_THINKING"},
+		{"anthropic", "", "hgh", "MODEL_EFFORT"},
+		{"openai", "adaptive", "", "MODEL_PROTOCOL"},
+		{"openai", "", "high", "MODEL_PROTOCOL"},
+	} {
+		env := fullEnv(map[string]string{
+			"MODEL_PROTOCOL": tc.protocol, "MODEL_THINKING": tc.thinking, "MODEL_EFFORT": tc.effort,
+		})
+		_, skip, err := endpoint(getenvFrom(env), LiveEnv, nil)
+		if skip != "" || err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("%+v: want configuration error naming %s, got skip=%q err=%v", tc, tc.key, skip, err)
+		}
+	}
+}
+
 func TestEndpointNamesEveryMissingKey(t *testing.T) {
 	env := fullEnv(map[string]string{"MODEL_BASE_URL": "", "MODEL_API_KEY": ""})
 

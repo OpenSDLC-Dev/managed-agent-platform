@@ -18,8 +18,6 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 )
 
@@ -65,13 +63,8 @@ func TestLiveThinkingReplay(t *testing.T) {
 
 	pool := pgtest.NewPool(t)
 	sid, envID := pgtest.NewSession(t, pool, "self_hosted")
-	reg, err := provider.NewRegistry(
-		[]provider.Route{{Model: "*", Config: provider.Config{
-			Protocol: cfg.Protocol, Model: cfg.Model, BaseURL: srv.URL, APIKey: cfg.APIKey}}},
-		map[string]provider.Factory{"anthropic": anthropic.New})
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg.BaseURL = srv.URL
+	reg := cfg.Registry(t)
 	h := &harness{
 		pool: pool, log: events.NewLog(pool), queue: queue.New(pool),
 		brain: brain.New(pool, reg, nil, brain.Config{}), registry: reg, sessionID: sid, envID: envID,
@@ -117,13 +110,13 @@ func TestLiveThinkingReplay(t *testing.T) {
 		keptBefore = append(keptBefore, h.thinkingRows(t))
 		before, _ := recorded()
 		h.runOnce(t)
-		n, last := recorded() // a body carries no credential: that is a header
+		n, last := recorded()
 		errs, err := h.log.List(context.Background(), sid, events.ListQuery{Types: []string{"session.error"}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(errs) != 0 {
-			t.Fatalf("turn %d: the request failed: %s\nlast request body: %s", turn+1, errs[0].Body, last)
+			t.Fatalf("turn %d: the request failed: %s", turn+1, errs[0].Body)
 		}
 		if n == before {
 			t.Fatalf("turn %d sent no request", turn+1)
@@ -151,6 +144,13 @@ func TestLiveThinkingReplay(t *testing.T) {
 	}
 	for i, body := range sent {
 		var req struct {
+			Model    string `json:"model"`
+			Thinking struct {
+				Type string `json:"type"`
+			} `json:"thinking"`
+			OutputConfig struct {
+				Effort string `json:"effort"`
+			} `json:"output_config"`
 			Messages []struct {
 				Role    string           `json:"role"`
 				Content []map[string]any `json:"content"`
@@ -158,6 +158,10 @@ func TestLiveThinkingReplay(t *testing.T) {
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
 			t.Fatalf("request %d body: %v", i+1, err)
+		}
+		if req.Model != cfg.Model || req.OutputConfig.Effort != string(cfg.Anthropic.Effort) ||
+			(cfg.Anthropic.AdaptiveThinking && req.Thinking.Type != "adaptive") {
+			t.Errorf("request %d did not carry the configured model, thinking and effort", i+1)
 		}
 		replayed := 0
 		for _, m := range req.Messages {
@@ -167,7 +171,7 @@ func TestLiveThinkingReplay(t *testing.T) {
 				}
 				replayed++
 				if m.Role != "assistant" || !containsBlock(stored, b) {
-					t.Errorf("request %d sent a %s block in a %s message that is not one stored: %v", i+1, b["type"], m.Role, b)
+					t.Errorf("request %d sent a %s block in a %s message that is not one stored", i+1, b["type"], m.Role)
 				}
 			}
 		}

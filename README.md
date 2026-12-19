@@ -115,7 +115,9 @@ enabled, a tier fails if its configuration is missing.
 Configure the dotenv-loading tiers once in a gitignored repo-root `.env`: the endpoint
 itself — `MODEL_PROTOCOL` (`anthropic`|`openai`), `MODEL_BASE_URL`, `MODEL_API_KEY`,
 `MODEL_ID` — and the per-tier names the table above spells out for the model, web, MCP,
-KMS, Cloud Storage and eval tiers. The environment wins over the file. **Live acceptance is
+KMS, Cloud Storage and eval tiers. For Anthropic endpoints, `MODEL_THINKING=adaptive`
+enables adaptive thinking and `MODEL_EFFORT=high` sets the default effort when an
+agent omits it. Both are optional. The environment wins over the file. **Live acceptance is
 the exception**: `RUN_LIVE_ACCEPTANCE_TESTS` and its `ACCEPTANCE_*` settings are read from
 the process environment only and are never loaded from `.env`, because that tier drives an
 externally running stack rather than this checkout's.
