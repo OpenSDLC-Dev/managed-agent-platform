@@ -625,6 +625,10 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 	}
 	if spec.Gate != nil {
 		for {
+			refused := refusedSandbox(pod)
+			if refused && sandboxMayRestart(pod) {
+				return nil
+			}
 			if err := p.checkLocalActivity(ctx, pod); err != nil {
 				return err
 			}
@@ -637,10 +641,10 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 			if current.ResourceVersion == pod.ResourceVersion {
 				break
 			}
-			// A refused sandbox never restarts. Its sidecar may still
+			// A non-restarting sandbox was refused. Its sidecar can
 			// finish between the reads. Repeat the checks on the new
 			// version so the next provision can use a corrected identity.
-			if !refusedSandbox(pod) || !refusedSandbox(current) {
+			if !refused || !refusedSandbox(current) {
 				return nil
 			}
 			pod = current
@@ -667,7 +671,47 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 
 func refusedSandbox(pod *corev1.Pod) bool {
 	term := sandboxTermination(pod)
-	return pod.Spec.RestartPolicy == corev1.RestartPolicyNever && term != nil && term.ExitCode == uidguard.Refused
+	return term != nil && term.ExitCode == uidguard.Refused
+}
+
+// The platform sets Never, but admission can override a container's
+// restart behavior. Only a rule that restarts the entire Pod lets
+// another container restart the sandbox. The Gate itself uses Always.
+func sandboxMayRestart(pod *corev1.Pod) bool {
+	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		return true
+	}
+	for _, group := range [][]corev1.Container{pod.Spec.Containers, pod.Spec.InitContainers} {
+		for i := range group {
+			c := &group[i]
+			if c.Name == containerName && c.RestartPolicy != nil && *c.RestartPolicy != corev1.ContainerRestartPolicyNever {
+				return true
+			}
+			for _, rule := range c.RestartPolicyRules {
+				if c.Name == containerName {
+					if matchesRefusal(rule.ExitCodes) {
+						return true
+					}
+				} else if rule.Action == corev1.ContainerRestartRuleActionRestartAllContainers {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func matchesRefusal(codes *corev1.ContainerRestartRuleOnExitCodes) bool {
+	if codes != nil {
+		switch codes.Operator {
+		case corev1.ContainerRestartRuleOnExitCodesOpIn:
+			return slices.Contains(codes.Values, uidguard.Refused)
+		case corev1.ContainerRestartRuleOnExitCodesOpNotIn:
+			return !slices.Contains(codes.Values, uidguard.Refused)
+		}
+	}
+	// Preserve the Pod if a future condition is not understood.
+	return true
 }
 
 func sandboxTermination(pod *corev1.Pod) *corev1.ContainerStateTerminated {

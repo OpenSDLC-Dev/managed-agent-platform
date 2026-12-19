@@ -32,18 +32,7 @@ func TestRefusedPodCompletesDuringReclaim(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			p := fakeProvider()
-			m := &mintRecorder{}
-			spec := sandbox.Spec{SessionID: domain.NewID("sesn"), Image: "img",
-				Networking: domain.Networking{Type: domain.NetLimited}, Gate: gateSpecFixture(m)}
-			pod := p.podSpec(podName(spec.SessionID), sandbox.DefaultWorkdir, spec, "gtk_refused")
-			pod.UID = "refused"
-			pod.ResourceVersion = "1"
-			pod.Status.Phase = corev1.PodRunning
-			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-				Name:  containerName,
-				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: uidguard.Refused}},
-			}}
+			p, m, spec, pod := refusedPodFixture(t)
 			pods := p.client.cs.CoreV1().Pods("default")
 			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
@@ -92,6 +81,82 @@ func TestRefusedPodCompletesDuringReclaim(t *testing.T) {
 			}
 			if tc.replaceAt != 0 && got.UID != "replacement" {
 				t.Fatalf("unexpected pod %q", got.UID)
+			}
+		})
+	}
+}
+
+func refusedPodFixture(t *testing.T) (*Provider, *mintRecorder, sandbox.Spec, *corev1.Pod) {
+	t.Helper()
+	p := fakeProvider()
+	m := &mintRecorder{}
+	spec := sandbox.Spec{SessionID: domain.NewID("sesn"), Image: "img",
+		Networking: domain.Networking{Type: domain.NetLimited}, Gate: gateSpecFixture(m)}
+	pod := p.podSpec(podName(spec.SessionID), sandbox.DefaultWorkdir, spec, "gtk_refused")
+	pod.UID = "refused"
+	pod.ResourceVersion = "1"
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  containerName,
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: uidguard.Refused}},
+	}}
+
+	return p, m, spec, pod
+}
+
+func TestRefusedPodRestartPolicies(t *testing.T) {
+	restart := func(action corev1.ContainerRestartRuleAction, exit int32, op corev1.ContainerRestartRuleOnExitCodesOperator) []corev1.ContainerRestartRule {
+		return []corev1.ContainerRestartRule{{Action: action, ExitCodes: &corev1.ContainerRestartRuleOnExitCodes{
+			Operator: op, Values: []int32{exit},
+		}}}
+	}
+	in, notIn := corev1.ContainerRestartRuleOnExitCodesOpIn, corev1.ContainerRestartRuleOnExitCodesOpNotIn
+	never, again := corev1.ContainerRestartPolicyNever, corev1.ContainerRestartRuleActionRestart
+	for _, tc := range []struct {
+		name             string
+		policy           corev1.ContainerRestartPolicy
+		rules, gateRules []corev1.ContainerRestartRule
+		retire           bool
+	}{
+		{name: "explicit never", policy: never, retire: true},
+		{name: "restart failed sandbox", policy: corev1.ContainerRestartPolicyOnFailure},
+		{name: "restart refused exit", policy: never, rules: restart(again, uidguard.Refused, in)},
+		{name: "restart unrelated exit", policy: never, rules: restart(again, 1, in), retire: true},
+		{name: "except refusal", policy: never, rules: restart(again, uidguard.Refused, notIn), retire: true},
+		{name: "except unrelated exit", policy: never, rules: restart(again, 1, notIn)},
+		{name: "restart only sidecar", gateRules: restart(again, 1, in), retire: true},
+		{name: "restart from sidecar", gateRules: restart(corev1.ContainerRestartRuleActionRestartAllContainers, 1, in)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			p, m, spec, pod := refusedPodFixture(t)
+			for i := range pod.Spec.Containers {
+				c := &pod.Spec.Containers[i]
+				if c.Name == containerName && tc.policy != "" {
+					c.RestartPolicy = &tc.policy
+					c.RestartPolicyRules = tc.rules
+				}
+			}
+			for i := range pod.Spec.InitContainers {
+				c := &pod.Spec.InitContainers[i]
+				if c.Name == gateContainerName {
+					c.RestartPolicyRules = tc.gateRules
+				}
+			}
+			pods := p.client.cs.CoreV1().Pods("default")
+			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.reclaimUnready(pod.Name, pod.UID, spec); err != nil {
+				t.Fatal(err)
+			}
+			_, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+			if tc.retire {
+				if !apierrors.IsNotFound(err) || !slices.Equal(m.retired, []string{"gtk_refused"}) {
+					t.Fatalf("retained terminal pod: get=%v retired=%d", err, len(m.retired))
+				}
+			} else if err != nil || len(m.retired) != 0 {
+				t.Fatalf("removed restartable sandbox: get=%v retired=%d", err, len(m.retired))
 			}
 		})
 	}
