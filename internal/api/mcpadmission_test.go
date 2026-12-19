@@ -220,9 +220,9 @@ func TestDeploymentRunRecordsABlockedMCPHost(t *testing.T) {
 	}
 }
 
-// A session update that names agent.mcp_servers meets the check create runs,
-// and answers in the recorded words (2026-10-18-session-update-running
-// `idle.agent_mcp_servers`, sent alone to an idle session on this policy; #1017).
+// Keep the recorded rejection (2026-10-18-session-update-running,
+// `idle.agent_mcp_servers`, #1017). A Cloud update adds one sentence
+// because editing the environment cannot change this session's policy.
 // The list a patch sends is judged whole. A patch that names no server judges
 // none: the recording sent mcp_servers alone, so that half is ours, and the dial
 // still refuses (docs/DIVERGENCES.md, the session-update edges under INFERRED).
@@ -231,8 +231,9 @@ func TestSessionUpdateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 	agentID, _ := fixture(t, s)
 	server := map[string]any{"type": "url", "name": "rec32_context7", "url": "https://mcp.context7.com/mcp"}
 	naming := map[string]any{"agent": map[string]any{"mcp_servers": []any{server}}}
-	const blocked = `MCP server host(s) blocked by environment network policy: "rec32_context7" (mcp.context7.com). ` +
+	const recorded = `MCP server host(s) blocked by environment network policy: "rec32_context7" (mcp.context7.com). ` +
 		`Add these hosts to the environment's allowed_hosts, or set allow_mcp_servers=true.`
+	const blocked = recorded + " Then create a new Cloud session to use the updated network policy."
 	inStatus := func(envID string, status domain.SessionStatus) string {
 		t.Helper()
 		sid := createSession(t, s, map[string]any{"agent": agentID, "environment_id": envID})["id"].(string)
@@ -255,6 +256,16 @@ func TestSessionUpdateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 	envID := envWith(t, s, limited([]string{}, false))
 	refused(inStatus(envID, domain.SessionIdle), blocked)
 	refused(inStatus(envID, domain.SessionRescheduling), blocked)
+	// Self-hosted normally has no policy. Even a stored limited policy
+	// on that path must not suggest creating a Cloud session.
+	self := envWith(t, s, map[string]any{"type": "self_hosted"})
+	selfSession := inStatus(self, domain.SessionIdle)
+	if _, err := s.pool.Exec(t.Context(), `UPDATE environments SET config=config ||
+  '{"networking":{"type":"limited","allowed_hosts":[]}}'::jsonb WHERE id=$1`, self); err != nil {
+		t.Fatal(err)
+	}
+	refused(selfSession, recorded)
+
 	// The status refusals answer first (`running.agent_mcp_servers`).
 	refused(inStatus(envID, domain.SessionRunning),
 		"Cannot update agent while session is running. Send a `user.interrupt` event first.")

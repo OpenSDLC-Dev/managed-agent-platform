@@ -975,6 +975,10 @@ func mcpEndpointHost(endpoint string) (string, error) {
 // still be refused.
 func egressRefusal(cfg domain.EnvironmentConfig, host string) string {
 	if cfg.Networking.Type == domain.NetLimited {
+		if cfg.Type == domain.EnvCloud {
+			return fmt.Sprintf("host %q is not admitted by this Cloud session's `limited` networking policy "+
+				"(add it to allowed_hosts or set allow_mcp_servers on the environment, then create a new Cloud session)", host)
+		}
 		return fmt.Sprintf("host %q is not admitted by this environment's `limited` networking policy "+
 			"(add it to allowed_hosts, or set allow_mcp_servers)", host)
 	}

@@ -434,6 +434,7 @@ services:
       CONTROLPLANE_URL: http://controlplane:8080
       EXECUTOR_GATE_IMAGE: ${COMPOSE_PROJECT_NAME:?compose did not expose the project name}-gate:local
       SANDBOX_DOCKER_GATE_NETWORK: ${COMPOSE_PROJECT_NAME:?compose did not expose the project name}_default
+      SANDBOX_DOCKER_GATE_REQUIRE_MEMBER: "true"
       # Web tool backends (docs/plan/15_web-tools.md). Empty TAVILY_API_KEY
       # leaves web_search unconfigured; empty JINA_API_KEY with no
       # WEBFETCH_BASE_URL leaves web_fetch unconfigured (each answers is_error

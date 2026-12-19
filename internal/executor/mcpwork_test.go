@@ -324,8 +324,8 @@ func TestLimitedNetworkingRefusesAnMCPServerItDoesNotName(t *testing.T) {
 	// other refusal this check can produce says that too, and a test that
 	// accepted either would let the two swap places unnoticed.
 	if !strings.Contains(got.reason, "`limited` networking policy") ||
-		!strings.Contains(got.reason, "allowed_hosts") {
-		t.Errorf("reason = %q, want it to name `limited` and the list that would admit the host", got.reason)
+		!strings.Contains(got.reason, "allowed_hosts") || !strings.Contains(got.reason, "create a new Cloud session") {
+		t.Errorf("reason = %q, want `limited`, allowed_hosts and the need for a new Cloud session", got.reason)
 	}
 	if len(got.tools) != 0 {
 		t.Errorf("tools = %v, want none: the server was never reached", got.tools)

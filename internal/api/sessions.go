@@ -1335,7 +1335,7 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 				row.id, workspace.ID(ctx)).Scan(&envConfig); err != nil {
 				return nil, err
 			}
-			if err := admitMCPServers(envConfig, agent.MCPServers); err != nil {
+			if err := checkMCPServers(envConfig, agent.MCPServers, true); err != nil {
 				return nil, err
 			}
 		}
