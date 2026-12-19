@@ -267,6 +267,49 @@ func TestResponsesRequestNoMessages(t *testing.T) {
 	}
 }
 
+func TestResponsesRequestInterleavedReasoning(t *testing.T) {
+	const first = `{"type":"function_call","id":"fc_0123456789abcdefghjkmnpq_0","call_id":"c","name":"f","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c","output":"yes"}`
+
+	const same = "0123456789abcdefghjkmnpq"
+	for _, tc := range []struct {
+		name, origin, intervening string
+		join                      bool
+	}{
+		{"same response", same, "", true},
+		{"other response", "rstvwxyz0123456789abcdef", "", false},
+		{"unrecognized id", "history", "", false},
+		{"no id", "", "", false},
+		{"user text", same, `{"role":"user","id":"msg_0123456789abcdefghjkmnpq_1","content":"next"},`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := func(prefix, index string) string {
+				if tc.origin == "" {
+					return ""
+				}
+				return `"id":"` + prefix + "_" + tc.origin + "_" + index + `",`
+			}
+			items := `{"type":"reasoning",` + id("rs", "1") + `"encrypted_content":"mapgw1.data","summary":[]},
+				{"type":"message","role":"assistant",` + id("msg", "2") + `"content":[{"type":"output_text","text":"checking"},{"type":"output_text","text":"again"}]}`
+			got, _ := responsesRequest(t, `{"model":"m","input":[`+first+`,`+tc.intervening+items+`]}`)
+			messages := got["messages"].([]any)
+			count, at := 3, 2
+			if tc.join {
+				count, at = 2, 0
+			}
+			if len(messages) != count {
+				t.Fatalf("messages = %v, want %d", messages, count)
+			}
+			turn := messages[at].(map[string]any)
+			content := turn["content"].([]any)
+			want := decoded(t, `[{"type":"redacted_thinking","data":"mapgw1.data"},{"type":"text","text":"checking"},{"type":"text","text":"again"}]`)
+			if turn["role"] != "assistant" || len(content) < 3 || !reflect.DeepEqual(content[len(content)-3:], want) {
+				t.Errorf("assistant blocks misplaced in %v", messages)
+			}
+		})
+	}
+}
+
 // Calls a client records each beside its output join the turn they came
 // from when their ids name one Response, as the gateway's ids do, so the
 // turn keeps the thinking it began with; calls whose ids name different

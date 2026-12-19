@@ -437,13 +437,9 @@ func responseOf(id string) string {
 // tool_use. A system or developer message is system text, as Messages takes
 // none among its messages.
 //
-// A client may record each call beside its output, where a Response lists
-// a turn's calls together: a function_call whose id names the Response the
-// assistant turn before a user turn of nothing but tool results came from
-// joins that turn, its output that user turn, so the turn keeps the
-// thinking it began with, which Messages requires of a tool loop's last
-// one. A call whose id names another Response, or that has no id the
-// gateway wrote, is a turn of its own.
+// A client may record each call beside its output. Keep assistant blocks
+// together when their ids name the same Response and only tool results
+// intervene.
 //
 // A reasoning item is one the gateway answered, read back: its
 // encrypted_content is the thinking block's signature when the item has a
@@ -463,6 +459,11 @@ func responsesInput(raw json.RawMessage) ([]string, []*turn, error) {
 	var system []string
 	msgs := []*turn{}
 	add := func(role string, block any, result bool, from string) {
+		if n := len(msgs); role == "assistant" && from != "" && n >= 2 && msgs[n-2].from == from &&
+			msgs[n-1].results == len(msgs[n-1].Content) {
+			msgs[n-2].Content = append(msgs[n-2].Content, block)
+			return
+		}
 		if len(msgs) == 0 || msgs[len(msgs)-1].Role != role {
 			msgs = append(msgs, &turn{Role: role})
 		}
@@ -499,13 +500,6 @@ func responsesInput(raw json.RawMessage) ([]string, []*turn, error) {
 			b, err := toolUse(it)
 			if err != nil {
 				return nil, nil, fmt.Errorf("input[%d]%w", i, err)
-			}
-			// The last turn nothing but tool results — a user turn — and the
-			// one before it from the call's Response.
-			if n := len(msgs); n >= 2 && responseOf(id) != "" && msgs[n-2].from == responseOf(id) &&
-				msgs[n-1].results == len(msgs[n-1].Content) {
-				msgs[n-2].Content = append(msgs[n-2].Content, b)
-				continue
 			}
 			add("assistant", b, false, responseOf(id))
 		case "function_call_output":
