@@ -636,7 +636,7 @@ a different policy. Confirm a successful refresh from the upgraded API or
 replace the Gate before relying on the captured policy. Vault credentials
 continue to refresh.
 
-After rollout, changes to the environment apply only to new Cloud sessions.
+After rollout, changes to environment networking apply only to new Cloud sessions.
 Create a new session to use newly allowed MCP hosts. Retire old sessions
 when tightening access.
 

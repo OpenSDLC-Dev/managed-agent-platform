@@ -320,12 +320,8 @@ func TestLimitedNetworkingRefusesAnMCPServerItDoesNotName(t *testing.T) {
 	if got.status != "failed" {
 		t.Fatalf("row = %+v, want the dial refused by the networking policy", got)
 	}
-	// The `limited` wording specifically, not merely "networking policy": the
-	// other refusal this check can produce says that too, and a test that
-	// accepted either would let the two swap places unnoticed.
-	if !strings.Contains(got.reason, "`limited` networking policy") ||
-		!strings.Contains(got.reason, "allowed_hosts") || !strings.Contains(got.reason, "create a new Cloud session") {
-		t.Errorf("reason = %q, want `limited`, allowed_hosts and the need for a new Cloud session", got.reason)
+	if want := wantCloudMCPRefusal(t, ts.URL); got.reason != want {
+		t.Errorf("reason = %q, want %q", got.reason, want)
 	}
 	if len(got.tools) != 0 {
 		t.Errorf("tools = %v, want none: the server was never reached", got.tools)
@@ -333,6 +329,21 @@ func TestLimitedNetworkingRefusesAnMCPServerItDoesNotName(t *testing.T) {
 	if n := reached.Load(); n != 0 {
 		t.Errorf("the refused server was contacted %d times; the check must run before the dial", n)
 	}
+}
+
+func wantCloudMCPRefusal(t *testing.T, endpoint string) string {
+	t.Helper()
+	host, err := mcpEndpointHost(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := fmt.Sprintf("host %q is not admitted by this environment's `limited` networking policy "+
+		"(add it to allowed_hosts, or set allow_mcp_servers)", host)
+	cfg := domain.EnvironmentConfig{Type: domain.EnvSelfHosted, Networking: domain.Networking{Type: domain.NetLimited}}
+	if got := egressRefusal(cfg, host); got != original {
+		t.Errorf("self-hosted reason = %q, want %q", got, original)
+	}
+	return original + ". Then create a new Cloud session to use the updated network policy."
 }
 
 // TestACloudEnvironmentNamingNoPolicyRefusesRatherThanAdmits pins the direction
