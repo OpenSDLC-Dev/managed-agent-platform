@@ -31,8 +31,7 @@ internal/api/envkeys.go.RevokeEnvironmentKey	0aa628c5ba2d37a2	The credential API
 internal/api/events.go.sendSessionEvents	0e9c3b1e2b7095d8 17f56cc170339e72	Session event admission or replay follows a scoped session lookup.
 internal/api/events.go.streamEvents	154c4dd34869b8a0	Session event admission or replay follows a scoped session lookup.
 internal/api/fileretention.go.purgeExpiredFiles	be66ec256cc45b7e	Installation-wide expiry job deletes retired objects or versions.
-internal/api/gateconfig.go.emitUnreachableCredentials	065a82cb2a7b0320	Gate token binds the session and its live workspace before configuration or advisory emission.
-internal/api/gateconfig.go.getGateConfig	4828d8ee592cb7bc bd953529ed97b145	Gate token binds the session and its live workspace before configuration or advisory emission.
+internal/api/gateconfig.go.getGateConfig	3499eac2a4f7adb4 bd953529ed97b145	Gate token binds the session and its live workspace before rendering the gate configuration.
 internal/api/members.go	06286a07af470b08	Organization membership administration acts on an explicitly named grant.
 internal/api/memories.go.createMemory	187fe318f3b416fa cda5ca281800580b	The memory store is scoped before child reads, redaction or mutation in the same request.
 internal/api/memories.go.deleteMemory	69fd1b179327b587 c7bb31a4344316ec	The memory store is scoped before child reads, redaction or mutation in the same request.
@@ -139,7 +138,7 @@ internal/events/toolflow.go.unconfirmedAskEvents	de55cbc3bfb96280	Internal event
 internal/events/usage.go.writeSessionClock	acb74d4f3cc3f6ac	Internal event-log operation for the authorized session or its locked worker claim.
 internal/executor/checkpoint.go.captureCheckpoint	19a0e8064e462ffd	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/drain.go.settleDrain	c33104a1158159c6	The executor claim fixes the session and environment for its output, events and resource credentials.
-internal/executor/executor.go.sessionForRun	15429254c2597fdc 6a2cbd191ae573d8 bbe4455f6d75de33	The executor claim fixes the session and environment for its output, events and resource credentials.
+internal/executor/executor.go.sessionForRun	15429254c2597fdc b1fc66d84793ef49 bbe4455f6d75de33	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/harvest.go.settleHarvest	23c47036b52e7936	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.announcedServers	908c86618eb77c2f	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.readyEndpoints	4d1e7bbeec979650	The executor claim fixes the session and environment for its output, events and resource credentials.

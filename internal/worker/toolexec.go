@@ -20,8 +20,7 @@ import (
 // A self_hosted environment's wire config carries no image (the sandbox image is
 // a deployment choice, not part of the domain model), so Image and Workdir come
 // from the worker's own configuration — mirroring the platform executor's
-// Config. Networking is the session's egress policy, read from the session's
-// environment and threaded in by the caller.
+// Config. The caller supplies the session's egress policy.
 type ToolExecConfig struct {
 	// BeforeEffect records a start when the control plane offers per-call reporting.
 	BeforeEffect func(context.Context, domain.ID) error

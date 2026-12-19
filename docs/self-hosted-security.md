@@ -626,9 +626,12 @@ to enforce against a hostile in-sandbox actor.
 
 ### Rolling out a change to any of this
 
-Existing sandboxes keep their hardening and environment until they are
-recreated. New sessions pick up the new settings immediately. The gate
-refreshes network policy independently.
+Existing sandboxes keep their hardening until recreated. Cloud sessions keep
+their network policy even across sandbox recreation. Migration 0083 captures
+the current policy for existing sessions. Restart the API and executors
+together before editing environments, since older processes still read live
+policy. To apply tighter network rules to existing work, start new sessions
+and retire the old ones. The gate still refreshes vault credentials.
 
 Before enabling the gate on a deployment with ungated sandboxes, finish
 those sessions or configure object storage for a checkpoint. Without storage,

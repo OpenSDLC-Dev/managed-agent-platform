@@ -40,10 +40,6 @@ type server struct {
 	// setupMapGrantsAdmin is the verifier's immutable first-admin policy, not
 	// the caller's mapped role. An unmatched person cannot bypass that policy.
 	setupMapGrantsAdmin bool
-	// emitting marks sessions with an unreachable-credential advisory emission
-	// in flight, so a gate fetching faster than the emission drains cannot
-	// stack detached goroutines (startEmission).
-	emitting sync.Map
 	// At most one detached recovery rotation per environment.
 	rotating sync.Map
 	// objectDeletes is this process's sweeper wake (plan 50): a delete enqueues

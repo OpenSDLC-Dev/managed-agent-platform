@@ -97,7 +97,7 @@ func (h *harness) listMCPServer(t *testing.T, server, url string) {
 	}
 }
 
-// setNetworking rewrites the session's environment config networking block.
+// setNetworking seeds a session snapshot in the direct SQL fixture.
 func (h *harness) setNetworking(t *testing.T, net domain.Networking) {
 	t.Helper()
 	raw, err := json.Marshal(net)
@@ -105,9 +105,9 @@ func (h *harness) setNetworking(t *testing.T, net domain.Networking) {
 		t.Fatal(err)
 	}
 	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE environments SET config = jsonb_set(config, '{networking}', $2::jsonb) WHERE id = $1`,
-		h.envID.String(), raw); err != nil {
-		t.Fatalf("set environment networking: %v", err)
+		`UPDATE sessions SET networking = $2::jsonb WHERE id = $1`,
+		h.sid.String(), raw); err != nil {
+		t.Fatalf("set session networking: %v", err)
 	}
 }
 
@@ -353,8 +353,8 @@ func TestACloudEnvironmentNamingNoPolicyRefusesRatherThanAdmits(t *testing.T) {
 	url := mcptest.Server(t, mcptest.Tool{Name: "ok_tool"})
 	h := mcpHarness(t)
 	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE environments SET config = $2::jsonb WHERE id = $1`, h.envID.String(),
-		`{"type":"cloud","networking":{"allowed_hosts":["127.0.0.1"],"allow_mcp_servers":true}}`); err != nil {
+		`UPDATE sessions SET networking = $2::jsonb WHERE id = $1`, h.sid.String(),
+		`{"allowed_hosts":["127.0.0.1"],"allow_mcp_servers":true}`); err != nil {
 		t.Fatalf("write the malformed config: %v", err)
 	}
 	h.declareMCPServers(t, [2]string{"github", url})

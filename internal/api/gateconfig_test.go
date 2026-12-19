@@ -9,11 +9,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/egress"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gateconfig"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gatetoken"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
+
+	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 )
 
 // decodeBody reads and JSON-decodes a raw response body into an object (nil if
@@ -234,38 +237,7 @@ func unreachableErrors(t *testing.T, s *tserver, sessionID string) []map[string]
 	return out
 }
 
-// waitUnreachableErrors polls for the expected number of unreachable-error
-// events — emission is asynchronous, detached from the config response — and
-// returns them, failing the test if they do not arrive in time.
-func waitUnreachableErrors(t *testing.T, s *tserver, sessionID string, want int) []map[string]any {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		evs := unreachableErrors(t, s, sessionID)
-		if len(evs) == want {
-			return evs
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("unreachable-error events = %d, want %d", len(evs), want)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// settleEmission gives the detached emission goroutine time to land (or not)
-// before an assertion about its absence or its dedupe. A too-short settle can
-// only false-pass an absence check, never flake a run red.
-func settleEmission() { time.Sleep(500 * time.Millisecond) }
-
-// TestGateConfigEmitsCredentialHostUnreachableError: a credential whose
-// allowed_hosts includes a host the environment's networking policy does not
-// permit (the SDK's documented trigger) surfaces a session.error carrying the
-// credential_host_unreachable_error variant — best-effort once (deduped
-// against the events table), not once per fetch. The dedupe and no-conflict
-// branches are additionally pinned deterministically by the synchronous
-// white-box tests in gateconfig_internal_test.go; these HTTP tests prove the
-// async wiring.
-func TestGateConfigEmitsCredentialHostUnreachableError(t *testing.T) {
+func TestIdleSessionWarnsBeforeAnyGateFetch(t *testing.T) {
 	s := newTestServer(t)
 	agent := createAgent(t, s, map[string]any{"name": "a", "model": "claude-opus-4-8", "system": "base"})
 	env := createEnvironment(t, s, map[string]any{
@@ -287,13 +259,13 @@ func TestGateConfigEmitsCredentialHostUnreachableError(t *testing.T) {
 		"agent": agent["id"], "environment_id": env["id"], "vault_ids": []any{vaultID},
 	})
 	sessionID := sess["id"].(string)
-	token := mintGateToken(t, s, sessionID)
-
-	if _, err := gateconfig.NewClient(s.url, token, nil).Fetch(context.Background()); err != nil {
-		t.Fatalf("Fetch: %v", err)
+	if sess["status"] != "idle" || s.liveWork(sessionID, queue.ModelTurn) != 0 {
+		t.Fatal("warning started an idle session")
 	}
-
-	evs := waitUnreachableErrors(t, s, sessionID, 1)
+	evs := unreachableErrors(t, s, sessionID)
+	if len(evs) != 1 {
+		t.Fatalf("at creation got %d warnings, want one", len(evs))
+	}
 	ev := evs[0]
 	if id, _ := ev["id"].(string); len(id) < 6 || id[:5] != "sevt_" {
 		t.Errorf("event id = %v, want an sevt_ id", ev["id"])
@@ -317,13 +289,158 @@ func TestGateConfigEmitsCredentialHostUnreachableError(t *testing.T) {
 		t.Errorf("retry_status = %v, want {type: retrying}", errObj["retry_status"])
 	}
 
-	// A second fetch re-detects the same conflict but must not re-emit.
-	if _, err := gateconfig.NewClient(s.url, token, nil).Fetch(context.Background()); err != nil {
-		t.Fatalf("second Fetch: %v", err)
+	if len(errObj) != 5 || strings.Contains(msg, "env.example.com") || !strings.Contains(msg, `credential "API_KEY"`) || !strings.Contains(msg, "create a new session") {
+		t.Errorf("unexpected advisory: %v", errObj)
 	}
-	settleEmission()
-	if evs := unreachableErrors(t, s, sessionID); len(evs) != 1 {
-		t.Errorf("after second fetch, unreachable-error events = %d, want still 1", len(evs))
+	clientSDK := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(s.managementKey()), option.WithMaxRetries(0))
+	page, err := clientSDK.Beta.Sessions.Events.List(t.Context(), sessionID, sdk.BetaSessionEventListParams{})
+	if err != nil || len(page.Data) != 1 {
+		t.Fatalf("list initial warning: %v", err)
+	}
+	warning := page.Data[0].AsSessionError().Error.AsCredentialHostUnreachableError()
+	if warning.CredentialID != cred["id"] || warning.VaultID != vaultID || warning.Message != msg || warning.RetryStatus.Type != "retrying" {
+		t.Error("SDK did not decode the credential warning")
+	}
+	// Neither credential changes nor later work should add another warning.
+	token := mintGateToken(t, s, sessionID)
+	client := gateconfig.NewClient(s.url, token, nil)
+	for range 2 {
+		if _, err := client.Fetch(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, _ := s.do(http.MethodPost, "/v1/vaults/"+vaultID+"/credentials/"+cred["id"].(string)+"/archive", nil); status != http.StatusOK {
+		t.Fatalf("archive: %d", status)
+	}
+	added := createCredential(t, s, vaultID, envVarAuth("LATER"))
+	sendEvents(t, s, sessionID, userMessage("hello"))
+	cfg, err := client.Fetch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Credentials) != 1 || cfg.Credentials[0].CredentialID != added["id"] {
+		t.Error("gate did not pick up live credential changes")
+	}
+	if evs := unreachableErrors(t, s, sessionID); len(evs) != 1 || evs[0]["id"] != ev["id"] {
+		t.Errorf("warnings changed after creation: %v", evs)
+	}
+}
+
+func TestRunningSessionWarnsOncePerEffectiveCredential(t *testing.T) {
+	s := newTestServer(t)
+	agent, _ := fixture(t, s)
+	env := envWith(t, s, limited([]string{"api.example.com"}, false))
+	vault, shadow := createVault(t, s, "first"), createVault(t, s, "second")
+	createCredential(t, s, vault, envVarAuth("COVERED"))
+	makeCred := func(v, name string, hosts ...string) string {
+		t.Helper()
+		auth := envVarAuth(name)
+		auth["networking"] = map[string]any{"type": "limited", "allowed_hosts": hosts}
+		return createCredential(t, s, v, auth)["id"].(string)
+	}
+	one := makeCred(vault, "WILD", "*.example.com")
+	two := makeCred(vault, "OTHER", "one.example.org", "two.example.org")
+	makeCred(shadow, "COVERED", "hidden.example.org")
+	sid := createSession(t, s, map[string]any{
+		"agent": agent, "environment_id": env, "vault_ids": []string{vault, shadow},
+		"initial_events": []any{userMessage("start")},
+	})["id"].(string)
+	want := []string{"session.status_running", "session.error", "session.error", "session.thread_status_running", "user.message"}
+	if got := s.eventTypes(sid); !slices.Equal(got, want) {
+		t.Fatalf("event order %v, want %v", got, want)
+	}
+	warnings := unreachableErrors(t, s, sid)
+	if len(warnings) != 2 {
+		t.Fatalf("got %d warnings", len(warnings))
+	}
+	seen := map[string]string{}
+	for _, ev := range warnings {
+		detail := ev["error"].(map[string]any)
+		if detail["vault_id"] != vault || ev["session_thread_id"] != nil {
+			t.Errorf("unexpected scope %v", ev)
+		}
+		seen[detail["credential_id"].(string)] = detail["message"].(string)
+		if strings.Contains(detail["message"].(string), "s3cr3t-") {
+			t.Fatal("secret in warning")
+		}
+	}
+	if !strings.Contains(seen[one], "*.example.com") || !strings.Contains(seen[two], "one.example.org") || !strings.Contains(seen[two], "two.example.org") {
+		t.Errorf("wrong host coverage: %v", seen)
+	}
+	if s.liveWork(sid, queue.ModelTurn) != 1 {
+		t.Error("expected one model turn")
+	}
+	sendEvents(t, s, sid, userMessage("next"))
+	if len(unreachableErrors(t, s, sid)) != 2 {
+		t.Error("new message changed the warning count")
+	}
+}
+
+func TestGateReadsSessionNetworking(t *testing.T) {
+	s := newTestServer(t)
+	agent, _ := fixture(t, s)
+	original := limited([]string{"old.example.com"}, true)
+	original["networking"].(map[string]any)["allow_package_managers"] = true
+	env := envWith(t, s, original)
+	start := func() string {
+		t.Helper()
+		sid := createSession(t, s, map[string]any{"agent": agent, "environment_id": env})["id"].(string)
+		return mintGateToken(t, s, sid)
+	}
+	edit := func(config map[string]any) {
+		t.Helper()
+		if status, res := s.do(http.MethodPost, "/v1/environments/"+env, map[string]any{"config": config}); status != http.StatusOK {
+			t.Fatalf("edit policy: %d %v", status, res)
+		}
+	}
+	first := start()
+	closed := limited([]string{}, false)
+	closed["networking"].(map[string]any)["allow_package_managers"] = false
+	edit(closed)
+	second := start()
+	edit(map[string]any{"type": "cloud", "networking": map[string]any{"type": "unrestricted"}})
+	third := start()
+	// Even a gate's first fetch can be later than both edits.
+	for i, token := range []string{first, second, third} {
+		cfg, err := gateconfig.NewClient(s.url, token, nil).Fetch(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		net := cfg.Networking
+		want := []string{"limited", "limited", "unrestricted"}[i]
+		var hosts []string
+		if i == 0 {
+			hosts = []string{"old.example.com"}
+		}
+		if string(net.Type) != want || !slices.Equal(net.AllowedHosts, hosts) || net.AllowMCPServers != (i == 0) || net.AllowPackageManagers != (i == 0) {
+			t.Errorf("session %d: networking %+v", i, net)
+		}
+	}
+}
+
+func TestCredentialWarningsIncludeGateGrants(t *testing.T) {
+	s := newTestServer(t)
+	vault := createVault(t, s, "restricted")
+	for name, host := range map[string]string{"MCP": "mcp.deepwiki.com", "PKG": egress.PackageRegistryHosts()[0]} {
+		auth := envVarAuth(name)
+		auth["networking"] = map[string]any{"type": "limited", "allowed_hosts": []string{host}}
+		createCredential(t, s, vault, auth)
+	}
+	plain, _ := fixture(t, s)
+	mcp := mcpAgent(t, s, [2]string{"docs", deepwiki})
+	for _, tc := range []struct {
+		agent    string
+		packages bool
+		want     int
+	}{
+		{plain, false, 2}, {mcp, false, 1}, {plain, true, 1}, {mcp, true, 0},
+	} {
+		cfg := limited([]string{}, true)
+		cfg["networking"].(map[string]any)["allow_package_managers"] = tc.packages
+		sid := createSession(t, s, map[string]any{"agent": tc.agent, "environment_id": envWith(t, s, cfg), "vault_ids": []string{vault}})["id"].(string)
+		if got := len(unreachableErrors(t, s, sid)); got != tc.want {
+			t.Errorf("MCP=%v packages=%v: %d warnings, want %d", tc.agent == mcp, tc.packages, got, tc.want)
+		}
 	}
 }
 
@@ -339,7 +456,6 @@ func TestGateConfigNoConflictEmitsNothing(t *testing.T) {
 	if _, err := gateconfig.NewClient(s.url, token, nil).Fetch(context.Background()); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	settleEmission()
 	if evs := unreachableErrors(t, s, sessionID); len(evs) != 0 {
 		t.Errorf("aligned credential emitted %d unreachable errors, want 0", len(evs))
 	}
@@ -360,7 +476,6 @@ func TestGateConfigNoConflictEmitsNothing(t *testing.T) {
 	if _, err := gateconfig.NewClient(s.url, token2, nil).Fetch(context.Background()); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	settleEmission()
 	if evs := unreachableErrors(t, s, sess["id"].(string)); len(evs) != 0 {
 		t.Errorf("unrestricted environment emitted %d unreachable errors, want 0", len(evs))
 	}
@@ -389,7 +504,6 @@ func TestGateConfigNoConflictEmitsNothing(t *testing.T) {
 	if _, err := gateconfig.NewClient(s.url, token3, nil).Fetch(context.Background()); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	settleEmission()
 	if evs := unreachableErrors(t, s, sess2["id"].(string)); len(evs) != 0 {
 		t.Errorf("unrestricted credential emitted %d unreachable errors, want 0", len(evs))
 	}

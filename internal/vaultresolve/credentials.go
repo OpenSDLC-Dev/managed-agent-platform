@@ -50,7 +50,7 @@ type Credential struct {
 // egresses literally, which is fail-closed. Error messages carry credential ids,
 // never secret or ciphertext bytes.
 func Credentials(ctx context.Context, q Querier, cipher secrets.Cipher, sessionID string, vaultIDs []string) ([]Credential, error) {
-	winners, err := winnersFor(ctx, q, vaultIDs)
+	winners, err := winnersFor(ctx, q, vaultIDs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -122,6 +122,36 @@ func Credentials(ctx context.Context, q Querier, cipher secrets.Cipher, sessionI
 	return out, nil
 }
 
+// HostRestriction is the non-secret part of a limited credential needed
+// for session-start diagnostics. Runtime access always resolves credentials anew.
+type HostRestriction struct {
+	CredentialID, VaultID, SecretName string
+	AllowedHosts                      []string
+}
+
+func HostRestrictions(ctx context.Context, q Querier, vaultIDs []string) ([]HostRestriction, error) {
+	winners, err := winnersFor(ctx, q, vaultIDs, false)
+	if err != nil {
+		return nil, err
+	}
+	var out []HostRestriction
+	for _, w := range winners {
+		if !w.hasSecret {
+			continue
+		}
+		var doc struct {
+			Networking domain.Networking `json:"networking"`
+		}
+		if err := json.Unmarshal(w.authDoc, &doc); err != nil {
+			return nil, err
+		}
+		if doc.Networking.Type == domain.NetLimited {
+			out = append(out, HostRestriction{CredentialID: w.id, VaultID: w.vaultID, SecretName: w.secretName, AllowedHosts: doc.Networking.AllowedHosts})
+		}
+	}
+	return out, nil
+}
+
 // credRow is one active environment_variable credential that won its secret_name
 // (winnersFor already applied first-vault-wins). authDoc is the row's non-secret
 // auth document, carried so each caller parses only the fields it needs.
@@ -130,28 +160,30 @@ type credRow struct {
 	vaultID    string
 	secretName string
 	authDoc    []byte
+	hasSecret  bool
 	ciphertext []byte
 	keyID      *string
 }
 
-// winnersFor is the single credential-selection rule shared by Bindings and
-// Credentials: it reads the active environment_variable credentials of the
+// winnersFor selects once per name for bindings, gate secrets and warnings.
+// It reads the active environment_variable credentials of the
 // attached (unarchived) vaults and returns the winning row per secret_name, with
 // the first vault in vaultIDs order winning a collision. Reading current rows
 // each call (no cache) is what makes rotation and archive propagate without a
 // session restart (docs/plan/12, D5); the direct v.archived_at guard makes
 // "an archived vault contributes nothing" independent of the archive cascade.
-func winnersFor(ctx context.Context, q Querier, vaultIDs []string) ([]credRow, error) {
+func winnersFor(ctx context.Context, q Querier, vaultIDs []string, withSecrets bool) ([]credRow, error) {
 	if len(vaultIDs) == 0 {
 		return nil, nil
 	}
 	rows, err := q.Query(ctx,
-		`SELECT c.id, c.vault_id, c.auth, c.secret_ciphertext, c.secret_key_id
+		`SELECT c.id, c.vault_id, c.auth, c.secret_ciphertext IS NOT NULL,
+                CASE WHEN $3 THEN c.secret_ciphertext END, CASE WHEN $3 THEN c.secret_key_id END
 		    FROM vault_credentials c
 		    JOIN vaults v ON v.id = c.vault_id
 		  WHERE c.vault_id = ANY($1) AND c.auth_type = 'environment_variable'
 		    AND v.workspace_id = $2 AND c.archived_at IS NULL AND v.archived_at IS NULL`,
-		vaultIDs, workspace.ID(ctx))
+		vaultIDs, workspace.ID(ctx), withSecrets)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +194,7 @@ func winnersFor(ctx context.Context, q Querier, vaultIDs []string) ([]credRow, e
 	byVault := map[string][]credRow{}
 	for rows.Next() {
 		var r credRow
-		if err := rows.Scan(&r.id, &r.vaultID, &r.authDoc, &r.ciphertext, &r.keyID); err != nil {
+		if err := rows.Scan(&r.id, &r.vaultID, &r.authDoc, &r.hasSecret, &r.ciphertext, &r.keyID); err != nil {
 			return nil, err
 		}
 		var doc struct {

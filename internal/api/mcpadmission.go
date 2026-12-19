@@ -25,8 +25,7 @@ func declaredMCPHost(raw, prefix string, index int) (string, error) {
 // have created it to fail one work cycle at a time. A session update that names
 // servers answers the same (#1017). The predicate is the executor's own
 // (egress.MCPServerAdmitted), which still runs before every dial: roster members
-// and hosts stored before #1017 meet no check here, and the environment's policy
-// can change after either check.
+// and hosts stored before #1017 meet no check here.
 //
 // The message is the reference's, recorded for one server; several are joined
 // with ", " in declaration order, which is ours (docs/DIVERGENCES.md). The

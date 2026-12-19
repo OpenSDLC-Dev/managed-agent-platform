@@ -1166,7 +1166,8 @@ func (e *Executor) sessionForRun(ctx context.Context, item *queue.Item) (session
 	var vaultIDs []string
 	var repoSkillsJSON []byte
 	err = tx.QueryRow(ctx,
-		`SELECT s.status, s.archived_at, e.config, s.resolved_agent, s.resources, s.vault_ids,
+		`SELECT s.status, s.archived_at, session_environment_config(e.config, s.networking),
+                s.resolved_agent, s.resources, s.vault_ids,
 		        s.repo_skills
 		   FROM sessions s JOIN environments e ON e.id = s.environment_id
 		  WHERE s.id = $1 FOR UPDATE OF s`,

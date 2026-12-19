@@ -284,8 +284,7 @@ func TestSessionUpdateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 		}
 	}
 
-	// A policy that tightens after the server was stored. A patch to tools alone
-	// names no server and lands. A patch that lists the stored server is judged.
+	// An environment change affects only a session created after the edit.
 	tightens := envWith(t, s, limited([]string{"mcp.context7.com"}, false))
 	sid := createSession(t, s, map[string]any{"environment_id": tightens,
 		"agent": map[string]any{"type": "agent_with_overrides", "id": agentID,
@@ -298,7 +297,19 @@ func TestSessionUpdateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 		map[string]any{"agent": map[string]any{"tools": []any{}}}); status != http.StatusOK {
 		t.Errorf("a patch to tools alone: status %d (body %v)", status, res)
 	}
-	refused(sid, blocked)
+	if status, res := s.do(http.MethodPost, "/v1/sessions/"+sid, naming); status != http.StatusOK {
+		t.Fatalf("original session lost its grant: %d %v", status, res)
+	}
+	later := inStatus(tightens, domain.SessionIdle)
+	refused(later, blocked)
+	if status, res := s.do(http.MethodPost, "/v1/environments/"+tightens,
+		map[string]any{"config": limited([]string{}, true)}); status != http.StatusOK {
+		t.Fatalf("loosen the policy: %d %v", status, res)
+	}
+	refused(later, blocked)
+	if status, res := s.do(http.MethodPost, "/v1/sessions/"+inStatus(tightens, domain.SessionIdle), naming); status != http.StatusOK {
+		t.Fatalf("new session missed its grant: %d %v", status, res)
+	}
 }
 
 func TestMCPHostMustBeQualified(t *testing.T) {
