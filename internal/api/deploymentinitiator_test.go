@@ -125,6 +125,9 @@ func TestScheduledInitiatorMembership(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "removed":
+				// A transient quota refusal must not mask the membership
+				// error or let the disabled schedule continue firing.
+				seedQuota(t, s.tserver, "create", 300)
 				_, err := s.pool.Exec(t.Context(), `UPDATE principals SET status='deactivated' WHERE id=$1`, member)
 				if err != nil {
 					t.Fatal(err)

@@ -515,11 +515,8 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	if err != nil {
 		return "", "", err
 	}
-	if _, err := tx.Exec(ctx, `SAVEPOINT fire`); err != nil {
-		return "", "", err
-	}
 	var created createdSession
-	fireErr := error(nil)
+	fireErr := beginDeploymentFire(ctx, tx)
 	var member bool
 	if err := tx.QueryRow(ctx, `SELECT workspace_can_continue(initiator_principal_id,workspace_id,workspace_grant_generation)
 		FROM deployments WHERE id=$1`, f.deploymentID).Scan(&member); err != nil {

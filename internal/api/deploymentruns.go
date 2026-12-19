@@ -133,10 +133,11 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `SAVEPOINT fire`); err != nil {
-		return nil, err
+	var created createdSession
+	fireErr := beginDeploymentFire(ctx, tx)
+	if fireErr == nil {
+		created, fireErr = s.createSessionInTx(ctx, tx, in)
 	}
-	created, fireErr := s.createSessionInTx(ctx, tx, in)
 	if fireErr != nil {
 		var re *runError
 		if !errors.As(fireErr, &re) {
