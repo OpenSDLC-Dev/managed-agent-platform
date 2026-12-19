@@ -624,14 +624,26 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 		return nil
 	}
 	if spec.Gate != nil {
-		if err := p.checkLocalActivity(ctx, pod); err != nil {
-			return err
-		}
-		// A probe can take two seconds. A readiness change or replacement
-		// in that interval invalidates the decision to retire the gate.
-		current, err := pods.Get(ctx, name, metav1.GetOptions{})
-		if err != nil || current.UID != uid || current.ResourceVersion != pod.ResourceVersion || podReady(current, true) {
-			return nil
+		for {
+			if err := p.checkLocalActivity(ctx, pod); err != nil {
+				return err
+			}
+			// A probe can take two seconds. Never use its observation
+			// after a change of version, identity or readiness.
+			current, err := pods.Get(ctx, name, metav1.GetOptions{})
+			if err != nil || ctx.Err() != nil || current.UID != uid || podReady(current, true) {
+				return nil
+			}
+			if current.ResourceVersion == pod.ResourceVersion {
+				break
+			}
+			// A refused sandbox never restarts. Its sidecar may still
+			// finish between the reads. Repeat the checks on the new
+			// version so the next provision can use a corrected identity.
+			if !refusedSandbox(pod) || !refusedSandbox(current) {
+				return nil
+			}
+			pod = current
 		}
 		for _, c := range pod.Spec.InitContainers {
 			if c.Name != gateContainerName {
@@ -651,6 +663,11 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 		Preconditions:      &metav1.Preconditions{UID: &uid},
 	})
 	return nil
+}
+
+func refusedSandbox(pod *corev1.Pod) bool {
+	term := sandboxTermination(pod)
+	return pod.Spec.RestartPolicy == corev1.RestartPolicyNever && term != nil && term.ExitCode == uidguard.Refused
 }
 
 func sandboxTermination(pod *corev1.Pod) *corev1.ContainerStateTerminated {
