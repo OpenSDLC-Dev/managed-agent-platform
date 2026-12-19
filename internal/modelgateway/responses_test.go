@@ -148,21 +148,23 @@ func TestAResponsesRequestsDefaultMaxTokens(t *testing.T) {
 	}
 }
 
-// thinkingThenCall answers with a signed thinking block and a tool call the
-// first time, and with text once the call's result comes back.
+// The second thinking block has a signature but no visible text.
+const interleavedToolBlocks = `[
+	{"type":"thinking","thinking":"use the tool","signature":"sig-up"},
+	{"type":"tool_use","id":"toolu_1","name":"get_time","input":{"tz":"UTC"}},
+	{"type":"thinking","thinking":"","signature":"sig-next"},
+	{"type":"tool_use","id":"toolu_2","name":"get_time","input":{"tz":"JST"}}]`
+
 func thinkingThenCall(w http.ResponseWriter, _ *http.Request, c fakeCall) {
 	if strings.Contains(string(c.Raw), "tool_result") {
 		writeBody(w, 200, fmt.Sprintf(`{"id":"msg_2","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":"noon"}],"stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":1}}`, c.Model))
 		return
 	}
-	writeBody(w, 200, fmt.Sprintf(`{"id":"msg_1","type":"message","role":"assistant","model":%q,"content":[
-		{"type":"thinking","thinking":"use the tool","signature":"sig-up"},
-		{"type":"tool_use","id":"toolu_1","name":"get_time","input":{"tz":"UTC"}}],"stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":4}}`, c.Model))
+	writeBody(w, 200, fmt.Sprintf(`{"id":"msg_1","type":"message","role":"assistant","model":%q,"content":%s,"stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":4}}`, c.Model, interleavedToolBlocks))
 }
 
-// A tool loop keeps its thinking: the reasoning item a Response carries,
-// sent back as input with the call's output, reaches the deployment that
-// produced it as the thinking block it was, its own signature restored.
+// A client can put each result immediately after its call. The next upstream
+// request must restore the complete assistant turn before both results.
 func TestAResponsesToolLoopKeepsItsThinking(t *testing.T) {
 	e := newEnv(t)
 	f := newFake(t, thinkingThenCall)
@@ -181,18 +183,21 @@ func TestAResponsesToolLoopKeepsItsThinking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Output) != 2 || r.Output[0].Type != "reasoning" || r.Output[0].EncryptedContent != "mapgw1."+d.ID+".sig-up" ||
-		r.Output[1].Type != "function_call" || r.Output[1].CallID != "toolu_1" || r.Output[1].Arguments.OfString != `{"tz":"UTC"}` {
+	if len(r.Output) != 4 || r.Output[0].Type != "reasoning" || r.Output[0].EncryptedContent != "mapgw1."+d.ID+".sig-up" ||
+		r.Output[1].Type != "function_call" || r.Output[1].CallID != "toolu_1" || r.Output[1].Arguments.OfString != `{"tz":"UTC"}` ||
+		r.Output[2].Type != "reasoning" || r.Output[2].EncryptedContent != "mapgw1."+d.ID+".sig-next" ||
+		r.Output[3].Type != "function_call" || r.Output[3].CallID != "toolu_2" || r.Output[3].Arguments.OfString != `{"tz":"JST"}` {
 		t.Fatalf("first answer: %s", r.RawJSON())
 	}
-	var input []responses.ResponseInputItemUnionParam
-	input = append(input, responses.ResponseInputItemParamOfMessage("hello", responses.EasyInputMessageRoleUser))
+	input := []responses.ResponseInputItemUnionParam{responses.ResponseInputItemParamOfMessage("hello", responses.EasyInputMessageRoleUser)}
 	for _, o := range r.Output {
 		input = append(input, asInput(t, o))
+		if o.Type == "function_call" {
+			result := responses.ResponseInputItemParamOfFunctionCallOutput("answer-" + o.CallID)
+			result.OfFunctionCallOutput.CallID = openai.String(o.CallID)
+			input = append(input, result)
+		}
 	}
-	result := responses.ResponseInputItemParamOfFunctionCallOutput("12:00")
-	result.OfFunctionCallOutput.CallID = openai.String("toolu_1")
-	input = append(input, result)
 	second := responses.ResponseNewParams{Model: "fast", Tools: first.Tools, Input: responses.ResponseNewParamsInputUnion{OfInputItemList: input}}
 	r, err = cl.Responses.New(context.Background(), second)
 	if err != nil {
@@ -201,17 +206,18 @@ func TestAResponsesToolLoopKeepsItsThinking(t *testing.T) {
 	if r.OutputText() != "noon" {
 		t.Errorf("second answer: %s", r.RawJSON())
 	}
-	var sent struct {
-		Messages []struct {
-			Role    string           `json:"role"`
-			Content []map[string]any `json:"content"`
-		} `json:"messages"`
+	calls := f.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("got %d upstream calls, want two", len(calls))
 	}
-	_ = json.Unmarshal(f.recorded()[1].Raw, &sent)
-	if len(sent.Messages) != 3 || sent.Messages[1].Role != "assistant" || len(sent.Messages[1].Content) != 2 ||
-		sent.Messages[1].Content[0]["type"] != "thinking" || sent.Messages[1].Content[0]["signature"] != "sig-up" ||
-		sent.Messages[1].Content[0]["thinking"] != "use the tool" || sent.Messages[2].Content[0]["type"] != "tool_result" {
-		t.Errorf("second upstream call: %s", f.recorded()[1].Raw)
+	want := decoded(t, []byte(`[
+		{"role":"user","content":[{"type":"text","text":"hello"}]},
+		{"role":"assistant","content":`+interleavedToolBlocks+`},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"toolu_1","content":"answer-toolu_1"},
+			{"type":"tool_result","tool_use_id":"toolu_2","content":"answer-toolu_2"}]}]`))
+	if got := decoded(t, calls[1].Body["messages"]); !reflect.DeepEqual(got, want) {
+		t.Errorf("second upstream messages = %v, want %v", got, want)
 	}
 }
 

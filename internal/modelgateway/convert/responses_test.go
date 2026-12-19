@@ -267,6 +267,45 @@ func TestResponsesRequestNoMessages(t *testing.T) {
 	}
 }
 
+func TestResponsesRequestInterleavedReasoning(t *testing.T) {
+	const first = `{"type":"function_call","id":"fc_0123456789abcdefghjkmnpq_0","call_id":"c","name":"f","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c","output":"yes"}`
+	const same = "rs_0123456789abcdefghjkmnpq_1"
+	for _, tc := range []struct {
+		name, id, intervening string
+		join                  bool
+	}{
+		{"same response", same, "", true},
+		{"other response", "rs_rstvwxyz0123456789abcdef_0", "", false},
+		{"unrecognized id", "rs_history_1", "", false},
+		{"no id", "", "", false},
+		{"user text", same, `{"role":"user","content":"next"},`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := ""
+			if tc.id != "" {
+				id = `"id":"` + tc.id + `",`
+			}
+			item := `{"type":"reasoning",` + id + `"encrypted_content":"mapgw1.data","summary":[]}`
+			got, _ := responsesRequest(t, `{"model":"m","input":[`+first+`,`+tc.intervening+item+`]}`)
+			messages := got["messages"].([]any)
+			count, at := 3, 2
+			if tc.join {
+				count, at = 2, 0
+			}
+			if len(messages) != count {
+				t.Fatalf("messages = %v, want %d", messages, count)
+			}
+			turn := messages[at].(map[string]any)
+			content := turn["content"].([]any)
+			want := decoded(t, `{"type":"redacted_thinking","data":"mapgw1.data"}`)
+			if turn["role"] != "assistant" || len(content) == 0 || !reflect.DeepEqual(content[len(content)-1], want) {
+				t.Errorf("reasoning misplaced in %v", messages)
+			}
+		})
+	}
+}
+
 // Calls a client records each beside its output join the turn they came
 // from when their ids name one Response, as the gateway's ids do, so the
 // turn keeps the thinking it began with; calls whose ids name different

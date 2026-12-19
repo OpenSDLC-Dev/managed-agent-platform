@@ -437,13 +437,9 @@ func responseOf(id string) string {
 // tool_use. A system or developer message is system text, as Messages takes
 // none among its messages.
 //
-// A client may record each call beside its output, where a Response lists
-// a turn's calls together: a function_call whose id names the Response the
-// assistant turn before a user turn of nothing but tool results came from
-// joins that turn, its output that user turn, so the turn keeps the
-// thinking it began with, which Messages requires of a tool loop's last
-// one. A call whose id names another Response, or that has no id the
-// gateway wrote, is a turn of its own.
+// A client may record each call beside its output. Keep calls and any
+// intervening reasoning in the same assistant turn when their item ids
+// name the same Response and only tool results intervene.
 //
 // A reasoning item is one the gateway answered, read back: its
 // encrypted_content is the thinking block's signature when the item has a
@@ -475,6 +471,15 @@ func responsesInput(raw json.RawMessage) ([]string, []*turn, error) {
 		}
 		t.Content = append(t.Content, block)
 	}
+	addCallOrReasoning := func(id string, block any) {
+		from := responseOf(id)
+		if n := len(msgs); n >= 2 && from != "" && msgs[n-2].from == from &&
+			msgs[n-1].results == len(msgs[n-1].Content) {
+			msgs[n-2].Content = append(msgs[n-2].Content, block)
+			return
+		}
+		add("assistant", block, false, from)
+	}
 	for i, it := range items {
 		typ, _ := text(it, "type")
 		id, _ := text(it, "id")
@@ -500,14 +505,7 @@ func responsesInput(raw json.RawMessage) ([]string, []*turn, error) {
 			if err != nil {
 				return nil, nil, fmt.Errorf("input[%d]%w", i, err)
 			}
-			// The last turn nothing but tool results — a user turn — and the
-			// one before it from the call's Response.
-			if n := len(msgs); n >= 2 && responseOf(id) != "" && msgs[n-2].from == responseOf(id) &&
-				msgs[n-1].results == len(msgs[n-1].Content) {
-				msgs[n-2].Content = append(msgs[n-2].Content, b)
-				continue
-			}
-			add("assistant", b, false, responseOf(id))
+			addCallOrReasoning(id, b)
 		case "function_call_output":
 			b, err := toolResult(it)
 			if err != nil {
@@ -520,7 +518,7 @@ func responsesInput(raw json.RawMessage) ([]string, []*turn, error) {
 				return nil, nil, fmt.Errorf("input[%d]%w", i, err)
 			}
 			if b != nil {
-				add("assistant", b, false, responseOf(id))
+				addCallOrReasoning(id, b)
 			}
 		case "item_reference":
 			return nil, nil, fmt.Errorf("input[%d]: an item_reference names a stored item, and the gateway stores none", i)
