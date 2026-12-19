@@ -3,6 +3,8 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -84,7 +86,18 @@ func TestExecutorGateNetworkSettings(t *testing.T) {
 			t.Errorf("membership %q pin %q: %v, want %q", tc.membership, tc.pin, err, tc.want)
 		}
 	}
-	k, err := backend.New(backend.Config{Backend: "k8s"})
+	// The non-Docker control must work without a developer kubeconfig.
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: test, cluster: {server: "http://127.0.0.1:1"}}]
+contexts: [{name: test, context: {cluster: test}}]
+current-context: test
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SANDBOX_DOCKER_GATE_REQUIRE_MEMBER", "invalid")
+	k, err := backend.New(backend.Config{Backend: "k8s", K8sKubeconfig: kubeconfig})
 	if err != nil {
 		t.Fatal(err)
 	}
