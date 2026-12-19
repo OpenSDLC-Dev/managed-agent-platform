@@ -116,9 +116,9 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("GET "+cliAuthorizePath, s.cliAuthorize)
 	mux.HandleFunc("POST "+cliAuthorizePath, s.cliAuthorize)
 	mux.HandleFunc("POST "+cliTokenPath, s.cliToken)
-	mux.HandleFunc("GET /v1/organizations/workspaces", s.handle(identity.RoleAdmin, cliAdminRead(s.cliWorkspaces)))
-	mux.HandleFunc("GET /v1/organizations/api_keys", noStore(s.handle(identity.RoleAdmin, cliAdminRead(s.listAdminAPIKeys))))
-	mux.HandleFunc("GET /v1/organizations/api_keys/{id}", noStore(s.handle(identity.RoleAdmin, cliAdminRead(s.getAdminAPIKey))))
+	mux.HandleFunc("GET /v1/organizations/workspaces", cliAdminRead(s.handle(identity.RoleAdmin, s.cliWorkspaces)))
+	mux.HandleFunc("GET /v1/organizations/api_keys", noStore(cliAdminRead(s.handle(identity.RoleAdmin, s.listAdminAPIKeys))))
+	mux.HandleFunc("GET /v1/organizations/api_keys/{id}", noStore(cliAdminRead(s.handle(identity.RoleAdmin, s.getAdminAPIKey))))
 
 	mux.HandleFunc("POST /v1/agents", s.handle(identity.RoleDeveloper, s.createAgent))
 	mux.HandleFunc("GET /v1/agents", s.handle(identity.RoleDeveloper, s.listAgents))
@@ -157,13 +157,13 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 
 	mux.HandleFunc("POST /v1/sessions/{id}/events", s.handle(identity.RoleDeveloper, s.sendSessionEvents))
 	mux.HandleFunc("GET /v1/sessions/{id}/events", s.handle(identity.RoleDeveloper, s.listSessionEvents))
-	mux.HandleFunc("GET /v1/sessions/{id}/events/stream", roleGate(identity.RoleDeveloper, s.streamSessionEvents))
+	mux.HandleFunc("GET /v1/sessions/{id}/events/stream", s.resourceHandler(identity.RoleDeveloper, s.streamSessionEvents))
 
 	mux.HandleFunc("GET /v1/sessions/{id}/threads", s.handle(identity.RoleDeveloper, s.listThreads))
 	mux.HandleFunc("GET /v1/sessions/{id}/threads/{tid}", s.handle(identity.RoleDeveloper, s.getThread))
 	mux.HandleFunc("POST /v1/sessions/{id}/threads/{tid}/archive", s.handle(identity.RoleDeveloper, s.archiveThread))
 	mux.HandleFunc("GET /v1/sessions/{id}/threads/{tid}/events", s.handle(identity.RoleDeveloper, s.listThreadEvents))
-	mux.HandleFunc("GET /v1/sessions/{id}/threads/{tid}/stream", roleGate(identity.RoleDeveloper, s.streamThreadEvents))
+	mux.HandleFunc("GET /v1/sessions/{id}/threads/{tid}/stream", s.resourceHandler(identity.RoleDeveloper, s.streamThreadEvents))
 
 	mux.HandleFunc("GET /v1/sessions/{id}/resources", s.handle(identity.RoleDeveloper, s.listSessionResources))
 	mux.HandleFunc("POST /v1/sessions/{id}/resources", s.handle(identity.RoleDeveloper, s.addSessionResource))
@@ -195,13 +195,13 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("GET /v1/skills/{id}/versions", s.handle(identity.RoleDeveloper, s.listSkillVersions))
 	mux.HandleFunc("GET /v1/skills/{id}/versions/{version}", s.handle(identity.RoleDeveloper, s.getSkillVersion))
 	mux.HandleFunc("DELETE /v1/skills/{id}/versions/{version}", s.handle(identity.RoleDeveloper, s.deleteSkillVersion))
-	mux.HandleFunc("GET /v1/skills/{id}/versions/{version}/content", roleGate(identity.RoleDeveloper, s.downloadSkillVersion)) // streams the archive; not a typed handler
+	mux.HandleFunc("GET /v1/skills/{id}/versions/{version}/content", s.resourceHandler(identity.RoleDeveloper, s.downloadSkillVersion)) // streams the archive; not a typed handler
 
 	mux.HandleFunc("POST /v1/files", s.handle(identity.RoleDeveloper, s.createFile))
 	mux.HandleFunc("GET /v1/files", s.handle(identity.RoleDeveloper, s.listFiles))
 	mux.HandleFunc("GET /v1/files/{id}", s.handle(identity.RoleDeveloper, s.getFile))
 	mux.HandleFunc("DELETE /v1/files/{id}", s.handle(identity.RoleDeveloper, s.deleteFile))
-	mux.HandleFunc("GET /v1/files/{id}/content", roleGate(identity.RoleDeveloper, s.downloadFile)) // streams the object; not a typed handler
+	mux.HandleFunc("GET /v1/files/{id}/content", s.resourceHandler(identity.RoleDeveloper, s.downloadFile)) // streams the object; not a typed handler
 
 	mux.HandleFunc("POST /v1/memory_stores", s.handle(identity.RoleDeveloper, s.createMemoryStore))
 	mux.HandleFunc("GET /v1/memory_stores", s.handle(identity.RoleDeveloper, s.listMemoryStores))
@@ -773,18 +773,14 @@ func roleGate(min identity.Role, h http.HandlerFunc) http.HandlerFunc {
 // predicate while matching its ServeMux registration. The completeness test
 // requires real roles on resource routes and RoleNone on work/gate routes.
 func (s *server) handle(min identity.Role, fn func(*http.Request) (any, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if err := requireRole(r.Context(), min); err != nil {
-			writeError(w, r, err)
-			return
-		}
-		v, err := fn(withWriteFloor(r, min))
+	return s.resourceHandler(min, func(w http.ResponseWriter, r *http.Request) {
+		v, err := fn(r)
 		if err != nil {
 			writeError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, v)
-	}
+	})
 }
 
 // handleNoContent adapts a typed handler whose success carries no body: the

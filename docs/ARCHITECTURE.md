@@ -42,6 +42,8 @@ The domain uses Anthropic-native types and the Go standard library. Protocol con
 
 Public credentials are bound to a workspace. Browser sessions can select one of their principal's active workspaces. Model usage is attributed to the originating workspace and the deployment that served the call. Start a new page walk after upgrading to workspace-bound pagination. [Two-workspace acceptance](../internal/api/workspaceclients_test.go) · [workspace SQL checks](../internal/api/scopematrix_test.go) · [accounting and budget decisions](./plan/79_session-cost-budget.md)
 
+The [management API](../internal/api/managementrate.go) shares three 60-second request limits across an organization's workspaces and API replicas. Resource creation gets 300 requests, other management calls get 1,200 and the memory store API has its own 30,000. Each window starts on its first request. A 429 includes `Retry-After` in seconds. A manual or scheduled deployment run uses one creation slot and records a failed run when throttled. The next scheduled occurrence remains eligible.
+
 ### Workspace administration
 
 Organization administrators create and archive workspaces. Workspace administrators manage grants within their workspace. Archiving stops new work while preserving the workspace ID and its usage history. [Administration contracts](../internal/api/workspacemanagement_test.go) · [membership contracts](../internal/api/workspacemembership_test.go)

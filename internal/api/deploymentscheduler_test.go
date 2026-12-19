@@ -745,88 +745,99 @@ func TestSchedulerPausingTypesMatchTheMigrationCheck(t *testing.T) {
 	}
 }
 
-// The auto-pause deadlock, resolved as a lost race: a loser blocked on the
-// winner's uncommitted claim still holds FOR SHARE on the deployment row, so
-// a winner whose classified failure reaches the auto-pause UPDATE waits on
-// that share lock — a cycle Postgres breaks with 40P01 against either side.
-// Both ticks must return nil, and the occurrence must still settle: whichever
-// side survives (or the next entrant, when the winner was the victim)
-// records the error run and pauses the deployment.
-func TestSchedulerAutoPauseDeadlockResolvesCleanly(t *testing.T) {
-	s := newTestServer(t)
-	agentID, envID := fixture(t, s)
-	deplID := createDeployment(t, s, scheduledBody(agentID, envID, "0 12 * * *", "UTC"))["id"].(string)
-	occurrence := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
-	setResumedAt(t, s, deplID, occurrence.Add(-time.Hour))
-	if code, res := s.do(http.MethodPost, "/v1/environments/"+envID+"/archive", nil); code != http.StatusOK {
-		t.Fatalf("archive environment: %d %v", code, res)
-	}
+func TestSchedulerAutoPauseSerializesClaimants(t *testing.T) {
+	checkAutoPauseClaim(t, false)
+}
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var held bool
-	restoreHook := api.SetDeploymentFireHookInFireForTest(func() error {
-		if !held {
-			held = true
+func TestManualRunDuringScheduledAutoPause(t *testing.T) {
+	checkAutoPauseClaim(t, true)
+}
+
+// Hold the scheduler after claiming an occurrence that will fail and
+// pause its deployment. A contender must wait at the deployment, without
+// holding a shared lock that would block that pause.
+func checkAutoPauseClaim(t *testing.T, manual bool) {
+	t.Helper()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	id := createDeployment(t, s, scheduledBody(agent, env, "0 12 * * *", "UTC"))["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	if code, body := s.do("POST", "/v1/environments/"+env+"/archive", nil); code != http.StatusOK {
+		t.Fatalf("archive: %d %v", code, body)
+	}
+	seedQuota(t, s, "create", 298)
+	key := s.managementKey()
+	entered, release := make(chan struct{}), make(chan struct{})
+	restore := api.SetDeploymentFireHookInFireForTest(func() error {
+		select {
+		case <-entered:
+		default:
 			close(entered)
-			<-release
 		}
+		<-release
 		return nil
 	})
-	defer restoreHook()
-
-	winnerErr := make(chan error, 1)
-	go func() {
-		winnerErr <- api.SchedulerTick(context.Background(), s.pool, occurrence.Add(2*time.Second))
-	}()
-	<-entered
-
-	loserErr := make(chan error, 1)
-	go func() {
-		loserErr <- api.SchedulerTick(context.Background(), s.pool, occurrence.Add(3*time.Second))
-	}()
-	// Release the winner only once the loser is genuinely blocked on the
-	// claim — the deadlock needs both waiters in place.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var waiting int
-		if err := s.pool.QueryRow(t.Context(), `
-			SELECT count(*) FROM pg_stat_activity
-			 WHERE datname = current_database() AND wait_event_type = 'Lock'
-			   AND query LIKE '%INSERT INTO deployment_runs%'`).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting >= 1 {
+	defer restore()
+	tick := func(offset time.Duration) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- api.SchedulerTick(t.Context(), s.pool, at.Add(offset)) }()
+		return done
+	}
+	first := tick(time.Second)
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("schedule quit early: %v", err)
+	case <-time.After(10 * time.Second):
+		close(release)
+		<-first
+		t.Fatal("scheduler did not start")
+	}
+	var req <-chan reply
+	var other <-chan error
+	if manual {
+		req = s.sendAsync("POST", "/v1/deployments/"+id+"/run", nil, map[string]string{"x-api-key": key})
+	} else {
+		other = tick(2 * time.Second)
+	}
+	var waiting string
+	var waitErr error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		waitErr = s.pool.QueryRow(t.Context(), `SELECT coalesce((SELECT query FROM pg_stat_activity
+    WHERE datname=current_database() AND wait_event_type='Lock'
+    AND (query LIKE '%take_management_request%' OR query LIKE '%FROM deployments%' OR query LIKE '%INSERT INTO deployment_runs%') LIMIT 1),'')`).Scan(&waiting)
+		if waitErr != nil || waiting != "" {
 			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the second caller never blocked on the claim")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	close(release)
-
-	if err := <-winnerErr; err != nil {
-		t.Errorf("the winning tick returned %v, want nil — a deadlock victim is a lost race", err)
+	if err := <-first; err != nil {
+		t.Error(err)
 	}
-	if err := <-loserErr; err != nil {
-		t.Errorf("the losing tick returned %v, want nil — a deadlock victim is a lost race", err)
+	if waitErr != nil || !strings.Contains(waiting, "FROM deployments") {
+		t.Errorf("expected deployment lock, saw %q (%v)", waiting, waitErr)
 	}
-
-	// Whichever side survived, the occurrence settles: run a follow-up tick
-	// for the case where both transactions were torn down before settling.
-	if err := api.SchedulerTick(t.Context(), s.pool, occurrence.Add(30*time.Second)); err != nil {
-		t.Fatalf("follow-up tick: %v", err)
+	wantUsed := 299
+	if manual {
+		wantUsed++
+		got := awaitReply(t, req)
+		if got.err != nil || got.code != http.StatusOK || !strings.Contains(got.body, "environment_archived_error") {
+			t.Errorf("manual: %d %s (%v)", got.code, got.body, got.err)
+		}
+	} else if err := <-other; err != nil {
+		t.Error(err)
 	}
-	runs := scheduledRuns(t, s, deplID)
-	if len(runs) != 1 {
-		t.Fatalf("got %d runs, want exactly 1 — the deadlock must not duplicate or drop the occurrence", len(runs))
+	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].errType == nil || *runs[0].errType != "environment_archived_error" {
+		t.Errorf("scheduled: %+v", runs)
 	}
-	if runs[0].errType == nil || *runs[0].errType != "environment_archived_error" {
-		t.Errorf("error_type = %v, want environment_archived_error", runs[0].errType)
+	if code, d := s.do("GET", "/v1/deployments/"+id, nil); code != http.StatusOK || d["status"] != "paused" {
+		t.Errorf("expected paused, got %d %v", code, d["status"])
 	}
-	if code, d := s.do(http.MethodGet, "/v1/deployments/"+deplID, nil); code != http.StatusOK || d["status"] != "paused" {
-		t.Errorf("deployment = %d %v, want paused", code, d["status"])
+	var used int
+	if err := s.pool.QueryRow(t.Context(), `SELECT requests FROM management_rate_windows WHERE org_id='default' AND bucket='create'`).Scan(&used); err != nil || used != wantUsed {
+		t.Fatalf("charged %d, want %d: %v", used, wantUsed, err)
 	}
 }
 
@@ -1060,5 +1071,42 @@ func TestSchedulerColdStartBacklogIsBoundedAndSaturates(t *testing.T) {
 	}
 	if got := skippedCount(t, collect()); got != int64(api.DeploymentSkipScanCapForTest()) {
 		t.Errorf("occurrences.skipped = %d, want the saturated cap %d", got, api.DeploymentSkipScanCapForTest())
+	}
+}
+
+func TestSchedulerQuotaLockError(t *testing.T) {
+	restore := api.SetDeploymentLockWaitForTest(120 * time.Millisecond)
+	defer restore()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	id := createDeployment(t, s, scheduledBody(agent, env, "0 12 * * *", "UTC"))["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	seedQuota(t, s, "create", 299)
+	ctx := t.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM management_rate_windows WHERE org_id='default' AND bucket='create' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	err = api.SchedulerTick(ctx, s.pool, at.Add(time.Second))
+	var dbErr *pgconn.PgError
+	if !errors.As(err, &dbErr) || dbErr.Code != "55P03" {
+		t.Errorf("quota lock error: %v, want 55P03", err)
+	}
+	if runs := scheduledRuns(t, s, id); len(runs) != 0 {
+		t.Fatalf("failed tick wrote a run: %+v", runs)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.SchedulerTick(ctx, s.pool, at.Add(15*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].sessionID == nil {
+		t.Fatalf("lost quota or claim on retry: %+v", runs)
 	}
 }

@@ -484,3 +484,7 @@ func EnvironmentKeyRefusalsForTest() map[string]EnvironmentKeyRefusal {
 	}
 	return out
 }
+
+func SchedulerTickWithBlobs(ctx context.Context, pool *pgxpool.Pool, now time.Time, blobs blob.Store) error {
+	return newServer(pool, blobs, nil).deploymentTick(ctx, now)
+}
