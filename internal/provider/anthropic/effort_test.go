@@ -12,6 +12,21 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 )
 
+func checkMessageOption(t *testing.T, body map[string]any, key, field, want string) {
+	t.Helper()
+	raw, sent := body[key]
+	if want == "" {
+		if sent {
+			t.Errorf("unexpected %s = %v", key, raw)
+		}
+		return
+	}
+	obj, _ := raw.(map[string]any)
+	if obj[field] != want {
+		t.Errorf("%s.%s = %v, want %q", key, field, obj[field], want)
+	}
+}
+
 func TestGenerateEffort(t *testing.T) {
 	for _, effort := range []domain.ModelEffort{"", "low", "medium", "high", "xhigh", "max"} {
 		t.Run(string(effort), func(t *testing.T) {
@@ -25,19 +40,8 @@ func TestGenerateEffort(t *testing.T) {
 				t.Fatal(err)
 			}
 			collect(t, s)
-			if _, ok := f.gotBody["thinking"]; ok {
-				t.Fatal("sent thinking without opting in")
-			}
-			if effort == "" {
-				if _, ok := f.gotBody["output_config"]; ok {
-					t.Fatalf("omitted effort sent output_config: %v", f.gotBody)
-				}
-			} else {
-				config, _ := f.gotBody["output_config"].(map[string]any)
-				if config["effort"] != string(effort) {
-					t.Fatalf("output_config = %v", config)
-				}
-			}
+			checkMessageOption(t, f.gotBody, "thinking", "type", "")
+			checkMessageOption(t, f.gotBody, "output_config", "effort", string(effort))
 		})
 	}
 }
@@ -46,13 +50,13 @@ func TestLiveModelDefaultsOnWire(t *testing.T) {
 	for _, tc := range []struct {
 		name, thinking, defaultEffort string
 		agentEffort                   domain.ModelEffort
-		wantEffort                    any
+		wantEffort                    string
 	}{
 		{"default", "adaptive", "high", "", "high"},
 		{"agent override", "adaptive", "high", "low", "low"},
-		{"thinking only", "adaptive", "", "", nil},
+		{"thinking only", "adaptive", "", "", ""},
 		{"effort only", "", "high", "", "high"},
-		{"unset", "", "", "", nil},
+		{"unset", "", "", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeServer{t: t, sse: []string{
@@ -81,17 +85,11 @@ func TestLiveModelDefaultsOnWire(t *testing.T) {
 			}
 			defer s.Close()
 			collect(t, s)
-			thinking, _ := f.gotBody["thinking"].(map[string]any)
-			config, _ := f.gotBody["output_config"].(map[string]any)
 			if got := f.gotBody["model"]; got != "upstream-model" {
 				t.Errorf("model = %v, want upstream-model", got)
 			}
-			if (tc.thinking == "" && thinking != nil) || (tc.thinking != "" && thinking["type"] != tc.thinking) {
-				t.Errorf("thinking = %v, want %q", thinking, tc.thinking)
-			}
-			if config["effort"] != tc.wantEffort || (tc.wantEffort == nil && config != nil) {
-				t.Errorf("output_config = %v, want effort %v", config, tc.wantEffort)
-			}
+			checkMessageOption(t, f.gotBody, "thinking", "type", tc.thinking)
+			checkMessageOption(t, f.gotBody, "output_config", "effort", tc.wantEffort)
 		})
 	}
 }
