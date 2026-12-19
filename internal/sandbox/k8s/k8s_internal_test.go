@@ -293,7 +293,7 @@ func TestAdmissionDoesNotInferIdentityFromAnImageExit(t *testing.T) {
 		Hardening: sandbox.Hardening{RunAsUser: &safe}}
 	resource := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, spec)
 	resource.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 77}}
-	err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true)
+	err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true, &refusalHistory{})
 	if err == nil || !strings.Contains(err.Error(), "possible reserved gate UID") {
 		t.Fatalf("image startup exit 77: %v", err)
 	}

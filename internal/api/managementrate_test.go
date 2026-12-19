@@ -1,7 +1,9 @@
 package api_test
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -446,12 +449,45 @@ func TestDeploymentQuotaRefusesBeforeSessionWork(t *testing.T) {
 	}
 }
 
-func TestDeploymentRubricQuotaRollback(t *testing.T) {
-	t.Run("scheduled_lock_timeout", func(t *testing.T) { checkDeploymentRubricRollback(t, false) })
-	t.Run("manual_settlement_failure", func(t *testing.T) { checkDeploymentRubricRollback(t, true) })
+// The in-memory store normally ignores cancellation. Exercise a backend
+// that respects deadlines for the direct fallback after a queue timeout.
+type deadlineRubricStore struct{ blob.Store }
+
+type lostRubricReply struct{ blob.Store }
+
+func (s lostRubricReply) Put(ctx context.Context, key string, src io.Reader, size int64, contentType string) error {
+	if err := s.Store.Put(ctx, key, src, size, contentType); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
 }
 
-func checkDeploymentRubricRollback(t *testing.T, manual bool) {
+func (s deadlineRubricStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.Delete(ctx, key)
+}
+
+type rubricFailure struct {
+	name                                          string
+	manual, interrupt, blockQueue, loseWriteReply bool
+}
+
+func TestDeploymentRubricQuotaRollback(t *testing.T) {
+	for _, tc := range []rubricFailure{
+		{name: "scheduled_lock_timeout"},
+		{name: "manual_settlement_failure", manual: true},
+		{name: "cancelled", interrupt: true},
+		{name: "queue_timeout", blockQueue: true},
+		{name: "cancelled_queue_timeout", interrupt: true, blockQueue: true},
+		{name: "lost_write_reply", loseWriteReply: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkDeploymentRubricRollback(t, tc) })
+	}
+}
+
+func checkDeploymentRubricRollback(t *testing.T, tc rubricFailure) {
 	t.Helper()
 	s := newTestServer(t)
 	agent, env := fixture(t, s)
@@ -464,7 +500,12 @@ func checkDeploymentRubricRollback(t *testing.T, manual bool) {
 	seedQuota(t, s, "create", 299)
 	before := sessionCount(t, s)
 	ctx := t.Context()
-	if manual {
+	if tc.loseWriteReply {
+		err := api.SchedulerTickWithBlobs(ctx, s.pool, at.Add(time.Second), lostRubricReply{s.blobs})
+		if !errors.Is(err, io.ErrUnexpectedEOF) || s.blobs.Len() != 2 {
+			t.Fatalf("expected lost write response after snapshot: %v", err)
+		}
+	} else if tc.manual {
 		// Fail the settlement after the session and its charge have succeeded.
 		if _, err := s.pool.Exec(ctx, `ALTER TABLE deployment_runs ADD CONSTRAINT reject_settlement CHECK (session_id IS NULL)`); err != nil {
 			t.Fatal(err)
@@ -476,8 +517,11 @@ func checkDeploymentRubricRollback(t *testing.T, manual bool) {
 			t.Fatal(err)
 		}
 	} else {
-		restore := api.SetDeploymentLockWaitForTest(200 * time.Millisecond)
-		defer restore()
+		wait := 200 * time.Millisecond
+		if tc.interrupt {
+			wait = 5 * time.Second
+		}
+		t.Cleanup(api.SetDeploymentLockWaitForTest(wait))
 		block, err := s.pool.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -486,10 +530,33 @@ func checkDeploymentRubricRollback(t *testing.T, manual bool) {
 		if _, err := block.Exec(ctx, `SELECT 1 FROM management_rate_windows WHERE org_id='default' AND bucket='create' FOR UPDATE`); err != nil {
 			t.Fatal(err)
 		}
-		err = api.SchedulerTickWithBlobs(ctx, s.pool, at.Add(time.Second), s.blobs)
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-			t.Fatalf("quota lock error: %v", err)
+		if tc.blockQueue {
+			t.Cleanup(api.SetObjectDeleteCallBudgetForTest(400 * time.Millisecond))
+			if _, err := block.Exec(ctx, "LOCK TABLE pending_object_deletes IN ACCESS EXCLUSIVE MODE"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tick := func(call context.Context) error {
+			return api.SchedulerTickWithBlobs(call, s.pool, at.Add(time.Second), deadlineRubricStore{s.blobs})
+		}
+		if tc.interrupt {
+			fire, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- tick(fire) }()
+			waitForWorkspaceLock(t, s.pool, int(block.Conn().PgConn().PID()))
+			if s.blobs.Len() != 2 {
+				t.Error("quota wait did not follow the file write")
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled fire: %v", err)
+			}
+		} else {
+			var pgErr *pgconn.PgError
+			if err := tick(ctx); !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("quota lock error: %v", err)
+			}
 		}
 		if err := block.Rollback(ctx); err != nil {
 			t.Fatal(err)
@@ -502,7 +569,12 @@ func checkDeploymentRubricRollback(t *testing.T, manual bool) {
 	if runs != 0 || used != 299 || sessionCount(t, s) != before {
 		t.Fatalf("failed attempt left %d runs, %d charges and %d sessions", runs, used, sessionCount(t, s)-before)
 	}
-	if keys := pendingKeys(t, s.pool); len(keys) != 1 || !strings.HasPrefix(keys[0], "outcomes/") || !strings.HasSuffix(keys[0], "/rubric") {
+	keys := pendingKeys(t, s.pool)
+	if tc.blockQueue {
+		if len(keys) != 0 || s.blobs.Len() != 1 {
+			t.Errorf("failed direct cleanup: %d objects, %d pending", s.blobs.Len(), len(keys))
+		}
+	} else if len(keys) != 1 || !strings.HasPrefix(keys[0], "outcomes/") || !strings.HasSuffix(keys[0], "/rubric") {
 		t.Errorf("untracked rollback: %d objects, %d pending", s.blobs.Len(), len(keys))
 	}
 	startSweeper(t, s, s.blobs)
@@ -510,7 +582,7 @@ func checkDeploymentRubricRollback(t *testing.T, manual bool) {
 	if n := s.blobs.Len(); n != 1 {
 		t.Errorf("leaked uncommitted rubric: got %d objects, want just the upload", n)
 	}
-	if manual {
+	if tc.manual {
 		if run := runDeployment(t, s, id); run["session_id"] == nil {
 			t.Fatalf("retry: %v", run)
 		}

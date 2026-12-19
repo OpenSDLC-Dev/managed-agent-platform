@@ -753,9 +753,8 @@ func TestManualRunDuringScheduledAutoPause(t *testing.T) {
 	checkAutoPauseClaim(t, true)
 }
 
-// Hold the scheduler after claiming an occurrence that will fail and
-// pause its deployment. A contender must wait at the deployment, without
-// holding a shared lock that would block that pause.
+// A competing scheduler must wait without blocking the first one's
+// auto-pause. A manual run may complete before that pause.
 func checkAutoPauseClaim(t *testing.T, manual bool) {
 	t.Helper()
 	s := newTestServer(t)
@@ -794,39 +793,45 @@ func checkAutoPauseClaim(t *testing.T, manual bool) {
 		<-first
 		t.Fatal("scheduler did not start")
 	}
-	var req <-chan reply
-	var other <-chan error
-	if manual {
-		req = s.sendAsync("POST", "/v1/deployments/"+id+"/run", nil, map[string]string{"x-api-key": key})
-	} else {
-		other = tick(2 * time.Second)
-	}
-	var waiting string
-	var waitErr error
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		waitErr = s.pool.QueryRow(t.Context(), `SELECT coalesce((SELECT query FROM pg_stat_activity
-    WHERE datname=current_database() AND wait_event_type='Lock'
-    AND (query LIKE '%take_management_request%' OR query LIKE '%FROM deployments%' OR query LIKE '%INSERT INTO deployment_runs%') LIMIT 1),'')`).Scan(&waiting)
-		if waitErr != nil || waiting != "" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	close(release)
-	if err := <-first; err != nil {
-		t.Error(err)
-	}
-	if waitErr != nil || !strings.Contains(waiting, "FROM deployments") {
-		t.Errorf("expected deployment lock, saw %q (%v)", waiting, waitErr)
-	}
+
 	wantUsed := 299
 	if manual {
 		wantUsed++
-		got := awaitReply(t, req)
+		req := s.sendAsync("POST", "/v1/deployments/"+id+"/run", nil, map[string]string{"x-api-key": key})
+		var got reply
+		select {
+		case got = <-req:
+			close(release)
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Error("manual run waited for a scheduled fire")
+			got = awaitReply(t, req)
+		}
 		if got.err != nil || got.code != http.StatusOK || !strings.Contains(got.body, "environment_archived_error") {
 			t.Errorf("manual: %d %s (%v)", got.code, got.body, got.err)
 		}
-	} else if err := <-other; err != nil {
+	} else {
+		other := tick(2 * time.Second)
+		var waiting string
+		var waitErr error
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			waitErr = s.pool.QueryRow(t.Context(), `SELECT coalesce((SELECT query FROM pg_stat_activity
+                WHERE datname=current_database() AND wait_event_type='Lock'
+                AND (query LIKE '%take_management_request%' OR query LIKE '%FROM deployments%' OR query LIKE '%INSERT INTO deployment_runs%') LIMIT 1),'')`).Scan(&waiting)
+			if waitErr != nil || waiting != "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		close(release)
+		if waitErr != nil || !strings.Contains(waiting, "FROM deployments") {
+			t.Errorf("expected deployment lock, saw %q (%v)", waiting, waitErr)
+		}
+		if err := <-other; err != nil {
+			t.Error(err)
+		}
+	}
+	if err := <-first; err != nil {
 		t.Error(err)
 	}
 	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].errType == nil || *runs[0].errType != "environment_archived_error" {
@@ -1109,4 +1114,67 @@ func TestSchedulerQuotaLockError(t *testing.T) {
 	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].sessionID == nil {
 		t.Fatalf("lost quota or claim on retry: %+v", runs)
 	}
+}
+
+// Stall the manual run just after it locks the deployment. A scheduled
+// fire can use the same configuration, but archive must wait for both.
+func TestSchedulerSharesDeploymentWithManualRun(t *testing.T) {
+	restore := api.SetDeploymentLockWaitForTest(1200 * time.Millisecond)
+	defer restore()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	id := createDeployment(t, s, scheduledBody(agent, env, "0 12 * * *", "UTC"))["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	seedQuota(t, s, "create", 298)
+	before := sessionCount(t, s)
+	ctx := t.Context()
+	if _, err := s.pool.Exec(ctx, `
+       CREATE FUNCTION wait_manual_run() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+          PERFORM pg_advisory_xact_lock(912, 46);
+          RETURN NEW;
+       END $$;
+       CREATE TRIGGER hold_manual BEFORE INSERT ON deployment_runs
+       FOR EACH ROW WHEN (NEW.trigger_type = 'manual') EXECUTE FUNCTION wait_manual_run()`); err != nil {
+		t.Fatal(err)
+	}
+	block, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer block.Rollback(ctx)
+	if _, err := block.Exec(ctx, `SELECT pg_advisory_xact_lock(912, 46)`); err != nil {
+		t.Fatal(err)
+	}
+	key := map[string]string{"x-api-key": s.managementKey()}
+	path := "/v1/deployments/" + id
+	req := s.sendAsync("POST", path+"/run", nil, key)
+	manualPID := waitUntilBlockedOnALock(t, s.pool, int(block.Conn().PgConn().PID()), req)
+	if err := api.SchedulerTick(ctx, s.pool, at.Add(time.Second)); err != nil {
+		t.Error(err)
+	}
+	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].sessionID == nil || runs[0].errType != nil {
+		t.Errorf("manual run prevented scheduled fire: %+v", runs)
+	}
+	archive := s.sendAsync("POST", path+"/archive", nil, key)
+	waitUntilBlockedOnALock(t, s.pool, manualPID, archive)
+	if err := block.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitReply(t, req); got.err != nil || got.code != http.StatusOK || !strings.Contains(got.body, "sesn_") {
+		t.Errorf("manual run: %d %s %v", got.code, got.body, got.err)
+	}
+	if got := awaitReply(t, archive); got.err != nil || got.code != http.StatusOK {
+		t.Errorf("archive: %d %s %v", got.code, got.body, got.err)
+	}
+	if n := sessionCount(t, s); n != before+2 {
+		t.Errorf("got %d new sessions, want 2", n-before)
+	}
+	var used int
+	if err := s.pool.QueryRow(ctx, `SELECT requests FROM management_rate_windows WHERE org_id='default' AND bucket='create'`).Scan(&used); err != nil || used != 300 {
+		t.Errorf("usage %d, want 300: %v", used, err)
+	}
+	code, body := s.do("POST", path+"/run", nil)
+	wantErrMsg(t, code, body, http.StatusBadRequest, "invalid_request_error", "Cannot modify archived deployment")
 }

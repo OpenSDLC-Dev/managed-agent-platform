@@ -1083,16 +1083,18 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 
 	// All source files are still locked. Finish the SQL work first so a
 	// failed append cannot leave a snapshot behind.
-	if err := s.snapshotRubrics(ctx, tx, defs); err != nil {
-		return createdSession{}, err
-	}
 	created := createdSession{row: row, resources: len(resources), initialEvents: len(initialEvents), repositories: len(repoIDs)}
-	if in.deploymentID != nil {
+	// Each deployment fire minted these outcome IDs in this transaction.
+	// Even a failed Put can leave bytes if the store lost its response.
+	if in.deploymentID != nil && s.blobs != nil {
 		for _, d := range defs {
 			if d.RubricType == "file" {
 				created.rubricSnapshots = append(created.rubricSnapshots, events.RubricSnapshotKey(d.OutcomeID))
 			}
 		}
+	}
+	if err := s.snapshotRubrics(ctx, tx, defs); err != nil {
+		return createdSession{rubricSnapshots: created.rubricSnapshots}, err
 	}
 	return created, nil
 }

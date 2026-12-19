@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
@@ -76,26 +75,19 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	// The request body is neither read nor refused: the reference declares no
 	// requestBody on any deployment action (§5.1).
 
-	tx, err := store.BeginObjectDelete(ctx, s.pool)
+	tx, err := s.beginDeployment(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var created createdSession
-	defer s.rollbackDeployment(ctx, tx, &created)
+	defer s.rollbackDeployment(ctx, tx)
 
 	if err := lockResourceWrite(ctx, tx); err != nil {
 		return nil, err
 	}
 
-	// One FOR SHARE read of exactly what the fire consumes — the raw
-	// resources column included, because scanDeployment's stored form is the
-	// credential-free echo, and the fire copies ciphertext (§5.1): the cipher
-	// is never dialed here. FOR SHARE, not loadDeployment's FOR UPDATE:
-	// manual runs have no occurrence to claim, so two may fire concurrently,
-	// while a concurrent archive (FOR UPDATE on this row) still cannot slip
-	// between this read and the settlement. Paused is deliberately not
-	// checked: "manual runs through the run endpoint are still allowed while
-	// paused" (§8.1 entry 11).
+	// Manual runs ignore the pause state. KEY SHARE admits other fires
+	// including a scheduled auto-pause, while configuration changes and
+	// archival take FOR UPDATE. Read raw resources to copy the ciphertext.
 	var (
 		name, envID, agentID  string
 		cap                   *string
@@ -107,7 +99,7 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	)
 	err = tx.QueryRow(ctx,
 		`SELECT name, environment_id, agent_id, agent_version, vault_ids, initial_events, resources, archived_at,budget_minor,budget_currency
-		   FROM deployments WHERE deployments.workspace_id = $2 AND id = $1 FOR SHARE`, id, workspace.ID(ctx)).
+		   FROM deployments WHERE deployments.workspace_id = $2 AND id = $1 FOR KEY SHARE`, id, workspace.ID(ctx)).
 		Scan(&name, &envID, &agentID, &agentVersion, &vaultIDs, &initial, &rawResources, &archivedAt, &cap, &currency)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNotFound("deployment %s not found", id)

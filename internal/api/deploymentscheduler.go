@@ -21,7 +21,6 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/cron"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
@@ -421,12 +420,11 @@ func (s *server) fireScheduled(ctx context.Context, f deploymentFire) error {
 // transaction, and a second transaction is what would let a crash leave a
 // run row with both columns null — the shape the reference forbids.
 func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome, errType string, err error) {
-	tx, err := store.BeginObjectDelete(ctx, s.pool)
+	tx, err := s.beginDeployment(ctx)
 	if err != nil {
 		return "", "", err
 	}
-	var created createdSession
-	defer s.rollbackDeployment(ctx, tx, &created)
+	defer s.rollbackDeployment(ctx, tx)
 
 	// Transaction-scoped, so it covers both the deployment lock and the
 	// claim insert — a loser blocking on the winner's uncommitted claim
@@ -442,10 +440,9 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	// this re-read a fire could create a session for a deployment whose
 	// archive had already returned 200 — and archive is terminal. Zero rows
 	// means archived or paused since the scan: not this replica's fire.
-	// A scheduled run may auto-pause. Reserve the deployment for that update
-	// before locking the organization quota. Otherwise a manual run can hold
-	// the deployment FOR SHARE while waiting for our quota, blocking the pause.
-	// The workspace needs only a shared lock against archival.
+	// Serialize competing schedulers before a potential auto-pause.
+	// A manual run holds KEY SHARE, compatible with both this lock and
+	// the pause. The workspace lock orders each fire against archival.
 	var (
 		name, envID, agentID, workspaceID string
 		cap                               *string
@@ -513,6 +510,7 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 		FROM deployments WHERE id=$1`, f.deploymentID).Scan(&member); err != nil {
 		return "", "", err
 	}
+	var created createdSession
 	var fireErr error
 	if !member {
 		// This claimed failure consumes a slot when available. Withdrawal
