@@ -116,9 +116,9 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("GET "+cliAuthorizePath, s.cliAuthorize)
 	mux.HandleFunc("POST "+cliAuthorizePath, s.cliAuthorize)
 	mux.HandleFunc("POST "+cliTokenPath, s.cliToken)
-	mux.HandleFunc("GET /v1/organizations/workspaces", s.handle(identity.RoleAdmin, cliAdminRead(s.cliWorkspaces)))
-	mux.HandleFunc("GET /v1/organizations/api_keys", noStore(s.handle(identity.RoleAdmin, cliAdminRead(s.listAdminAPIKeys))))
-	mux.HandleFunc("GET /v1/organizations/api_keys/{id}", noStore(s.handle(identity.RoleAdmin, cliAdminRead(s.getAdminAPIKey))))
+	mux.HandleFunc("GET /v1/organizations/workspaces", cliAdminRead(s.handle(identity.RoleAdmin, s.cliWorkspaces)))
+	mux.HandleFunc("GET /v1/organizations/api_keys", noStore(cliAdminRead(s.handle(identity.RoleAdmin, s.listAdminAPIKeys))))
+	mux.HandleFunc("GET /v1/organizations/api_keys/{id}", noStore(cliAdminRead(s.handle(identity.RoleAdmin, s.getAdminAPIKey))))
 
 	mux.HandleFunc("POST /v1/agents", s.handle(identity.RoleDeveloper, s.createAgent))
 	mux.HandleFunc("GET /v1/agents", s.handle(identity.RoleDeveloper, s.listAgents))

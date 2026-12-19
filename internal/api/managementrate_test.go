@@ -298,3 +298,27 @@ func TestManagementQuotaRouteMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestManagementQuotaRequiresAdminConsent(t *testing.T) {
+	s := newTestServer(t)
+	token := issueCLITokens(t, s, "org:admin")["access_token"].(string)
+	seedQuota(t, s, "other", 1199)
+	for _, remaining := range []int{1, 0} {
+		for _, path := range []string{"/v1/organizations/workspaces", auditKeysPath, auditKeysPath + "/missing", "/v1/%6frganizations/api_keys"} {
+			r := s.doRaw("GET", path, nil, map[string]string{"x-api-key": s.managementKey()})
+			status, body := s.decode(r)
+			if status != 403 || r.Header.Get("anthropic-ratelimit-requests-limit") != "" || r.Header.Get("Retry-After") != "" {
+				t.Errorf("unauthorized %s: status=%d remaining=%d, body=%v", path, status, remaining, body)
+			}
+		}
+		r := s.doRaw("GET", auditKeysPath, nil, asBearer(token))
+		status, body := s.decode(r)
+		want := 200
+		if remaining == 0 {
+			want = 429
+		}
+		if status != want || r.Header.Get("anthropic-ratelimit-requests-remaining") != "0" {
+			t.Errorf("consented read: got %d, want %d, body=%v", status, want, body)
+		}
+	}
+}

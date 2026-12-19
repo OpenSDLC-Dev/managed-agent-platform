@@ -9,7 +9,7 @@ internal/api/deploymentruns.go.runDeployment	9e799ed15bdef035 bad381678af9f64b f
 internal/api/deployments.go.fillScheduleTimestamps	8c00533d6a8e6da9	Scoped deployment or agent resolution supplies the parent for this version, run or scheduling update.
 internal/api/deployments.go.setDeploymentPause	a5036f0c888a6673 cb0a0def1fcf6152	Scoped deployment or agent resolution supplies the parent for this version, run or scheduling update.
 internal/api/deploymentscheduler.go.deploymentTick	1f60a5e86e47c44e	Scheduler discovers candidates globally, re-locks the deployment, then runs under its stored workspace.
-internal/api/deploymentscheduler.go.fireScheduledTx	3d2f22ec0ef9b055 8a7f6df133fe1380 bad381678af9f64b d051515ccfdb327c f406acd17c62a052 495fe81026ed4f89	Scheduler discovers candidates globally, re-locks the deployment, then runs under its stored workspace.
+internal/api/deploymentscheduler.go.fireScheduledTx	3d2f22ec0ef9b055 8a7f6df133fe1380 bad381678af9f64b d051515ccfdb327c f406acd17c62a052 e6a90e3a9c00d859	Scheduler discovers candidates globally, re-locks the deployment, then runs under its stored workspace.
 internal/api/dreamrunner.go.dreamAdvanceArm	d2611568bf16ffea	The runner operates on its locked dream, its scoped inputs, or the pipeline session created for it.
 internal/api/dreamrunner.go.dreamClaim	f74cbc9007e38661	The runner operates on its locked dream, its scoped inputs, or the pipeline session created for it.
 internal/api/dreamrunner.go.dreamClosingArm	99afd0ee48b34261 fd9b233f8ea4ee73	The runner operates on its locked dream, its scoped inputs, or the pipeline session created for it.
