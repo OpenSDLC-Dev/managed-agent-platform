@@ -826,12 +826,14 @@ type createSessionIn struct {
 	initiatorAPIKeyID    *string
 }
 
-// createdSession is what the committing caller still needs afterwards: the
-// row to render, and the two counts the post-commit metrics key off.
+// createdSession carries the response and post-commit metrics, plus any
+// temporary rubric keys a deployment owes if it loses the last slot.
 type createdSession struct {
-	row           sessionRow
-	resources     int
-	initialEvents int
+	row             sessionRow
+	resources       int
+	initialEvents   int
+	repositories    int
+	rubricSnapshots []string
 }
 
 // recordCreated is the post-commit half every committer shares — the status
@@ -841,6 +843,9 @@ type createdSession struct {
 // dream start are the four callers, and one copy is what keeps a metric added
 // here firing for all of them.
 func (c createdSession) recordCreated(ctx context.Context) {
+	if c.repositories > 0 {
+		slog.InfoContext(ctx, "session repository credentials sealed", "session_id", c.row.id, "repos", c.repositories)
+	}
 	if c.initialEvents > 0 {
 		events.RecordSessionStatus(ctx, domain.SessionRunning)
 	}
@@ -1009,8 +1014,6 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 			recordResourceMutation(ctx, resourceOutcomeFor(err), 1)
 			return createdSession{}, err
 		}
-		slog.InfoContext(ctx, "session repository credentials sealed",
-			"session_id", id, "repos", len(repoIDs))
 	}
 
 	warnings, err := credentialWarnings(ctx, tx, envConfig, agent.MCPServers, in.vaultIDs)
@@ -1081,7 +1084,15 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 		}
 	}
 
-	return createdSession{row: row, resources: len(resources), initialEvents: len(initialEvents)}, nil
+	created := createdSession{row: row, resources: len(resources), initialEvents: len(initialEvents), repositories: len(repoIDs)}
+	if in.deploymentID != nil {
+		for _, d := range defs {
+			if d.RubricType == "file" {
+				created.rubricSnapshots = append(created.rubricSnapshots, events.RubricSnapshotKey(d.OutcomeID))
+			}
+		}
+	}
+	return created, nil
 }
 
 // rubricFileIDs is the files defs name as rubrics. A define_outcome that does

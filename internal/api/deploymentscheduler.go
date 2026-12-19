@@ -21,6 +21,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/cron"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
@@ -420,7 +421,7 @@ func (s *server) fireScheduled(ctx context.Context, f deploymentFire) error {
 // transaction, and a second transaction is what would let a crash leave a
 // run row with both columns null — the shape the reference forbids.
 func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome, errType string, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := store.BeginObjectDelete(ctx, s.pool)
 	if err != nil {
 		return "", "", err
 	}
@@ -506,31 +507,23 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	if err != nil {
 		return "", "", err
 	}
-	var created createdSession
-	fireErr := beginDeploymentFire(ctx, tx)
-	// Do not mask a database error by querying an aborted transaction. A
-	// classified refusal still yields to a withdrawn initiator.
-	var refusal *runError
-	if fireErr != nil && !errors.As(fireErr, &refusal) {
-		return "", "", fireErr
-	}
 	var member bool
 	if err := tx.QueryRow(ctx, `SELECT workspace_can_continue(initiator_principal_id,workspace_id,workspace_grant_generation)
 		FROM deployments WHERE id=$1`, f.deploymentID).Scan(&member); err != nil {
 		return "", "", err
 	}
+	var created createdSession
+	var fireErr error
 	if !member {
-		fireErr = &runError{typ: "unknown_error", err: errors.New("deployment initiator is no longer an active organization member")}
-	}
-	if h := deploymentFireHookInFire; h != nil {
-		if fireErr == nil {
-			fireErr = h()
+		// This claimed failure consumes a slot when available. Withdrawal
+		// takes precedence over a transient quota refusal and stops the schedule.
+		if _, err := createQuota.take(ctx, tx); err != nil {
+			return "", "", err
 		}
-	}
-	if fireErr == nil {
-		// The ticker's ctx carries no principal, so the session is created
-		// audit-unattributed. The insert trigger copies the deployment initiator.
-		created, fireErr = s.createSessionInTx(ctx, tx, in)
+		fireErr = classified("unknown_error", errors.New("deployment initiator is no longer an active organization member"))
+	} else {
+		// The insert trigger copies the deployment initiator on a scheduled fire.
+		created, fireErr = s.createDeploymentSession(ctx, tx, in, deploymentFireHookInFire)
 	}
 	if fireErr != nil {
 		var re *runError
@@ -543,9 +536,6 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 			// auto-pause a healthy deployment on a transient database blip,
 			// with no auto-resume shipped to undo it (§8.1 entry 28).
 			return "", "", fireErr
-		}
-		if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); err != nil {
-			return "", "", err
 		}
 		if err := settleRun(ctx, tx,
 			`UPDATE deployment_runs SET error_type = $1, error_message = $2 WHERE id = $3`,

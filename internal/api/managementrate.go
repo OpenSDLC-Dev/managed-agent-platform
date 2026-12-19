@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/identity"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
@@ -84,18 +85,68 @@ func (s *server) resourceHandler(min identity.Role, h http.HandlerFunc) http.Han
 	})
 }
 
-// The run already exists. Keep the charge with it when a classified
-// creation failure rolls back the session savepoint.
-func beginDeploymentFire(ctx context.Context, tx pgx.Tx) error {
-	result, err := createQuota.take(ctx, tx)
+// A committed full window can refuse a fire immediately. A positive
+// admission always comes from take, in the transaction that settles the run.
+func (q requestQuota) exhausted(ctx context.Context, tx pgx.Tx) (bool, error) {
+	var full bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM management_rate_windows
+      WHERE org_id=(SELECT org_id FROM workspaces WHERE id=$1) AND bucket=$2
+        AND requests >= $3 AND window_start + interval '1 minute' > clock_timestamp())`,
+		workspace.ID(ctx), q.bucket, q.perMinute).Scan(&full)
+	return full, err
+}
+
+func deploymentRateLimit() error {
+	return classified("session_rate_limited_error", errors.New("Session creation was rejected due to rate limiting."))
+}
+
+// Stage the session before locking the organization's counter. A fire can
+// wait for environment and file locks or blob storage. Only its settlement
+// should serialize with other creates. A claimed failure still costs a slot.
+func (s *server) createDeploymentSession(ctx context.Context, tx store.ObjectDeleteTx, in createSessionIn, beforeCreate func() error) (createdSession, error) {
+	full, err := createQuota.exhausted(ctx, tx)
 	if err != nil {
-		return err
+		return createdSession{}, err
+	}
+	if full {
+		return createdSession{}, deploymentRateLimit()
 	}
 	if _, err := tx.Exec(ctx, "SAVEPOINT fire"); err != nil {
-		return err
+		return createdSession{}, err
+	}
+	var created createdSession
+	if beforeCreate != nil {
+		err = beforeCreate()
+	}
+	if err == nil {
+		created, err = s.createSessionInTx(ctx, tx, in)
+	}
+	if err != nil {
+		var refusal *runError
+		if !errors.As(err, &refusal) {
+			return createdSession{}, err
+		}
+		// Discard a partial session before counting the failed run.
+		if _, rollbackErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); rollbackErr != nil {
+			return createdSession{}, rollbackErr
+		}
+	}
+	result, takeErr := createQuota.take(ctx, tx)
+	if takeErr != nil {
+		return createdSession{}, takeErr
 	}
 	if result.retryAfter > 0 {
-		return classified("session_rate_limited_error", errors.New("Session creation was rejected due to rate limiting."))
+		if err == nil {
+			// Another request won the last slot. Roll back all session rows,
+			// including the queued turn, and retire only newly minted snapshots.
+			if _, rollbackErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); rollbackErr != nil {
+				return createdSession{}, rollbackErr
+			}
+			if cleanupErr := store.EnqueueObjectDeletes(ctx, tx, created.rubricSnapshots); cleanupErr != nil {
+				return createdSession{}, cleanupErr
+			}
+		}
+		return createdSession{}, deploymentRateLimit()
 	}
-	return nil
+	return created, err
 }

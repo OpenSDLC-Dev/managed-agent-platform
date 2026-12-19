@@ -277,7 +277,7 @@ func TestManagementQuotaRouteMatrix(t *testing.T) {
 			r := s.doRaw(route.method, route.request(), nil, map[string]string{"x-api-key": s.managementKey()})
 			status, result := s.decode(r)
 			if route.pattern() == "POST /v1/deployments/{id}/run" {
-				// A missing deployment never fires. Real runs charge the create counter at claim.
+				// A missing deployment never fires. Real runs charge the create counter on settlement.
 				if status != http.StatusNotFound || r.Header.Get("Retry-After") != "" {
 					t.Fatalf("missing deployment: %d, %v", status, result)
 				}
@@ -320,5 +320,113 @@ func TestManagementQuotaRequiresAdminConsent(t *testing.T) {
 		if status != want || r.Header.Get("anthropic-ratelimit-requests-remaining") != "0" {
 			t.Errorf("consented read: got %d, want %d, body=%v", status, want, body)
 		}
+	}
+}
+
+// Hold a resource the deployment needs while another session uses a
+// different environment. Only the final slot is shared by both requests.
+func TestDeploymentQuotaDoesNotBlockOtherCreates(t *testing.T) {
+	for _, trigger := range []string{"manual", "scheduled"} {
+		for _, left := range []int{1, 2} {
+			t.Run(trigger+"/"+strconv.Itoa(left), func(t *testing.T) {
+				checkDeploymentQuotaWait(t, trigger, left)
+			})
+		}
+	}
+}
+
+func checkDeploymentQuotaWait(t *testing.T, trigger string, left int) {
+	t.Helper()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	otherAgent, otherEnv := fixture(t, s)
+	body := scheduledBody(agent, env, "0 12 * * *", "UTC")
+	if trigger == "manual" {
+		file := s.uploadFile(t, "rubric.md", nil, "check the answer")
+		body["initial_events"] = []any{defineOutcome("answer", map[string]any{"rubric": map[string]any{"type": "file", "file_id": file["id"]}})}
+	}
+	id := createDeployment(t, s, body)["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	seedQuota(t, s, "create", 300-left)
+	before := sessionCount(t, s)
+	ctx := t.Context()
+	key := map[string]string{"x-api-key": s.managementKey()}
+	block, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer block.Rollback(ctx)
+	if _, err := block.Exec(ctx, `SELECT id FROM environments WHERE id=$1 FOR UPDATE`, env); err != nil {
+		t.Fatal(err)
+	}
+
+	var run <-chan reply
+	var tick chan error
+	if trigger == "manual" {
+		run = s.sendAsync("POST", "/v1/deployments/"+id+"/run", nil, key)
+	} else {
+		tick = make(chan error, 1)
+		go func() { tick <- api.SchedulerTick(ctx, s.pool, at.Add(time.Second)) }()
+	}
+	waitForWorkspaceLock(t, s.pool, int(block.Conn().PgConn().PID()))
+	direct := s.sendAsync("POST", "/v1/sessions", map[string]any{"agent": otherAgent, "environment_id": otherEnv}, key)
+	select {
+	case got := <-direct:
+		if got.err != nil || got.code != http.StatusOK {
+			t.Errorf("direct: %d %s %v", got.code, got.body, got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("unrelated session create stalled behind the deployment")
+	}
+	if err := block.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if run != nil {
+		if got := awaitReply(t, run); got.err != nil || got.code != http.StatusOK {
+			t.Fatalf("manual: %d %s %v", got.code, got.body, got.err)
+		}
+	} else if err := <-tick; err != nil {
+		t.Fatal(err)
+	}
+	var accepted, limited, queued int
+	if err := s.pool.QueryRow(ctx, `SELECT count(session_id), count(*) FILTER (WHERE error_type='session_rate_limited_error'),
+    (SELECT count(*) FROM work_items WHERE environment_id=$2)
+    FROM deployment_runs WHERE deployment_id=$1`, id, env).Scan(&accepted, &limited, &queued); err != nil {
+		t.Fatal(err)
+	}
+	if accepted != left-1 || limited != 2-left || queued != accepted || sessionCount(t, s) != before+left {
+		t.Errorf("slots=%d accepted=%d limited=%d queued=%d sessions=%d", left, accepted, limited, queued, sessionCount(t, s)-before)
+	}
+	if code, _ := s.do("POST", "/v1/agents", nil); code != http.StatusTooManyRequests {
+		t.Errorf("missing charge: %d", code)
+	}
+	if trigger == "manual" {
+		keys := pendingKeys(t, s.pool)
+		if len(keys) != limited || len(keys) > 0 && (!strings.HasPrefix(keys[0], "outcomes/") || !strings.HasSuffix(keys[0], "/rubric")) {
+			t.Fatalf("pending snapshots %v, refused runs %d", keys, limited)
+		}
+		startSweeper(t, s, s.blobs)
+		awaitDrained(t, s.pool, "rejected rubric")
+		if n := s.blobs.Len(); n != 1+accepted {
+			t.Errorf("got %d objects, want upload plus %d accepted snapshots", n, accepted)
+		}
+	}
+}
+
+func TestDeploymentQuotaRefusesBeforeSessionWork(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	id := createDeployment(t, s, scheduledBody(agent, env, "0 12 * * *", "UTC"))["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	seedQuota(t, s, "create", 300)
+	restore := api.SetDeploymentFireHookInFireForTest(func() error { return errors.New("full window attempted session work") })
+	defer restore()
+	if err := api.SchedulerTick(t.Context(), s.pool, at.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].errType == nil || *runs[0].errType != "session_rate_limited_error" {
+		t.Fatalf("unexpected runs %+v", runs)
 	}
 }

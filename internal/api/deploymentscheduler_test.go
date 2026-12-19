@@ -753,7 +753,7 @@ func TestManualRunDuringScheduledAutoPause(t *testing.T) {
 	checkAutoPauseClaim(t, true)
 }
 
-// Hold the scheduler after reserving a slot for a run that will fail and
+// Hold the scheduler after claiming an occurrence that will fail and
 // pause its deployment. A contender must wait at the deployment, without
 // holding a shared lock that would block that pause.
 func checkAutoPauseClaim(t *testing.T, manual bool) {

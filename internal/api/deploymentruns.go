@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
@@ -75,11 +76,15 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	// The request body is neither read nor refused: the reference declares no
 	// requestBody on any deployment action (§5.1).
 
-	tx, err := s.beginResourceWrite(ctx)
+	tx, err := store.BeginObjectDelete(ctx, s.pool)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockResourceWrite(ctx, tx); err != nil {
+		return nil, err
+	}
 
 	// One FOR SHARE read of exactly what the fire consumes — the raw
 	// resources column included, because scanDeployment's stored form is the
@@ -133,21 +138,12 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var created createdSession
-	fireErr := beginDeploymentFire(ctx, tx)
-	if fireErr == nil {
-		created, fireErr = s.createSessionInTx(ctx, tx, in)
-	}
+	created, fireErr := s.createDeploymentSession(ctx, tx, in, nil)
 	if fireErr != nil {
 		var re *runError
 		if !errors.As(fireErr, &re) {
 			return nil, fireErr
 		}
-		if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); err != nil {
-			return nil, err
-		}
-		// The run row survives the savepoint rollback — it was inserted
-		// before the savepoint.
 		run.Error = &domain.RunError{Type: re.typ, Message: runWording(re)}
 		if err := settleRun(ctx, tx,
 			`UPDATE deployment_runs SET error_type = $1, error_message = $2 WHERE id = $3`,
