@@ -1,9 +1,11 @@
 package k8s
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -271,5 +273,103 @@ func TestReadyPodAfterRefusal(t *testing.T) {
 	}
 	if sb, err := p.Provision(t.Context(), spec); sb == nil || err != nil || len(m.retired) != 0 {
 		t.Fatalf("adoption after restart: sandbox=%v err=%v retired=%d", sb, err, len(m.retired))
+	}
+}
+
+// A rule may have restarted the sandbox after a refusal. It cannot
+// restart a completed Pod, even if its last exit still shows the refusal.
+func TestRefusedPodAfterFinalExit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		phase corev1.PodPhase
+		exit  int32
+	}{
+		{"failed again", corev1.PodFailed, 137},
+		{"succeeded", corev1.PodSucceeded, 0},
+		{"final refusal", corev1.PodFailed, uidguard.Refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, m, spec, pod := refusedPodFixture(t)
+			never := corev1.ContainerRestartPolicyNever
+			c := &pod.Spec.Containers[0]
+			c.RestartPolicy = &never
+			c.RestartPolicyRules = []corev1.ContainerRestartRule{{
+				Action: corev1.ContainerRestartRuleActionRestart,
+				ExitCodes: &corev1.ContainerRestartRuleOnExitCodes{
+					Operator: corev1.ContainerRestartRuleOnExitCodesOpIn, Values: []int32{uidguard.Refused},
+				},
+			}}
+			pod.Status.Phase = tc.phase
+			cs := &pod.Status.ContainerStatuses[0]
+			if tc.exit != uidguard.Refused {
+				cs.RestartCount = 1
+				cs.LastTerminationState = cs.State
+			}
+			cs.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: tc.exit}}
+			ctx := t.Context()
+			pods := p.client.cs.CoreV1().Pods("default")
+			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			sb, err := p.Provision(ctx, spec)
+			want := string(tc.phase)
+			if tc.exit == uidguard.Refused {
+				want = "reserved gate UID"
+			}
+			if sb != nil || err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected current Pod result, got %v, %v", sb, err)
+			}
+			if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) || !slices.Equal(m.retired, []string{"gtk_refused"}) {
+				t.Fatalf("terminal pod retained: get=%v retired=%d", err, len(m.retired))
+			}
+		})
+	}
+}
+
+func TestGateRecoveryAfterRefusal(t *testing.T) {
+	for _, answer := range []string{"idle", "busy", "unknown"} {
+		t.Run(answer, func(t *testing.T) {
+			var probes atomic.Int32
+			p := gateRecoveryProvider(t, func() string {
+				if probes.Add(1) == 1 {
+					return "idle"
+				}
+				return answer
+			})
+			_, m, spec, pod := refusedPodFixture(t)
+			policy := corev1.ContainerRestartPolicyOnFailure
+			pod.Spec.Containers[0].RestartPolicy = &policy
+			cs := &pod.Status.ContainerStatuses[0]
+			cs.LastTerminationState = cs.State
+			cs.RestartCount = 1
+			cs.State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+			cs.Ready = true
+			pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName, Ready: false}}
+			ctx := t.Context()
+			pods := p.client.cs.CoreV1().Pods("default")
+			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			reads := 0
+			p.client.cs.(recoveryClient).PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if reads == 2 {
+					return true, nil, apierrors.NewServiceUnavailable("readiness unavailable")
+				}
+				return false, nil, nil
+			})
+			sb, err := p.Provision(ctx, spec)
+			if sb != nil || err == nil || !strings.Contains(err.Error(), "readiness unavailable") || errors.Is(err, sandbox.ErrSandboxBusy) != (answer == "busy") || probes.Load() != 2 {
+				t.Fatalf("expected a fresh activity check: probes=%d err=%v", probes.Load(), err)
+			}
+			current, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+			if answer == "idle" {
+				if !apierrors.IsNotFound(err) || !slices.Equal(m.retired, []string{"gtk_refused"}) {
+					t.Fatalf("idle pod: get=%v retired=%d", err, len(m.retired))
+				}
+			} else if err != nil || current.UID != pod.UID || len(m.retired) != 0 {
+				t.Fatalf("retired a possible writer: get=%v retired=%d", err, len(m.retired))
+			}
+		})
 	}
 }

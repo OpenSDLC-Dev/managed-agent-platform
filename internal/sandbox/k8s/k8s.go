@@ -626,12 +626,13 @@ func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, histor
 		return nil
 	}
 	if spec.Gate != nil {
-		// A refusal may disappear between discovery, waitReady and
-		// cleanup. Require a current refusal before reclaiming that Pod.
+		// Follow a refusal across discovery, readiness and cleanup. The
+		// sandbox could be between restarts even if the current read
+		// no longer reports the original exit.
 		history.observe(initial)
 		for {
-			refused := history.observe(pod)
-			if history.restartable || (history.refused && !refused) {
+			refused, preserve := history.observe(pod)
+			if preserve {
 				return nil
 			}
 			if err := p.checkLocalActivity(ctx, pod); err != nil {
@@ -678,23 +679,37 @@ type refusalHistory struct {
 	refused, restartable bool
 }
 
-// Only a current exit can fail admission. A previous refusal can still
-// show that the sandbox is between attempts and must be left alone.
-func (h *refusalHistory) observe(pod *corev1.Pod) bool {
+// Only a current refusal can fail admission. Also report whether a
+// current or previous refusal prevents reclaiming the unready Pod.
+func (h *refusalHistory) observe(pod *corev1.Pod) (refused, preserve bool) {
 	for i := range pod.Status.ContainerStatuses {
 		c := &pod.Status.ContainerStatuses[i]
 		if c.Name != containerName {
 			continue
 		}
 		now, last := c.State.Terminated, c.LastTerminationState.Terminated
-		refused := now != nil && now.ExitCode == uidguard.Refused
+		refused = now != nil && now.ExitCode == uidguard.Refused
 		if refused || (last != nil && last.ExitCode == uidguard.Refused) {
 			h.refused = h.refused || refused
 			h.restartable = h.restartable || sandboxMayRestart(pod)
 		}
-		return refused
+		// The kubelet cannot restart a terminal Pod. Require the
+		// sandbox's own termination as well as the final phase.
+		if now != nil && podFinished(pod) {
+			return refused, false
+		}
+		// An admitted sandbox can have a wedged Gate. Its previous
+		// exit must not bypass the activity check.
+		if !h.refused && c.Ready && c.State.Running != nil {
+			return false, false
+		}
+		break
 	}
-	return false
+	return refused, h.restartable || (h.refused && !refused)
+}
+
+func podFinished(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
 }
 
 // The platform sets Never, but admission can override a container's
@@ -1228,10 +1243,12 @@ func (p *Provider) waitReady(ctx context.Context, name string, gated bool, histo
 		if err != nil {
 			return fmt.Errorf("k8s: wait ready %s: %w", name, err)
 		}
-		if gated && history.observe(pod) {
-			return fmt.Errorf("k8s: sandbox in pod %s exited before admission with status %d (possible reserved gate UID %d refusal)", name, uidguard.Refused, uidguard.GateUID)
+		if gated {
+			if refused, _ := history.observe(pod); refused {
+				return fmt.Errorf("k8s: sandbox in pod %s exited before admission with status %d (possible reserved gate UID %d refusal)", name, uidguard.Refused, uidguard.GateUID)
+			}
 		}
-		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		if podFinished(pod) {
 			return fmt.Errorf("k8s: pod %s is %s before it became ready", name, pod.Status.Phase)
 		}
 		if podReady(pod, gated) {
