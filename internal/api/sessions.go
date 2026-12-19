@@ -1060,6 +1060,16 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 		}
 	}
 	if len(batch) > 0 {
+		// The number of credential warnings is unbounded. Keep each INSERT
+		// below PostgreSQL's bind limit, in this transaction. The last append
+		// owns the thread event, all initial input (at most 50) and callbacks.
+		const chunk = 1024
+		for len(batch) > chunk+len(initialEvents) {
+			if _, err := s.log.AppendInTx(ctx, tx, domain.ID(id), batch[:chunk], events.AppendOptions{}); err != nil {
+				return createdSession{}, err
+			}
+			batch = batch[chunk:]
+		}
 		if _, err := s.log.AppendInTx(ctx, tx, domain.ID(id), batch, opts); err != nil {
 			return createdSession{}, err
 		}

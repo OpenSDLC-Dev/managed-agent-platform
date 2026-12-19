@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -373,6 +374,72 @@ func TestRunningSessionWarnsOncePerEffectiveCredential(t *testing.T) {
 	sendEvents(t, s, sid, userMessage("next"))
 	if len(unreachableErrors(t, s, sid)) != 2 {
 		t.Error("new message changed the warning count")
+	}
+}
+
+// A session has no deployment-style vault count cap. At 8,192 conflicts
+// one INSERT with eight arguments per event exceeds the bind parameter limit.
+func TestCreationWarningsBeyondBindLimit(t *testing.T) {
+	s := newTestServer(t)
+	agent, _ := fixture(t, s)
+	env := envWith(t, s, limited([]string{}, false))
+	const count = 8192
+	ids := make([]string, (count+19)/20)
+	for i := range ids {
+		ids[i] = "vlt_bulk" + strconv.Itoa(i)
+	}
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO vaults (id, display_name)
+        SELECT id, id FROM unnest($1::text[]) AS v(id)`, ids); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO vault_credentials
+        (id, vault_id, auth_type, auth, secret_ciphertext, cred_key)
+    SELECT 'vcrd_'||i, 'vlt_bulk'||(i/20), 'environment_variable',
+        jsonb_build_object('secret_name','KEY_'||i,'networking',
+          '{"type":"limited","allowed_hosts":["blocked.example"]}'::jsonb),
+        'unused'::bytea, 'name:KEY_'||i
+    FROM generate_series(0,$1::integer-1) i`, count); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"idle", "running"} {
+		t.Run(mode, func(t *testing.T) {
+			body := map[string]any{"agent": agent, "environment_id": env, "vault_ids": ids}
+			var want []string
+			turns := 0
+			if mode == "running" {
+				initial := []any{defineOutcome("finish", nil)}
+				for len(initial) < 50 {
+					initial = append(initial, userMessage("start"))
+				}
+				body["initial_events"] = initial
+				want = append(want, "session.status_running")
+				turns = 1
+			}
+			sid := createSession(t, s, body)["id"].(string)
+			for range count {
+				want = append(want, "session.error")
+			}
+			if mode == "running" {
+				want = append(want, "session.thread_status_running", "user.define_outcome")
+				for range 49 {
+					want = append(want, "user.message")
+				}
+			}
+			var got []string
+			var distinct int
+			if err := s.pool.QueryRow(t.Context(), `SELECT array_agg(type ORDER BY seq),
+       count(DISTINCT payload->'error'->>'credential_id')
+           FROM events WHERE session_id=$1`, sid).Scan(&got, &distinct); err != nil {
+				t.Fatal(err)
+			}
+			if distinct != count || !slices.Equal(got, want) {
+				t.Errorf("unexpected order or count: %d events, %d distinct warnings", len(got), distinct)
+			}
+			if s.liveWork(sid, queue.ModelTurn) != turns || len(sessionOutcomes(t, s, sid)) != turns {
+				t.Error("unexpected initial work or outcome count")
+			}
+		})
 	}
 }
 
