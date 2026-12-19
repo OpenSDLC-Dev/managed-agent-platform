@@ -7,6 +7,7 @@
 package anthropic
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,16 @@ import (
 
 // New constructs the adapter from configuration alone.
 func New(cfg provider.Config) (provider.Provider, error) {
+	return Defaults{}.New(cfg)
+}
+
+// Defaults selects optional Messages parameters for an endpoint.
+type Defaults struct {
+	AdaptiveThinking bool
+	Effort           domain.ModelEffort
+}
+
+func (d Defaults) New(cfg provider.Config) (provider.Provider, error) {
 	if cfg.BaseURL == "" {
 		// Deliberate: no silent fallback to api.anthropic.com (AGENTS.md
 		// principle 4) — pointing at an endpoint is a conscious choice.
@@ -85,6 +96,7 @@ func New(cfg provider.Config) (provider.Provider, error) {
 	}
 	client := sdk.NewClient(opts...)
 	return &anthropicProvider{
+		defaults:             d,
 		client:               client,
 		model:                cfg.Model,
 		stall:                cfg.StallTimeout,
@@ -95,8 +107,9 @@ func New(cfg provider.Config) (provider.Provider, error) {
 }
 
 type anthropicProvider struct {
-	client sdk.Client
-	model  string
+	defaults Defaults
+	client   sdk.Client
+	model    string
 	// stall is how long this endpoint may say nothing before the turn is
 	// abandoned; zero takes provider.DefaultStallTimeout.
 	stall time.Duration
@@ -132,8 +145,11 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 		Model:     sdk.Model(p.model),
 		MaxTokens: req.MaxTokens,
 	}
-	if req.Effort != "" {
-		params.OutputConfig.Effort = sdk.OutputConfigEffort(req.Effort)
+	if p.defaults.AdaptiveThinking {
+		params.Thinking.OfAdaptive = &sdk.ThinkingConfigAdaptiveParam{}
+	}
+	if effort := cmp.Or(req.Effort, p.defaults.Effort); effort != "" {
+		params.OutputConfig.Effort = sdk.OutputConfigEffort(effort)
 	}
 	if params.MaxTokens == 0 {
 		params.MaxTokens = p.maxTokens

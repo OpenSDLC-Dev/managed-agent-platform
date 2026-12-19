@@ -8,7 +8,6 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
 )
 
 // TestIntegrationRealEndpoint drives one real model turn against the
@@ -26,9 +25,7 @@ func TestIntegrationRealEndpoint(t *testing.T) {
 		t.Skip("short mode: skipping the real model call")
 	}
 
-	p, err := anthropic.New(provider.Config{
-		Protocol: cfg.Protocol, Model: cfg.Model, BaseURL: cfg.BaseURL, APIKey: cfg.APIKey,
-	})
+	p, err := cfg.Registry(t).Provider(cfg.Model)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -1,31 +1,24 @@
-// Package modeltest is test support for the tiers that call a real model
-// endpoint: the provider live-contract tests and the end-to-end eval suite.
-// It owns the opt-in contract those tiers share — consent to spend money is a
-// tier variable in the environment, never the presence of a configured .env —
-// and resolves the one endpoint they drive. Production code must never import
-// it.
-//
-// The tiers, and what each costs:
-//
-//	RUN_LIVE_MODEL_TESTS=1  one real turn against the configured endpoint, and on an
-//	                        anthropic one a tool loop of up to four requests (cents)
-//	RUN_EVALS=1             the end-to-end eval suite (minutes, dollars)
-//
-// Two variables rather than one because their costs differ by an order of
-// magnitude: opting into the cheap smoke must not silently buy the suite.
+// Package modeltest configures live model tests. Each tier requires explicit
+// opt-in from the process environment before reading endpoint settings.
 package modeltest
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
 )
 
 // The tier opt-in variables. Any non-empty value opts in.
@@ -50,14 +43,25 @@ const modelPrefix = "MODEL_"
 // with the factories cmd/brain registers.
 var knownProtocols = []string{"anthropic", "openai"}
 
-// Config is the model endpoint a live tier drives, read from MODEL_PROTOCOL /
-// MODEL_BASE_URL / MODEL_API_KEY / MODEL_ID. It mirrors the four fields a
-// provider.Config needs.
+// Config is the model endpoint a live tier drives.
 type Config struct {
-	Protocol string // "anthropic" | "openai"
-	BaseURL  string
-	APIKey   string
-	Model    string
+	Protocol  string // "anthropic" | "openai"
+	BaseURL   string
+	APIKey    string
+	Model     string
+	Anthropic anthropic.Defaults
+}
+
+// Registry routes every agent model to the configured live endpoint.
+func (c Config) Registry(t *testing.T) *provider.Registry {
+	t.Helper()
+	reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{
+		Protocol: c.Protocol, Model: c.Model, BaseURL: c.BaseURL, APIKey: c.APIKey,
+	}}}, map[string]provider.Factory{"anthropic": c.Anthropic.New, "openai": openai.New})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reg
 }
 
 // String redacts the credential. Printing a Config is the natural first move
@@ -171,6 +175,21 @@ func endpoint(getenv func(string) string, tierEnv string, protocols []string) (C
 	if !slices.Contains(knownProtocols, cfg.Protocol) {
 		return Config{}, "", fmt.Errorf("MODEL_PROTOCOL=%q is not a protocol this platform speaks (%s)",
 			cfg.Protocol, strings.Join(knownProtocols, ", "))
+	}
+	thinking, effort := getenv("MODEL_THINKING"), getenv("MODEL_EFFORT")
+	if cfg.Protocol != "anthropic" && (thinking != "" || effort != "") {
+		return Config{}, "", fmt.Errorf("MODEL_THINKING and MODEL_EFFORT require MODEL_PROTOCOL=anthropic")
+	}
+	if thinking != "" {
+		if thinking != "adaptive" {
+			return Config{}, "", fmt.Errorf("MODEL_THINKING must be adaptive or unset")
+		}
+		cfg.Anthropic.AdaptiveThinking = true
+	}
+	if effort != "" {
+		if err := json.Unmarshal([]byte(strconv.Quote(effort)), &cfg.Anthropic.Effort); err != nil {
+			return Config{}, "", fmt.Errorf("MODEL_EFFORT: %w", err)
+		}
 	}
 	if len(protocols) > 0 && !slices.Contains(protocols, cfg.Protocol) {
 		return Config{}, fmt.Sprintf("the configured endpoint speaks %s; this test drives %s",
