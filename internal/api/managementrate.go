@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type requestQuota struct {
@@ -48,12 +50,27 @@ type quotaResult struct {
 	retryAfter int
 }
 
-func (q requestQuota) take(ctx context.Context, db querier) (quotaResult, error) {
+func (q requestQuota) take(ctx context.Context, db pgx.Tx) (quotaResult, error) {
 	var result quotaResult
 	err := db.QueryRow(ctx, `SELECT remaining,resets_at,retry_after FROM take_management_request(
         (SELECT org_id FROM workspaces WHERE id=$1),$2,$3)`, workspace.ID(ctx), q.bucket, q.perMinute).
 		Scan(&result.remaining, &result.resetsAt, &result.retryAfter)
 	return result, err
+}
+
+// A queued request needs to see the winning update, even on installations
+// whose default isolation level would report a serialization failure.
+func (q requestQuota) admit(ctx context.Context, pool *pgxpool.Pool) (quotaResult, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return quotaResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := q.take(ctx, tx)
+	if err != nil {
+		return quotaResult{}, err
+	}
+	return result, tx.Commit(ctx)
 }
 
 // Account after authorization, before the handler reads a body or opens a
@@ -64,7 +81,7 @@ func (s *server) resourceHandler(min identity.Role, h http.HandlerFunc) http.Han
 		_, human := identityFrom(r.Context())
 		q := managementQuota(r.Pattern)
 		if (key || human) && q.perMinute > 0 {
-			result, err := q.take(r.Context(), s.pool)
+			result, err := q.admit(r.Context(), s.pool)
 			if err != nil {
 				writeError(w, r, err)
 				return
@@ -128,25 +145,58 @@ func (s *server) createDeploymentSession(ctx context.Context, tx store.ObjectDel
 		}
 		// Discard a partial session before counting the failed run.
 		if _, rollbackErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); rollbackErr != nil {
-			return createdSession{}, rollbackErr
+			return created, rollbackErr
 		}
 	}
 	result, takeErr := createQuota.take(ctx, tx)
 	if takeErr != nil {
-		return createdSession{}, takeErr
+		return created, takeErr
 	}
 	if result.retryAfter > 0 {
 		if err == nil {
 			// Another request won the last slot. Roll back all session rows,
 			// including the queued turn, and retire only newly minted snapshots.
 			if _, rollbackErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); rollbackErr != nil {
-				return createdSession{}, rollbackErr
+				return created, rollbackErr
 			}
 			if cleanupErr := store.EnqueueObjectDeletes(ctx, tx, created.rubricSnapshots); cleanupErr != nil {
-				return createdSession{}, cleanupErr
+				return created, cleanupErr
 			}
 		}
-		return createdSession{}, deploymentRateLimit()
+		return created, deploymentRateLimit()
 	}
 	return created, err
+}
+
+// Roll back before acquiring another connection. Only a confirmed rollback
+// proves these new snapshots have no owner. pgx closes the transaction on
+// every commit attempt, including a lost reply, so Rollback then fails.
+func (s *server) rollbackDeployment(ctx context.Context, tx pgx.Tx, created *createdSession) {
+	if len(created.rubricSnapshots) == 0 {
+		_ = tx.Rollback(ctx)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), objectDeleteCallBudget)
+	defer cancel()
+	if err := tx.Rollback(ctx); err != nil {
+		return
+	}
+	// The run transaction is gone. Record cleanup in a new transaction
+	// so a temporary storage outage cannot strand each retry's snapshot.
+	cleanup, err := store.BeginObjectDelete(ctx, s.pool)
+	if err == nil {
+		if err = store.EnqueueObjectDeletes(ctx, cleanup, created.rubricSnapshots); err != nil {
+			_ = cleanup.Rollback(ctx)
+		} else {
+			err = cleanup.Commit(ctx)
+		}
+	}
+	if err == nil {
+		s.objectDeletes.Wake()
+		return
+	}
+	slog.WarnContext(ctx, "could not enqueue rolled-back rubric snapshots", "err", err)
+	for _, key := range created.rubricSnapshots {
+		s.discardUncommittedObject(ctx, key)
+	}
 }

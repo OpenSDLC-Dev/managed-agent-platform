@@ -425,7 +425,8 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	if err != nil {
 		return "", "", err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var created createdSession
+	defer s.rollbackDeployment(ctx, tx, &created)
 
 	// Transaction-scoped, so it covers both the deployment lock and the
 	// claim insert — a loser blocking on the winner's uncommitted claim
@@ -512,7 +513,6 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 		FROM deployments WHERE id=$1`, f.deploymentID).Scan(&member); err != nil {
 		return "", "", err
 	}
-	var created createdSession
 	var fireErr error
 	if !member {
 		// This claimed failure consumes a slot when available. Withdrawal

@@ -80,7 +80,8 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var created createdSession
+	defer s.rollbackDeployment(ctx, tx, &created)
 
 	if err := lockResourceWrite(ctx, tx); err != nil {
 		return nil, err

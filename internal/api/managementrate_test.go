@@ -12,6 +12,8 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Give each case a fresh window with a known number of requests.
@@ -86,6 +88,7 @@ func TestManagementQuotasAcrossWorkspaces(t *testing.T) {
 func TestManagementQuotaConcurrentLastSlot(t *testing.T) {
 	s := newTestServer(t)
 	seedQuota(t, s, "other", 1199)
+	pgtest.DefaultRepeatableRead(t, s.pool)
 	const clients = 12
 	start := make(chan struct{})
 	done := make(chan int, clients)
@@ -231,9 +234,21 @@ func TestManagementQuotaFirstRequestOpensWindow(t *testing.T) {
 }
 
 func TestManagementQuotaResetsAfterWaiting(t *testing.T) {
+	checkQuotaWait(t, false)
+}
+
+func TestManagementQuotaRepeatableRead(t *testing.T) {
+	checkQuotaWait(t, true)
+}
+
+func checkQuotaWait(t *testing.T, strict bool) {
+	t.Helper()
 	ctx := t.Context()
 	s := newTestServer(t)
 	seedQuota(t, s, "other", 1200)
+	if strict {
+		pgtest.DefaultRepeatableRead(t, s.pool)
+	}
 	holder, err := s.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -428,5 +443,81 @@ func TestDeploymentQuotaRefusesBeforeSessionWork(t *testing.T) {
 	}
 	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].errType == nil || *runs[0].errType != "session_rate_limited_error" {
 		t.Fatalf("unexpected runs %+v", runs)
+	}
+}
+
+func TestDeploymentRubricQuotaRollback(t *testing.T) {
+	t.Run("scheduled_lock_timeout", func(t *testing.T) { checkDeploymentRubricRollback(t, false) })
+	t.Run("manual_settlement_failure", func(t *testing.T) { checkDeploymentRubricRollback(t, true) })
+}
+
+func checkDeploymentRubricRollback(t *testing.T, manual bool) {
+	t.Helper()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	body := scheduledBody(agent, env, "0 12 * * *", "UTC")
+	file := s.uploadFile(t, "rubric.md", nil, "original rubric")
+	body["initial_events"] = []any{defineOutcome("answer", map[string]any{"rubric": map[string]any{"type": "file", "file_id": file["id"]}})}
+	id := createDeployment(t, s, body)["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	seedQuota(t, s, "create", 299)
+	before := sessionCount(t, s)
+	ctx := t.Context()
+	if manual {
+		// Fail the settlement after the session and its charge have succeeded.
+		if _, err := s.pool.Exec(ctx, `ALTER TABLE deployment_runs ADD CONSTRAINT reject_settlement CHECK (session_id IS NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		if code, _ := s.do("POST", "/v1/deployments/"+id+"/run", nil); code != http.StatusInternalServerError {
+			t.Fatalf("settlement: %d", code)
+		}
+		if _, err := s.pool.Exec(ctx, `ALTER TABLE deployment_runs DROP CONSTRAINT reject_settlement`); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		restore := api.SetDeploymentLockWaitForTest(200 * time.Millisecond)
+		defer restore()
+		block, err := s.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer block.Rollback(ctx)
+		if _, err := block.Exec(ctx, `SELECT 1 FROM management_rate_windows WHERE org_id='default' AND bucket='create' FOR UPDATE`); err != nil {
+			t.Fatal(err)
+		}
+		err = api.SchedulerTickWithBlobs(ctx, s.pool, at.Add(time.Second), s.blobs)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			t.Fatalf("quota lock error: %v", err)
+		}
+		if err := block.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var runs, used int
+	if err := s.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM deployment_runs WHERE deployment_id=$1),requests FROM management_rate_windows WHERE org_id='default' AND bucket='create'`, id).Scan(&runs, &used); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 0 || used != 299 || sessionCount(t, s) != before {
+		t.Fatalf("failed attempt left %d runs, %d charges and %d sessions", runs, used, sessionCount(t, s)-before)
+	}
+	if keys := pendingKeys(t, s.pool); len(keys) != 1 || !strings.HasPrefix(keys[0], "outcomes/") || !strings.HasSuffix(keys[0], "/rubric") {
+		t.Errorf("untracked rollback: %d objects, %d pending", s.blobs.Len(), len(keys))
+	}
+	startSweeper(t, s, s.blobs)
+	awaitDrained(t, s.pool, "uncommitted rubric")
+	if n := s.blobs.Len(); n != 1 {
+		t.Errorf("leaked uncommitted rubric: got %d objects, want just the upload", n)
+	}
+	if manual {
+		if run := runDeployment(t, s, id); run["session_id"] == nil {
+			t.Fatalf("retry: %v", run)
+		}
+	} else if err := api.SchedulerTickWithBlobs(ctx, s.pool, at.Add(15*time.Second), s.blobs); err != nil {
+		t.Fatal(err)
+	}
+	if sessionCount(t, s) != before+1 || s.blobs.Len() != 2 || len(pendingKeys(t, s.pool)) != 0 {
+		t.Errorf("retry: sessions=%d objects=%d pending=%d", sessionCount(t, s)-before, s.blobs.Len(), len(pendingKeys(t, s.pool)))
 	}
 }

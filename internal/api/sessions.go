@@ -1038,9 +1038,6 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 			}
 			return createdSession{}, err
 		}
-		if err := s.snapshotRubrics(ctx, tx, defs); err != nil {
-			return createdSession{}, err
-		}
 		// The running pair brackets creation warnings, followed by initial
 		// input (2026-09-03 batch2, session.events.list.cred-host-conflict).
 		pair, _, err := events.TransitionThread(ctx, tx, domain.ID(id), events.ThreadTransition{
@@ -1084,6 +1081,11 @@ func (s *server) createSessionInTx(ctx context.Context, tx pgx.Tx, in createSess
 		}
 	}
 
+	// All source files are still locked. Finish the SQL work first so a
+	// failed append cannot leave a snapshot behind.
+	if err := s.snapshotRubrics(ctx, tx, defs); err != nil {
+		return createdSession{}, err
+	}
 	created := createdSession{row: row, resources: len(resources), initialEvents: len(initialEvents), repositories: len(repoIDs)}
 	if in.deploymentID != nil {
 		for _, d := range defs {
