@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -114,11 +115,19 @@ func TestRefusedPodRestartPolicies(t *testing.T) {
 	never, again := corev1.ContainerRestartPolicyNever, corev1.ContainerRestartRuleActionRestart
 	for _, tc := range []struct {
 		name             string
+		podPolicy        corev1.RestartPolicy
 		policy           corev1.ContainerRestartPolicy
 		rules, gateRules []corev1.ContainerRestartRule
 		retire           bool
 	}{
 		{name: "explicit never", policy: never, retire: true},
+		{name: "inherit on failure", podPolicy: corev1.RestartPolicyOnFailure},
+		{name: "inherit always", podPolicy: corev1.RestartPolicyAlways},
+		{name: "override on failure", podPolicy: corev1.RestartPolicyOnFailure, policy: never, retire: true},
+		{name: "override always", podPolicy: corev1.RestartPolicyAlways, policy: never, retire: true},
+		{name: "override with nonmatching rule", podPolicy: corev1.RestartPolicyAlways, policy: never, rules: restart(again, 1, in), retire: true},
+		{name: "override with matching rule", podPolicy: corev1.RestartPolicyOnFailure, policy: never, rules: restart(again, uidguard.Refused, in)},
+		{name: "override with restart all", podPolicy: corev1.RestartPolicyAlways, policy: never, gateRules: restart(corev1.ContainerRestartRuleActionRestartAllContainers, 1, in)},
 		{name: "restart failed sandbox", policy: corev1.ContainerRestartPolicyOnFailure},
 		{name: "restart refused exit", policy: never, rules: restart(again, uidguard.Refused, in)},
 		{name: "restart unrelated exit", policy: never, rules: restart(again, 1, in), retire: true},
@@ -130,6 +139,9 @@ func TestRefusedPodRestartPolicies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			p, m, spec, pod := refusedPodFixture(t)
+			if tc.podPolicy != "" {
+				pod.Spec.RestartPolicy = tc.podPolicy
+			}
 			for i := range pod.Spec.Containers {
 				c := &pod.Spec.Containers[i]
 				if c.Name == containerName && tc.policy != "" {
@@ -147,10 +159,11 @@ func TestRefusedPodRestartPolicies(t *testing.T) {
 			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := p.reclaimUnready(pod.Name, pod.UID, spec); err != nil {
-				t.Fatal(err)
+			sb, err := p.Provision(ctx, spec)
+			if sb != nil || err == nil || !strings.Contains(err.Error(), "reserved gate UID") {
+				t.Fatalf("expected identity refusal, got %v, %v", sb, err)
 			}
-			_, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+			_, err = pods.Get(ctx, pod.Name, metav1.GetOptions{})
 			if tc.retire {
 				if !apierrors.IsNotFound(err) || !slices.Equal(m.retired, []string{"gtk_refused"}) {
 					t.Fatalf("retained terminal pod: get=%v retired=%d", err, len(m.retired))
@@ -159,5 +172,104 @@ func TestRefusedPodRestartPolicies(t *testing.T) {
 				t.Fatalf("removed restartable sandbox: get=%v retired=%d", err, len(m.retired))
 			}
 		})
+	}
+}
+
+// Each row supplies the observations at discovery, readiness and cleanup.
+// Hold the final version stable to exercise the ordinary deletion path.
+func TestRefusedPodChangesBeforeReclaim(t *testing.T) {
+	type observation string
+	const (
+		missing    observation = "missing"
+		refused    observation = "refused"
+		backoff    observation = "backoff"
+		failedRead observation = "read error"
+	)
+	for _, tc := range []struct {
+		name   string
+		create bool
+		states []observation
+	}{
+		{"adopted waiting to restart", false, []observation{missing, refused, backoff}},
+		{"created waiting to restart", true, []observation{missing, refused, backoff}},
+		{"status not yet reported", false, []observation{missing, refused, missing}},
+		{"last refusal after read error", false, []observation{missing, failedRead, backoff}},
+		{"initial refusal before read error", false, []observation{refused, failedRead, missing}},
+		{"history only before read error", false, []observation{missing, backoff, failedRead, missing}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			p, m, spec, pod := refusedPodFixture(t)
+			client := p.client.cs.(*fake.Clientset)
+			pods := client.CoreV1().Pods("default")
+			onFailure := corev1.ContainerRestartPolicyOnFailure
+			pod.Spec.Containers[0].RestartPolicy = &onFailure
+			if tc.create {
+				client.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					created := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
+					created.UID = pod.UID
+					created.Spec.Containers[0].RestartPolicy = &onFailure
+					// Use the token minted for this create in the following reads.
+					pod.Spec = created.DeepCopy().Spec
+					return false, nil, nil
+				})
+			} else if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			reads := 0
+			client.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if reads > len(tc.states) || (reads == 1 && tc.create) {
+					return false, nil, nil
+				}
+				result := pod.DeepCopy()
+				index := reads - 1
+				result.ResourceVersion = strconv.Itoa(reads)
+				switch tc.states[index] {
+				case failedRead:
+					return true, nil, apierrors.NewServiceUnavailable("readiness read failed")
+				case refused: // The fixture already contains the refusal.
+				case missing:
+					result.Status.ContainerStatuses = nil
+				case backoff:
+					cs := &result.Status.ContainerStatuses[0]
+					cs.LastTerminationState = cs.State
+					cs.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+				}
+				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), result, "default"); err != nil {
+					t.Fatal(err)
+				}
+				return true, result, nil
+			})
+			sb, err := p.Provision(ctx, spec)
+			want := "reserved gate UID"
+			if slices.Contains(tc.states, failedRead) {
+				want = "readiness read failed"
+			}
+			if sb != nil || err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected %s, got %v, %v", want, sb, err)
+			}
+			list, err := pods.List(ctx, metav1.ListOptions{})
+			if err != nil || len(list.Items) != 1 || list.Items[0].UID != pod.UID || len(m.retired) != 0 {
+				t.Fatalf("lost pod during restart: reads=%d err=%v retired=%d", reads, err, len(m.retired))
+			}
+		})
+	}
+}
+
+func TestReadyPodAfterRefusal(t *testing.T) {
+	p, m, spec, pod := refusedPodFixture(t)
+	onFailure := corev1.ContainerRestartPolicyOnFailure
+	pod.Spec.Containers[0].RestartPolicy = &onFailure
+	cs := &pod.Status.ContainerStatuses[0]
+	cs.LastTerminationState = cs.State
+	cs.State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	cs.Ready = true
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName, Ready: true}}
+	if _, err := p.client.cs.CoreV1().Pods("default").Create(t.Context(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if sb, err := p.Provision(t.Context(), spec); sb == nil || err != nil || len(m.retired) != 0 {
+		t.Fatalf("adoption after restart: sandbox=%v err=%v retired=%d", sb, err, len(m.retired))
 	}
 }

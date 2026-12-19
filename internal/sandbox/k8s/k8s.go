@@ -156,6 +156,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 	gated := spec.Gate != nil
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
 
+	var history refusalHistory
 	existing, err := pods.Get(ctx, name, metav1.GetOptions{})
 	switch {
 	case err == nil:
@@ -173,7 +174,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 					return nil, err
 				}
 			}
-			if err := p.waitReady(ctx, name, gated); err != nil {
+			if err := p.waitReady(ctx, name, gated, &history); err != nil {
 				if gated {
 					// A gated pod that never turns ready may be wedged for good: an
 					// executor that crashed between the pod create and the token
@@ -185,7 +186,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 					// re-Get, ready re-check, UID precondition — keep a merely
 					// slow pod another executor just created safe: deleting it
 					// only costs that executor one retried provision.
-					return nil, errors.Join(err, p.reclaimUnready(name, existing.UID, spec))
+					return nil, errors.Join(err, p.reclaimUnready(existing, spec, history))
 				}
 				return nil, err
 			}
@@ -260,7 +261,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 				p.discardFailedGate(cleanupCtx, name, created.UID, spec, gateToken))
 		}
 	}
-	if err := p.waitReady(ctx, name, gated); err != nil {
+	if err := p.waitReady(ctx, name, gated, &history); err != nil {
 		if createErr == nil {
 			// We created this pod and it never came up — a bad image wedges it in
 			// ImagePullBackOff, and RestartPolicyNever never retries. Reclaim it so
@@ -268,7 +269,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			// the wedged pod. reclaimUnready deletes only the exact pod we created
 			// and only while it is still not ready, so it cannot delete a
 			// same-named replacement or one another executor has since adopted.
-			return nil, errors.Join(err, p.reclaimUnready(name, created.UID, spec))
+			return nil, errors.Join(err, p.reclaimUnready(created, spec, history))
 		}
 		return nil, err
 	}
@@ -612,7 +613,8 @@ func (p *Provider) checkLocalActivity(ctx context.Context, existing *corev1.Pod)
 //     one that has since become ready (another executor may be using it);
 //   - a UID precondition on the delete, so an ABA between the Get and the Delete
 //     still cannot remove a replacement.
-func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec) error {
+func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, history refusalHistory) error {
+	name, uid := initial.Name, initial.UID
 	if uid == "" {
 		return nil // no identity to guard the delete with; leave it for an operator
 	}
@@ -624,9 +626,12 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 		return nil
 	}
 	if spec.Gate != nil {
+		// A refusal may disappear between discovery, waitReady and
+		// cleanup. Require a current refusal before reclaiming that Pod.
+		history.observe(initial)
 		for {
-			refused := refusedSandbox(pod)
-			if refused && sandboxMayRestart(pod) {
+			refused := history.observe(pod)
+			if history.restartable || (history.refused && !refused) {
 				return nil
 			}
 			if err := p.checkLocalActivity(ctx, pod); err != nil {
@@ -644,7 +649,7 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 			// A non-restarting sandbox was refused. Its sidecar can
 			// finish between the reads. Repeat the checks on the new
 			// version so the next provision can use a corrected identity.
-			if !refused || !refusedSandbox(current) {
+			if !refused {
 				return nil
 			}
 			pod = current
@@ -669,23 +674,39 @@ func (p *Provider) reclaimUnready(name string, uid types.UID, spec sandbox.Spec)
 	return nil
 }
 
-func refusedSandbox(pod *corev1.Pod) bool {
-	term := sandboxTermination(pod)
-	return term != nil && term.ExitCode == uidguard.Refused
+type refusalHistory struct {
+	refused, restartable bool
+}
+
+// Only a current exit can fail admission. A previous refusal can still
+// show that the sandbox is between attempts and must be left alone.
+func (h *refusalHistory) observe(pod *corev1.Pod) bool {
+	for i := range pod.Status.ContainerStatuses {
+		c := &pod.Status.ContainerStatuses[i]
+		if c.Name != containerName {
+			continue
+		}
+		now, last := c.State.Terminated, c.LastTerminationState.Terminated
+		refused := now != nil && now.ExitCode == uidguard.Refused
+		if refused || (last != nil && last.ExitCode == uidguard.Refused) {
+			h.refused = h.refused || refused
+			h.restartable = h.restartable || sandboxMayRestart(pod)
+		}
+		return refused
+	}
+	return false
 }
 
 // The platform sets Never, but admission can override a container's
 // restart behavior. Only a rule that restarts the entire Pod lets
 // another container restart the sandbox. The Gate itself uses Always.
 func sandboxMayRestart(pod *corev1.Pod) bool {
-	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
-		return true
-	}
+	policy := corev1.ContainerRestartPolicy(pod.Spec.RestartPolicy)
 	for _, group := range [][]corev1.Container{pod.Spec.Containers, pod.Spec.InitContainers} {
 		for i := range group {
 			c := &group[i]
-			if c.Name == containerName && c.RestartPolicy != nil && *c.RestartPolicy != corev1.ContainerRestartPolicyNever {
-				return true
+			if c.Name == containerName && c.RestartPolicy != nil {
+				policy = *c.RestartPolicy
 			}
 			for _, rule := range c.RestartPolicyRules {
 				if c.Name == containerName {
@@ -698,7 +719,7 @@ func sandboxMayRestart(pod *corev1.Pod) bool {
 			}
 		}
 	}
-	return false
+	return policy != corev1.ContainerRestartPolicyNever
 }
 
 func matchesRefusal(codes *corev1.ContainerRestartRuleOnExitCodes) bool {
@@ -712,15 +733,6 @@ func matchesRefusal(codes *corev1.ContainerRestartRuleOnExitCodes) bool {
 	}
 	// Preserve the Pod if a future condition is not understood.
 	return true
-}
-
-func sandboxTermination(pod *corev1.Pod) *corev1.ContainerStateTerminated {
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == containerName {
-			return cs.State.Terminated
-		}
-	}
-	return nil
 }
 
 // podReady reports whether the sandbox is ready. Provisioning a gated pod
@@ -1207,7 +1219,7 @@ fi
 // fails, or the deadline passes. A newly-created pod schedules and pulls
 // asynchronously, so unlike the docker backend the sandbox is not usable the
 // moment Provision's create call returns.
-func (p *Provider) waitReady(ctx context.Context, name string, gated bool) error {
+func (p *Provider) waitReady(ctx context.Context, name string, gated bool, history *refusalHistory) error {
 	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
@@ -1216,7 +1228,7 @@ func (p *Provider) waitReady(ctx context.Context, name string, gated bool) error
 		if err != nil {
 			return fmt.Errorf("k8s: wait ready %s: %w", name, err)
 		}
-		if terminated := sandboxTermination(pod); gated && terminated != nil && terminated.ExitCode == uidguard.Refused {
+		if gated && history.observe(pod) {
 			return fmt.Errorf("k8s: sandbox in pod %s exited before admission with status %d (possible reserved gate UID %d refusal)", name, uidguard.Refused, uidguard.GateUID)
 		}
 		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
