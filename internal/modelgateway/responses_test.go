@@ -153,6 +153,7 @@ const interleavedToolBlocks = `[
 	{"type":"thinking","thinking":"use the tool","signature":"sig-up"},
 	{"type":"tool_use","id":"toolu_1","name":"get_time","input":{"tz":"UTC"}},
 	{"type":"thinking","thinking":"","signature":"sig-next"},
+    {"type":"text","text":"Checking the second time zone."},
 	{"type":"tool_use","id":"toolu_2","name":"get_time","input":{"tz":"JST"}}]`
 
 func thinkingThenCall(w http.ResponseWriter, _ *http.Request, c fakeCall) {
@@ -183,10 +184,11 @@ func TestAResponsesToolLoopKeepsItsThinking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Output) != 4 || r.Output[0].Type != "reasoning" || r.Output[0].EncryptedContent != "mapgw1."+d.ID+".sig-up" ||
+	if len(r.Output) != 5 || r.Output[0].Type != "reasoning" || r.Output[0].EncryptedContent != "mapgw1."+d.ID+".sig-up" ||
 		r.Output[1].Type != "function_call" || r.Output[1].CallID != "toolu_1" || r.Output[1].Arguments.OfString != `{"tz":"UTC"}` ||
 		r.Output[2].Type != "reasoning" || r.Output[2].EncryptedContent != "mapgw1."+d.ID+".sig-next" ||
-		r.Output[3].Type != "function_call" || r.Output[3].CallID != "toolu_2" || r.Output[3].Arguments.OfString != `{"tz":"JST"}` {
+		r.Output[3].Type != "message" || r.OutputText() != "Checking the second time zone." ||
+		r.Output[4].Type != "function_call" || r.Output[4].CallID != "toolu_2" || r.Output[4].Arguments.OfString != `{"tz":"JST"}` {
 		t.Fatalf("first answer: %s", r.RawJSON())
 	}
 	input := []responses.ResponseInputItemUnionParam{responses.ResponseInputItemParamOfMessage("hello", responses.EasyInputMessageRoleUser)}
