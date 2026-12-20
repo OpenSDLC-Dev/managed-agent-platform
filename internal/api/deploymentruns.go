@@ -75,21 +75,19 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	// The request body is neither read nor refused: the reference declares no
 	// requestBody on any deployment action (§5.1).
 
-	tx, err := s.beginResourceWrite(ctx)
+	tx, err := s.beginDeployment(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer s.rollbackDeployment(ctx, tx)
 
-	// One FOR SHARE read of exactly what the fire consumes — the raw
-	// resources column included, because scanDeployment's stored form is the
-	// credential-free echo, and the fire copies ciphertext (§5.1): the cipher
-	// is never dialed here. FOR SHARE, not loadDeployment's FOR UPDATE:
-	// manual runs have no occurrence to claim, so two may fire concurrently,
-	// while a concurrent archive (FOR UPDATE on this row) still cannot slip
-	// between this read and the settlement. Paused is deliberately not
-	// checked: "manual runs through the run endpoint are still allowed while
-	// paused" (§8.1 entry 11).
+	if err := lockResourceWrite(ctx, tx); err != nil {
+		return nil, err
+	}
+
+	// Manual runs ignore the pause state. KEY SHARE admits other fires
+	// including a scheduled auto-pause, while configuration changes and
+	// archival take FOR UPDATE. Read raw resources to copy the ciphertext.
 	var (
 		name, envID, agentID  string
 		cap                   *string
@@ -101,7 +99,7 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	)
 	err = tx.QueryRow(ctx,
 		`SELECT name, environment_id, agent_id, agent_version, vault_ids, initial_events, resources, archived_at,budget_minor,budget_currency
-		   FROM deployments WHERE deployments.workspace_id = $2 AND id = $1 FOR SHARE`, id, workspace.ID(ctx)).
+		   FROM deployments WHERE deployments.workspace_id = $2 AND id = $1 FOR KEY SHARE`, id, workspace.ID(ctx)).
 		Scan(&name, &envID, &agentID, &agentVersion, &vaultIDs, &initial, &rawResources, &archivedAt, &cap, &currency)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNotFound("deployment %s not found", id)
@@ -133,20 +131,12 @@ func (s *server) runDeployment(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `SAVEPOINT fire`); err != nil {
-		return nil, err
-	}
-	created, fireErr := s.createSessionInTx(ctx, tx, in)
+	created, fireErr := s.createDeploymentSession(ctx, tx, in, nil)
 	if fireErr != nil {
 		var re *runError
 		if !errors.As(fireErr, &re) {
 			return nil, fireErr
 		}
-		if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); err != nil {
-			return nil, err
-		}
-		// The run row survives the savepoint rollback — it was inserted
-		// before the savepoint.
 		run.Error = &domain.RunError{Type: re.typ, Message: runWording(re)}
 		if err := settleRun(ctx, tx,
 			`UPDATE deployment_runs SET error_type = $1, error_message = $2 WHERE id = $3`,

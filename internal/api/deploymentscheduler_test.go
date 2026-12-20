@@ -662,7 +662,7 @@ func TestSchedulerTickerRuns(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil) }()
+	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil, nil) }()
 	defer func() { cancel(); waitForStop(t, done) }()
 
 	waitForRun(deplID, "the loop never fired the occurrence that was due when it started")
@@ -691,7 +691,7 @@ func TestSchedulerPassesBeforeItsFirstTick(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil) }()
+	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil, nil) }()
 	defer func() { cancel(); waitForStop(t, done) }()
 
 	deadline := time.Now().Add(15 * time.Second)
@@ -745,88 +745,104 @@ func TestSchedulerPausingTypesMatchTheMigrationCheck(t *testing.T) {
 	}
 }
 
-// The auto-pause deadlock, resolved as a lost race: a loser blocked on the
-// winner's uncommitted claim still holds FOR SHARE on the deployment row, so
-// a winner whose classified failure reaches the auto-pause UPDATE waits on
-// that share lock — a cycle Postgres breaks with 40P01 against either side.
-// Both ticks must return nil, and the occurrence must still settle: whichever
-// side survives (or the next entrant, when the winner was the victim)
-// records the error run and pauses the deployment.
-func TestSchedulerAutoPauseDeadlockResolvesCleanly(t *testing.T) {
-	s := newTestServer(t)
-	agentID, envID := fixture(t, s)
-	deplID := createDeployment(t, s, scheduledBody(agentID, envID, "0 12 * * *", "UTC"))["id"].(string)
-	occurrence := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
-	setResumedAt(t, s, deplID, occurrence.Add(-time.Hour))
-	if code, res := s.do(http.MethodPost, "/v1/environments/"+envID+"/archive", nil); code != http.StatusOK {
-		t.Fatalf("archive environment: %d %v", code, res)
-	}
+func TestSchedulerAutoPauseSerializesClaimants(t *testing.T) {
+	checkAutoPauseClaim(t, false)
+}
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var held bool
-	restoreHook := api.SetDeploymentFireHookInFireForTest(func() error {
-		if !held {
-			held = true
+func TestManualRunDuringScheduledAutoPause(t *testing.T) {
+	checkAutoPauseClaim(t, true)
+}
+
+// A competing scheduler must wait without blocking the first one's
+// auto-pause. A manual run may complete before that pause.
+func checkAutoPauseClaim(t *testing.T, manual bool) {
+	t.Helper()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	id := createDeployment(t, s, scheduledBody(agent, env, "0 12 * * *", "UTC"))["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	if code, body := s.do("POST", "/v1/environments/"+env+"/archive", nil); code != http.StatusOK {
+		t.Fatalf("archive: %d %v", code, body)
+	}
+	seedQuota(t, s, "create", 298)
+	key := s.managementKey()
+	entered, release := make(chan struct{}), make(chan struct{})
+	restore := api.SetDeploymentFireHookInFireForTest(func() error {
+		select {
+		case <-entered:
+		default:
 			close(entered)
-			<-release
 		}
+		<-release
 		return nil
 	})
-	defer restoreHook()
+	defer restore()
+	tick := func(offset time.Duration) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- api.SchedulerTick(t.Context(), s.pool, at.Add(offset)) }()
+		return done
+	}
+	first := tick(time.Second)
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("schedule quit early: %v", err)
+	case <-time.After(10 * time.Second):
+		close(release)
+		<-first
+		t.Fatal("scheduler did not start")
+	}
 
-	winnerErr := make(chan error, 1)
-	go func() {
-		winnerErr <- api.SchedulerTick(context.Background(), s.pool, occurrence.Add(2*time.Second))
-	}()
-	<-entered
-
-	loserErr := make(chan error, 1)
-	go func() {
-		loserErr <- api.SchedulerTick(context.Background(), s.pool, occurrence.Add(3*time.Second))
-	}()
-	// Release the winner only once the loser is genuinely blocked on the
-	// claim — the deadlock needs both waiters in place.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var waiting int
-		if err := s.pool.QueryRow(t.Context(), `
-			SELECT count(*) FROM pg_stat_activity
-			 WHERE datname = current_database() AND wait_event_type = 'Lock'
-			   AND query LIKE '%INSERT INTO deployment_runs%'`).Scan(&waiting); err != nil {
-			t.Fatal(err)
+	wantUsed := 299
+	if manual {
+		wantUsed++
+		req := s.sendAsync("POST", "/v1/deployments/"+id+"/run", nil, map[string]string{"x-api-key": key})
+		var got reply
+		select {
+		case got = <-req:
+			close(release)
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Error("manual run waited for a scheduled fire")
+			got = awaitReply(t, req)
 		}
-		if waiting >= 1 {
-			break
+		if got.err != nil || got.code != http.StatusOK || !strings.Contains(got.body, "environment_archived_error") {
+			t.Errorf("manual: %d %s (%v)", got.code, got.body, got.err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the second caller never blocked on the claim")
+	} else {
+		other := tick(2 * time.Second)
+		var waiting string
+		var waitErr error
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			waitErr = s.pool.QueryRow(t.Context(), `SELECT coalesce((SELECT query FROM pg_stat_activity
+                WHERE datname=current_database() AND wait_event_type='Lock'
+                AND (query LIKE '%take_management_request%' OR query LIKE '%FROM deployments%' OR query LIKE '%INSERT INTO deployment_runs%') LIMIT 1),'')`).Scan(&waiting)
+			if waitErr != nil || waiting != "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
+		close(release)
+		if waitErr != nil || !strings.Contains(waiting, "FROM deployments") {
+			t.Errorf("expected deployment lock, saw %q (%v)", waiting, waitErr)
+		}
+		if err := <-other; err != nil {
+			t.Error(err)
+		}
 	}
-	close(release)
-
-	if err := <-winnerErr; err != nil {
-		t.Errorf("the winning tick returned %v, want nil — a deadlock victim is a lost race", err)
+	if err := <-first; err != nil {
+		t.Error(err)
 	}
-	if err := <-loserErr; err != nil {
-		t.Errorf("the losing tick returned %v, want nil — a deadlock victim is a lost race", err)
+	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].errType == nil || *runs[0].errType != "environment_archived_error" {
+		t.Errorf("scheduled: %+v", runs)
 	}
-
-	// Whichever side survived, the occurrence settles: run a follow-up tick
-	// for the case where both transactions were torn down before settling.
-	if err := api.SchedulerTick(t.Context(), s.pool, occurrence.Add(30*time.Second)); err != nil {
-		t.Fatalf("follow-up tick: %v", err)
+	if code, d := s.do("GET", "/v1/deployments/"+id, nil); code != http.StatusOK || d["status"] != "paused" {
+		t.Errorf("expected paused, got %d %v", code, d["status"])
 	}
-	runs := scheduledRuns(t, s, deplID)
-	if len(runs) != 1 {
-		t.Fatalf("got %d runs, want exactly 1 — the deadlock must not duplicate or drop the occurrence", len(runs))
-	}
-	if runs[0].errType == nil || *runs[0].errType != "environment_archived_error" {
-		t.Errorf("error_type = %v, want environment_archived_error", runs[0].errType)
-	}
-	if code, d := s.do(http.MethodGet, "/v1/deployments/"+deplID, nil); code != http.StatusOK || d["status"] != "paused" {
-		t.Errorf("deployment = %d %v, want paused", code, d["status"])
+	var used int
+	if err := s.pool.QueryRow(t.Context(), `SELECT requests FROM management_rate_windows WHERE org_id='default' AND bucket='create'`).Scan(&used); err != nil || used != wantUsed {
+		t.Fatalf("charged %d, want %d: %v", used, wantUsed, err)
 	}
 }
 
@@ -1060,5 +1076,187 @@ func TestSchedulerColdStartBacklogIsBoundedAndSaturates(t *testing.T) {
 	}
 	if got := skippedCount(t, collect()); got != int64(api.DeploymentSkipScanCapForTest()) {
 		t.Errorf("occurrences.skipped = %d, want the saturated cap %d", got, api.DeploymentSkipScanCapForTest())
+	}
+}
+
+func TestSchedulerQuotaLockError(t *testing.T) {
+	restore := api.SetDeploymentLockWaitForTest(120 * time.Millisecond)
+	defer restore()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	id := createDeployment(t, s, scheduledBody(agent, env, "0 12 * * *", "UTC"))["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	seedQuota(t, s, "create", 299)
+	ctx := t.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM management_rate_windows WHERE org_id='default' AND bucket='create' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	tickCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err = api.SchedulerTick(tickCtx, s.pool, at.Add(time.Second))
+	var dbErr *pgconn.PgError
+	if !errors.As(err, &dbErr) || dbErr.Code != "55P03" {
+		t.Errorf("quota lock error: %v, want 55P03", err)
+	}
+	if runs := scheduledRuns(t, s, id); len(runs) != 0 {
+		t.Fatalf("failed tick wrote a run: %+v", runs)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.SchedulerTick(ctx, s.pool, at.Add(15*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].sessionID == nil {
+		t.Fatalf("lost quota or claim on retry: %+v", runs)
+	}
+}
+
+// Stall the manual run just after it locks the deployment. A scheduled
+// fire can use the same configuration, but archive must wait for both.
+func TestSchedulerSharesDeploymentWithManualRun(t *testing.T) {
+	restore := api.SetDeploymentLockWaitForTest(1200 * time.Millisecond)
+	defer restore()
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	id := createDeployment(t, s, scheduledBody(agent, env, "0 12 * * *", "UTC"))["id"].(string)
+	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+	setResumedAt(t, s, id, at.Add(-time.Hour))
+	seedQuota(t, s, "create", 298)
+	before := sessionCount(t, s)
+	ctx := t.Context()
+	if _, err := s.pool.Exec(ctx, `
+       CREATE FUNCTION wait_manual_run() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+          PERFORM pg_advisory_xact_lock(912, 46);
+          RETURN NEW;
+       END $$;
+       CREATE TRIGGER hold_manual BEFORE INSERT ON deployment_runs
+       FOR EACH ROW WHEN (NEW.trigger_type = 'manual') EXECUTE FUNCTION wait_manual_run()`); err != nil {
+		t.Fatal(err)
+	}
+	block, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer block.Rollback(ctx)
+	if _, err := block.Exec(ctx, `SELECT pg_advisory_xact_lock(912, 46)`); err != nil {
+		t.Fatal(err)
+	}
+	key := map[string]string{"x-api-key": s.managementKey()}
+	path := "/v1/deployments/" + id
+	req := s.sendAsync("POST", path+"/run", nil, key)
+	manualPID := waitUntilBlockedOnALock(t, s.pool, int(block.Conn().PgConn().PID()), req)
+	if err := api.SchedulerTick(ctx, s.pool, at.Add(time.Second)); err != nil {
+		t.Error(err)
+	}
+	if runs := scheduledRuns(t, s, id); len(runs) != 1 || runs[0].sessionID == nil || runs[0].errType != nil {
+		t.Errorf("manual run prevented scheduled fire: %+v", runs)
+	}
+	archive := s.sendAsync("POST", path+"/archive", nil, key)
+	waitUntilBlockedOnALock(t, s.pool, manualPID, archive)
+	if err := block.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitReply(t, req); got.err != nil || got.code != http.StatusOK || !strings.Contains(got.body, "sesn_") {
+		t.Errorf("manual run: %d %s %v", got.code, got.body, got.err)
+	}
+	if got := awaitReply(t, archive); got.err != nil || got.code != http.StatusOK {
+		t.Errorf("archive: %d %s %v", got.code, got.body, got.err)
+	}
+	if n := sessionCount(t, s); n != before+2 {
+		t.Errorf("got %d new sessions, want 2", n-before)
+	}
+	var used int
+	if err := s.pool.QueryRow(ctx, `SELECT requests FROM management_rate_windows WHERE org_id='default' AND bucket='create'`).Scan(&used); err != nil || used != 300 {
+		t.Errorf("usage %d, want 300: %v", used, err)
+	}
+	code, body := s.do("POST", path+"/run", nil)
+	wantErrMsg(t, code, body, http.StatusBadRequest, "invalid_request_error", "Cannot modify archived deployment")
+}
+
+func TestSchedulerRevokedQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		used, want   int
+		lock, reject bool
+	}{
+		{name: "available", used: 298, want: 299},
+		{name: "full and locked", used: 300, want: 300, lock: true},
+		{name: "counter timeout", used: 298, want: 298, lock: true},
+		{name: "other counter error", used: 298, want: 298, reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait := 120 * time.Millisecond
+			// An already-full window must settle without waiting for the row or its timeout.
+			if tc.used == 300 {
+				wait = 10 * time.Second
+			}
+			t.Cleanup(api.SetDeploymentLockWaitForTest(wait))
+			ctx := t.Context()
+			s := newTestServer(t)
+			agent, env := fixture(t, s)
+			id := createDeployment(t, s, scheduledBody(agent, env, "* * * * *", "UTC"))["id"].(string)
+			at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+			setResumedAt(t, s, id, at.Add(-time.Minute))
+			if _, err := s.pool.Exec(ctx, `UPDATE deployments SET initiator_principal_id=NULL, created_by=NULL WHERE id=$1`, id); err != nil {
+				t.Fatal(err)
+			}
+			seedQuota(t, s, "create", tc.used)
+			before := sessionCount(t, s)
+			if tc.reject {
+				if _, err := s.pool.Exec(ctx, `ALTER TABLE management_rate_windows ADD CONSTRAINT reject_charge CHECK (bucket <> 'create' OR requests <= 298)`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.lock {
+				block, err := s.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer block.Rollback(ctx)
+				if _, err := block.Exec(ctx, `SELECT 1 FROM management_rate_windows WHERE org_id='default' AND bucket='create' FOR UPDATE`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tickCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			err := api.SchedulerTick(tickCtx, s.pool, at.Add(time.Second))
+			var used int
+			var paused bool
+			var reason *string
+			if dbErr := s.pool.QueryRow(ctx, `SELECT requests,paused_at IS NOT NULL,paused_error_type
+    FROM deployments d JOIN management_rate_windows w ON w.org_id=d.org_id
+    WHERE d.id=$1 AND w.org_id='default' AND w.bucket='create'`, id).Scan(&used, &paused, &reason); dbErr != nil {
+				t.Fatal(dbErr)
+			}
+			if used != tc.want || sessionCount(t, s) != before {
+				t.Fatalf("used=%d want %d, sessions created=%d", used, tc.want, sessionCount(t, s)-before)
+			}
+			runs := scheduledRuns(t, s, id)
+			if tc.reject {
+				pgErr, ok := errors.AsType[*pgconn.PgError](err)
+				if !ok || pgErr.Code != "23514" || pgErr.ConstraintName != "reject_charge" || len(runs) != 0 || paused {
+					t.Fatalf("counter error=%v runs=%d paused=%t", err, len(runs), paused)
+				}
+				return
+			}
+			if err != nil || !paused || reason == nil || *reason != "unknown_error" || len(runs) != 1 {
+				t.Fatalf("withdrawal: tick=%v paused=%t reason=%v runs=%d", err, paused, reason, len(runs))
+			}
+			r := runs[0]
+			if !r.scheduledAt.Equal(at) || r.errType == nil || *r.errType != "unknown_error" || r.sessionID != nil || r.succeededAt != nil {
+				t.Fatalf("withdrawal run: %+v", r)
+			}
+			if err := api.SchedulerTick(tickCtx, s.pool, at.Add(time.Minute+time.Second)); err != nil || len(scheduledRuns(t, s, id)) != 1 {
+				t.Fatalf("paused deployment fired again: %v", err)
+			}
+		})
 	}
 }

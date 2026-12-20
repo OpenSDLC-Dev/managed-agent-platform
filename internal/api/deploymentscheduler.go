@@ -162,8 +162,9 @@ var deploymentPausingErrorTypes = map[string]bool{
 // and needs whatever POST /v1/sessions needs (the cipher is still never
 // dialed at fire time: repository tokens were sealed at deployment
 // create/update, and the fire copies ciphertext).
-func StartDeploymentScheduler(ctx context.Context, pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher) {
+func StartDeploymentScheduler(ctx context.Context, pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, deletes *ObjectDeleteQueue) {
 	s := newServer(pool, blobs, cipher)
+	s.objectDeletes = deletes
 	t := time.NewTicker(deploymentTickInterval)
 	defer t.Stop()
 	for {
@@ -387,16 +388,9 @@ func (s *server) fireScheduled(ctx context.Context, f deploymentFire) error {
 	outcome, errType, err := s.fireScheduledTx(ctx, f)
 	switch {
 	case err != nil && isDeadlockVictim(err):
-		// A deadlock victim from any statement of the fire — the auto-pause
-		// UPDATE is the reachable one — had its whole transaction rolled
-		// back: nothing was committed, and the occurrence is retried or
-		// already another actor's. Quiet, like a lost claim. A 55P03 is
-		// deliberately NOT caught here: outside the two claim-phase
-		// statements (which read it locally), a lock timeout deep in the
-		// session create is a diagnosable contention fault, and swallowing
-		// it would make a wedged environment row indistinguishable from
-		// "nothing was due" — it falls through to abandoned, counted and
-		// logged, exactly as §4.1 scopes the quiet reading to the claim.
+		// PostgreSQL rolled back the whole transaction. An occurrence that
+		// another replica has not claimed remains eligible for the next tick.
+		// A lock timeout after the claim still counts as an abandonment.
 		return nil
 	case err != nil:
 		if ctx.Err() != nil {
@@ -427,13 +421,13 @@ func (s *server) fireScheduled(ctx context.Context, f deploymentFire) error {
 // transaction, and a second transaction is what would let a crash leave a
 // run row with both columns null — the shape the reference forbids.
 func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome, errType string, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginDeployment(ctx)
 	if err != nil {
 		return "", "", err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer s.rollbackDeployment(ctx, tx)
 
-	// Transaction-scoped, so it covers both the FOR SHARE below and the
+	// Transaction-scoped, so it covers both the deployment lock and the
 	// claim insert — a loser blocking on the winner's uncommitted claim
 	// would otherwise hold its connection for the winner's whole fire.
 	if err := setDeploymentLockWait(ctx, tx); err != nil {
@@ -447,12 +441,9 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	// this re-read a fire could create a session for a deployment whose
 	// archive had already returned 200 — and archive is terminal. Zero rows
 	// means archived or paused since the scan: not this replica's fire.
-	// FOR SHARE: archive, pause and unpause write this row, so the two
-	// cannot interleave; a competing fire's FOR SHARE is compatible, which
-	// is what lets a manual run fire concurrently. The row also supplies
-	// everything the fire consumes — raw resources included, because the
-	// stored form is what carries the sealed tokens: the cipher is never
-	// dialed here.
+	// Serialize competing schedulers before a potential auto-pause.
+	// A manual run holds KEY SHARE, compatible with both this lock and
+	// the pause. The workspace lock orders each fire against archival.
 	var (
 		name, envID, agentID, workspaceID string
 		cap                               *string
@@ -468,7 +459,7 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 		       schedule_expression, schedule_timezone, schedule_resumed_at, workspace_id,budget_minor,budget_currency
 		  FROM deployments d JOIN workspaces ws ON ws.id=d.workspace_id AND ws.archived_at IS NULL
 		 WHERE d.id = $1 AND d.archived_at IS NULL AND paused_at IS NULL
-		 FOR SHARE`, f.deploymentID).
+		 FOR NO KEY UPDATE OF d FOR SHARE OF ws`, f.deploymentID).
 		Scan(&name, &envID, &agentID, &agentVersion, &vaultIDs, &initial, &rawResources,
 			&curExpr, &curTZ, &curResumedAt, &workspaceID, &cap, &currency)
 	if errors.Is(err, pgx.ErrNoRows) || isLostRace(err) {
@@ -515,28 +506,23 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	if err != nil {
 		return "", "", err
 	}
-	if _, err := tx.Exec(ctx, `SAVEPOINT fire`); err != nil {
-		return "", "", err
-	}
-	var created createdSession
-	fireErr := error(nil)
 	var member bool
 	if err := tx.QueryRow(ctx, `SELECT workspace_can_continue(initiator_principal_id,workspace_id,workspace_grant_generation)
 		FROM deployments WHERE id=$1`, f.deploymentID).Scan(&member); err != nil {
 		return "", "", err
 	}
+	var created createdSession
+	var fireErr error
 	if !member {
-		fireErr = &runError{typ: "unknown_error", err: errors.New("deployment initiator is no longer an active organization member")}
-	}
-	if h := deploymentFireHookInFire; h != nil {
-		if fireErr == nil {
-			fireErr = h()
+		// This claimed failure consumes a slot when available. Withdrawal
+		// takes precedence over a transient quota refusal and stops the schedule.
+		if err := chargeRevokedDeployment(ctx, tx); err != nil {
+			return "", "", err
 		}
-	}
-	if fireErr == nil {
-		// The ticker's ctx carries no principal, so the session is created
-		// audit-unattributed. The insert trigger copies the deployment initiator.
-		created, fireErr = s.createSessionInTx(ctx, tx, in)
+		fireErr = classified("unknown_error", errors.New("deployment initiator is no longer an active organization member"))
+	} else {
+		// The insert trigger copies the deployment initiator on a scheduled fire.
+		created, fireErr = s.createDeploymentSession(ctx, tx, in, deploymentFireHookInFire)
 	}
 	if fireErr != nil {
 		var re *runError
@@ -550,9 +536,6 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 			// with no auto-resume shipped to undo it (§8.1 entry 28).
 			return "", "", fireErr
 		}
-		if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); err != nil {
-			return "", "", err
-		}
 		if err := settleRun(ctx, tx,
 			`UPDATE deployment_runs SET error_type = $1, error_message = $2 WHERE id = $3`,
 			re.typ, runWording(re), runID); err != nil {
@@ -560,7 +543,7 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 		}
 		// Only a scheduled fire auto-pauses, and only the fourteen types the
 		// paused-reason union can carry. Unconditional on the pause columns:
-		// this transaction holds the row FOR SHARE, so no concurrent pause
+		// this transaction holds the deployment for update, so no concurrent pause
 		// or archive can have written them since the re-read above.
 		if deploymentPausingErrorTypes[re.typ] {
 			if _, err := tx.Exec(ctx, `
@@ -587,6 +570,22 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	return fireOutcomeCreated, "", nil
 }
 
+// Keep the permission failure and automatic pause in the claim transaction.
+// Only a lock timeout in the quota attempt may waive the charge.
+func chargeRevokedDeployment(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, "SAVEPOINT revoked_quota"); err != nil {
+		return err
+	}
+	full, err := createQuota.exhausted(ctx, tx)
+	if err == nil && !full {
+		_, err = createQuota.take(ctx, tx)
+	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "55P03" {
+		_, err = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT revoked_quota")
+	}
+	return err
+}
+
 // setDeploymentLockWait bounds every deployment-row lock wait in tx — the
 // fire's own transaction, and archive/pause/unpause on the other side of the
 // same contention. SET cannot be parameterized; the value is this package's.
@@ -596,7 +595,7 @@ func setDeploymentLockWait(ctx context.Context, tx pgx.Tx) error {
 }
 
 // isLostRace reports the two shapes a lost claim takes at the claim phase —
-// the FOR SHARE re-read and the claim insert, the two statements §4.1 names:
+// the locked re-read and the claim insert, the two statements §4.1 names:
 // 55P03 (lock_not_available — this transaction's lock_timeout gave up waiting
 // on the winner) and 40P01 (deadlock_detected — Postgres chose this
 // transaction as the victim and rolled it back). Both mean nothing was
@@ -606,12 +605,8 @@ func isLostRace(err error) bool {
 	return errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01")
 }
 
-// isDeadlockVictim reports a 40P01 alone — the one lost-race shape that can
-// surface past the claim phase. The deadlock is reachable, not theoretical: a
-// loser blocked on the winner's uncommitted claim still holds its FOR SHARE
-// on the deployment row, so a winner whose classified failure reaches the
-// auto-pause UPDATE waits on that share lock — a cycle the deadlock detector
-// resolves in about a second, choosing either side.
+// Only a transaction PostgreSQL has already aborted for deadlock is a
+// lost race past the claim. A lock timeout here must still be reported.
 func isDeadlockVictim(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "40P01"

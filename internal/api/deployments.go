@@ -534,10 +534,7 @@ func (s *server) updateDeployment(r *http.Request) (any, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// The fourth writer of the deployment row takes the same bound the other
-	// three do: a fire in flight holds the row FOR SHARE for its whole
-	// session creation, and the FOR UPDATE below must not wait on it forever
-	// (§4.1 step 2's reason, applied to update).
+	// Bound the wait for manual and scheduled runs to release this deployment.
 	if err := setDeploymentLockWait(ctx, tx); err != nil {
 		return nil, err
 	}
@@ -716,11 +713,8 @@ func (s *server) updateDeployment(r *http.Request) (any, error) {
 // as it found them — an archived deployment reports "active" whatever they
 // say, and nothing unarchives, so nothing can observe them again.
 //
-// The write is a transaction only for the lock_timeout: a fire in flight
-// holds the row FOR SHARE for the length of its session creation, and this
-// UPDATE would otherwise wait on it indefinitely — a wedged fire should
-// surface as a failed request, not a hang (§4.1 step 2). SET LOCAL needs a
-// transaction to be local to.
+// Lock the row FOR UPDATE before the terminal write. Updating archived_at
+// alone would allow a manual run holding KEY SHARE to finish after archive.
 func (s *server) archiveDeployment(r *http.Request) (any, error) {
 	ctx := r.Context()
 	id := r.PathValue("id")
@@ -733,6 +727,10 @@ func (s *server) archiveDeployment(r *http.Request) (any, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := setDeploymentLockWait(ctx, tx); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT id FROM deployments WHERE deployments.workspace_id = $2 AND id = $1 FOR UPDATE`, id, workspace.ID(ctx)); err != nil {
 		return nil, err
 	}
 	d, err := scanDeployment(tx.QueryRow(ctx,
@@ -783,9 +781,6 @@ func (s *server) setDeploymentPause(r *http.Request, pause bool) (any, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Bounds the wait on a fire in flight, which holds the row FOR SHARE for
-	// the length of its session creation (§4.1 step 2) — archiveDeployment's
-	// reason, applied to the FOR UPDATE below.
 	if err := setDeploymentLockWait(ctx, tx); err != nil {
 		return nil, err
 	}

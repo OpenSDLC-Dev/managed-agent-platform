@@ -82,12 +82,13 @@ func cliResourceScope(r *http.Request, a clioauth.Authority) error {
 
 // The public role gate also admits owned admin keys. Organization audits require
 // a consented CLI grant, including when the router matches an escaped path.
-func cliAdminRead(fn func(*http.Request) (any, error)) func(*http.Request) (any, error) {
-	return func(r *http.Request) (any, error) {
+func cliAdminRead(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		a, _ := r.Context().Value(cliOAuthContextKey{}).(clioauth.Authority)
 		if !a.Has(clioauth.OrgAdmin) || a.Role != identity.RoleAdmin {
-			return nil, errForbidden("Authentication method not allowed for this endpoint.")
+			writeError(w, r, errForbidden("Authentication method not allowed for this endpoint."))
+			return
 		}
-		return fn(r)
+		next(w, r)
 	}
 }
