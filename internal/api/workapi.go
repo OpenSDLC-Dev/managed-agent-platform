@@ -183,18 +183,20 @@ func (s *server) runWorkerClaim(ctx context.Context, claim func(pgx.Tx) error) (
 		return tx.Rollback(ctx) == nil, err
 	}
 	err = tx.Commit(ctx)
-	if err == nil {
-		return false, nil
-	}
+	return commitRejected(err), err
+}
+
+// commitRejected recognizes a definitive server refusal. A transport
+// failure alone cannot tell us whether PostgreSQL committed.
+func commitRejected(err error) bool {
 	if errors.Is(err, pgx.ErrTxCommitRollback) {
-		return true, err
+		return true
 	}
 	// Deferred constraints can reject COMMIT. Exclude connection exceptions
 	// (class 08) and statement_completion_unknown, even on a server reply.
 	pgErr, ok := errors.AsType[*pgconn.PgError](err)
-	rejected := ok && pgErr.SeverityUnlocalized == "ERROR" &&
+	return ok && pgErr.SeverityUnlocalized == "ERROR" &&
 		!strings.HasPrefix(pgErr.Code, "08") && pgErr.Code != "40003"
-	return rejected, err
 }
 
 // An empty poll rotates failed claims before the next attempt. A committed

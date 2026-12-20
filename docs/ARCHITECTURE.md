@@ -32,6 +32,8 @@ During a rolling upgrade across migration 0078, keep an executor that understand
 
 For migration 0080, drain in-flight calls and stop all old writers before migrating. Start the upgraded control plane before the brain, executors and workers. Older executors can repeat a dispatched call. Before rolling back, use the new release to reconcile unanswered starts, resolve paused threads and finish pending sandbox refreshes (`session_memory_refreshes`). Older writers cannot interpret those records.
 
+When upgrading or rolling back across migration 0084, stop accepting manual deployment runs and deployment archive requests, including through the console proxy. Let both operations drain. Resume traffic for these routes once all control-plane replicas run the same version. An older replica can finish archiving while a newer replica is still creating a session. Only upgraded replicas charge the shared limits.
+
 ## Wire-compatibility model
 
 The public API follows the Managed Agents wire contract. Interpret request fields and protocol features independently of SDK and CLI release strings. Prefer a shared response that preserves existing fields when clients add new ones. [Reference sources and client matrix](./REFERENCE_PROJECTS.md) · [Protocol differences](./DIVERGENCES.md)
@@ -42,7 +44,7 @@ The domain uses Anthropic-native types and the Go standard library. Protocol con
 
 Public credentials are bound to a workspace. Browser sessions can select one of their principal's active workspaces. Model usage is attributed to the originating workspace and the deployment that served the call. Start a new page walk after upgrading to workspace-bound pagination. [Two-workspace acceptance](../internal/api/workspaceclients_test.go) · [workspace SQL checks](../internal/api/scopematrix_test.go) · [accounting and budget decisions](./plan/79_session-cost-budget.md)
 
-The [management API](../internal/api/managementrate.go) shares three 60-second request limits across an organization's workspaces and API replicas. Resource creation gets 300 requests, other management calls get 1,200 and the memory store API has its own 30,000. Each window starts on its first request. A 429 includes `Retry-After` in seconds. A manual or scheduled deployment run uses one creation slot and records a failed run when throttled. The next scheduled occurrence remains eligible.
+The [management API](../internal/api/managementrate.go) shares three 60-second request limits across an organization's workspaces and API replicas. Resource creation gets 300 requests, other management calls get 1,200 and the memory store API has its own 30,000. Each window starts on its first request. A 429 includes `Retry-After` in seconds. A manual or scheduled run uses one creation slot. Throttling records a failure and leaves the next occurrence eligible. Revocation of the initiator still pauses the schedule, even when the counter is full or times out. Pause and archive requests share the other management limit.
 
 ### Workspace administration
 

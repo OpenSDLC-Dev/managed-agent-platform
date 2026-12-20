@@ -662,7 +662,7 @@ func TestSchedulerTickerRuns(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil) }()
+	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil, nil) }()
 	defer func() { cancel(); waitForStop(t, done) }()
 
 	waitForRun(deplID, "the loop never fired the occurrence that was due when it started")
@@ -691,7 +691,7 @@ func TestSchedulerPassesBeforeItsFirstTick(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil) }()
+	go func() { defer close(done); api.StartDeploymentScheduler(ctx, s.pool, nil, nil, nil) }()
 	defer func() { cancel(); waitForStop(t, done) }()
 
 	deadline := time.Now().Add(15 * time.Second)
@@ -1097,7 +1097,9 @@ func TestSchedulerQuotaLockError(t *testing.T) {
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM management_rate_windows WHERE org_id='default' AND bucket='create' FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
-	err = api.SchedulerTick(ctx, s.pool, at.Add(time.Second))
+	tickCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err = api.SchedulerTick(tickCtx, s.pool, at.Add(time.Second))
 	var dbErr *pgconn.PgError
 	if !errors.As(err, &dbErr) || dbErr.Code != "55P03" {
 		t.Errorf("quota lock error: %v, want 55P03", err)
@@ -1177,4 +1179,84 @@ func TestSchedulerSharesDeploymentWithManualRun(t *testing.T) {
 	}
 	code, body := s.do("POST", path+"/run", nil)
 	wantErrMsg(t, code, body, http.StatusBadRequest, "invalid_request_error", "Cannot modify archived deployment")
+}
+
+func TestSchedulerRevokedQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		used, want   int
+		lock, reject bool
+	}{
+		{name: "available", used: 298, want: 299},
+		{name: "full and locked", used: 300, want: 300, lock: true},
+		{name: "counter timeout", used: 298, want: 298, lock: true},
+		{name: "other counter error", used: 298, want: 298, reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait := 120 * time.Millisecond
+			// An already-full window must settle without waiting for the row or its timeout.
+			if tc.used == 300 {
+				wait = 10 * time.Second
+			}
+			t.Cleanup(api.SetDeploymentLockWaitForTest(wait))
+			ctx := t.Context()
+			s := newTestServer(t)
+			agent, env := fixture(t, s)
+			id := createDeployment(t, s, scheduledBody(agent, env, "* * * * *", "UTC"))["id"].(string)
+			at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
+			setResumedAt(t, s, id, at.Add(-time.Minute))
+			if _, err := s.pool.Exec(ctx, `UPDATE deployments SET initiator_principal_id=NULL, created_by=NULL WHERE id=$1`, id); err != nil {
+				t.Fatal(err)
+			}
+			seedQuota(t, s, "create", tc.used)
+			before := sessionCount(t, s)
+			if tc.reject {
+				if _, err := s.pool.Exec(ctx, `ALTER TABLE management_rate_windows ADD CONSTRAINT reject_charge CHECK (bucket <> 'create' OR requests <= 298)`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.lock {
+				block, err := s.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer block.Rollback(ctx)
+				if _, err := block.Exec(ctx, `SELECT 1 FROM management_rate_windows WHERE org_id='default' AND bucket='create' FOR UPDATE`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tickCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			err := api.SchedulerTick(tickCtx, s.pool, at.Add(time.Second))
+			var used int
+			var paused bool
+			var reason *string
+			if dbErr := s.pool.QueryRow(ctx, `SELECT requests,paused_at IS NOT NULL,paused_error_type
+    FROM deployments d JOIN management_rate_windows w ON w.org_id=d.org_id
+    WHERE d.id=$1 AND w.org_id='default' AND w.bucket='create'`, id).Scan(&used, &paused, &reason); dbErr != nil {
+				t.Fatal(dbErr)
+			}
+			if used != tc.want || sessionCount(t, s) != before {
+				t.Fatalf("used=%d want %d, sessions created=%d", used, tc.want, sessionCount(t, s)-before)
+			}
+			runs := scheduledRuns(t, s, id)
+			if tc.reject {
+				pgErr, ok := errors.AsType[*pgconn.PgError](err)
+				if !ok || pgErr.Code != "23514" || pgErr.ConstraintName != "reject_charge" || len(runs) != 0 || paused {
+					t.Fatalf("counter error=%v runs=%d paused=%t", err, len(runs), paused)
+				}
+				return
+			}
+			if err != nil || !paused || reason == nil || *reason != "unknown_error" || len(runs) != 1 {
+				t.Fatalf("withdrawal: tick=%v paused=%t reason=%v runs=%d", err, paused, reason, len(runs))
+			}
+			r := runs[0]
+			if !r.scheduledAt.Equal(at) || r.errType == nil || *r.errType != "unknown_error" || r.sessionID != nil || r.succeededAt != nil {
+				t.Fatalf("withdrawal run: %+v", r)
+			}
+			if err := api.SchedulerTick(tickCtx, s.pool, at.Add(time.Minute+time.Second)); err != nil || len(scheduledRuns(t, s, id)) != 1 {
+				t.Fatalf("paused deployment fired again: %v", err)
+			}
+		})
+	}
 }

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/identity"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -144,7 +143,7 @@ func (s *server) createDeploymentSession(ctx context.Context, tx *deploymentTx, 
 			return createdSession{}, err
 		}
 		// Discard a partial session before counting the failed run.
-		if _, rollbackErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); rollbackErr != nil {
+		if rollbackErr := tx.discardSession(ctx); rollbackErr != nil {
 			return createdSession{}, rollbackErr
 		}
 	}
@@ -156,11 +155,8 @@ func (s *server) createDeploymentSession(ctx context.Context, tx *deploymentTx, 
 		if err == nil {
 			// Another request won the last slot. Roll back all session rows,
 			// including the queued turn, and retire only newly minted snapshots.
-			if _, rollbackErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT fire`); rollbackErr != nil {
+			if rollbackErr := tx.discardSession(ctx); rollbackErr != nil {
 				return createdSession{}, rollbackErr
-			}
-			if cleanupErr := store.EnqueueObjectDeletes(ctx, tx, tx.unpublished); cleanupErr != nil {
-				return createdSession{}, cleanupErr
 			}
 		}
 		return createdSession{}, deploymentRateLimit()

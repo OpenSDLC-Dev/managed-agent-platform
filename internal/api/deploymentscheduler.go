@@ -162,8 +162,9 @@ var deploymentPausingErrorTypes = map[string]bool{
 // and needs whatever POST /v1/sessions needs (the cipher is still never
 // dialed at fire time: repository tokens were sealed at deployment
 // create/update, and the fire copies ciphertext).
-func StartDeploymentScheduler(ctx context.Context, pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher) {
+func StartDeploymentScheduler(ctx context.Context, pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, deletes *ObjectDeleteQueue) {
 	s := newServer(pool, blobs, cipher)
+	s.objectDeletes = deletes
 	t := time.NewTicker(deploymentTickInterval)
 	defer t.Stop()
 	for {
@@ -515,7 +516,7 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	if !member {
 		// This claimed failure consumes a slot when available. Withdrawal
 		// takes precedence over a transient quota refusal and stops the schedule.
-		if _, err := createQuota.take(ctx, tx); err != nil {
+		if err := chargeRevokedDeployment(ctx, tx); err != nil {
 			return "", "", err
 		}
 		fireErr = classified("unknown_error", errors.New("deployment initiator is no longer an active organization member"))
@@ -567,6 +568,22 @@ func (s *server) fireScheduledTx(ctx context.Context, f deploymentFire) (outcome
 	}
 	created.recordCreated(ctx)
 	return fireOutcomeCreated, "", nil
+}
+
+// Keep the permission failure and automatic pause in the claim transaction.
+// Only a lock timeout in the quota attempt may waive the charge.
+func chargeRevokedDeployment(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, "SAVEPOINT revoked_quota"); err != nil {
+		return err
+	}
+	full, err := createQuota.exhausted(ctx, tx)
+	if err == nil && !full {
+		_, err = createQuota.take(ctx, tx)
+	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "55P03" {
+		_, err = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT revoked_quota")
+	}
+	return err
 }
 
 // setDeploymentLockWait bounds every deployment-row lock wait in tx — the

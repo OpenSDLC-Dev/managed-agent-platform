@@ -359,10 +359,8 @@ func checkDeploymentQuotaWait(t *testing.T, trigger string, left int) {
 	agent, env := fixture(t, s)
 	otherAgent, otherEnv := fixture(t, s)
 	body := scheduledBody(agent, env, "0 12 * * *", "UTC")
-	if trigger == "manual" {
-		file := s.uploadFile(t, "rubric.md", nil, "check the answer")
-		body["initial_events"] = []any{defineOutcome("answer", map[string]any{"rubric": map[string]any{"type": "file", "file_id": file["id"]}})}
-	}
+	file := s.uploadFile(t, "rubric.md", nil, "check the answer")
+	body["initial_events"] = []any{defineOutcome("answer", map[string]any{"rubric": map[string]any{"type": "file", "file_id": file["id"]}})}
 	id := createDeployment(t, s, body)["id"].(string)
 	at := time.Date(2026, 3, 12, 12, 0, 0, 0, time.UTC)
 	setResumedAt(t, s, id, at.Add(-time.Hour))
@@ -385,7 +383,7 @@ func checkDeploymentQuotaWait(t *testing.T, trigger string, left int) {
 		run = s.sendAsync("POST", "/v1/deployments/"+id+"/run", nil, key)
 	} else {
 		tick = make(chan error, 1)
-		go func() { tick <- api.SchedulerTick(ctx, s.pool, at.Add(time.Second)) }()
+		go func() { tick <- api.SchedulerTickWithBlobs(ctx, s.pool, at.Add(time.Second), s.blobs) }()
 	}
 	waitForWorkspaceLock(t, s.pool, int(block.Conn().PgConn().PID()))
 	direct := s.sendAsync("POST", "/v1/sessions", map[string]any{"agent": otherAgent, "environment_id": otherEnv}, key)
@@ -419,16 +417,14 @@ func checkDeploymentQuotaWait(t *testing.T, trigger string, left int) {
 	if code, _ := s.do("POST", "/v1/agents", nil); code != http.StatusTooManyRequests {
 		t.Errorf("missing charge: %d", code)
 	}
-	if trigger == "manual" {
-		keys := pendingKeys(t, s.pool)
-		if len(keys) != limited || len(keys) > 0 && (!strings.HasPrefix(keys[0], "outcomes/") || !strings.HasSuffix(keys[0], "/rubric")) {
-			t.Fatalf("pending snapshots %v, refused runs %d", keys, limited)
-		}
-		startSweeper(t, s, s.blobs)
-		awaitDrained(t, s.pool, "rejected rubric")
-		if n := s.blobs.Len(); n != 1+accepted {
-			t.Errorf("got %d objects, want upload plus %d accepted snapshots", n, accepted)
-		}
+	keys := pendingKeys(t, s.pool)
+	if len(keys) != limited || len(keys) > 0 && (!strings.HasPrefix(keys[0], "outcomes/") || !strings.HasSuffix(keys[0], "/rubric")) {
+		t.Fatalf("pending snapshots %v, refused runs %d", keys, limited)
+	}
+	startSweeper(t, s, s.blobs)
+	awaitDrained(t, s.pool, "rejected rubric")
+	if n := s.blobs.Len(); n != 1+accepted {
+		t.Errorf("got %d objects, want upload plus %d accepted snapshots", n, accepted)
 	}
 }
 

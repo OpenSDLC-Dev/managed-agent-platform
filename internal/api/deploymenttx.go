@@ -2,20 +2,21 @@ package api
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 )
 
 // A deployment prepares its session and file rubric before reserving a slot.
-// The new keys are ours to discard until we send COMMIT. A lost reply can
-// mean the session now owns them.
+// A session can own its new keys once COMMIT is sent. A discarded
+// session can never own them, even if the failed run commits.
 type deploymentTx struct {
 	store.ObjectDeleteTx
 	unpublished []string
+	queued      bool
+	deletes     *ObjectDeleteQueue
 }
 
 func (s *server) beginDeployment(ctx context.Context) (*deploymentTx, error) {
@@ -23,7 +24,23 @@ func (s *server) beginDeployment(ctx context.Context) (*deploymentTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &deploymentTx{ObjectDeleteTx: tx}, nil
+	return &deploymentTx{ObjectDeleteTx: tx, deletes: s.objectDeletes}, nil
+}
+
+// Roll back the provisional rows before retiring any new snapshots. Even a
+// committed run can no longer publish those keys after this savepoint rollback.
+func (tx *deploymentTx) discardSession(ctx context.Context) error {
+	if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT fire"); err != nil {
+		return err
+	}
+	if len(tx.unpublished) == 0 {
+		return nil
+	}
+	if err := store.EnqueueObjectDeletes(ctx, tx, tx.unpublished); err != nil {
+		return err
+	}
+	tx.queued = true
+	return nil
 }
 
 func (tx *deploymentTx) Commit(ctx context.Context) error {
@@ -33,7 +50,15 @@ func (tx *deploymentTx) Commit(ctx context.Context) error {
 	pending := tx.unpublished
 	tx.unpublished = nil
 	err := tx.ObjectDeleteTx.Commit(ctx)
-	if errors.Is(err, pgx.ErrTxCommitRollback) {
+	switch {
+	case err == nil:
+		if tx.queued {
+			tx.deletes.Wake()
+		}
+	case tx.queued || pgconn.SafeToRetry(err) || commitRejected(err):
+		// With the session discarded only the queue write is ambiguous.
+		// Enqueuing that key twice is safe. For a live session we need proof
+		// that COMMIT was never sent or the server rejected it.
 		tx.unpublished = pending
 	}
 	return err
