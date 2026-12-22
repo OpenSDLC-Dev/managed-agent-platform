@@ -120,17 +120,23 @@ func TestMCPStoredAgentNeedsAQualifiedName(t *testing.T) {
 	}
 }
 
-func TestMCPGateUsesEncodedNameForPolicyOnly(t *testing.T) {
+func TestMCPGatePreservesDNSWithoutExtendingPolicy(t *testing.T) {
 	raw := []byte(`[
   {"url":"https://%E2%84%AA.example:8443/mcp"},
   {"url":"http://b%C3%BCcher.EXAMPLE./"},
   {"url":"https://x%E3%80%82example/mcp"}]`)
 	cfg := domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"k.example", "xn--bcher-kva.example", "x.example"}}
-	if got, _ := mcpGateEndpoints(cfg, raw); len(got) != 0 {
-		t.Errorf("exact host entries admitted encoded URLs: %v", got)
+	// Existing sessions can still have these declarations after upgrade.
+	// The sandbox can already dial the decoded hosts via allowed_hosts.
+	want := []string{"k.example:8443", "xn--bcher-kva.example:80", "x.example:443"}
+	if got, _ := mcpGateEndpoints(cfg, raw); !slices.Equal(got, want) {
+		t.Errorf("lost absolute DNS metadata on refresh: %v", got)
+	}
+	if got, _ := mcpGateEndpoints(cfg, []byte(`[{"url":"https://K.example:8443"}]`)); len(got) != 0 {
+		t.Errorf("stored literal Unicode host selected an endpoint: %v", got)
 	}
 	cfg.AllowMCPServers = true
-	if got, _ := mcpGateEndpoints(cfg, raw); !slices.Equal(got, []string{"k.example:8443", "xn--bcher-kva.example:80", "x.example:443"}) {
+	if got, _ := mcpGateEndpoints(cfg, raw); !slices.Equal(got, want) {
 		t.Errorf("already reachable with the flag: %v", got)
 	}
 	cfg.AllowedHosts = nil
@@ -138,8 +144,11 @@ func TestMCPGateUsesEncodedNameForPolicyOnly(t *testing.T) {
 		t.Errorf("encoded names cannot expand the sandbox grant: %v, refused %d", got, refused)
 	}
 	cfg.AllowMCPServers = false
+	if got, _ := mcpGateEndpoints(cfg, raw); len(got) != 0 {
+		t.Errorf("no independent access: %v", got)
+	}
 	cfg.AllowedHosts = []string{"*.example"}
-	if got, _ := mcpGateEndpoints(cfg, raw); !slices.Equal(got, []string{"k.example:8443", "xn--bcher-kva.example:80"}) {
+	if got, _ := mcpGateEndpoints(cfg, raw); !slices.Equal(got, want) {
 		t.Errorf("wildcard DNS endpoints: %v", got)
 	}
 }

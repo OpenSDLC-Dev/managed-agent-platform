@@ -60,14 +60,36 @@ func TestMCPEscapedAuthority(t *testing.T) {
 		{"https://a.%E2%84%AA.example", "a.%E2%84%AA.example", "a.K.example", "*.k.example", false},
 		{"https://docs.example/%E2%84%AA?q=@other.test", "docs.example", "docs.example", "docs.example", true},
 		{"https://xn--bcher-kva.example", "xn--bcher-kva.example", "xn--bcher-kva.example", "xn--bcher-kva.example", true},
-		{"https://bücher.example/%C3%BC", "bücher.example", "bücher.example", "xn--bcher-kva.example", true},
 	} {
 		u, h, err := egress.ParseMCPURL(tc.raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !h.Valid() || h.String() != tc.written || u.Hostname() != tc.decoded || h.Matches(egress.NewHostSet([]string{tc.allowed})) != tc.want {
+		cfg := domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: domain.Networking{
+			Type: domain.NetLimited, AllowedHosts: []string{tc.allowed},
+		}}
+		if !h.Valid() || h.String() != tc.written || u.Hostname() != tc.decoded || egress.MCPServerAdmitted(cfg, h) != tc.want {
 			t.Errorf("%q: host %q, decoded %q, list %s expected match %t", tc.raw, h, u.Hostname(), tc.allowed, tc.want)
+		}
+	}
+}
+
+func TestMCPStoredLiteralHost(t *testing.T) {
+	for _, raw := range []string{"https://K.example", "https://bücher.example/%C3%BC", "https://K.%C3%BC.example"} {
+		_, h, err := egress.ParseMCPURL(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Valid() {
+			t.Errorf("accepted a literal non-ASCII host in %q", raw)
+		}
+		for _, flag := range []bool{false, true} {
+			cfg := domain.EnvironmentConfig{Type: domain.EnvCloud, Networking: domain.Networking{
+				Type: domain.NetLimited, AllowedHosts: []string{"k.example", "*.example"}, AllowMCPServers: flag,
+			}}
+			if egress.MCPServerAdmitted(cfg, h) {
+				t.Errorf("admitted %q, flag=%t", raw, flag)
+			}
 		}
 	}
 }

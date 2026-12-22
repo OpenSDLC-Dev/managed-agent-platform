@@ -67,9 +67,11 @@ func ParseMCPURL(raw string) (*url.URL, MCPHost, error) {
 
 func (h MCPHost) String() string { return h.written }
 
-func (h MCPHost) Valid() bool { return ValidMCPHost(h.decoded) }
+// Stored declarations must pass the same ASCII host rule as new URLs
+// before IDNA normalization. Percent-encoded labels are ASCII on the wire.
+func (h MCPHost) Valid() bool { return isASCII(h.written) && ValidMCPHost(h.decoded) }
 
-func (h MCPHost) Matches(allowed *HostSet) bool {
+func (h MCPHost) matches(allowed *HostSet) bool {
 	if !allowed.Match(h.decoded) {
 		return false
 	}
@@ -98,7 +100,7 @@ func MCPServerAdmitted(cfg domain.EnvironmentConfig, host MCPHost) bool {
 		if cfg.Networking.AllowMCPServers {
 			return true
 		}
-		return host.Matches(NewHostSet(cfg.Networking.AllowedHosts))
+		return host.matches(NewHostSet(cfg.Networking.AllowedHosts))
 	default:
 		return false
 	}
