@@ -88,7 +88,7 @@ func startFakeKubeletSPDY(t *testing.T, stall, pingPeriod time.Duration, handler
 		pingPeriod:   pingPeriod,
 	}
 	p := &Provider{client: cl, netSetupImage: defaultNetSetupImage}
-	return p, p.attach("pod-stall", "/workspace", false)
+	return p, p.attach("pod-stall", "/workspace", false, "")
 }
 
 // acceptSPDYExec upgrades req to SPDY/3.1, collects the client's streams

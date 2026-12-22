@@ -937,7 +937,8 @@ type container struct {
 	probeLead   time.Duration
 }
 
-func (c *container) ID() string { return c.id }
+func (c *container) ID() string         { return c.id }
+func (c *container) InstanceID() string { return "docker:" + c.id }
 
 // verdict is what the sandbox saw of a command's life from outside the
 // container, at the only two instants that decide a timeout.
@@ -1608,6 +1609,26 @@ func (p *Provider) BackendID(ctx context.Context) (string, error) {
 	}
 	if info.ID == "" || strings.TrimSpace(info.ID) != info.ID {
 		return "", errors.New("missing or invalid Docker engine ID")
+	}
+	return "docker:" + info.ID, nil
+}
+
+func (p *Provider) ExistingInstanceID(ctx context.Context, sid domain.ID) (string, error) {
+	if sid.IsZero() {
+		return "", errors.New("docker: inspect workspace needs a session id")
+	}
+	info, err := p.api.inspectContainer(ctx, containerName(sid))
+	if statusIs(err, 404) {
+		return "", sandbox.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := ours(info, sid); err != nil {
+		return "", err
+	}
+	if info.ID == "" {
+		return "", errors.New("docker: missing workspace container ID")
 	}
 	return "docker:" + info.ID, nil
 }

@@ -40,7 +40,7 @@ func TestCheckpointAndRestoreMetrics(t *testing.T) {
 	if err := h.exec.captureCheckpoint(context.Background(), h.sid); err != nil {
 		t.Fatalf("capture: %v", err)
 	}
-	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 		t.Fatal("restore succeeded with a failing extraction")
 	}

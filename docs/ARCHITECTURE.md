@@ -18,6 +18,8 @@ Committed rows carry the work. PostgreSQL notifications wake listeners so they c
 
 Cloud executor replicas for one platform share one Docker engine or one Kubernetes sandbox namespace. Each executor [checks the backend identity](../internal/executor/backend.go) against PostgreSQL at startup. It rechecks the endpoint against that identity before polling and before sandbox operations. A failed check stops the executor. Stop older executors before enabling this check. [Replica continuity tests](../internal/executor/backend_test.go) cover first startup and handoff.
 
+The executor [tracks sandbox instances](../internal/executor/workspace.go) by container ID or Pod UID. It can restart a stopped container or restore a ready checkpoint. If the backend is unreachable during provisioning, the unstarted batch remains available for [reclaim](../internal/executor/workspace_test.go) on the bound backend. If neither is available after a workspace disappears, the affected threads [wait for new input](../acceptance/unknown_tool_test.go). The event log remains available. Stop all Cloud executors before applying migration 0086 and upgrade them together with the control plane.
+
 ## Execution flow
 
 A client message queues a model turn. The claiming brain checks the session initiator's current membership, replays the thread and commits the response. Sandbox work runs asynchronously. Approvals and results settle against the originating tool call before its thread continues. A replacement brain can read the same history. [Initiator tests](../internal/brain/initiator_test.go) · [replay order](../internal/brain/replay_order_test.go) · [out-of-order tool results](../internal/events/orderedtools_test.go)

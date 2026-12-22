@@ -875,7 +875,7 @@ func TestTheInstallRunsInsideProvisionSandbox(t *testing.T) {
 	sb := &fakeSandbox{}
 	h := newHarness(t, sb)
 
-	got, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	got, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{packages: map[string][]string{"apt": {"jq"}}}, func() {})
 	if err != nil {
 		t.Fatalf("provisionSandbox: %v", err)

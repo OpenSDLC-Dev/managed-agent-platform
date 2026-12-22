@@ -130,7 +130,7 @@ func RouteInbound(ctx context.Context, q Querier, sessionID domain.ID, evs []New
 				return nil, refuse("events[%d]: thread %s is terminated", i, claim)
 			}
 			if ev.Type == domain.EventUserMessage && (!awaiting || status != string(domain.SessionIdle)) {
-				return nil, refuse("events[%d]: thread %s is not waiting for a message after an unknown tool outcome", i, claim)
+				return nil, refuse("events[%d]: thread %s is not waiting for a recovery message", i, claim)
 			}
 			ev.CrossPosted = true
 		}

@@ -103,7 +103,8 @@ type fakeSandbox struct {
 	unscripted sandboxtest.ExecLedger
 }
 
-func (f *fakeSandbox) ID() string { return "fake" }
+func (f *fakeSandbox) ID() string         { return "fake" }
+func (f *fakeSandbox) InstanceID() string { return f.ID() }
 
 // Exec answers a framed platform script (sandbox.ExecFramed) as its script —
 // recorded, hooked and answered bare — and frames the answer as the script's
@@ -1914,4 +1915,12 @@ func TestUnsupportedRangeContinuesBatch(t *testing.T) {
 	if !strings.Contains(got[0].Content[0]["text"].(string), "view_range") || sb.files["/workspace/after.txt"] != "ok" {
 		t.Fatalf("batch did not complete as expected: %+v", got)
 	}
+}
+
+func (p *fakeProvider) ExistingInstanceID(ctx context.Context, sid domain.ID) (string, error) {
+	sb, err := p.Attach(ctx, sid)
+	if err != nil {
+		return "", err
+	}
+	return sb.InstanceID(), nil
 }

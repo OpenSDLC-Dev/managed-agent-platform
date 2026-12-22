@@ -80,7 +80,7 @@ func (l *Log) PauseDispatched(ctx context.Context, tx pgx.Tx, sid domain.ID, fam
 	if err != nil {
 		return false, err
 	}
-	result, err := l.pauseTools(ctx, tx, sid, pending, cause, env)
+	result, err := l.pauseTools(ctx, tx, sid, pending, pauseCause{UnknownTool: cause}, env)
 	return result.Paused, err
 }
 
@@ -110,7 +110,7 @@ func (p ToolPause) RecordMoves(ctx context.Context) {
 // PauseWorkerTools writes the same answers the SDK uses to reconcile
 // self-hosted work on reconnect, including for a lost stock-worker lease.
 func (l *Log) PauseWorkerTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending []ToolUseRef) (ToolPause, error) {
-	return l.pauseTools(ctx, tx, sid, pending, UnknownTool{}, domain.EnvSelfHosted)
+	return l.pauseTools(ctx, tx, sid, pending, pauseCause{}, domain.EnvSelfHosted)
 }
 
 // The other driver can have in-flight effects on the same thread. Their
@@ -143,7 +143,19 @@ func otherDriverEffects(ctx context.Context, tx pgx.Tx, sid domain.ID, env domai
 	return DispatchedTools(ctx, tx, sid, domain.EventAgentToolUse)
 }
 
-func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending []ToolUseRef, cause UnknownTool, env domain.EnvironmentKind) (ToolPause, error) {
+type pauseCause struct {
+	UnknownTool
+	reset bool
+}
+
+// PauseWorkspaceReset closes a Cloud batch before any of its sandbox
+// calls started. The caller selected the calls under the session lock.
+func (l *Log) PauseWorkspaceReset(ctx context.Context, tx pgx.Tx, sid domain.ID, pending []ToolUseRef) (bool, error) {
+	result, err := l.pauseTools(ctx, tx, sid, pending, pauseCause{reset: true}, domain.EnvCloud)
+	return result.Paused, err
+}
+
+func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending []ToolUseRef, cause pauseCause, env domain.EnvironmentKind) (ToolPause, error) {
 	if len(pending) == 0 {
 		return ToolPause{}, nil
 	}
@@ -156,7 +168,7 @@ func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending 
 		started[use.ID] = true
 	}
 	for _, use := range pending {
-		started[use.ID] = true
+		started[use.ID] = !cause.reset
 	}
 	seen := map[domain.ID]bool{}
 	var result ToolPause
@@ -176,6 +188,12 @@ func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending 
 					return cause.Detail
 				}
 				return unknownResult
+			}
+			if cause.reset {
+				if _, inBatch := started[id]; inBatch {
+					return "The sandbox workspace was reset. Its previous files are unavailable. This tool did not run and will not be replayed."
+				}
+				return "This pending call was closed because the sandbox workspace was reset."
 			}
 			return notRunResult
 		})
@@ -209,6 +227,9 @@ func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending 
 			"type": "unknown_error", "retry_status": map[string]string{"type": "terminal"},
 			"message": fmt.Sprintf("The result of tool call %s is unknown. It may have taken effect. This thread is paused. Check the outcome first. %s", use.ID, instruction),
 		}
+		if cause.reset {
+			detail["message"] = fmt.Sprintf("The sandbox workspace was reset and its previous files are unavailable. Tool call %s and the rest of its sandbox batch did not run. This thread is paused. %s", use.ID, instruction)
+		}
 		if use.Type == domain.EventAgentMCPToolUse {
 			// Even after a crash, report the server on the original call.
 			// Neither endpoint credentials nor gateway text belong here.
@@ -224,8 +245,11 @@ func (l *Log) pauseTools(ctx context.Context, tx pgx.Tx, sid domain.ID, pending 
 		batch := []NewEvent{notice}
 		if tid != "" {
 			stopped, err := ChildEndedNotice(ctx, tx, sid, tid, func(name string) string {
-				return fmt.Sprintf("[agent %s paused because the outcome of tool call %s is unknown]\n\n"+
-					"Only a new user message to this child can resume it. Do not repeat the call.", name, use.ID)
+				const resume = "\n\nOnly a new user message to this child can resume it. Do not repeat the call."
+				if cause.reset {
+					return fmt.Sprintf("[agent %s paused because the sandbox workspace was reset. Tool call %s did not run]"+resume, name, use.ID)
+				}
+				return fmt.Sprintf("[agent %s paused because the outcome of tool call %s is unknown]"+resume, name, use.ID)
 			})
 			if err != nil {
 				return ToolPause{}, err

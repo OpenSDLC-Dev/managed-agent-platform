@@ -293,7 +293,7 @@ func TestAdmissionDoesNotInferIdentityFromAnImageExit(t *testing.T) {
 		Hardening: sandbox.Hardening{RunAsUser: &safe}}
 	resource := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, spec)
 	resource.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 77}}
-	err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true, &refusalHistory{})
+	err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true, resource.UID, &refusalHistory{})
 	if err == nil || !strings.Contains(err.Error(), "possible reserved gate UID") {
 		t.Fatalf("image startup exit 77: %v", err)
 	}
@@ -428,7 +428,7 @@ func TestExecErrReclassifiesVanishedPod(t *testing.T) {
 
 	// No pod exists: a generic exec error becomes ErrNotFound once the existence
 	// check confirms the pod is gone (remotecommand's upgrade error hides this).
-	gone := fakeProvider().attach(podName(sid), "/workspace", false)
+	gone := fakeProvider().attach(podName(sid), "/workspace", false, "")
 	if gone.execErr(ctx, nil) != nil {
 		t.Error("execErr(nil) = non-nil, want nil")
 	}
@@ -442,7 +442,7 @@ func TestExecErrReclassifiesVanishedPod(t *testing.T) {
 
 	// The pod is present: a transient error is surfaced unchanged, not masked as
 	// a vanished sandbox.
-	live := fakeProvider(readyPod(sid)).attach(podName(sid), "/workspace", false)
+	live := fakeProvider(readyPod(sid)).attach(podName(sid), "/workspace", false, "")
 	transient := errors.New("transient stream reset")
 	if err := live.execErr(ctx, transient); err != transient {
 		t.Errorf("execErr(present pod, transient) = %v, want the original error", err)
@@ -3641,6 +3641,46 @@ func TestKubernetesBackendID(t *testing.T) {
 	for _, p := range []*Provider{fakeProvider(), fakeProvider(missingUID), fakeProvider(terminating), fakeProvider(gone)} {
 		if id, err := p.BackendID(t.Context()); err == nil || id != "" {
 			t.Errorf("admitted unavailable namespace %q", id)
+		}
+	}
+}
+
+func TestPodInstanceSurvivesOnlyAdoption(t *testing.T) {
+	sid := domain.ID("sesn_uid")
+	spec := sandbox.Spec{SessionID: sid, Image: "img"}
+	var name, prior string
+	for _, uid := range []types.UID{"first", "replacement"} {
+		obj := readyPod(sid)
+		obj.UID = uid
+		p := fakeProvider(obj)
+		sb, err := p.Provision(t.Context(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adopted, err := p.Attach(t.Context(), sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sb.InstanceID() == "" || adopted.InstanceID() != sb.InstanceID() || sb.InstanceID() == prior || name != "" && sb.ID() != name {
+			t.Errorf("name=%q instance=%q attached=%q prior=%q", sb.ID(), sb.InstanceID(), adopted.InstanceID(), prior)
+		}
+		if id, err := p.ExistingInstanceID(t.Context(), sid); err != nil || id != sb.InstanceID() {
+			t.Fatalf("existing workspace %q: %v", id, err)
+		}
+		name, prior = sb.ID(), sb.InstanceID()
+		if err := p.waitReady(t.Context(), name, false, "different", &refusalHistory{}); !errors.Is(err, sandbox.ErrNotFound) {
+			t.Errorf("replaced while waiting: %v", err)
+		}
+		if err := adopted.Destroy(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		actions := p.client.cs.(*fake.Clientset).Actions()
+		guard := actions[len(actions)-1].(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+		if guard == nil || guard.UID == nil || *guard.UID != uid {
+			t.Fatal("deletion did not pin the observed UID")
+		}
+		if _, err := p.ExistingInstanceID(t.Context(), sid); !errors.Is(err, sandbox.ErrNotFound) {
+			t.Fatalf("missing workspace: %v", err)
 		}
 	}
 }

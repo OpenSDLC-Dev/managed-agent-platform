@@ -658,6 +658,9 @@ type Sandbox interface {
 
 	// ID identifies the sandbox to the backend (a container id, a pod name).
 	ID() string
+	// InstanceID identifies this writable layer across adoptions. Unlike ID,
+	// a reused pod name must not identify a replacement.
+	InstanceID() string
 	// Exec runs one command to completion and reports what it did (ExecRequest,
 	// ExecResult). A command that fails is not an error here: a non-zero exit,
 	// output on stderr, and a command killed at its deadline are all a finished
@@ -797,6 +800,11 @@ type Provider interface {
 	// BackendID identifies the shared container or pod namespace, independent
 	// of a replica's connection settings. Only Cloud binds it to a database.
 	BackendID(ctx context.Context) (string, error)
+
+	// ExistingInstanceID identifies a workspace without starting it or
+	// creating a replacement. A stopped Docker container still owns its files.
+	// Only an absent workspace returns ErrNotFound.
+	ExistingInstanceID(ctx context.Context, sessionID domain.ID) (string, error)
 
 	// Provision returns the session's sandbox, creating it only if none is
 	// running. Concurrent executors provisioning the same session converge on

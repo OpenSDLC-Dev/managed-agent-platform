@@ -196,7 +196,7 @@ func TestBackendChangesDuringClaim(t *testing.T) {
 func TestBoundBackendRejectsReplacement(t *testing.T) {
 	h := newHarness(t, &fakeSandbox{})
 	h.suspend(t, writeUse("placement", "blocked"))
-	for _, op := range []string{"poll", "list", "attach", "provision", "export", "reap"} {
+	for _, op := range []string{"poll", "list", "identify", "attach", "provision", "export", "reap"} {
 		t.Run(op, func(t *testing.T) {
 			ctx, stop := context.WithCancelCause(t.Context())
 			defer stop(nil)
@@ -208,6 +208,8 @@ func TestBoundBackendRejectsReplacement(t *testing.T) {
 				_, err = h.exec.claimNext(ctx, nil)
 			case "list":
 				_, err = b.Owned(ctx)
+			case "identify":
+				_, err = b.ExistingInstanceID(ctx, h.sid)
 			case "attach":
 				_, err = b.Attach(ctx, h.sid)
 			case "provision":
@@ -305,7 +307,7 @@ func provisionTogether(t *testing.T, h *harness, peer *Executor, network domain.
 			return waiting == len(workspaces)
 		})
 	}()
-	if workspaces[0] == nil || workspaces[1] == nil || workspaces[0].ID() != workspaces[1].ID() {
+	if workspaces[0] == nil || workspaces[1] == nil || workspaces[0].InstanceID() == "" || workspaces[0].InstanceID() != workspaces[1].InstanceID() {
 		t.Fatal("replicas did not acquire one workspace")
 	}
 	if err := workspaces[0].WriteFile(ctx, "/workspace/shared", []byte("same")); err != nil {

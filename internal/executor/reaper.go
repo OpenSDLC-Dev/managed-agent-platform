@@ -37,6 +37,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 // MetricSessionsReaped counts reaped sessions by tier.
@@ -149,7 +150,7 @@ func (e *Executor) reapPass(ctx context.Context) error {
 // checkpoint blob first (a failed blob delete aborts while the sandbox is
 // still owned, keeping the retry trigger) → Reap.
 func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
-	tier, err := e.classifyForReap(ctx, e.pool, sid)
+	tier, _, err := e.classifyForReap(ctx, e.pool, sid)
 	if err != nil || tier == tierNone {
 		return err
 	}
@@ -176,7 +177,7 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 
 	// Re-classify on the connection already holding the lock — a second pool
 	// acquisition here would deadlock a deliberately tiny pool.
-	tier, err = e.classifyForReap(ctx, conn, sid)
+	tier, workspaceID, err := e.classifyForReap(ctx, conn, sid)
 	if err != nil || tier == tierNone {
 		return err
 	}
@@ -190,24 +191,26 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 			return fmt.Errorf("delete checkpoint blob: %w", err)
 		}
 	}
-	// A memory store's last chance (plan 36 decision 11): what the agent wrote
-	// after its last synced run — nothing, unless that run faulted — reaches
-	// the store before the sandbox is checkpointed or destroyed. Attach
-	// creates nothing, so a session without a live sandbox is skipped; a sync
-	// that cannot reach the database aborts the reap like a failed capture
-	// does, and the next pass retries. A deleted session has no row to read.
+	// Wait for writers even on an incomplete restore or replacement.
+	// Only the recorded workspace can publish memory or a checkpoint.
+	publish := false
 	if tier != tierDeleted {
+		ctx = workspace.WithID(ctx, workspaceID)
 		sb, err := e.attachIdle(ctx, sid)
 		if err != nil {
 			return fmt.Errorf("check sandbox before reap: %w", err)
 		}
-		if sb != nil {
+		publish, err = e.canPublishWorkspace(ctx, conn, sid, sb)
+		if err != nil {
+			return fmt.Errorf("check workspace before reap: %w", err)
+		}
+		if sb != nil && publish {
 			if err := e.syncMemoryStandalone(ctx, conn, sb, sid); err != nil {
 				return fmt.Errorf("memory sync: %w", err)
 			}
 		}
 	}
-	if tier == tierIdle {
+	if tier == tierIdle && publish {
 		// D8, as the plan wrote it: only the two failures the agent's own
 		// sandbox causes degrade to reap-without-checkpoint, loudly — a
 		// workspace over the budget (an agent must not pin its sandbox
@@ -250,7 +253,7 @@ func (e *Executor) idleTTL() time.Duration {
 	return e.cfg.SandboxIdleTTL
 }
 
-// classifyForReap reads the session's terminal tier from the database — never
+// classifyForReap reads the tier and workspace from the database — never
 // from a caller's claim — and answers tierNone for anything that is not a
 // **cloud** session: a self_hosted session's sandbox carries the same
 // ownership label but belongs to the customer's BYOC worker, which never
@@ -274,7 +277,7 @@ func (e *Executor) idleTTL() time.Duration {
 // reap — an interrupted-then-abandoned session falls to the TTL like any
 // other. Running and rescheduling stay untouchable: each has a turn in flight
 // or being retried, and that turn needs the sandbox.
-func (e *Executor) classifyForReap(ctx context.Context, q events.Querier, sid domain.ID) (reapTier, error) {
+func (e *Executor) classifyForReap(ctx context.Context, q events.Querier, sid domain.ID) (reapTier, string, error) {
 	// The idle tier's outstanding-tool exclusion is read BEFORE the main criteria query,
 	// deliberately: the two reads are separate snapshots, and a result
 	// batch answers a call, schedules the continuation and updates status
@@ -287,15 +290,15 @@ func (e *Executor) classifyForReap(ctx context.Context, q events.Querier, sid do
 	if e.idleTTL() > 0 {
 		blocked, err := events.HasUnansweredToolUse(ctx, q, sid, nil)
 		if err != nil {
-			return tierNone, err
+			return tierNone, "", err
 		}
 		toolBlocked = blocked
 	}
 
-	var status, kind string
+	var status, kind, workspaceID string
 	var archived, idlePastTTL, liveWork, archiveHarvest bool
 	err := q.QueryRow(ctx,
-		`SELECT s.status, s.archived_at IS NOT NULL, e.kind,
+		`SELECT s.status, s.archived_at IS NOT NULL, e.kind, s.workspace_id,
 		        s.updated_at < now() - make_interval(secs => $2),
 		        EXISTS (SELECT 1 FROM work_items w
 		                WHERE w.session_id = s.id
@@ -308,42 +311,42 @@ func (e *Executor) classifyForReap(ctx context.Context, q events.Querier, sid do
 		              AND w.metadata @> '{"archive_harvest":true}')
 		 FROM sessions s JOIN environments e ON e.id = s.environment_id
 		 WHERE s.id = $1`, sid.String(), e.idleTTL().Seconds(), e.cfg.LeaseTTL.Seconds()).
-		Scan(&status, &archived, &kind, &idlePastTTL, &liveWork, &archiveHarvest)
+		Scan(&status, &archived, &kind, &workspaceID, &idlePastTTL, &liveWork, &archiveHarvest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var deadKind string
 		err := q.QueryRow(ctx,
 			`SELECT environment_kind FROM deleted_sessions WHERE id = $1`, sid.String()).Scan(&deadKind)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return tierNone, nil
+			return tierNone, "", nil
 		}
 		if err != nil {
-			return tierNone, err
+			return tierNone, "", err
 		}
 		if deadKind == string(domain.EnvCloud) {
-			return tierDeleted, nil
+			return tierDeleted, "", nil
 		}
-		return tierNone, nil
+		return tierNone, "", nil
 	}
 	if err != nil {
-		return tierNone, err
+		return tierNone, "", err
 	}
 	if kind != string(domain.EnvCloud) {
-		return tierNone, nil
+		return tierNone, "", nil
 	}
 	if archived {
 		if archiveHarvest {
-			return tierNone, nil
+			return tierNone, "", nil
 		}
-		return tierArchived, nil
+		return tierArchived, workspaceID, nil
 	}
 	if status == string(domain.SessionTerminated) {
-		return tierTerminated, nil
+		return tierTerminated, workspaceID, nil
 	}
 	if e.idleTTL() > 0 && status == string(domain.SessionIdle) &&
 		idlePastTTL && !liveWork && !toolBlocked {
-		return tierIdle, nil
+		return tierIdle, workspaceID, nil
 	}
-	return tierNone, nil
+	return tierNone, "", nil
 }
 
 // unlockSession releases a session's advisory lock on its own detached

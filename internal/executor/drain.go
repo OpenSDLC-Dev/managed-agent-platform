@@ -39,6 +39,7 @@ func (e *Executor) recoverDispatch(ctx context.Context, item *queue.Item, family
 }
 
 type drainOptions struct {
+	reset     *workspaceReset
 	dispatch  domain.EventType
 	unknown   events.UnknownTool
 	leaveLive bool
@@ -66,6 +67,13 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 	own := item.Kind
 
 	idled := false
+	if opts.reset != nil {
+		paused, err := e.pauseAfterReset(ctx, tx, item.SessionID, opts.reset)
+		if err != nil {
+			return err
+		}
+		idled = paused
+	}
 	if opts.dispatch != "" {
 		paused, err := e.log.PauseDispatched(ctx, tx, item.SessionID, opts.dispatch, opts.unknown)
 		if paused {

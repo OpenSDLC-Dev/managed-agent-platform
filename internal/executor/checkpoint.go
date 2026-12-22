@@ -33,6 +33,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/skills"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 const (
@@ -452,9 +453,19 @@ func (e *Executor) restoreCheckpoint(ctx context.Context, q execer, sid domain.I
 	// again — the loop, one step later (#383).
 	progress()
 
-	if _, err := q.Exec(ctx,
-		`UPDATE session_checkpoints SET state = 'consumed' WHERE session_id = $1`, sid.String()); err != nil {
+	// Commit the restored identity with the marker. A crash must never leave a
+	// consumed checkpoint pointing at the replaced instance.
+	tag, err := q.Exec(ctx, `WITH restored AS (
+  UPDATE session_checkpoints SET state='consumed'
+  WHERE session_id=$1 AND blob_key=$2 AND state='ready' RETURNING session_id
+ ) INSERT INTO session_sandbox_instances(session_id,instance_id,workspace_id)
+ SELECT session_id,$3,$4 FROM restored
+ ON CONFLICT(workspace_id,session_id) DO UPDATE SET instance_id=excluded.instance_id`, sid.String(), key, sb.InstanceID(), workspace.ID(ctx))
+	if err != nil {
 		return fmt.Errorf("consume checkpoint marker: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("checkpoint changed during restore")
 	}
 	return nil
 }

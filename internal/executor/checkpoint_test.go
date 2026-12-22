@@ -319,7 +319,7 @@ func TestCaptureAndRestoreShareOneBudget(t *testing.T) {
 	if err := fits.exec.captureCheckpoint(context.Background(), fits.sid); err != nil {
 		t.Fatalf("capture within budget: %v", err)
 	}
-	if _, err := fits.exec.provisionSandbox(context.Background(), fits.sid,
+	if _, err := fits.exec.provisionSandbox(fixtureWorkspace(context.Background()), fits.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err != nil {
 		t.Fatalf("restore of an accepted capture under the same budget: %v", err)
 	}
@@ -508,7 +508,7 @@ func TestProvisionFailsClosedOnAReadyMarkerWithoutBlobs(t *testing.T) {
 	h := newHarness(t, sb)
 	setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/prev.txt": "x"}))
 	bare := New(h.pool, h.log, h.queue, h.prov, nil, h.cipher, Config{})
-	_, err := bare.provisionSandbox(context.Background(), h.sid,
+	_, err := bare.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {})
 	if err == nil || !strings.Contains(err.Error(), "no object store") {
 		t.Fatalf("err = %v, want the no-object-store refusal", err)
@@ -621,7 +621,7 @@ func TestProvisionRestoresAReadyCheckpoint(t *testing.T) {
 	key := checkpointBlob(t, h, map[string]string{"workspace/prev.txt": "from before the reap"})
 	setMarker(t, h, "ready", key)
 
-	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err != nil {
 		t.Fatalf("provision with a ready checkpoint: %v", err)
 	}
@@ -674,7 +674,7 @@ func TestProvisionWithoutAReadyMarkerRestoresNothing(t *testing.T) {
 		if seed == "consumed" {
 			setMarker(t, h, "consumed", checkpointBlob(t, h, map[string]string{"workspace/old.txt": "stale"}))
 		}
-		if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+		if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 			sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err != nil {
 			t.Fatalf("provision (%s): %v", seed, err)
 		}
@@ -701,7 +701,7 @@ func TestRestoreFailureLeavesTheMarkerReady(t *testing.T) {
 	h := newHarness(t, sb)
 	setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/prev.txt": "x"}))
 
-	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 		t.Fatal("provision succeeded with a failing extraction")
 	}
@@ -724,7 +724,7 @@ func TestRestoreRejectsATamperedBlob(t *testing.T) {
 		sb := &fakeSandbox{}
 		h := newHarness(t, sb)
 		setMarker(t, h, "ready", checkpointBlob(t, h, files))
-		if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+		if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 			sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 			t.Fatalf("%s: tampered blob restored", name)
 		}
@@ -750,7 +750,7 @@ func TestRestoreRejectsATamperedBlob(t *testing.T) {
 		t.Fatal(err)
 	}
 	setMarker(t, h, "ready", key)
-	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 		t.Fatal("fifo member restored")
 	}
@@ -768,7 +768,7 @@ func TestRestoreOverBudgetFails(t *testing.T) {
 	setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{
 		"workspace/big.bin": strings.Repeat("A", 64),
 	}))
-	_, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	_, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {})
 	if !errors.Is(err, ErrCheckpointTooLarge) {
 		t.Fatalf("restore over budget: %v, want ErrCheckpointTooLarge", err)
@@ -797,7 +797,7 @@ func TestRestoreReportsBetweenItsSteps(t *testing.T) {
 	var reports int
 	var idleAt []int
 	sb.onIdleCheck = func() { idleAt = append(idleAt, reports) }
-	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}},
 		func() { reports++ }); err != nil {
 		t.Fatalf("provisionSandbox: %v", err)
@@ -820,7 +820,7 @@ func TestRestoreTheStartupEndedLeavesTheMarkerReady(t *testing.T) {
 	h := newHarness(t, sb)
 	setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/prev.txt": "x"}))
 
-	_, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	_, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {})
 	if !errors.Is(err, sandbox.ErrImageStartup) {
 		t.Fatalf("provision = %v; want the restore failed, naming the image's startup", err)
@@ -837,14 +837,14 @@ func TestBusyRestoreKeepsOriginalUntilIdle(t *testing.T) {
 	key := checkpointBlob(t, h, map[string]string{"workspace/previous": "unchanged"})
 	setMarker(t, h, "ready", key)
 	sess := sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}
-	if _, err := h.exec.provisionSandbox(t.Context(), h.sid, sess, func() {}); !errors.Is(err, sandbox.ErrSandboxBusy) {
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(t.Context()), h.sid, sess, func() {}); !errors.Is(err, sandbox.ErrSandboxBusy) {
 		t.Fatalf("busy restore returned %v", err)
 	}
 	if state, blob := markerState(t, h); state != "ready" || blob != key || len(h.prov.calls) != 0 {
 		t.Fatalf("busy restore changed marker or original sandbox: %s %s %v", state, blob, h.prov.calls)
 	}
 	sb.idleErr = nil
-	if _, err := h.exec.provisionSandbox(t.Context(), h.sid, sess, func() {}); err != nil {
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(t.Context()), h.sid, sess, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if state, _ := markerState(t, h); state != "consumed" || len(h.prov.reapedSnapshot()) != 1 {

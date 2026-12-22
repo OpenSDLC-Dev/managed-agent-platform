@@ -146,7 +146,8 @@ type fakeSandbox struct {
 	unscripted sandboxtest.ExecLedger
 }
 
-func (f *fakeSandbox) ID() string { return "fake" }
+func (f *fakeSandbox) ID() string         { return "fake" }
+func (f *fakeSandbox) InstanceID() string { return f.ID() }
 
 // Exec answers a framed platform script (sandbox.ExecFramed) as its script —
 // recorded, hooked and answered bare — and frames the answer as the script's
@@ -1435,7 +1436,7 @@ func TestProvisioningReportsBetweenItsSteps(t *testing.T) {
 	var reports int
 	var idleAt []int
 	sb.onIdleCheck = func() { idleAt = append(idleAt, reports) }
-	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}},
 		func() { reports++ }); err != nil {
 		t.Fatalf("provisionSandbox: %v", err)
@@ -1780,4 +1781,20 @@ func TestUnsupportedRangeContinuesBatch(t *testing.T) {
 	if !strings.Contains(resultText(got[0]), "view_range") || sb.files["/workspace/after.txt"] != "ok" {
 		t.Fatalf("batch did not complete as expected: %+v", got)
 	}
+}
+
+func (p *fakeProvider) ExistingInstanceID(ctx context.Context, sid domain.ID) (string, error) {
+	sb, err := p.Attach(ctx, sid)
+	if errors.Is(err, sandbox.ErrNotFound) {
+		// A stopped but owned container can still be identified and exported.
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if slices.Contains(p.owned, sid) && !p.destroyed[sid] {
+			return p.sb.InstanceID(), nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return sb.InstanceID(), nil
 }
