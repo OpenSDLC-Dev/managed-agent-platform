@@ -77,6 +77,23 @@ inside a container's `env:` list. Call with the root context.
     secretKeyRef:
       name: {{ include "map.secretName" . }}
       key: database-url
+{{- $shared := get (.Values.externalDatabase | default dict) "sharedId" }}
+{{- if not (kindIs "string" $shared) }}
+{{- fail "externalDatabase.sharedId must be a string" }}
+{{- end }}
+{{- if not .Values.postgresql.enabled }}
+- name: DATABASE_HELM_RELEASE
+  value: {{ printf "%s/%s" .Release.Namespace .Release.Name | quote }}
+{{- if $shared }}
+{{- if not (regexMatch "^[a-zA-Z0-9_.-]{1,128}$" $shared) }}
+{{- fail "externalDatabase.sharedId must contain 1 to 128 letters, digits, underscores, periods or hyphens" }}
+{{- end }}
+- name: DATABASE_HELM_SHARED_ID
+  value: {{ $shared | quote }}
+{{- end }}
+{{- else if $shared }}
+{{- fail "externalDatabase.sharedId requires postgresql.enabled=false" }}
+{{- end }}
 {{- if .Values.otlp.endpoint }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otlp.endpoint | quote }}

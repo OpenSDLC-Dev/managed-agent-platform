@@ -338,6 +338,9 @@ postgresql:
 # existingSecret below instead.
 externalDatabase:
   url: ""
+  # Set the same non-secret ID on every release intentionally sharing this
+  # database. Leave empty for a private namespace/release binding.
+  sharedId: ""
 
 # -- Cloud SQL Auth Proxy as a sidecar in the controlplane, brain and executor
 # pods, and the model gateway's when enabled: Google's documented way for a GKE workload to reach a private-IP Cloud

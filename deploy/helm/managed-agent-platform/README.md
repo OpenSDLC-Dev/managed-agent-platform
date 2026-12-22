@@ -253,9 +253,20 @@ bundled instance).
 --set externalDatabase.url='postgres://user:pass@host:5432/db?sslmode=require'
 ```
 
-This is a deliberate divergence from bundling a Postgres subchart: a self-hostable,
-air-gap-friendly platform should not require pulling an external chart from a repo, and
-production operators run their own database anyway.
+The first successful startup with the new chart and binaries binds the external
+database to the Helm namespace and release name. This also applies to
+`existingSecret` and Cloud SQL Proxy. For an existing database, upgrade the
+intended owner first. Its database role needs permission to create the binding
+table in the `public` schema. All releases must be able to read that table.
+The binding in `public.map_helm_binding` covers the whole database across
+search paths and survives uninstall.
+A different release stops before migrations. Older binaries cannot check the
+binding, so keep them away from other releases' databases.
+
+For intentional sharing, set the same non-secret `externalDatabase.sharedId`
+on every release. Upgrade the owner first to enable sharing on a private
+database. Once set, the ID must match on every startup, including the owner's.
+Use compatible versions across releases because they share schema upgrades.
 
 **SQL you run by hand against the files tables** meets one rule of migration 0046 (#578),
 which the platform's own transactions follow. It holds for any Postgres the platform runs

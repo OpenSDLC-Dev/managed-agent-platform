@@ -1,8 +1,9 @@
 // Package store owns the Postgres schema. Every table and index the platform's
 // data lives in is defined by the SQL under migrations/, embedded into the
 // binaries so a deployment needs no separate migration tool or step: Open
-// connects and migrates, and controlplane, brain and executor each converge the
-// database at startup.
+// connects and migrates for controlplane, brain, executor and modelgateway.
+// The migrator manages its own version ledger and external Helm binding
+// before applying the embedded SQL.
 // Query SQL is not owned here — it belongs to the packages that issue it
 // (internal/api, internal/events, internal/queue and friends). The exceptions
 // below live on the schema's owner precisely because separate packages must

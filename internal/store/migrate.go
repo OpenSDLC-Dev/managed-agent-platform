@@ -10,6 +10,7 @@ import (
 	"path"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -103,7 +104,9 @@ func migrateOnce(ctx context.Context, pool *pgxpool.Pool, through string) error 
 		return fmt.Errorf("store: list migrations: %w", err)
 	}
 
-	tx, err := pool.Begin(ctx)
+	// A waiter must see the claim and schema committed by the previous
+	// migrator even on databases with a stricter session default.
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return fmt.Errorf("store: begin migration: %w", err)
 	}
@@ -111,6 +114,12 @@ func migrateOnce(ctx context.Context, pool *pgxpool.Pool, through string) error 
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrateLockID); err != nil {
 		return fmt.Errorf("store: acquire migration lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", migrateLockWait.Milliseconds())); err != nil {
+		return fmt.Errorf("store: bound database binding lock waits: %w", err)
+	}
+	if err := checkDatabaseBinding(ctx, tx); err != nil {
+		return fmt.Errorf("store: check database binding: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version    text PRIMARY KEY,
