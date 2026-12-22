@@ -32,8 +32,9 @@ func (s *server) authSession(r *http.Request) (any, error) {
 	}
 	return struct {
 		login.Session
-		PlatformVersion string `json:"platform_version"`
-	}{session, version.Version}, nil
+		PlatformVersion    string              `json:"platform_version"`
+		AccountPermissions []accountPermission `json:"account_permissions"`
+	}{session, version.Version, accountPermissions(session)}, nil
 }
 
 // authWorkspaces is the private navigation list, including the Default browser slug.
