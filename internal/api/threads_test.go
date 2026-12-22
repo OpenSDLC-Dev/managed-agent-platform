@@ -579,9 +579,49 @@ func TestChildThreadViewAndCrossPosts(t *testing.T) {
 	st.expectNone(t)
 }
 
-// Archive rules: the primary is refused, a non-idle child is refused, an idle
-// child terminates with its event cross-posted; idempotent; the session's own
-// archive ends every live child and leaves the primary alone.
+// The 2026-11-01 controls refused a running child, then archived it
+// after a targeted interrupt. Its sibling must not receive that interrupt.
+func TestArchiveThreadAfterTargetedInterrupt(t *testing.T) {
+	s := newTestServer(t)
+	sid := eventsFixture(t, s)
+	child := insertChild(t, s, sid, "running")
+	peer := insertChild(t, s, sid, "running")
+	if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET status = 'running' WHERE id = $1`, sid); err != nil {
+		t.Fatal(err)
+	}
+	call := appendOn(t, s, sid, domain.ID(child), true, domain.EventAgentToolUse, allowBashCall)
+	path := "/v1/sessions/" + sid + "/threads/"
+	check := func(id, state string, archived bool) {
+		t.Helper()
+		status, th := s.do(http.MethodGet, path+id, nil)
+		if status != http.StatusOK || th["id"] != id || th["status"] != state || (th["archived_at"] != nil) != archived {
+			t.Fatalf("thread %s: %d, status %v, archived_at %v", id, status, th["status"], th["archived_at"])
+		}
+	}
+	check(child, "running", false)
+	status, body := s.do(http.MethodPost, path+child+"/archive", nil)
+	wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error",
+		"Thread "+child+` cannot be archived while its status is "running". Send user.interrupt with session_thread_id set to bring it to idle first.`)
+	check(child, "running", false)
+	if got := s.eventTypes(sid); !sameStrings(got, []string{"agent.tool_use"}) {
+		t.Fatalf("refusal changed event history: %v", got)
+	}
+	sendEvents(t, s, sid, map[string]any{"type": "user.interrupt", "session_thread_id": child})
+	check(child, "idle", false)
+	if result := lastEventOfType(t, s, sid, "agent.tool_result"); result["tool_use_id"] != call || result["is_error"] != true {
+		t.Fatalf("interrupted result: %v", result)
+	}
+	status, body = s.do(http.MethodPost, path+child+"/archive", nil)
+	if status != http.StatusOK || body["id"] != child || body["status"] != "terminated" || body["archived_at"] == nil {
+		t.Fatalf("after interrupt: %d %v", status, body)
+	}
+	check(child, "terminated", true)
+	check(peer, "running", false)
+	wantOneAnswer(t, s, sid, call, "agent.tool_result")
+}
+
+// Refuse a primary archive, archive an idle child once, then archive
+// the session with its remaining child and leave the primary alone.
 func TestThreadArchive(t *testing.T) {
 	s := newTestServer(t)
 	sid := eventsFixture(t, s)
@@ -595,21 +635,9 @@ func TestThreadArchive(t *testing.T) {
 	if msg := errMessage(body); msg != "The primary thread cannot be archived; archive the session instead." {
 		t.Errorf("message = %q", msg)
 	}
-	running := insertChild(t, s, sid, "running")
-	status, body = s.do(http.MethodPost, path+running+"/archive", nil)
-	wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
-	if msg := errMessage(body); !strings.Contains(msg, "only an idle thread can be archived") {
-		t.Errorf("message = %q", msg)
-	}
 	status, body = s.do(http.MethodPost, path+"sthr_0000000000000000000000000/archive", nil)
 	wantErr(t, status, body, http.StatusNotFound, "not_found_error")
-	// A running child makes the session running under the fold (plan 35
-	// decision 4); the session was born idle, so the child parks idle from
-	// here — still live, so the session's archive below has it to terminate.
-	if _, err := s.pool.Exec(context.Background(),
-		`UPDATE session_threads SET status = 'idle' WHERE id = $1`, running); err != nil {
-		t.Fatal(err)
-	}
+	sibling := insertChild(t, s, sid, "idle")
 
 	// An idle child holding an unanswered ask (its row carries no stop reason,
 	// so it is not a child the ending wake counts as busy): its cross-posted
@@ -673,10 +701,10 @@ func TestThreadArchive(t *testing.T) {
 	// Creation order is what the cursor walks, and these three were written
 	// 4 to 6 ms apart by three separate settlements — less than the clock step
 	// #411 recorded — so it is assigned rather than left to the clock (#561).
-	stampCreatedAt(t, s, "session_threads", primary, running, idle)
+	stampCreatedAt(t, s, "session_threads", primary, sibling, idle)
 
 	// The list pages in creation order on a forward-only cursor: primary,
-	// running, idle; a cursor from another list shape is refused.
+	// sibling, idle; a cursor from another list shape is refused.
 	var walked []string
 	page := ""
 	for range 4 {
@@ -690,14 +718,14 @@ func TestThreadArchive(t *testing.T) {
 		}
 		break
 	}
-	if !sameStrings(walked, []string{primary, running, idle}) {
-		t.Errorf("cursor walk = %v, want [%s %s %s]", walked, primary, running, idle)
+	if !sameStrings(walked, []string{primary, sibling, idle}) {
+		t.Errorf("cursor walk = %v, want [%s %s %s]", walked, primary, sibling, idle)
 	}
 	_, evres := s.do(http.MethodGet, "/v1/sessions/"+sid+"/events?limit=1", nil)
 	status, body = s.do(http.MethodGet, "/v1/sessions/"+sid+"/threads?page="+wantCursor(t, evres), nil)
 	wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
 
-	// The session's archive: the running child is terminated and archived with
+	// The session's archive: the sibling is terminated and archived with
 	// it, the primary is left exactly where it was. The reference leaves its
 	// archived session's primary `idle`, `archived_at` null and `updated_at`
 	// untouched (#713, recorded 2026-09-12), and only the session row moves.
@@ -741,9 +769,9 @@ func TestThreadArchive(t *testing.T) {
 		// missing from the listing would pass them all by never running them.
 		t.Error("the primary is not in the threads listing after the session's archive")
 	}
-	_, cres = s.do(http.MethodGet, path+running+"/events", nil)
+	_, cres = s.do(http.MethodGet, path+sibling+"/events", nil)
 	if own := listData(t, cres); len(own) != 1 || own[0]["type"] != "session.thread_status_terminated" {
-		t.Errorf("running child's view after session archive = %v", own)
+		t.Errorf("sibling's view after session archive = %v", own)
 	}
 
 	// Delete takes the rows with the session.

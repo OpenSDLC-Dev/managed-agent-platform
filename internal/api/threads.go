@@ -252,16 +252,9 @@ func (s *server) getThread(r *http.Request) (any, error) {
 	return renderThread(row)
 }
 
-// archiveThread implements POST /v1/sessions/{id}/threads/{tid}/archive: an
-// idle child thread is archived and terminated, with its
-// session.thread_status_terminated on its own stream and the primary's
-// (decision 12); archiving the primary — the session's own life — or a thread
-// that is still running or rescheduling is refused (400 like the session's own
-// archive-while-running; the reference documents "Archive only succeeds if the
-// thread is `idle`" but no status code). Archiving an archived thread is
-// idempotent. Idle only, not requireNotRunning's running only:
-// docs/DIVERGENCES.md's session threads entry says why, and that the
-// reference's answer at rescheduling is inferred (#730).
+// archiveThread ends an idle child and reports its termination on both
+// streams. Repeating the archive returns the original result. A running
+// child needs a targeted interrupt. Other non-idle states follow #730.
 func (s *server) archiveThread(r *http.Request) (any, error) {
 	ctx := r.Context()
 	sessionID, threadID, err := threadIDs(r)
@@ -293,6 +286,10 @@ func (s *server) archiveThread(r *http.Request) (any, error) {
 	if row.archivedAt == nil {
 		if sessionStatus == domain.SessionTerminated {
 			return nil, errInvalid("Cannot archive a thread of terminated session: %s", sessionID)
+		}
+		if row.status == string(domain.SessionRunning) {
+			return nil, errInvalid("Thread %s cannot be archived while its status is %q. "+
+				"Send user.interrupt with session_thread_id set to bring it to idle first.", threadID, row.status)
 		}
 		if row.status != string(domain.SessionIdle) {
 			return nil, errInvalid("thread %s is %s; only an idle thread can be archived", threadID, row.status)
