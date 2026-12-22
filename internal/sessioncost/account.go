@@ -51,14 +51,18 @@ func Current(ctx context.Context, db DB, sid string, cap *string) (Snapshot, err
 	return Read(ctx, db, sid, "", since, at, cap)
 }
 
+// ServerToolUse reports search requests only. The reference reports zero
+// for web_fetch even on success. Keep Fetches in the internal ledger.
+func (s Snapshot) ServerToolUse() domain.ServerToolUse {
+	return domain.ServerToolUse{WebSearchRequests: s.Searches}
+}
+
 func (s Snapshot) Fields() map[string]any {
 	fields := map[string]any{}
 	if s.Minor != nil {
 		fields["list_cost"] = domain.MonetaryAmount{Amount: *s.Minor, Currency: s.Currency}
 	}
-	if s.Searches+s.Fetches > 0 {
-		fields["server_tool_use"] = domain.ServerToolUse{WebSearchRequests: s.Searches, WebFetchRequests: s.Fetches}
-	}
+	fields["server_tool_use"] = s.ServerToolUse()
 	return fields
 }
 

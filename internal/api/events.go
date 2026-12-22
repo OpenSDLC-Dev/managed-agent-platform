@@ -2110,7 +2110,8 @@ var threadAddressable = map[domain.EventType]bool{
 
 // eventWire renders a stored event onto the wire: the type-specific payload
 // fields merged with the id/type/processed_at envelope. Payload bytes pass
-// through untouched, so content blocks round-trip exactly — except
+// through untouched, including content blocks. We normalize historical
+// fetch counts in session.usage and handle
 // session_thread_id, rendered per surface (plan 35 decision 2): a child's
 // thread-addressable event seen through the session view names its thread —
 // whether it got there by cross-posting or by decision 13's self_hosted
@@ -2130,6 +2131,11 @@ func eventWire(ev domain.Event, scope events.Scope) (json.RawMessage, error) {
 	}
 	if out == nil {
 		out = make(map[string]json.RawMessage)
+	}
+	if ev.Type == domain.EventSessionUsage {
+		if err := publicUsageEvent(out); err != nil {
+			return nil, fmt.Errorf("event %s usage is corrupt: %w", ev.ID, err)
+		}
 	}
 	// No recorded event carries session_thread_id or deny_message as a present
 	// null: the reference omits them (#674). The writers store the null and the

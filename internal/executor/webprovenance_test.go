@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"strings"
 	"testing"
 
@@ -132,7 +133,7 @@ func fetchOutcome(t *testing.T, h *harness, url string) (res struct {
 	f := &recordingFetcher{}
 	h.exec.fetcher = f
 	in, _ := json.Marshal(map[string]string{"url": url})
-	r := h.exec.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: in})
+	r := h.exec.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: in}, toolset.WebOptions{})
 	res.IsError, res.Content = r.IsError, r.Content
 	return res, f.calls > 0
 }
@@ -188,7 +189,7 @@ func TestWebFetchRefusesWhenTheLookupWouldSpendItsBudget(t *testing.T) {
 	h.exec.fetcher = f
 	long := "https://docs.example.com/" + strings.Repeat("a", maxFetchURL-len("https://docs.example.com/"))
 	in, _ := json.Marshal(map[string]string{"url": long})
-	res := h.exec.runWebTool(ctx, h.sid, toolUse{name: "web_fetch", input: in})
+	res := h.exec.runWebTool(ctx, h.sid, toolUse{name: "web_fetch", input: in}, toolset.WebOptions{})
 	if !res.IsError || !strings.Contains(res.Content, "too many URLs") || f.calls != 0 {
 		t.Errorf("result = %+v (fetches %d), want the budget refusal and nothing fetched", res, f.calls)
 	}
@@ -270,7 +271,7 @@ func fetchedAs(t *testing.T, h *harness, url string) string {
 	f := &recordingFetcher{}
 	h.exec.fetcher = f
 	in, _ := json.Marshal(map[string]string{"url": url})
-	h.exec.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: in})
+	h.exec.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: in}, toolset.WebOptions{})
 	if f.calls == 0 {
 		return ""
 	}
@@ -507,7 +508,7 @@ func TestWebFetchRefusesWhenTheProvenanceLookupFails(t *testing.T) {
 	f := &recordingFetcher{}
 	e := &Executor{fetcher: f, pool: pool}
 
-	res := e.runWebTool(context.Background(), "sesn_x", toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"https://example.com/"}`)})
+	res := e.runWebTool(context.Background(), "sesn_x", toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"https://example.com/"}`)}, toolset.WebOptions{})
 	if !res.IsError || !strings.Contains(res.Content, "could not check") {
 		t.Errorf("result = %+v, want an is_error saying the check failed", res)
 	}

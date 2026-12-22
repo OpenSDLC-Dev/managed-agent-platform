@@ -194,14 +194,13 @@ func TestValidateRejectsUnknownFields(t *testing.T) {
 			wantIn: []string{`unknown field "type"`, "default_config"},
 		},
 		{
-			// Operator policy remains in force until #481 supports these settings.
-			name:   "web_fetch allowed_domains is refused",
-			entry:  `{"type":"agent_toolset_20260401","configs":[{"name":"web_fetch","type":"web_fetch","allowed_domains":["docs.example.com"]}]}`,
+			name:   "web_fetch non-array allowed_domains is refused",
+			entry:  `{"type":"agent_toolset_20260401","configs":[{"name":"web_fetch","type":"web_fetch","allowed_domains":1}]}`,
 			wantIn: []string{"allowed_domains", "configs[0]"},
 		},
 		{
-			name:   "web_search user_location is refused",
-			entry:  `{"type":"agent_toolset_20260401","configs":[{"name":"web_search","user_location":{"type":"approximate","country":"US"}}]}`,
+			name:   "web_search lowercase country is refused",
+			entry:  `{"type":"agent_toolset_20260401","configs":[{"name":"web_search","user_location":{"type":"approximate","country":"us"}}]}`,
 			wantIn: []string{"user_location", "configs[0]"},
 		},
 	}
@@ -277,13 +276,13 @@ func TestValidateConfigErrorsForTheRecordedCases(t *testing.T) {
 		t.Errorf("ValidateMCPToolset with an unknown configs[] key = %v, want a plain error", err)
 	}
 
-	// Values outside the recorded errors still use the local refusal.
+	// A wrong value type outside the recorded errors keeps the local refusal.
 	for tool, fields := range map[string][]string{
 		"web_fetch":  {"allowed_domains", "blocked_domains", "max_content_tokens"},
 		"web_search": {"allowed_domains", "blocked_domains", "user_location"},
 	} {
 		for _, f := range fields {
-			entry := fmt.Sprintf(`{"type":"agent_toolset_20260401","configs":[{"name":%q,%q:1}]}`, tool, f)
+			entry := fmt.Sprintf(`{"type":"agent_toolset_20260401","configs":[{"name":%q,%q:false}]}`, tool, f)
 			err := toolset.Validate(json.RawMessage(entry))
 			want := fmt.Sprintf(`agent_toolset_20260401: unknown field %q in configs[0]`, f)
 			var cfg *toolset.ConfigError
@@ -454,8 +453,8 @@ func TestNullWebOptionsAreScoped(t *testing.T) {
 		`"configs":[{"name":"web_fetch","max_content_tokens":12,"max_content_tokens":null}]`,
 		`"configs":[{"name":"web_search","user_location":{},"user_location":null}]`,
 		`"configs":[{"name":"web_fetch","allowed_domains":["example.com"]}],"configs":[]`,
-		`"configs":[{"name":"web_fetch","allowed_domains":null,"max_content_tokens":64}]`,
-		`"configs":[{"name":"web_search","allowed_domains":null,"user_location":{"type":"approximate"}}]`,
+		`"configs":[{"name":"web_fetch","allowed_domains":null,"max_content_tokens":"64"}]`,
+		`"configs":[{"name":"web_search","allowed_domains":null,"user_location":{"type":"exact"}}]`,
 	} {
 		entry := json.RawMessage(`{"type":"agent_toolset_20260401",` + spec + `}`)
 		if err := toolset.Validate(entry); err == nil {
@@ -473,6 +472,49 @@ func TestBuiltinTypeErrorsDoNotExposeGoPackagePaths(t *testing.T) {
 		raw := json.RawMessage(`{"type":"agent_toolset_20260401",` + fields + `}`)
 		if err := toolset.Validate(raw); err == nil || strings.Contains(err.Error(), "github.com/") {
 			t.Errorf("Validate(%s) = %v, want a type error without a module path", raw, err)
+		}
+	}
+}
+
+func TestWebOptionsResolution(t *testing.T) {
+	raw := json.RawMessage(`{"type":"agent_toolset_20260401","configs":[
+ {"name":"web_fetch","max_content_tokens":9223372036854775807},
+ {"name":"web_fetch","max_content_tokens":null},
+ {"name":"web_search","user_location":{"type":"approximate","country":"US"}},
+ {"name":"web_search","user_location":{"type":"approximate","country":"GB","city":"Test City","timezone":"Europe/London","region":"London"}},
+ {"name":"web_search","user_location":null}
+ ]}`)
+	got, err := toolset.WebPolicies([]json.RawMessage{raw})
+	if err != nil || got["web_fetch"].MaxContentTokens != 9223372036854775807 || got["web_search"].Country != "GB" {
+		t.Fatalf("merged web options = %+v, %v", got, err)
+	}
+	for _, loc := range []string{`"city":"Test"`, `"country":null`, `"timezone":"UTC"`, `"country":"AQ"`} {
+		raw := json.RawMessage(`{"type":"agent_toolset_20260401","configs":[{"name":"web_search","user_location":{"type":"approximate","country":"US"}},{"name":"web_search","user_location":{"type":"approximate",` + loc + `}}]}`)
+		got, err := toolset.WebPolicies([]json.RawMessage{raw})
+		if err != nil || len(got) != 2 || got["web_search"].Country == "US" {
+			t.Errorf("replacement %s = %+v, %v", raw, got, err)
+		}
+	}
+}
+
+func TestWebOptionsValidateEvenWhenDisabled(t *testing.T) {
+	for _, loc := range []string{
+		`{}`, `{"type":null}`, `{"type":"exact"}`, `{"type":0}`,
+		`{"type":"approximate","country":"ZZ"}`, `{"type":"approximate","country":"USA"}`,
+		`{"type":"approximate","region":3}`, `{"type":"approximate","city":{}}`,
+		`{"type":"approximate","timezone":"Local"}`, `{"type":"approximate","timezone":""}`, `{"type":"approximate","timezone":"Invalid/Time"}`,
+		`{"type":"approximate","Country":"US"}`, `{"type":"approximate","city":"a","city":"b"}`,
+		`{"type":"exact","type":"approximate"}`,
+	} {
+		raw := json.RawMessage(`{"type":"agent_toolset_20260401","configs":[{"name":"web_search","enabled":false,"user_location":` + loc + `}]}`)
+		if err := toolset.Validate(raw); err == nil || !strings.Contains(err.Error(), "configs[0].user_location") {
+			t.Errorf("location %s: %v", loc, err)
+		}
+	}
+	for _, n := range []string{"0", "-2", "1.5", "9223372036854775808", `"10"`} {
+		raw := json.RawMessage(`{"type":"agent_toolset_20260401","configs":[{"name":"web_fetch","enabled":false,"max_content_tokens":` + n + `}]}`)
+		if err := toolset.Validate(raw); err == nil {
+			t.Errorf("accepted %s", raw)
 		}
 	}
 }

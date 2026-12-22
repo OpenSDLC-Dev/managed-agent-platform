@@ -83,8 +83,8 @@ func storedActive(t *testing.T, pool *pgxpool.Pool, sid domain.ID) (float64, *ti
 // session.status_idle, after the thread's own idle (recorded in
 // managed-agents-wire-recordings; plan 68). The snapshot holds the session's
 // token totals including the turn this append settles, and the time the
-// session spent running, and nothing this platform cannot measure: no budget,
-// list_cost or server_tool_use, and no thread id.
+// session spent running and both server tool counters even at zero
+// (2026-09-12/batch1.json, entry 46). No budget, list cost or thread id.
 func TestUsageSnapshotPrecedesTheSessionIdle(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	log := events.NewLog(pool)
@@ -127,8 +127,9 @@ func TestUsageSnapshotPrecedesTheSessionIdle(t *testing.T) {
 	}
 	wantUsage := map[string]any{
 		"input_tokens": 120.0, "output_tokens": 13.0, "cache_read_input_tokens": 6.0,
-		"cache_creation": map[string]any{"ephemeral_1h_input_tokens": 4.0, "ephemeral_5m_input_tokens": 9.0},
-		"active_seconds": 6.242,
+		"cache_creation":  map[string]any{"ephemeral_1h_input_tokens": 4.0, "ephemeral_5m_input_tokens": 9.0},
+		"active_seconds":  6.242,
+		"server_tool_use": map[string]any{"web_fetch_requests": 0.0, "web_search_requests": 0.0},
 	}
 	if string(mustMarshal(t, usage)) != string(mustMarshal(t, wantUsage)) {
 		t.Errorf("session.usage usage = %s, want %s", mustMarshal(t, usage), mustMarshal(t, wantUsage))

@@ -27,9 +27,16 @@ type SearchResult struct {
 	Content string
 }
 
+// SearchRequest deliberately limits location data shared with backends
+// to an optional ISO 3166-1 alpha-2 country code.
+type SearchRequest struct {
+	Query   string
+	Country string
+}
+
 // Searcher answers a web_search call.
 type Searcher interface {
-	Search(ctx context.Context, query string) ([]SearchResult, error)
+	Search(ctx context.Context, req SearchRequest) ([]SearchResult, error)
 }
 
 // FetchResult is a fetched page. Truncated reports that Content stopped at

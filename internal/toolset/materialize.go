@@ -243,6 +243,7 @@ func materializeConfigs(kind string, raw, defEnabled, defPolicy json.RawMessage)
 	type merged struct {
 		name            json.RawMessage
 		enabled, policy json.RawMessage
+		web             map[string]json.RawMessage
 	}
 	// A slot is one output element: either an entry echoed as supplied, or the
 	// name of a merge bucket resolved once the whole array has been read.
@@ -276,6 +277,16 @@ func materializeConfigs(kind string, raw, defEnabled, defPolicy json.RawMessage)
 		if v, set := present(obj["permission_policy"]); set {
 			m.policy = v
 		}
+		if kind == agentToolsetType {
+			for _, key := range webToolFields[name] {
+				if v, set := present(obj[key]); set {
+					if m.web == nil {
+						m.web = map[string]json.RawMessage{}
+					}
+					m.web[key] = v
+				}
+			}
+		}
 	}
 	out := make([]json.RawMessage, 0, len(slots))
 	for _, s := range slots {
@@ -295,6 +306,9 @@ func materializeConfigs(kind string, raw, defEnabled, defPolicy json.RawMessage)
 		// arm's BetaManagedAgentsMCPToolConfig gained no such field.
 		if kind == agentToolsetType {
 			entry["type"] = m.name
+			for k, v := range m.web {
+				entry[k] = v
+			}
 		}
 		if m.enabled != nil {
 			entry["enabled"] = m.enabled

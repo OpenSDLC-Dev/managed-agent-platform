@@ -283,9 +283,13 @@ type entry struct {
 		PermissionPolicy *policyConfig `json:"permission_policy"`
 	} `json:"default_config"`
 	Configs []struct {
-		Name             string        `json:"name"`
-		Enabled          *bool         `json:"enabled"`
-		PermissionPolicy *policyConfig `json:"permission_policy"`
+		Name             string          `json:"name"`
+		AllowedDomains   json.RawMessage `json:"allowed_domains"`
+		BlockedDomains   json.RawMessage `json:"blocked_domains"`
+		MaxContentTokens json.RawMessage `json:"max_content_tokens"`
+		UserLocation     json.RawMessage `json:"user_location"`
+		Enabled          *bool           `json:"enabled"`
+		PermissionPolicy *policyConfig   `json:"permission_policy"`
 	} `json:"configs"`
 }
 
@@ -299,6 +303,7 @@ type policyConfig struct {
 type resolved struct {
 	def    toolDef
 	policy domain.PermissionPolicyType
+	web    WebOptions
 }
 
 // resolveToolset applies an agent_toolset_20260401 entry's default_config and
@@ -327,10 +332,41 @@ func resolveToolset(raw json.RawMessage) ([]resolved, error) {
 	type override struct {
 		enabled *bool
 		policy  *policyConfig
+		web     WebOptions
 	}
 	overrides := make(map[string]override, len(e.Configs))
-	for _, c := range e.Configs {
+	for i, c := range e.Configs {
 		o := overrides[c.Name]
+		// Validate each list before decoding it into memory. Fields on separate
+		// entries for one tool merge just like enabled and permission_policy.
+		if v, set := present(c.AllowedDomains); set {
+			if err := json.Unmarshal(v, &o.web.AllowedDomains); err != nil {
+				return nil, err
+			}
+		}
+		if v, set := present(c.BlockedDomains); set {
+			if err := json.Unmarshal(v, &o.web.BlockedDomains); err != nil {
+				return nil, err
+			}
+		}
+		if v, set := present(c.MaxContentTokens); set {
+			if err := json.Unmarshal(v, &o.web.MaxContentTokens); err != nil {
+				return nil, err
+			}
+		}
+		if v, set := present(c.UserLocation); set {
+			// A later location replaces the entire object, including an omitted country.
+			var loc struct {
+				Country string `json:"country"`
+			}
+			if err := json.Unmarshal(v, &loc); err != nil {
+				return nil, err
+			}
+			o.web.Country = loc.Country
+		}
+		if len(o.web.AllowedDomains) > 0 && len(o.web.BlockedDomains) > 0 {
+			return nil, webDomainConflict(i, c.Name)
+		}
 		if c.Enabled != nil {
 			o.enabled = c.Enabled
 		}
@@ -367,7 +403,7 @@ func resolveToolset(raw json.RawMessage) ([]resolved, error) {
 			}
 			policy = p
 		}
-		out = append(out, resolved{def: d, policy: policy})
+		out = append(out, resolved{def: d, policy: policy, web: o.web})
 	}
 	return out, nil
 }
@@ -432,7 +468,7 @@ func configObject(kind, path string, raw json.RawMessage) (map[string]json.RawMe
 // BetaManagedAgentsAlwaysAllowPolicyParam and
 // BetaManagedAgentsAlwaysAskPolicyParam. The two web variants carry
 // allowed_domains / blocked_domains and max_content_tokens / user_location as
-// well. Only null is accepted until these settings are enforced (#481).
+// well. Check those fields against the selected tool, including disabled entries.
 func rejectUnknownToolsetKeys(kind string, raw json.RawMessage) error {
 	top, err := configObject(kind, "", raw)
 	if err != nil {
@@ -476,26 +512,27 @@ func rejectConfigKeys(kind string, raw json.RawMessage, index int) error {
 	if builtinTool {
 		allowed = append(allowed, "type")
 	}
-	// A null web option is unset only on its own tool. Resolve the
-	// name once, and keep the first remaining error in byte order.
-	k, extra := unknownkey.Least(obj, allowed...)
+	// Visit optional fields in byte order so an unknown key cannot
+	// mask a more specific error on an earlier web option.
 	var name string
 	var named bool
-	if extra && builtinTool {
+	if builtinTool {
 		name, named = builtinName(obj["name"])
-		for _, option := range webToolFields[name] {
-			if string(obj[option]) == "null" {
-				allowed = append(allowed, option)
-			}
-		}
-		if len(webToolFields[name]) > 0 {
-			k, extra = unknownkey.Least(obj, allowed...)
-		}
 	}
-	if extra {
+	for {
+		k, extra := unknownkey.Least(obj, allowed...)
+		if !extra {
+			break
+		}
 		ours := fmt.Errorf("%s: unknown field %q in %s", kind, k, path)
 		if slices.Contains(webToolFields[name], k) {
-			return webOptionError(obj, index, name, k, ours)
+			if _, set := present(obj[k]); set {
+				if err := webOptionError(obj, index, name, k, ours); err != nil {
+					return err
+				}
+			}
+			allowed = append(allowed, k)
+			continue
 		}
 		if !named {
 			return ours
@@ -605,7 +642,7 @@ func builtinName(raw json.RawMessage) (string, bool) {
 // against anthropic-sdk-go v1.70.1 — betaagent.go
 // BetaManagedAgentsWebFetchToolConfigParams and
 // BetaManagedAgentsWebSearchToolConfigParams). Null means unset, as on
-// 2026-09-12/batch1.json [68,77,81]. Other values still require #481.
+// 2026-09-12/batch1.json [68,77,81]. Only search accepts paths in its domain lists.
 var webToolFields = map[string][]string{
 	"web_fetch":  {"allowed_domains", "blocked_domains", "max_content_tokens"},
 	"web_search": {"allowed_domains", "blocked_domains", "user_location"},

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webtool"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webtool/tavily"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webtool/webtooltest"
 )
@@ -13,7 +14,7 @@ import (
 // credentials per webtooltest.LiveKey.
 func TestLiveSearch(t *testing.T) {
 	key := webtooltest.LiveKey(t, webtooltest.TavilyKeyEnv)
-	hits, err := tavily.New("", key).Search(context.Background(), "Go programming language")
+	hits, err := tavily.New("", key).Search(context.Background(), webtool.SearchRequest{Query: "Go programming language"})
 	if err != nil {
 		t.Fatalf("live search: %v", err)
 	}

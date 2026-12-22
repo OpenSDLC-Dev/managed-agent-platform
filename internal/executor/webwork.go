@@ -16,6 +16,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webtool"
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/codes"
 )
@@ -145,6 +146,7 @@ func (e *Executor) runWebTools(ctx context.Context, sid domain.ID, progress func
 		return nil, nil, err
 	}
 	var results []events.NewEvent
+	policies := map[domain.ID]map[string]toolset.WebOptions{}
 	for _, u := range uses {
 		if !toolset.IsWebTool(u.name) {
 			continue
@@ -168,14 +170,30 @@ func (e *Executor) runWebTools(ctx context.Context, sid domain.ID, progress func
 		} else if answered {
 			continue
 		}
-		if u.name == "web_search" {
+		tools, loaded := policies[u.thread]
+		if !loaded {
+			tools, err = e.threadWebPolicies(ctx, sid, u.thread)
+			if err != nil {
+				if len(results) == 0 {
+					return nil, nil, fmt.Errorf("read web policy for tool %s: %w", u.id, err)
+				}
+				slog.ErrorContext(ctx, "executor: could not read web policy, committing earlier answers", "tool_use", u.id, "error", err)
+				break
+			}
+			policies[u.thread] = tools
+		}
+		opts, enabled := tools[u.name]
+		if enabled && u.name == "web_search" {
 			if err := sessioncost.QuoteSearch(ctx, e.pool, sid.String(), u.thread.String(), u.id.String()); err != nil {
 				return results, nil, err
 			}
 		}
 		cctx, stop := e.answeredWatch(ctx, sid, u.id, e.cfg.LeaseTTL/3)
 		start := time.Now()
-		res := e.runWebTool(cctx, sid, u)
+		res := toolset.Result{Content: u.name + ": tool is no longer enabled for this agent", IsError: true}
+		if enabled {
+			res = e.runWebTool(cctx, sid, u, opts)
+		}
 		if stop() {
 			toolset.RecordRun(ctx, u.name, time.Since(start), res, context.Canceled)
 			continue
@@ -206,7 +224,7 @@ func (e *Executor) runWebTools(ctx context.Context, sid domain.ID, progress func
 // reclaim-loop the item forever, and the model can read the error and try
 // something else — the same recovery contract as a sandbox tool's nonzero
 // exit. The backends' errors already redact credentials (webtool.HTTPError).
-func (e *Executor) runWebTool(ctx context.Context, sid domain.ID, u toolUse) toolset.Result {
+func (e *Executor) runWebTool(ctx context.Context, sid domain.ID, u toolUse, opts toolset.WebOptions) toolset.Result {
 	fail := func(msg string) toolset.Result { return toolset.Result{Content: msg, IsError: true} }
 	switch u.name {
 	case "web_search":
@@ -225,7 +243,7 @@ func (e *Executor) runWebTool(ctx context.Context, sid domain.ID, u toolUse) too
 			return fail(fmt.Sprintf(`web_search: input requires a non-blank "query" string of at least %d characters`,
 				toolset.WebSearchMinQueryLength))
 		}
-		hits, err := e.searcher.Search(ctx, in.Query)
+		hits, err := e.searcher.Search(ctx, webtool.SearchRequest{Query: in.Query, Country: opts.Country})
 		if err != nil {
 			return fail("web_search: " + err.Error())
 		}
@@ -262,9 +280,10 @@ func (e *Executor) runWebTool(ctx context.Context, sid domain.ID, u toolUse) too
 			// normalizations do: a source outside it is dropped rather than
 			// flagged, so the model never sees — and so never tries to fetch —
 			// a domain the operator has fenced off.
-			if e.webAllowed != nil {
-				su, serr := url.Parse(source)
-				if serr != nil || !e.webAllowed.Match(su.Hostname()) {
+			if e.webAllowed != nil || len(opts.AllowedDomains)+len(opts.BlockedDomains) > 0 {
+				su, err := url.Parse(source)
+				if err != nil || su.Hostname() == "" || (su.Scheme != "http" && su.Scheme != "https") ||
+					(e.webAllowed != nil && !e.webAllowed.Match(su.Hostname())) || webRefusal(opts, su) != "" {
 					continue
 				}
 			}
@@ -321,6 +340,9 @@ func (e *Executor) runWebTool(ctx context.Context, sid domain.ID, u toolUse) too
 		// and what is fetched is the given URL as it was written, never the
 		// model's spelling of it. A failed lookup refuses too: the rule is a
 		// guard, and an unchecked fetch is what it guards against.
+		if setting := webRefusal(opts, parsed); setting != "" {
+			return fail(fmt.Sprintf("Web fetch error: url_not_allowed — %s is a domain this agent is blocked from fetching (%s). Retrying this or other URLs on that domain will not work.", parsed.Hostname(), setting))
+		}
 		given, err := e.webFetchSource(ctx, sid, target)
 		if errors.Is(err, errReadingBudget) {
 			return fail("web_fetch: " + err.Error() + "; fetch a URL exactly as it was given, or find this page with web_search first")
@@ -340,16 +362,23 @@ func (e *Executor) runWebTool(ctx context.Context, sid domain.ID, u toolUse) too
 		if err != nil {
 			return fail("web_fetch: " + err.Error())
 		}
-		// CapOutput is the event log's context budget, the same one every
-		// sandbox tool honors. The backend's own transport cap (webtool
-		// MaxContentBytes, a memory guard, page.Truncated) sits far above it,
-		// so a transport-truncated page is always also log-capped here and the
-		// model sees the truncation notice either way. Sanitized for the same
-		// jsonb reason as the search strings above.
+		// Keep the event log cap independent of the per-agent limit. Count
+		// one UTF-8 byte per token conservatively, with no truncation marker.
 		title := capLabel(page.Title)
-		body := toolset.CapOutputTo(toolset.SanitizeText(page.Content), toolset.MaxOutputBytes-len(title))
-		if body == "" {
-			body = toolset.NoOutput
+		body := toolset.SanitizeText(page.Content)
+		budget := toolset.MaxOutputBytes - len(title)
+		if n := opts.MaxContentTokens; n > 0 {
+			body = toolset.TruncateRunes(body, int(min(int64(budget), n)))
+			// An empty document cannot be replayed through Chat or Gemini.
+			// The fetch succeeded even if its first character did not fit.
+			if body == "" {
+				return toolset.Result{Content: toolset.NoOutput}
+			}
+		} else {
+			if body == "" {
+				body = toolset.NoOutput
+			}
+			body = toolset.CapOutputTo(body, budget)
 		}
 		return toolset.Result{Document: &domain.TextDocumentBlock{
 			Type: "document", Title: title,
