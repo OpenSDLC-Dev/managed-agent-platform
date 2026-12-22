@@ -1619,25 +1619,43 @@ func TestRunningSessionArchiveAndDeleteRejected(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("delete after idle: %d %v", status, body)
 	}
+}
 
-	// The refusal is running-only, so a rescheduling (auto-retrying) session is
-	// archivable: a guard tightened to "must be idle" would strand its archive
-	// behind its transient-error loop. The registry records that as an
-	// inference about the reference, beside the thread archive's opposite
-	// choice.
-	resched := createSession(t, s, map[string]any{"agent": agentID, "environment_id": envID})
-	rid := resched["id"].(string)
-	if _, err := s.pool.Exec(context.Background(),
-		`UPDATE sessions SET status = 'rescheduling' WHERE id = $1`, rid); err != nil {
-		t.Fatalf("set rescheduling: %v", err)
-	}
-	status, body = s.do(http.MethodPost, "/v1/sessions/"+rid+"/archive", nil)
-	if status != http.StatusOK {
-		t.Fatalf("archive while rescheduling: %d %v", status, body)
-	}
-	status, body = s.do(http.MethodDelete, "/v1/sessions/"+rid, nil)
-	if status != http.StatusOK {
-		t.Fatalf("delete while rescheduling: %d %v", status, body)
+// The 2026-10-31 lifecycle recording used a separate rescheduling
+// session for each operation. Deleting after archive would miss this case.
+func TestReschedulingSessionArchiveAndDelete(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	for _, op := range []string{"archive", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			session := createSession(t, s, map[string]any{"agent": agent, "environment_id": env})
+			id := session["id"].(string)
+			path := "/v1/sessions/" + id
+			if _, err := s.pool.Exec(t.Context(), `UPDATE sessions SET status = 'rescheduling' WHERE id = $1`, id); err != nil {
+				t.Fatal(err)
+			}
+			status, before := s.do(http.MethodGet, path, nil)
+			if status != http.StatusOK || before["status"] != "rescheduling" || before["archived_at"] != nil {
+				t.Fatalf("before: %d %v", status, before)
+			}
+			if op == "delete" {
+				status, body := s.do(http.MethodDelete, path, nil)
+				if status != http.StatusOK || body["type"] != "session_deleted" || body["id"] != id {
+					t.Fatalf("delete: %d %v", status, body)
+				}
+				status, body = s.do(http.MethodGet, path, nil)
+				wantErr(t, status, body, http.StatusNotFound, "not_found_error")
+				return
+			}
+			status, body := s.do(http.MethodPost, path+"/archive", nil)
+			if status != http.StatusOK || body["id"] != id || body["status"] != "terminated" || body["archived_at"] == nil {
+				t.Fatalf("archive: %d %v", status, body)
+			}
+			status, after := s.do(http.MethodGet, path, nil)
+			if status != http.StatusOK || after["status"] != "terminated" || after["archived_at"] == nil || after["id"] != id {
+				t.Fatalf("after archive: %d %v", status, after)
+			}
+		})
 	}
 }
 
