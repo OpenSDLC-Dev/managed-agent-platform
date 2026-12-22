@@ -75,26 +75,91 @@ func TestSessionCreateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 	}
 }
 
-// A percent-encoded host is judged decoded, by its A-label: url.Parse decodes
-// it, so the encoded Kelvin sign is admitted under an exact "k.example", and a
-// refusal names the decoded host. The reference judged the spelling as written
-// and refused the first (managed-agents-wire-recordings
-// 2026-11-07-unicode-session-alternatives/setup.json idx 11 and 20). #1030
-// tracks aligning; this pins today's answer, which docs/DIVERGENCES.md records.
-func TestAPercentEncodedMCPHostIsJudgedDecoded(t *testing.T) {
+// Simulate a row written before URLs were checked on the wire (#614).
+// Reading a declaration and using it for a new session are separate decisions.
+func TestMCPStoredUnicodeHostRemainsReadable(t *testing.T) {
 	s := newTestServer(t)
-	kelvin := mcpAgent(t, s, [2]string{"unicode", "https://%E2%84%AA.example/mcp"})
-	createSession(t, s, map[string]any{"agent": kelvin,
-		"environment_id": envWith(t, s, limited([]string{"k.example"}, false))})
+	agent := mcpAgent(t, s, [2]string{"docs", "https://k.example/mcp"})
+	env := envWith(t, s, limited([]string{"k.example"}, false))
+	req := map[string]any{"agent": agent, "environment_id": env}
+	sid := createSession(t, s, req)["id"].(string)
+	const raw = "https://K.example/mcp"
+	if _, err := s.pool.Exec(t.Context(), `WITH changed AS (
+		    UPDATE agents SET spec = jsonb_set(spec, '{mcp_servers,0,url}', to_jsonb($1::text))
+		     WHERE id = $2 RETURNING id, spec, version
+		), saved AS (
+		    UPDATE agent_versions v SET spec = c.spec FROM changed c
+		     WHERE v.agent_id = c.id AND v.version = c.version
+		)
+		UPDATE sessions SET resolved_agent = jsonb_set(resolved_agent, '{mcp_servers,0,url}', to_jsonb($1::text))
+		 WHERE id = $3`, raw, agent, sid); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1/agents/" + agent, "/v1/sessions/" + sid} {
+		code, row := s.do(http.MethodGet, path, nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s: %d %v", path, code, row)
+		}
+		if strings.HasPrefix(path, "/v1/sessions/") {
+			row = row["agent"].(map[string]any)
+		}
+		if got := row["mcp_servers"].([]any)[0].(map[string]any)["url"]; got != raw {
+			t.Fatalf("GET %s returned %q", path, got)
+		}
+	}
+	code, res := s.do(http.MethodPost, "/v1/sessions", req)
+	wantErr(t, code, res, http.StatusBadRequest, "invalid_request_error")
+	if n := sessionCount(t, s); n != 1 {
+		t.Fatalf("sessions after refusal: %d", n)
+	}
+}
 
-	bucher := mcpAgent(t, s, [2]string{"unicode", "https://b%C3%BCcher.example/mcp"})
-	createSession(t, s, map[string]any{"agent": bucher,
-		"environment_id": envWith(t, s, limited([]string{"xn--bcher-kva.example"}, false))})
-	status, res := s.do(http.MethodPost, "/v1/sessions", map[string]any{"agent": bucher,
-		"environment_id": envWith(t, s, limited([]string{"other.example"}, false))})
-	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error",
-		`MCP server host(s) blocked by environment network policy: "unicode" (b`+"\u00fc"+`cher.example). `+
-			`Add these hosts to the environment's allowed_hosts, or set allow_mcp_servers=true.`)
+// The flag-off cases follow 2026-11-07-unicode-session-alternatives.
+// With the flag enabled, preserve both existing admission paths.
+func TestPercentEncodedMCPHostAtSessionAdmission(t *testing.T) {
+	s := newTestServer(t)
+	plain, _ := fixture(t, s)
+	for _, tc := range []struct{ encoded, exact string }{
+		{"%E2%84%AA.example", "k.example"},
+		{"b%C3%BCcher.example", "xn--bcher-kva.example"},
+	} {
+		endpoint := "https://" + tc.encoded + "/mcp"
+		declared := mcpAgent(t, s, [2]string{"unicode", endpoint})
+		patch := map[string]any{"agent": map[string]any{"mcp_servers": []any{map[string]any{"type": "url", "name": "unicode", "url": endpoint}}}}
+		for _, policy := range []struct {
+			name   string
+			config map[string]any
+			admits bool
+		}{
+			{tc.exact, limited([]string{tc.exact}, false), false},
+			{"other.example", limited([]string{"other.example"}, false), false},
+			{"*.example", limited([]string{"*.example"}, false), true},
+			{"allow_mcp_servers", limited([]string{}, true), true},
+		} {
+			t.Run(tc.encoded+"/"+policy.name, func(t *testing.T) {
+				env := envWith(t, s, policy.config)
+				sid := createSession(t, s, map[string]any{"agent": plain, "environment_id": env})["id"].(string)
+				check := func(path string, body any) {
+					t.Helper()
+					status, res := s.do(http.MethodPost, path, body)
+					if policy.admits {
+						if status != http.StatusOK {
+							t.Fatalf("POST %s: %d %v", path, status, res)
+						}
+						return
+					}
+					msg := `MCP server host(s) blocked by environment network policy: "unicode" (` + tc.encoded +
+						`). Add these hosts to the environment's allowed_hosts, or set allow_mcp_servers=true.`
+					if path != "/v1/sessions" {
+						msg += " Then create a new Cloud session to use the updated network policy."
+					}
+					wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", msg)
+				}
+				check("/v1/sessions", map[string]any{"agent": declared, "environment_id": env})
+				check("/v1/sessions/"+sid, patch)
+			})
+		}
+	}
 }
 
 // Both paths the message names admit the session, the flag still false — an
@@ -352,7 +417,7 @@ func TestMCPHostMustBeQualified(t *testing.T) {
 func TestSDKMCPQualifiedURLRoundTrip(t *testing.T) {
 	s := newTestServer(t)
 	c := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(testKey))
-	for _, addr := range []string{"https://docs.tools.svc.cluster.local:8443/mcp", "http://192.0.2.44/mcp", "https://[2001:db8::1]:9443/mcp"} {
+	for _, addr := range []string{"https://docs.tools.svc.cluster.local:8443/mcp", "http://192.0.2.44/mcp", "https://[2001:db8::1]:9443/mcp", "https://b%C3%BCcher.example/mcp"} {
 		created, err := c.Beta.Agents.New(t.Context(), anthropic.BetaAgentNewParams{
 			Name: "docs", Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "claude-opus-4-8"},
 			MCPServers: []anthropic.BetaManagedAgentsURLMCPServerParams{{
@@ -374,6 +439,15 @@ func TestSDKMCPQualifiedURLRoundTrip(t *testing.T) {
 // Deployments pin a version. Publishing a corrected agent does not change
 // what an existing deployment will resolve on its next run.
 func TestMCPStoredDeploymentRecordsShortNameFailure(t *testing.T) {
+	testMCPStoredDeploymentFailure(t, "https://docs/mcp")
+}
+
+func TestMCPStoredDeploymentRecordsUnicodeFailure(t *testing.T) {
+	testMCPStoredDeploymentFailure(t, "https://bücher.example/mcp")
+}
+
+func testMCPStoredDeploymentFailure(t *testing.T, raw string) {
+	t.Helper()
 	s := newTestServer(t)
 	agentID := mcpAgent(t, s, [2]string{"docs", "https://docs.example/mcp"})
 	envID := envWith(t, s, limited(nil, true))
@@ -383,8 +457,8 @@ func TestMCPStoredDeploymentRecordsShortNameFailure(t *testing.T) {
 		t.Fatalf("publish v2: %d %v", code, res)
 	}
 	if _, err := s.pool.Exec(t.Context(),
-		`UPDATE agent_versions SET spec = jsonb_set(spec, '{mcp_servers,0,url}', '"https://docs/mcp"')
-		  WHERE agent_id = $1 AND version = 1`, agentID); err != nil {
+		`UPDATE agent_versions SET spec = jsonb_set(spec, '{mcp_servers,0,url}', to_jsonb($2::text))
+		  WHERE agent_id = $1 AND version = 1`, agentID, raw); err != nil {
 		t.Fatal(err)
 	}
 

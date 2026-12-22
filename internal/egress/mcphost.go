@@ -2,6 +2,7 @@ package egress
 
 import (
 	"net"
+	"net/url"
 	"strings"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
@@ -38,43 +39,55 @@ func AbsoluteDialAddress(addr string) string {
 	return net.JoinHostPort(host+".", port)
 }
 
-// MCPServerAdmitted reports whether the environment's networking policy admits
-// an MCP server the agent declares at host. Three places ask, and must never
-// disagree: session create and a session update that names servers, where the
-// reference asks — a refusal there is its recorded 400 (#571, #1017) — and the
-// executor before every dial, which also judges what those two never see: a
-// coordinator's roster members, a host stored before the check, and a policy
-// that changed since.
-//
-// What decides is the policy's type, not which kind of environment carries it
-// — and type rather than presence, because a value struct cannot tell an
-// absent networking block from one that names no type: both decode to an
-// empty type, and both read here as no policy. A self_hosted environment has no networking block by
-// construction — its config normalizes to exactly {"type":"self_hosted"}, the
-// REST surface rejecting every other field, and the reference documents
-// networking on cloud environments only — so with no block there is nothing to
-// apply and the server is admitted, as the reference admits it at create. A
-// cloud environment always has one through the API. Either way a block that
-// *is* present is a policy somebody meant, and one naming no recognized type is
-// malformed rather than permissive: it admits nothing, which is
-// `gate.newPolicy`'s shape and the safe direction.
-//
-// Reading a missing discriminator as "unrestricted" would make the malformed
-// row the one that reaches everything: the schema constrains `config->>'type'`
-// against the kind and nothing constrains `config->'networking'`, and a
-// config-preserving update (packages, description) carries a stored value
-// forward without revalidating it. Deciding on the kind first would do the same
-// thing one arm at a time — a `self_hosted` row is exactly the one the API
-// cannot have written a block onto, so a block found there came from an import,
-// a restore or a hand-written UPDATE, and skipping it because of the kind
-// would leave the refusal reachable on cloud rows alone.
-//
-// allow_mcp_servers "allows access to MCP server endpoints configured on the
-// agent" on top of allowed_hosts, and this is only ever asked about a server the
-// agent declared — every caller walks that array and nothing else — so under
-// the flag the host is admitted without a second list to check it against.
-func MCPServerAdmitted(cfg domain.EnvironmentConfig, host string) bool {
-	if !ValidMCPHost(host) {
+// MCPHost keeps the policy spelling separate from the decoded DNS name.
+// Both always come from the same declaration.
+type MCPHost struct {
+	decoded string
+	written string
+}
+
+func ParseMCPURL(raw string) (*url.URL, MCPHost, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, MCPHost{}, err
+	}
+	host := u.Hostname()
+	h := MCPHost{decoded: host, written: host}
+	if !isASCII(host) && strings.Contains(raw, "%") {
+		// net/url exposes no raw host. Quote the percent signs for a second
+		// parse so the same parser removes userinfo, port, path and query.
+		literal, err := url.Parse(strings.ReplaceAll(raw, "%", "%25"))
+		if err != nil {
+			return nil, MCPHost{}, err
+		}
+		h.written = literal.Hostname()
+	}
+	return u, h, nil
+}
+
+func (h MCPHost) String() string { return h.written }
+
+// Stored declarations must pass the same ASCII host rule as new URLs
+// before IDNA normalization. Percent-encoded labels are ASCII on the wire.
+func (h MCPHost) Valid() bool { return isASCII(h.written) && ValidMCPHost(h.decoded) }
+
+func (h MCPHost) matches(allowed *HostSet) bool {
+	if !allowed.Match(h.decoded) {
+		return false
+	}
+	if h.written == h.decoded {
+		return true
+	}
+	// An encoded label cannot be a literal allowed_hosts entry. Match a
+	// wildcard at a written dot, never one that only IDNA creates. A percent
+	// here is an escape, not the zone delimiter CanonicalHost understands.
+	return allowed.matchWildcard(foldASCII(strings.TrimSuffix(h.written, ".")))
+}
+
+// Self-hosted environments normally omit networking. A policy found on
+// either environment kind must have a recognized type, even on stored rows.
+func MCPServerAdmitted(cfg domain.EnvironmentConfig, host MCPHost) bool {
+	if !host.Valid() {
 		return false
 	}
 	if cfg.Type == domain.EnvSelfHosted && cfg.Networking.Type == "" {
@@ -87,7 +100,7 @@ func MCPServerAdmitted(cfg domain.EnvironmentConfig, host string) bool {
 		if cfg.Networking.AllowMCPServers {
 			return true
 		}
-		return NewHostSet(cfg.Networking.AllowedHosts).Match(host)
+		return host.matches(NewHostSet(cfg.Networking.AllowedHosts))
 	default:
 		return false
 	}

@@ -736,11 +736,12 @@ match.
 
 Use a fully qualified domain name or an explicit IP address. For example,
 use `https://docs.tools.svc.cluster.local/mcp` with your actual cluster
-domain. Replace short names in stored agents and session overrides before
-upgrading. Point deployments at the corrected agent version too. A pinned
-version keeps its old URL. A run that encounters one of these short names
-records an MCP error and a scheduled deployment pauses. The executor
-checks the name again before discovery and calls.
+domain. Before upgrading, replace short names and literal Unicode hostnames
+in stored agents and session overrides. Use the ASCII A-label for an
+internationalized name. Update deployments to pin the corrected agent
+version. A run with an invalid pinned host records an MCP error and a
+scheduled deployment pauses. The executor checks the name again before
+discovery and calls.
 
 The executor and gate resolve declared MCP names as absolute DNS names
 even when the environment already allows the destination. The URL, HTTP
@@ -749,9 +750,8 @@ declared port. Other ports still follow the environment's policy. Package
 registry grants also use absolute lookups.
 
 For `allow_mcp_servers` to grant sandbox access, use an ASCII hostname
-without a final dot or an IPv4 literal. Use the ASCII A-label spelling for
-internationalized names. The executor can use IPv6 literals directly.
-Declaring an IPv6 address adds no sandbox permission.
+without a final dot or an IPv4 literal. The executor can use IPv6 literals
+directly. Declaring an IPv6 address adds no sandbox permission.
 
 All these connections remain subject to the platform's address checks.
 Absolute lookups skip DNS search suffixes. Private answers from your

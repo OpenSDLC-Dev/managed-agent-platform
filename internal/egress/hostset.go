@@ -126,6 +126,10 @@ func (s *HostSet) Match(host string) bool {
 	if _, ok := s.exact[host]; ok {
 		return true
 	}
+	return s.matchWildcard(host)
+}
+
+func (s *HostSet) matchWildcard(host string) bool {
 	for _, suf := range s.suffixes {
 		// ".suf" requires a label boundary, which also excludes the apex (suf
 		// itself lacks the leading dot) and a mere suffix collision (xsuf).

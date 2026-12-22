@@ -155,8 +155,8 @@ func mcpGateEndpoints(net domain.Networking, declared []byte) ([]string, int) {
 	var endpoints []string
 	refused := 0
 	for _, s := range servers {
-		u, err := url.Parse(s.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !egress.ValidMCPHost(u.Hostname()) {
+		u, declaredHost, err := egress.ParseMCPURL(s.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !declaredHost.Valid() {
 			refused++
 			continue
 		}
@@ -166,8 +166,8 @@ func mcpGateEndpoints(net domain.Networking, declared []byte) ([]string, int) {
 			refused++
 			continue
 		}
-		// Existing reach only needs DNS metadata. A literal needs no
-		// search suffix handling. The flag still admits IPv4 only.
+		// A stored declaration may now fail MCP admission. An independently
+		// allowed sandbox dial still needs absolute DNS at that endpoint.
 		existing := net.Type == domain.NetUnrestricted || allowed.Match(host)
 		if ip := stdnet.ParseIP(host); ip != nil {
 			if existing && !net.AllowMCPServers {
