@@ -905,11 +905,11 @@ func heartbeatRetryWait(err error, interval time.Duration, failures int) time.Du
 }
 
 func (w *Worker) stopRequested(ctx context.Context, work *workerClaim) bool {
-	current, err := w.client.Beta.Environments.Work.Get(ctx, work.ID, sdk.BetaEnvironmentWorkGetParams{
-		EnvironmentID: w.cfg.EnvironmentID,
-	}, option.WithMaxRetries(0))
-	return err == nil && current != nil && current.ID == work.ID && current.EnvironmentID == w.cfg.EnvironmentID &&
-		current.Data.ID == work.Data.ID && current.State == "stopping"
+	path := "v1/environments/" + url.PathEscape(w.cfg.EnvironmentID) + "/work/" + url.PathEscape(work.ID) + "/stop-status?session_id=" + url.QueryEscape(work.Data.ID)
+	var status domain.WorkStopStatus
+	err := w.client.Get(ctx, path, nil, &status, option.WithMaxRetries(0))
+	return err == nil && status.Stopping && status.ID.String() == work.ID &&
+		status.EnvironmentID.String() == w.cfg.EnvironmentID && status.SessionID.String() == work.Data.ID
 }
 
 // leaseLapsed reports whether the lease has gone stale: the time since the last

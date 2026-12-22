@@ -157,7 +157,7 @@ func isWorkLookup(r *http.Request) bool {
 // A start can lose to a graceful stop on either side of the claim. Order the
 // two requests explicitly, without relying on a particular scheduler.
 func TestWorkerDispatchConflict(t *testing.T) {
-	for _, mode := range []string{"before-claim", "after-claim", "active", "lost-lease", "gone", "unavailable", "id", "environment_id", "data", "cancel"} {
+	for _, mode := range []string{"before-claim", "after-claim", "active", "lost-lease", "gone", "unavailable", "id", "environment_id", "session_id", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -226,6 +226,11 @@ func TestWorkerDispatchConflict(t *testing.T) {
 					case r.Method == http.MethodGet && strings.HasSuffix(path, "/events") && starts.Load() > 0:
 						logChecked.Do(func() { close(checked) })
 					case isWorkLookup(r):
+						if !strings.HasSuffix(path, "/stop-status") || r.URL.Query().Get("session_id") == "" {
+							t.Error("a worker cannot read a work item to confirm a stop")
+							http.Error(w, "management only", http.StatusForbidden)
+							return
+						}
 						reads.Add(1)
 						switch mode {
 						case "gone":
@@ -242,7 +247,7 @@ func TestWorkerDispatchConflict(t *testing.T) {
 								t.Error("work lookup outlived worker cancellation")
 							}
 							return
-						case "id", "environment_id", "data":
+						case "id", "environment_id", "session_id":
 							rec := httptest.NewRecorder()
 							next.ServeHTTP(rec, r)
 							var body map[string]any
@@ -250,12 +255,8 @@ func TestWorkerDispatchConflict(t *testing.T) {
 								t.Errorf("work lookup: %d %s", rec.Code, rec.Body.String())
 								return
 							}
-							body["state"] = "stopping"
-							if mode == "data" {
-								body[mode] = map[string]string{"id": "different", "type": "session"}
-							} else {
-								body[mode] = "different"
-							}
+							body["stopping"] = true
+							body[mode] = "different"
 							w.Header().Set("Content-Type", "application/json")
 							_ = json.NewEncoder(w).Encode(body)
 							return
@@ -369,9 +370,12 @@ func TestWorkerHeartbeatDispatchRetry(t *testing.T) {
 							return &http.Response{Request: r, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 						}
 						switch r.Method + " " + r.URL.Path {
-						case "GET /v1/environments/env_a/work/work_a":
+						case "GET /v1/environments/env_a/work/work_a/stop-status":
+							if r.URL.RawQuery != "session_id=session_a" {
+								t.Fatalf("wrong stop query %q", r.URL.RawQuery)
+							}
 							reads++
-							return response(200, `{"id":"work_a","environment_id":"env_a","state":"stopping","data":{"id":"session_a","type":"session"}}`)
+							return response(200, `{"id":"work_a","environment_id":"env_a","stopping":true,"session_id":"session_a"}`)
 						case "POST /v1/environments/env_a/work/work_a/heartbeat":
 							if beats == len(tc.beats) {
 								t.Fatalf("unexpected heartbeat %d after %s", beats+1, time.Since(start))

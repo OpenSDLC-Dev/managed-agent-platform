@@ -339,3 +339,69 @@ func TestWorkerDispatchWakesParkedCoordinator(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerDispatchStopStatusCannotRenewAnExpiredLease(t *testing.T) {
+	l := dispatchFixture(t)
+	l.add(t, allowBashCall)
+	l.reserve(t)
+	l.ack(t, domain.WorkDispatchVersion)
+	l.expire(t)
+	path := l.path() + "/stop-status?session_id=" + l.sid
+	check := func(want int) {
+		t.Helper()
+		res, body, raw := l.s.workReq(t, http.MethodGet, path, l.key, nil)
+		if res.StatusCode != want || want == 200 && body["stopping"] != false {
+			t.Fatalf("expired stop check: %d %s, want %d", res.StatusCode, raw, want)
+		}
+	}
+	check(200)
+	l.id = l.poll(t, l.sid)
+	l.ack(t, domain.WorkDispatchVersion)
+	check(404)
+}
+
+func TestWorkerDispatchStopStatus(t *testing.T) {
+	for _, version := range []string{"", domain.WorkDispatchVersion} {
+		name := "legacy"
+		if version != "" {
+			name = version
+		}
+		t.Run(name, func(t *testing.T) {
+			l := dispatchFixture(t)
+			l.reserve(t)
+			read := func(query string, want int, stopping bool) {
+				t.Helper()
+				res, body, raw := l.s.workReq(t, http.MethodGet, l.path()+"/stop-status"+query, l.key, nil)
+				if res.StatusCode != want {
+					t.Fatalf("stop status: %d %s, want %d", res.StatusCode, raw, want)
+				}
+				if res.Header.Get("Cache-Control") != "no-store" {
+					t.Fatalf("stop checks must not be cached: %q", res.Header.Get("Cache-Control"))
+				}
+				if want == 200 && (len(body) != 4 || body["id"] != l.id || body["environment_id"] != l.env || body["session_id"] != l.sid || body["stopping"] != stopping) {
+					t.Fatalf("stop response: %s, want only the supplied ids and stopping=%v", raw, stopping)
+				}
+			}
+			q := "?session_id=" + l.sid
+			read(q, 404, false)
+			l.ack(t, version)
+			if version == "" {
+				read(q, 404, false)
+				return
+			}
+			read("", 400, false)
+			read(q+"&session_id="+l.sid, 400, false)
+			read(q+"&session_id=%zz", 400, false)
+			read(q+"&extra=unexpected", 400, false)
+			read("?session_id="+domain.NewID(domain.PrefixSession).String(), 404, false)
+			read(q, 200, false)
+			for _, force := range []bool{false, true} {
+				res, _, raw := l.s.workReq(t, http.MethodPost, l.path()+"/stop", l.key, map[string]any{"force": force})
+				if res.StatusCode != 200 {
+					t.Fatalf("stop: %d %s", res.StatusCode, raw)
+				}
+				read(q, 200, !force)
+			}
+		})
+	}
+}

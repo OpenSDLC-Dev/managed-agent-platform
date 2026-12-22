@@ -127,6 +127,7 @@ func TestACloudEnvironmentKeyReachesOnlyWhatTheReferenceServesIt(t *testing.T) {
 		"POST /v1/environments/{id}/work/{work_id}": {body: map[string]any{"metadata": map[string]any{"k": "v"}},
 			status: http.StatusNotFound, errType: "not_found_error"},
 		"POST /v1/environments/{id}/work/{work_id}/ack":        workItem404,
+		"GET /v1/environments/{id}/work/{work_id}/stop-status": {query: "?session_id=" + domain.NewID(domain.PrefixSession).String(), status: http.StatusNotFound, errType: "not_found_error"},
 		"POST /v1/environments/{id}/work/{work_id}/tool-start": {body: map[string]any{"tool_use_id": domain.NewID(domain.PrefixEvent)}, status: http.StatusNotFound, errType: "not_found_error"},
 		"POST /v1/environments/{id}/work/{work_id}/heartbeat": {query: "?expected_last_heartbeat=2026-09-05T00:00:00Z",
 			status: http.StatusNotFound, errType: "not_found_error"},
