@@ -119,3 +119,27 @@ func TestMCPStoredAgentNeedsAQualifiedName(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPGateUsesEncodedNameForPolicyOnly(t *testing.T) {
+	raw := []byte(`[
+  {"url":"https://%E2%84%AA.example:8443/mcp"},
+  {"url":"http://b%C3%BCcher.EXAMPLE./"},
+  {"url":"https://x%E3%80%82example/mcp"}]`)
+	cfg := domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{"k.example", "xn--bcher-kva.example", "x.example"}}
+	if got, _ := mcpGateEndpoints(cfg, raw); len(got) != 0 {
+		t.Errorf("exact host entries admitted encoded URLs: %v", got)
+	}
+	cfg.AllowMCPServers = true
+	if got, _ := mcpGateEndpoints(cfg, raw); !slices.Equal(got, []string{"k.example:8443", "xn--bcher-kva.example:80", "x.example:443"}) {
+		t.Errorf("already reachable with the flag: %v", got)
+	}
+	cfg.AllowedHosts = nil
+	if got, refused := mcpGateEndpoints(cfg, raw); len(got) != 0 || refused != 3 {
+		t.Errorf("encoded names cannot expand the sandbox grant: %v, refused %d", got, refused)
+	}
+	cfg.AllowMCPServers = false
+	cfg.AllowedHosts = []string{"*.example"}
+	if got, _ := mcpGateEndpoints(cfg, raw); !slices.Equal(got, []string{"k.example:8443", "xn--bcher-kva.example:80"}) {
+		t.Errorf("wildcard DNS endpoints: %v", got)
+	}
+}

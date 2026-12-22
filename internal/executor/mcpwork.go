@@ -953,15 +953,15 @@ func redactURL(match string) string {
 // execution before it calls — so what counts as a usable MCP endpoint has one
 // definition: a scheme this client speaks and a host to dial. Its error is
 // already a reason a catalog row or a model can be shown.
-func mcpEndpointHost(endpoint string) (string, error) {
-	u, err := url.Parse(endpoint)
+func mcpEndpointHost(endpoint string) (egress.MCPHost, error) {
+	u, host, err := egress.ParseMCPURL(endpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", errors.New("the server's url is not an http or https URL")
+		return egress.MCPHost{}, errors.New("the server's url is not an http or https URL")
 	}
-	if !egress.ValidMCPHost(u.Hostname()) {
-		return "", errors.New("the MCP server requires a fully qualified domain name or an explicit IP address")
+	if !host.Valid() {
+		return egress.MCPHost{}, errors.New("the MCP server requires a fully qualified domain name or an explicit IP address")
 	}
-	return u.Hostname(), nil
+	return host, nil
 }
 
 // egressRefusal says why the dial was refused, and there are exactly two
@@ -973,7 +973,7 @@ func mcpEndpointHost(endpoint string) (string, error) {
 // sends them to a list that is not being consulted — and they may well have put
 // it there already, since a malformed block can carry both admitting fields and
 // still be refused.
-func egressRefusal(cfg domain.EnvironmentConfig, host string) string {
+func egressRefusal(cfg domain.EnvironmentConfig, host egress.MCPHost) string {
 	if cfg.Networking.Type == domain.NetLimited {
 		reason := fmt.Sprintf("host %q is not admitted by this environment's `limited` networking policy "+
 			"(add it to allowed_hosts, or set allow_mcp_servers)", host)

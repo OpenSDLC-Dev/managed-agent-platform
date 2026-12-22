@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
@@ -11,12 +10,12 @@ import (
 )
 
 // Validate both incoming declarations and stored agents from earlier versions.
-func declaredMCPHost(raw, prefix string, index int) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || !egress.ValidMCPHost(u.Hostname()) {
-		return "", errInvalid("%smcp_servers.%d.url: use a fully qualified domain name or an explicit IP address", prefix, index)
+func declaredMCPHost(raw, prefix string, index int) (egress.MCPHost, error) {
+	_, host, err := egress.ParseMCPURL(raw)
+	if err != nil || !host.Valid() {
+		return egress.MCPHost{}, errInvalid("%smcp_servers.%d.url: use a fully qualified domain name or an explicit IP address", prefix, index)
 	}
-	return u.Hostname(), nil
+	return host, nil
 }
 
 // admitMCPServers is the reference's check on the hosts an agent declares MCP

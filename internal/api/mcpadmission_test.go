@@ -75,26 +75,44 @@ func TestSessionCreateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 	}
 }
 
-// A percent-encoded host is judged decoded, by its A-label: url.Parse decodes
-// it, so the encoded Kelvin sign is admitted under an exact "k.example", and a
-// refusal names the decoded host. The reference judged the spelling as written
-// and refused the first (managed-agents-wire-recordings
-// 2026-11-07-unicode-session-alternatives/setup.json idx 11 and 20). #1030
-// tracks aligning; this pins today's answer, which docs/DIVERGENCES.md records.
-func TestAPercentEncodedMCPHostIsJudgedDecoded(t *testing.T) {
+// Recorded create and idle update under limited networking, with the
+// allow_mcp_servers flag off (2026-11-07-unicode-session-alternatives).
+func TestPercentEncodedMCPHostAtSessionAdmission(t *testing.T) {
 	s := newTestServer(t)
-	kelvin := mcpAgent(t, s, [2]string{"unicode", "https://%E2%84%AA.example/mcp"})
-	createSession(t, s, map[string]any{"agent": kelvin,
-		"environment_id": envWith(t, s, limited([]string{"k.example"}, false))})
-
-	bucher := mcpAgent(t, s, [2]string{"unicode", "https://b%C3%BCcher.example/mcp"})
-	createSession(t, s, map[string]any{"agent": bucher,
-		"environment_id": envWith(t, s, limited([]string{"xn--bcher-kva.example"}, false))})
-	status, res := s.do(http.MethodPost, "/v1/sessions", map[string]any{"agent": bucher,
-		"environment_id": envWith(t, s, limited([]string{"other.example"}, false))})
-	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error",
-		`MCP server host(s) blocked by environment network policy: "unicode" (b`+"\u00fc"+`cher.example). `+
-			`Add these hosts to the environment's allowed_hosts, or set allow_mcp_servers=true.`)
+	plain, _ := fixture(t, s)
+	for _, tc := range []struct{ encoded, exact string }{
+		{"%E2%84%AA.example", "k.example"},
+		{"b%C3%BCcher.example", "xn--bcher-kva.example"},
+	} {
+		endpoint := "https://" + tc.encoded + "/mcp"
+		declared := mcpAgent(t, s, [2]string{"unicode", endpoint})
+		createSession(t, s, map[string]any{"agent": declared, "environment_id": envWith(t, s, limited([]string{}, true))})
+		patch := map[string]any{"agent": map[string]any{"mcp_servers": []any{map[string]any{"type": "url", "name": "unicode", "url": endpoint}}}}
+		for _, allowed := range []string{tc.exact, "other.example", "*.example"} {
+			t.Run(tc.encoded+"/"+allowed, func(t *testing.T) {
+				env := envWith(t, s, limited([]string{allowed}, false))
+				sid := createSession(t, s, map[string]any{"agent": plain, "environment_id": env})["id"].(string)
+				check := func(path string, body any) {
+					t.Helper()
+					status, res := s.do(http.MethodPost, path, body)
+					if allowed == "*.example" {
+						if status != http.StatusOK {
+							t.Fatalf("wildcard: %d %v", status, res)
+						}
+						return
+					}
+					msg := `MCP server host(s) blocked by environment network policy: "unicode" (` + tc.encoded +
+						`). Add these hosts to the environment's allowed_hosts, or set allow_mcp_servers=true.`
+					if path != "/v1/sessions" {
+						msg += " Then create a new Cloud session to use the updated network policy."
+					}
+					wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", msg)
+				}
+				check("/v1/sessions", map[string]any{"agent": declared, "environment_id": env})
+				check("/v1/sessions/"+sid, patch)
+			})
+		}
+	}
 }
 
 // Both paths the message names admit the session, the flag still false — an
@@ -352,7 +370,7 @@ func TestMCPHostMustBeQualified(t *testing.T) {
 func TestSDKMCPQualifiedURLRoundTrip(t *testing.T) {
 	s := newTestServer(t)
 	c := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(testKey))
-	for _, addr := range []string{"https://docs.tools.svc.cluster.local:8443/mcp", "http://192.0.2.44/mcp", "https://[2001:db8::1]:9443/mcp"} {
+	for _, addr := range []string{"https://docs.tools.svc.cluster.local:8443/mcp", "http://192.0.2.44/mcp", "https://[2001:db8::1]:9443/mcp", "https://b%C3%BCcher.example/mcp"} {
 		created, err := c.Beta.Agents.New(t.Context(), anthropic.BetaAgentNewParams{
 			Name: "docs", Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "claude-opus-4-8"},
 			MCPServers: []anthropic.BetaManagedAgentsURLMCPServerParams{{

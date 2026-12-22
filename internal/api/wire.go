@@ -670,7 +670,8 @@ func parseMCPServers(raw json.RawMessage, prefix, urlPrefix string, capName func
 		// on every route that takes one (#614). A URI cannot hold a non-ASCII
 		// character anywhere, so the check is on the whole string. That is an
 		// inference past the host, the only place it was recorded. A
-		// percent-encoded host is checked after URL decoding.
+		// percent-encoded host must still decode to a valid endpoint.
+		// Session policy also checks the spelling on the wire.
 		if hasNonASCII(probe.URL) {
 			return nil, errInvalid("%smcp_servers.%d.url: must be a valid URI", urlPrefix, i)
 		}
