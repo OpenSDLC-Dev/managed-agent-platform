@@ -93,11 +93,13 @@ func TestACloudEnvironmentKeyCannotTakeItsWork(t *testing.T) {
 				method, path string
 				body         any
 			}{
-				"get":       {http.MethodGet, item, nil},
-				"update":    {http.MethodPost, item, map[string]any{"metadata": map[string]any{"k": "v"}}},
-				"ack":       {http.MethodPost, item + "/ack", nil},
-				"heartbeat": {http.MethodPost, item + "/heartbeat?expected_last_heartbeat=2026-09-05T00:00:00Z", nil},
-				"stop":      {http.MethodPost, item + "/stop", map[string]any{"force": true}},
+				"get":         {http.MethodGet, item, nil},
+				"update":      {http.MethodPost, item, map[string]any{"metadata": map[string]any{"k": "v"}}},
+				"ack":         {http.MethodPost, item + "/ack", nil},
+				"tool-start":  {http.MethodPost, item + "/tool-start", nil},
+				"stop-status": {http.MethodGet, item + "/stop-status?session_id=" + sessionID, nil},
+				"heartbeat":   {http.MethodPost, item + "/heartbeat?expected_last_heartbeat=2026-09-05T00:00:00Z", nil},
+				"stop":        {http.MethodPost, item + "/stop", map[string]any{"force": true}},
 			} {
 				t.Run(route, func(t *testing.T) {
 					status, body := readJSON(t, s.doRaw(req.method, req.path, req.body, bearer))

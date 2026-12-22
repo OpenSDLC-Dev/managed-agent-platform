@@ -12,6 +12,8 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 )
 
+const recordedWorkScopeRefusal = "OAuth token does not meet scope requirement any_of(org:sessions:claude_code, user:developer, user:sessions:claude_code, workspace:developer)"
+
 func TestWorkManagementRoutes(t *testing.T) {
 	s := newTestServer(t)
 	env, sid, key := selfHostedWorker(t, s, "work-management")
@@ -20,11 +22,10 @@ func TestWorkManagementRoutes(t *testing.T) {
 	item := work + "/" + id
 	// The live environment key was refused before validation, including
 	// on an update with no metadata (2026-09-02 batch2, #550).
-	const refused = "OAuth token does not meet scope requirement any_of(org:sessions:claude_code, user:developer, user:sessions:claude_code, workspace:developer)"
 	for _, path := range []string{item, strings.Replace(item, "/work/", "/%77ork/", 1), work + "/work_missing"} {
 		for _, method := range []string{"GET", "POST"} {
 			res, body, _ := s.workReq(t, method, path, key, nil)
-			wantErrMsg(t, res.StatusCode, body, 403, "permission_error", refused)
+			wantErrMsg(t, res.StatusCode, body, 403, "permission_error", recordedWorkScopeRefusal)
 			res, body, _ = s.workReq(t, method, path, "unissued", nil)
 			wantErr(t, res.StatusCode, body, 401, "authentication_error")
 		}
@@ -97,8 +98,33 @@ func TestWorkConsoleManagement(t *testing.T) {
 		t.Fatalf("management read after console update: %d", res.StatusCode)
 	}
 	expectManagement(t, s, "GET", work+"/%70oll", "", h, 404)
+	expectManagement(t, s, "PUT", work+"/poll", "", h, 404)
+	expectManagement(t, s, "POST", work+"/poll", `{}`, h, 400)
+	expectManagement(t, s, "POST", work+"/poll", `{"metadata":{"probe":"rec91"}}`, h, 400)
 	expectManagement(t, s, "POST", item+"/ack", "", h, 404)
 	expectManagement(t, s, "GET", item+"/stop-status?session_id="+sid, "", h, 404)
+}
+
+// Limited developers have public resource access. The Console does not
+// let them view session work, even for a workspace they belong to.
+func TestWorkLimitedDeveloper(t *testing.T) {
+	s := newPrivateServer(t)
+	env, sid, worker := selfHostedWorker(t, s.tserver, "work-limited")
+	id := s.enqueueAndPoll(t, env, sid, worker)
+	limited := seedOrganizationMember(t, s, "limited", "developer", "console")
+	grantFixture(t, s.pool, limited, "limited_developer")
+	cookie, session := s.issue(limited)
+	headers := nativeHeaders(cookie, session.CSRFToken)
+	key, _ := issueOwnedHTTP(t, s, headers, "work limited fixture", nil)
+	work := "/environments/" + env + "/work/"
+	for _, tc := range []struct{ method, suffix, body string }{
+		{"GET", id, ""},
+		{"GET", "stats", ""},
+		{"POST", id, `{"metadata":{"from":"public"}}`},
+	} {
+		expectManagement(t, s, tc.method, privateProxy+work+tc.suffix, tc.body, headers, 403)
+		expectManagement(t, s, tc.method, "/v1"+work+tc.suffix, tc.body, http.Header{"X-Api-Key": {key}}, 200)
+	}
 }
 
 func TestWorkMetadataRechecksAuthority(t *testing.T) {

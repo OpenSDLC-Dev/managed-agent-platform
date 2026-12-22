@@ -245,14 +245,8 @@ func TestWorkPollEmitsTraceContextHeader(t *testing.T) {
 	}
 }
 
-// TestWorkPollRejectsWrongMethodAndPath pins the wire error envelope on the
-// work subtree: a known route with a truly unhandled method is 405, a work path
-// no route serves is 404 — both authenticated first. A POST to .../work/poll is
-// NOT a 405: it routes to the metadata update as work_id="poll". With a valid
-// patch body it is the reference's 400 for a work id carrying no prefix it
-// accepts; with an empty body it is a 400 for the body, because body
-// validation (metadata is required) precedes the id check — the order the
-// reference was recorded taking (#63, #841).
+// POST matches the developer metadata update. PUT has no handler and
+// reaches the method refusal only with worker authentication.
 func TestWorkPollRejectsWrongMethodAndPath(t *testing.T) {
 	s := newTestServer(t)
 	envID, _, key := selfHostedWorker(t, s, "ek-route")
@@ -273,6 +267,14 @@ func TestWorkPollRejectsWrongMethodAndPath(t *testing.T) {
 	status, body := call(http.MethodPut, work+"poll", nil)
 	wantErrMsg(t, status, body, http.StatusMethodNotAllowed, "invalid_request_error", "Method Not Allowed")
 
+	status, body = s.do(http.MethodPut, work+"poll", nil)
+	wantErr(t, status, body, http.StatusUnauthorized, "authentication_error")
+
+	for _, patch := range []any{map[string]any{}, map[string]any{"metadata": map[string]string{"key": "value"}}} {
+		status, body = call(http.MethodPost, work+"poll", patch)
+		wantErrMsg(t, status, body, http.StatusForbidden, "permission_error", recordedWorkScopeRefusal)
+	}
+
 	status, body = call(http.MethodGet, work+"work_"+strings.Repeat("0", 24)+"/bogus", nil)
 	wantErr(t, status, body, http.StatusNotFound, "not_found_error")
 
@@ -292,7 +294,7 @@ func TestWorkPollRejectsWrongMethodAndPath(t *testing.T) {
 
 // Every {work_id} route refuses an id carrying none of the prefixes the
 // reference accepts with its recorded sentence, recorded on the update alone
-// (INFERRED for the other four, docs/DIVERGENCES.md; #841). The accepted
+// (inferred on other routes, docs/DIVERGENCES.md, #841). The accepted
 // prefixes are the sentence's three and sesn_, the reference's own work ids,
 // and an id carrying one answers the 404 an unknown item gets — reached two
 // ways, since this platform mints only work_ ids: a work_, sesn_ or session_
@@ -301,7 +303,7 @@ func TestWorkPollRejectsWrongMethodAndPath(t *testing.T) {
 // lookup.
 func TestWorkIDFormatIsAnsweredAsTheReferenceAnswersIt(t *testing.T) {
 	s := newTestServer(t)
-	envID, _, key := selfHostedWorker(t, s, "ek-workid")
+	envID, sid, key := selfHostedWorker(t, s, "ek-workid")
 	work := "/v1/environments/" + envID + "/work/"
 	routes := func(id string) map[string]struct {
 		method, path string
@@ -311,11 +313,13 @@ func TestWorkIDFormatIsAnsweredAsTheReferenceAnswersIt(t *testing.T) {
 			method, path string
 			body         any
 		}{
-			"get":       {http.MethodGet, work + id, nil},
-			"update":    {http.MethodPost, work + id, map[string]any{"metadata": map[string]any{"a": "1"}}},
-			"ack":       {http.MethodPost, work + id + "/ack", nil},
-			"heartbeat": {http.MethodPost, work + id + "/heartbeat?expected_last_heartbeat=NO_HEARTBEAT", nil},
-			"stop":      {http.MethodPost, work + id + "/stop", nil},
+			"get":         {http.MethodGet, work + id, nil},
+			"update":      {http.MethodPost, work + id, map[string]any{"metadata": map[string]any{"a": "1"}}},
+			"ack":         {http.MethodPost, work + id + "/ack", nil},
+			"tool-start":  {http.MethodPost, work + id + "/tool-start", nil},
+			"stop-status": {http.MethodGet, work + id + "/stop-status?session_id=" + sid, nil},
+			"heartbeat":   {http.MethodPost, work + id + "/heartbeat?expected_last_heartbeat=NO_HEARTBEAT", nil},
+			"stop":        {http.MethodPost, work + id + "/stop", nil},
 		}
 	}
 	for _, id := range []string{"bogus", "vlt_" + strings.Repeat("0", 24), "Work_" + strings.Repeat("0", 24)} {

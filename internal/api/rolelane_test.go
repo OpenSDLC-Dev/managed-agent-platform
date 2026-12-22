@@ -113,8 +113,8 @@ func roleMatrix() []matrixRoute {
 		// The run record surface is read-only, and a read needs developer like every other.
 		{"GET", "/v1/deployment_runs", d}, {"GET", "/v1/deployment_runs/{id}", d},
 
-		// Environments. The work API under /v1/environments/{id}/work is a
-		// different lane entirely and is covered by TestEnvironmentKeyLane below.
+		// Developers can inspect queue statistics and read or edit one item.
+		// Workers retain listing, polling and execution.
 		{"GET", "/v1/environments", d}, {"GET", env, d},
 		{"GET", env + "/work/stats", d}, {"GET", env + "/work/{work_id}", d},
 		{"POST", env + "/work/{work_id}", d},
@@ -314,12 +314,8 @@ func TestAHumanCreatedSessionRecordsThePrincipal(t *testing.T) {
 	}
 }
 
-// TestEnvironmentKeyLaneIsUntouchedByRoles pins the other half of the promise:
-// annotating 53 routes changed nothing for machine callers. The work API carries
-// identity.RoleNone because a worker holds no role for requireRole to check —
-// which is a different statement from "identity never arrives here", and that one
-// is false (see TestAnEncodedPathCannotSlipPastTheWorkLane). Either way a
-// worker's environment key must keep working exactly as it did.
+// Role annotations on management routes must not block an environment
+// key from listing its own work.
 func TestEnvironmentKeyLaneIsUntouchedByRoles(t *testing.T) {
 	s := newLaneServer(t)
 	envID := s.env()
@@ -331,8 +327,7 @@ func TestEnvironmentKeyLaneIsUntouchedByRoles(t *testing.T) {
 		}
 	}
 
-	// And the work lane, whose routes the matrix leaves at RoleNone: a role
-	// check there would deny the worker that the whole platform depends on.
+	// The worker-only listing still uses RoleNone.
 	key := issueKey(t, s.pool, envID, "worker-1")
 	res := s.doRaw(http.MethodGet, "/v1/environments/"+envID+"/work", nil,
 		map[string]string{"Authorization": "Bearer " + key})
