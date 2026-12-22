@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -69,12 +70,12 @@ func (q *Queue) RegisterMetrics() (metric.Registration, error) {
 		if err != nil {
 			return err
 		}
-		for _, envID := range envIDs {
-			s, err := q.Stats(ctx, envID)
+		for _, env := range envIDs {
+			s, err := q.Stats(workspace.WithID(ctx, env.workspaceID), env.id)
 			if err != nil {
 				return err
 			}
-			attrs := metric.WithAttributes(attribute.String("environment.id", envID.String()))
+			attrs := metric.WithAttributes(attribute.String("environment.id", env.id.String()))
 			o.ObserveInt64(depth, s.Depth, attrs)
 			o.ObserveInt64(pending, s.Pending, attrs)
 			o.ObserveInt64(workers, s.WorkersPolling, attrs)
@@ -83,24 +84,29 @@ func (q *Queue) RegisterMetrics() (metric.Registration, error) {
 	}, depth, pending, workers)
 }
 
+type queueEnvironment struct {
+	id          domain.ID
+	workspaceID string
+}
+
 // selfHostedEnvIDs lists the environments whose queue the gauges report on: the
 // self_hosted work queues the workers poll. Cloud environments run the built-in
 // executor, which claims rather than polls, so workers_polling is meaningless
 // there and they are left out — the same scoping /work/stats applies.
-func (q *Queue) selfHostedEnvIDs(ctx context.Context) ([]domain.ID, error) {
+func (q *Queue) selfHostedEnvIDs(ctx context.Context) ([]queueEnvironment, error) {
 	rows, err := q.pool.Query(ctx,
-		`SELECT id FROM environments WHERE kind = 'self_hosted'`)
+		`SELECT id, workspace_id FROM environments WHERE kind = 'self_hosted'`)
 	if err != nil {
 		return nil, fmt.Errorf("queue: list self_hosted environments: %w", err)
 	}
 	defer rows.Close()
-	var ids []domain.ID
+	var ids []queueEnvironment
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var env queueEnvironment
+		if err := rows.Scan(&env.id, &env.workspaceID); err != nil {
 			return nil, err
 		}
-		ids = append(ids, domain.ID(id))
+		ids = append(ids, env)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("queue: list self_hosted environments: %w", err)

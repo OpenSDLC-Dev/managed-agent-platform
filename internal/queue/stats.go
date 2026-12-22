@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 // workersPollingWindowSeconds is the wire's window for workers_polling: a worker
@@ -55,10 +56,10 @@ func (q *Queue) Stats(ctx context.Context, envID domain.ID) (*WorkStats, error) 
 		   (SELECT count(DISTINCT worker_id) FROM worker_polls
 		     WHERE environment_id = $1
 		       AND last_polled_at > now() - make_interval(secs => ($2)::double precision)
-		       AND EXISTS (SELECT 1 FROM environments e WHERE e.id = $1 AND e.kind = 'self_hosted'))
+		       AND EXISTS (SELECT 1 FROM environments e WHERE e.id = $1 AND e.workspace_id = $3 AND e.kind = 'self_hosted'))
 		 FROM work_items
-		 WHERE environment_id = $1 AND state = 'queued'`+workAPIScope,
-		envID, workersPollingWindowSeconds).
+		 WHERE environment_id = $1 AND workspace_id = $3 AND state = 'queued'`+workAPIScope,
+		envID, workersPollingWindowSeconds, workspace.ID(ctx)).
 		Scan(&s.Depth, &s.Pending, &s.OldestQueuedAt, &s.WorkersPolling)
 	if err != nil {
 		return nil, fmt.Errorf("queue: stats %s: %w", envID, err)

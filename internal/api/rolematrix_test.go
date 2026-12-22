@@ -20,7 +20,7 @@ import (
 // the source instead, which is why a route added tomorrow without a role fails
 // here rather than silently inheriting slice 2's deny-everyone floor.
 //
-// The machine lanes are held to the opposite rule: the work API and the
+// The machine lanes are held to the opposite rule: worker-only routes and the
 // gate-config route must stay at RoleNone. Not because a role there would be
 // harmless clutter, but because it would be wrong — RoleNone is what those
 // registrations rely on to stay closed.
@@ -262,6 +262,8 @@ func laneOf(pattern string) lane {
 		return laneAuth
 	}
 	switch pattern {
+	case "GET /v1/environments/{id}/work/stats", "GET /v1/environments/{id}/work/{work_id}", "POST /v1/environments/{id}/work/{work_id}":
+		return laneManagement
 	case "GET +cliAuthorizePath", "POST +cliAuthorizePath", "POST +cliTokenPath",
 		"GET /v1/organizations/workspaces", "GET /v1/organizations/api_keys", "GET /v1/organizations/api_keys/{id}":
 		return laneCLIOAuth

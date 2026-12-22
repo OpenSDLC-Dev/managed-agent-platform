@@ -20,9 +20,9 @@ import (
 // 404 and its stats with a 200 whose workers_polling is null, archived or not
 // (2026-09-05 batch2 `rec83.active-key.work.*.beta`, idx 37–39, and
 // `rec83.archived-key.work.*.beta`, idx 33–35; batch8
-// `item2.workpoll.envkey.cloud-env-rejected`, idx 24), and so do we. Every
-// item route answers the cloud item with the work-item 404, which no recording
-// reaches, and the item stays the executor's.
+// `item2.workpoll.envkey.cloud-env-rejected`, idx 24), and so do we. A cloud key receives 403 on
+// item reads and updates. Management and lifecycle requests for a cloud
+// item receive 404. The item stays with the platform executor.
 func TestACloudEnvironmentKeyCannotTakeItsWork(t *testing.T) {
 	s := newTestServer(t)
 	ctx := context.Background()
@@ -93,14 +93,20 @@ func TestACloudEnvironmentKeyCannotTakeItsWork(t *testing.T) {
 				method, path string
 				body         any
 			}{
-				"get":       {http.MethodGet, item, nil},
-				"update":    {http.MethodPost, item, map[string]any{"metadata": map[string]any{"k": "v"}}},
-				"ack":       {http.MethodPost, item + "/ack", nil},
-				"heartbeat": {http.MethodPost, item + "/heartbeat?expected_last_heartbeat=2026-09-05T00:00:00Z", nil},
-				"stop":      {http.MethodPost, item + "/stop", map[string]any{"force": true}},
+				"get":         {http.MethodGet, item, nil},
+				"update":      {http.MethodPost, item, map[string]any{"metadata": map[string]any{"k": "v"}}},
+				"ack":         {http.MethodPost, item + "/ack", nil},
+				"tool-start":  {http.MethodPost, item + "/tool-start", nil},
+				"stop-status": {http.MethodGet, item + "/stop-status?session_id=" + sessionID, nil},
+				"heartbeat":   {http.MethodPost, item + "/heartbeat?expected_last_heartbeat=2026-09-05T00:00:00Z", nil},
+				"stop":        {http.MethodPost, item + "/stop", map[string]any{"force": true}},
 			} {
 				t.Run(route, func(t *testing.T) {
 					status, body := readJSON(t, s.doRaw(req.method, req.path, req.body, bearer))
+					if req.path == item {
+						wantErr(t, status, body, http.StatusForbidden, "permission_error")
+						status, body = s.do(req.method, req.path, req.body)
+					}
 					wantErr(t, status, body, http.StatusNotFound, "not_found_error")
 				})
 			}

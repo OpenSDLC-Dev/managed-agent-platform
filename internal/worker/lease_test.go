@@ -379,8 +379,8 @@ func TestWorkerForceStopIgnoresAnOlderServersConflict(t *testing.T) {
 // bodiless 204 with no Content-Type for a stop that moved the item (#27), and
 // 409 invalid_request_error for one that moved nothing. The real stop runs
 // first, so the item's state is the real transition's. Whether it moved the
-// item is read off the item itself: a GET just before the stop renders exactly
-// what a stop that moves nothing answers. Every other request, and a stop the
+// item is read from the worker's list just before the stop. Both fixtures
+// enqueue exactly one item. Every other request, and a stop the
 // control plane refused, passes through unchanged. The counts let a test prove
 // its own premise.
 func olderServer() (wrap func(http.Handler) http.Handler, noContent, conflicts *atomic.Int32) {
@@ -391,10 +391,16 @@ func olderServer() (wrap func(http.Handler) http.Handler, noContent, conflicts *
 				next.ServeHTTP(w, r)
 				return
 			}
-			get := httptest.NewRequest(http.MethodGet, strings.TrimSuffix(r.URL.Path, "/stop"), nil)
+			item := strings.TrimSuffix(r.URL.Path, "/stop")
+			get := httptest.NewRequest(http.MethodGet, item[:strings.LastIndexByte(item, '/')], nil)
 			get.Header = r.Header.Clone()
 			before := httptest.NewRecorder()
 			next.ServeHTTP(before, get)
+			var page struct{ Data []json.RawMessage }
+			if before.Code != http.StatusOK || json.Unmarshal(before.Body.Bytes(), &page) != nil || len(page.Data) != 1 {
+				http.Error(w, "expected a single work item before stop", http.StatusInternalServerError)
+				return
+			}
 			rec := httptest.NewRecorder()
 			next.ServeHTTP(rec, r)
 			switch {
@@ -404,7 +410,7 @@ func olderServer() (wrap func(http.Handler) http.Handler, noContent, conflicts *
 				}
 				w.WriteHeader(rec.Code)
 				_, _ = w.Write(rec.Body.Bytes())
-			case bytes.Equal(rec.Body.Bytes(), before.Body.Bytes()):
+			case bytes.Equal(bytes.TrimSpace(rec.Body.Bytes()), page.Data[0]):
 				conflicts.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusConflict)

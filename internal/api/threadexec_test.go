@@ -627,7 +627,7 @@ func TestWorkStopLosingARaceDoesNotReArm(t *testing.T) {
 	if a.status != http.StatusOK || a.body["state"] != "stopped" {
 		t.Fatalf("the second stop = %d %v, want 200 with the stopped item", a.status, a.body)
 	}
-	if _, now, _ := s.workReq(t, http.MethodGet, get, key, nil); !reflect.DeepEqual(a.body, now) {
+	if _, now, _ := s.managedWorkReq(t, http.MethodGet, get, nil); !reflect.DeepEqual(a.body, now) {
 		t.Errorf("the second stop answered %v, GET answers %v; want the item as it stands", a.body, now)
 	}
 	if n := s.liveWork(sid, queue.ToolExec) + s.liveWork(sid, queue.MCPExec) + s.liveWork(sid, queue.WebExec); n != 0 {
@@ -729,7 +729,7 @@ func TestWorkPollFinalizesAnAbandonedStopAndReArms(t *testing.T) {
 	if id, _ := handed["id"].(string); id == "" || id == workID {
 		t.Fatalf("poll handed back %q, want a fresh re-armed item (the abandoned one was %s)", id, workID)
 	}
-	_, old, _ := s.workReq(t, http.MethodGet, get, key, nil)
+	_, old, _ := s.managedWorkReq(t, http.MethodGet, get, nil)
 	if old["state"] != "stopped" {
 		t.Errorf("the abandoned item = %v, want stopped", old["state"])
 	}
@@ -796,7 +796,7 @@ func TestWorkGracefulStopOfStartingWorkReArmsOnce(t *testing.T) {
 				if id, _ := handed["id"].(string); id == "" || id == workID {
 					t.Fatalf("poll handed back %q, want the fresh re-armed item (the settled one was %s)", id, workID)
 				}
-				if _, old, _ := s.workReq(t, http.MethodGet, get, key, nil); old["state"] != "stopped" {
+				if _, old, _ := s.managedWorkReq(t, http.MethodGet, get, nil); old["state"] != "stopped" {
 					t.Errorf("the settled item = %v, want stopped", old["state"])
 				}
 			}

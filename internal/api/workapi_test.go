@@ -47,9 +47,8 @@ func (s *tserver) pollQuery(t *testing.T, envID, query string, headers map[strin
 	return res, string(raw)
 }
 
-// TestWorkPollRequiresEnvironmentKey pins the worker-auth boundary: the work
-// API takes an Authorization: Bearer environment key, never the management
-// x-api-key, and a key is scoped to exactly one environment.
+// TestWorkPollRequiresEnvironmentKey checks that poll requires a Bearer
+// environment key bound to the requested environment.
 func TestWorkPollRequiresEnvironmentKey(t *testing.T) {
 	s := newTestServer(t)
 	envID, _, key := selfHostedWorker(t, s, "ek-worker-1")
@@ -246,14 +245,8 @@ func TestWorkPollEmitsTraceContextHeader(t *testing.T) {
 	}
 }
 
-// TestWorkPollRejectsWrongMethodAndPath pins the wire error envelope on the
-// work subtree: a known route with a truly unhandled method is 405, a work path
-// no route serves is 404 — both authenticated first. A POST to .../work/poll is
-// NOT a 405: it routes to the metadata update as work_id="poll". With a valid
-// patch body it is the reference's 400 for a work id carrying no prefix it
-// accepts; with an empty body it is a 400 for the body, because body
-// validation (metadata is required) precedes the id check — the order the
-// reference was recorded taking (#63, #841).
+// POST matches the developer metadata update. PUT has no handler and
+// reaches the method refusal only with worker authentication.
 func TestWorkPollRejectsWrongMethodAndPath(t *testing.T) {
 	s := newTestServer(t)
 	envID, _, key := selfHostedWorker(t, s, "ek-route")
@@ -274,26 +267,34 @@ func TestWorkPollRejectsWrongMethodAndPath(t *testing.T) {
 	status, body := call(http.MethodPut, work+"poll", nil)
 	wantErrMsg(t, status, body, http.StatusMethodNotAllowed, "invalid_request_error", "Method Not Allowed")
 
+	status, body = s.do(http.MethodPut, work+"poll", nil)
+	wantErr(t, status, body, http.StatusUnauthorized, "authentication_error")
+
+	for _, patch := range []any{map[string]any{}, map[string]any{"metadata": map[string]string{"key": "value"}}} {
+		status, body = call(http.MethodPost, work+"poll", patch)
+		wantErrMsg(t, status, body, http.StatusForbidden, "permission_error", recordedWorkScopeRefusal)
+	}
+
 	status, body = call(http.MethodGet, work+"work_"+strings.Repeat("0", 24)+"/bogus", nil)
 	wantErr(t, status, body, http.StatusNotFound, "not_found_error")
 
 	// POST .../work/poll with a valid metadata body refuses "poll" as a work
 	// id, as the reference does (2026-09-12 batch1 idx 59
 	// `rec91.work.poll.post-metadata`, #841).
-	status, body = call(http.MethodPost, work+"poll", map[string]any{"metadata": map[string]any{"probe": "rec91"}})
+	status, body = s.do(http.MethodPost, work+"poll", map[string]any{"metadata": map[string]any{"probe": "rec91"}})
 	wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error",
 		`Invalid work ID format: expected session_*, cse_*, or work_* prefix, got "poll".`)
 
 	// POST .../work/poll with an empty body is a 400 for the body, not the id:
 	// validation runs first. Worded as the reference words it (2026-09-12
 	// batch1 idx 58 `rec91.work.poll.post-empty-retry`).
-	status, body = call(http.MethodPost, work+"poll", nil)
+	status, body = s.do(http.MethodPost, work+"poll", nil)
 	wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", "metadata: Field required")
 }
 
 // Every {work_id} route refuses an id carrying none of the prefixes the
 // reference accepts with its recorded sentence, recorded on the update alone
-// (INFERRED for the other four, docs/DIVERGENCES.md; #841). The accepted
+// (inferred on other routes, docs/DIVERGENCES.md, #841). The accepted
 // prefixes are the sentence's three and sesn_, the reference's own work ids,
 // and an id carrying one answers the 404 an unknown item gets — reached two
 // ways, since this platform mints only work_ ids: a work_, sesn_ or session_
@@ -302,7 +303,7 @@ func TestWorkPollRejectsWrongMethodAndPath(t *testing.T) {
 // lookup.
 func TestWorkIDFormatIsAnsweredAsTheReferenceAnswersIt(t *testing.T) {
 	s := newTestServer(t)
-	envID, _, key := selfHostedWorker(t, s, "ek-workid")
+	envID, sid, key := selfHostedWorker(t, s, "ek-workid")
 	work := "/v1/environments/" + envID + "/work/"
 	routes := func(id string) map[string]struct {
 		method, path string
@@ -312,16 +313,22 @@ func TestWorkIDFormatIsAnsweredAsTheReferenceAnswersIt(t *testing.T) {
 			method, path string
 			body         any
 		}{
-			"get":       {http.MethodGet, work + id, nil},
-			"update":    {http.MethodPost, work + id, map[string]any{"metadata": map[string]any{"a": "1"}}},
-			"ack":       {http.MethodPost, work + id + "/ack", nil},
-			"heartbeat": {http.MethodPost, work + id + "/heartbeat?expected_last_heartbeat=NO_HEARTBEAT", nil},
-			"stop":      {http.MethodPost, work + id + "/stop", nil},
+			"get":         {http.MethodGet, work + id, nil},
+			"update":      {http.MethodPost, work + id, map[string]any{"metadata": map[string]any{"a": "1"}}},
+			"ack":         {http.MethodPost, work + id + "/ack", nil},
+			"tool-start":  {http.MethodPost, work + id + "/tool-start", nil},
+			"stop-status": {http.MethodGet, work + id + "/stop-status?session_id=" + sid, nil},
+			"heartbeat":   {http.MethodPost, work + id + "/heartbeat?expected_last_heartbeat=NO_HEARTBEAT", nil},
+			"stop":        {http.MethodPost, work + id + "/stop", nil},
 		}
 	}
 	for _, id := range []string{"bogus", "vlt_" + strings.Repeat("0", 24), "Work_" + strings.Repeat("0", 24)} {
 		for name, tc := range routes(id) {
-			res, body, raw := s.workReq(t, tc.method, tc.path, key, tc.body)
+			auth := asBearer(key)
+			if tc.path == work+id {
+				auth = map[string]string{"x-api-key": s.managementKey()}
+			}
+			res, body, raw := s.workReqAs(t, tc.method, tc.path, auth, tc.body)
 			if res.StatusCode != http.StatusBadRequest {
 				t.Errorf("%s %s: status %d, want 400 (%s)", name, id, res.StatusCode, raw)
 				continue
@@ -335,7 +342,11 @@ func TestWorkIDFormatIsAnsweredAsTheReferenceAnswersIt(t *testing.T) {
 		"session_" + strings.Repeat("0", 24), "cse_" + strings.Repeat("0", 24),
 	} {
 		for name, tc := range routes(id) {
-			res, body, raw := s.workReq(t, tc.method, tc.path, key, tc.body)
+			auth := asBearer(key)
+			if tc.path == work+id {
+				auth = map[string]string{"x-api-key": s.managementKey()}
+			}
+			res, body, raw := s.workReqAs(t, tc.method, tc.path, auth, tc.body)
 			if res.StatusCode != http.StatusNotFound {
 				t.Errorf("%s %s: status %d, want 404 (%s)", name, id, res.StatusCode, raw)
 				continue
@@ -356,14 +367,14 @@ func TestWorkUpdateMetadata(t *testing.T) {
 	path := "/v1/environments/" + envID + "/work/" + workID
 
 	// Upsert two keys; the response is the updated work object with the metadata.
-	res, body, raw := s.workReq(t, http.MethodPost, path, key, map[string]any{
+	res, body, raw := s.managedWorkReq(t, http.MethodPost, path, map[string]any{
 		"metadata": map[string]any{"a": "1", "b": "2"},
 	})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("update status = %d, want 200 (body %q)", res.StatusCode, raw)
 	}
 	// Ours, not recorded: the recordings hold this route only as 403s, so the
-	// recorded keys here follow from the renderer every work route shares.
+	// recorded keys here follow from the work item renderer.
 	wantWorkKeys(t, body)
 	if body["type"] != "work" || body["id"] != workID {
 		t.Errorf("update returned %v, want the work object", body)
@@ -374,7 +385,7 @@ func TestWorkUpdateMetadata(t *testing.T) {
 	}
 
 	// A mixed patch: upsert a, delete b (explicit null), add c.
-	_, body, _ = s.workReq(t, http.MethodPost, path, key, map[string]any{
+	_, body, _ = s.managedWorkReq(t, http.MethodPost, path, map[string]any{
 		"metadata": map[string]any{"a": "9", "b": nil, "c": "3"},
 	})
 	md, _ = body["metadata"].(map[string]any)
@@ -386,7 +397,7 @@ func TestWorkUpdateMetadata(t *testing.T) {
 	// emptyDeletes=false (unlike the environment rule, where "" also deletes). This
 	// pins the semantic so a future flip of the flag can't silently start dropping
 	// keys whose value is "".
-	_, body, _ = s.workReq(t, http.MethodPost, path, key, map[string]any{
+	_, body, _ = s.managedWorkReq(t, http.MethodPost, path, map[string]any{
 		"metadata": map[string]any{"c": ""},
 	})
 	md, _ = body["metadata"].(map[string]any)
@@ -398,34 +409,30 @@ func TestWorkUpdateMetadata(t *testing.T) {
 	}
 
 	// Validation: a body with no metadata field is 400 (the wire marks it required).
-	res, body, _ = s.workReq(t, http.MethodPost, path, key, map[string]any{})
+	res, body, _ = s.managedWorkReq(t, http.MethodPost, path, map[string]any{})
 	wantErr(t, res.StatusCode, body, http.StatusBadRequest, "invalid_request_error")
 
 	// An unknown top-level field is rejected, matching the reference's strict
 	// parameter validation and every other update endpoint here — a typo'd field
 	// must not vanish into accepted-but-ignored input.
-	res, body, _ = s.workReq(t, http.MethodPost, path, key, map[string]any{
+	res, body, _ = s.managedWorkReq(t, http.MethodPost, path, map[string]any{
 		"metadata": map[string]any{"a": "1"}, "metadate": map[string]any{"b": "2"},
 	})
 	wantErr(t, res.StatusCode, body, http.StatusBadRequest, "invalid_request_error")
 
 	// A non-string, non-null metadata value is 400.
-	res, body, _ = s.workReq(t, http.MethodPost, path, key, map[string]any{"metadata": map[string]any{"a": 5}})
+	res, body, _ = s.managedWorkReq(t, http.MethodPost, path, map[string]any{"metadata": map[string]any{"a": 5}})
 	wantErr(t, res.StatusCode, body, http.StatusBadRequest, "invalid_request_error")
 
 	// Scoping: an unknown work id is 404.
-	res, body, _ = s.workReq(t, http.MethodPost, "/v1/environments/"+envID+"/work/work_nope", key, map[string]any{
+	res, body, _ = s.managedWorkReq(t, http.MethodPost, "/v1/environments/"+envID+"/work/work_nope", map[string]any{
 		"metadata": map[string]any{"a": "1"},
 	})
 	wantErr(t, res.StatusCode, body, http.StatusNotFound, "not_found_error")
 
-	// Auth: the management key (no Bearer) is rejected on the work API.
-	res2 := s.doRaw(http.MethodPost, path, map[string]any{"metadata": map[string]any{"a": "1"}},
-		map[string]string{"x-api-key": testKey})
-	res2.Body.Close()
-	if res2.StatusCode != http.StatusUnauthorized {
-		t.Errorf("management key on work update = %d, want 401", res2.StatusCode)
-	}
+	// A worker cannot patch an item, even with a valid body.
+	res, body, _ = s.workReq(t, http.MethodPost, path, key, map[string]any{"metadata": map[string]any{"a": "refused"}})
+	wantErr(t, res.StatusCode, body, http.StatusForbidden, "permission_error")
 }
 
 // TestWorkPollClampsHugeReclaim pins that an over-large reclaim_older_than_ms is
@@ -658,7 +665,17 @@ func (s *tserver) enqueueAndPoll(t *testing.T, envID, sessionID, key string) str
 // the raw body.
 func (s *tserver) workReq(t *testing.T, method, path, key string, body any) (*http.Response, map[string]any, string) {
 	t.Helper()
-	res := s.doRaw(method, path, body, map[string]string{"Authorization": "Bearer " + key})
+	return s.workReqAs(t, method, path, asBearer(key), body)
+}
+
+func (s *tserver) managedWorkReq(t *testing.T, method, path string, body any) (*http.Response, map[string]any, string) {
+	t.Helper()
+	return s.workReqAs(t, method, path, map[string]string{"x-api-key": s.managementKey()}, body)
+}
+
+func (s *tserver) workReqAs(t *testing.T, method, path string, auth map[string]string, body any) (*http.Response, map[string]any, string) {
+	t.Helper()
+	res := s.doRaw(method, path, body, auth)
 	raw, _ := io.ReadAll(res.Body)
 	res.Body.Close()
 	var obj map[string]any
@@ -674,7 +691,7 @@ func TestWorkGetReturnsItem(t *testing.T) {
 	envID, sessionID, key := selfHostedWorker(t, s, "ek-get")
 	workID := s.enqueueAndPoll(t, envID, sessionID, key)
 
-	res, body, raw := s.workReq(t, http.MethodGet, "/v1/environments/"+envID+"/work/"+workID, key, nil)
+	res, body, raw := s.managedWorkReq(t, http.MethodGet, "/v1/environments/"+envID+"/work/"+workID, nil)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("get status = %d, want 200 (body %q)", res.StatusCode, raw)
 	}
@@ -686,7 +703,7 @@ func TestWorkGetReturnsItem(t *testing.T) {
 		t.Errorf("get = %v, want id %s / queued / work", body, workID)
 	}
 
-	res, body, _ = s.workReq(t, http.MethodGet, "/v1/environments/"+envID+"/work/"+domain.NewID("work").String(), key, nil)
+	res, body, _ = s.managedWorkReq(t, http.MethodGet, "/v1/environments/"+envID+"/work/"+domain.NewID("work").String(), nil)
 	wantErr(t, res.StatusCode, body, http.StatusNotFound, "not_found_error")
 }
 
@@ -782,7 +799,7 @@ func TestWorkHeartbeatRefusalReportsTheItem(t *testing.T) {
 	envID, sessionID, key := selfHostedWorker(t, s, "ek-hb-412")
 	workID := s.enqueueAndPoll(t, envID, sessionID, key)
 	item := "/v1/environments/" + envID + "/work/" + workID
-	_, polled, _ := s.workReq(t, http.MethodGet, item, key, nil)
+	_, polled, _ := s.managedWorkReq(t, http.MethodGet, item, nil)
 	startedAt, _ := polled["started_at"].(string)
 	if startedAt == "" {
 		t.Fatalf("polled item has no started_at: %v", polled)
@@ -926,7 +943,7 @@ func wantStopped(t *testing.T, s *tserver, get, key string, reqBody map[string]a
 		t.Errorf("stop Content-Type = %q, want application/json", ct)
 	}
 	wantWorkKeys(t, body)
-	if _, got, _ := s.workReq(t, http.MethodGet, get, key, nil); !reflect.DeepEqual(body, got) {
+	if _, got, _ := s.managedWorkReq(t, http.MethodGet, get, nil); !reflect.DeepEqual(body, got) {
 		t.Errorf("stop answered %v, GET answers %v; want the same rendering", body, got)
 	}
 	return body
@@ -981,7 +998,7 @@ func TestWorkGracefulStopOfStartingWorkWindsDownThroughTheClaim(t *testing.T) {
 		t.Errorf("claim = %v, want work_heartbeat, lease_extended false, stopping, ttl_seconds 30", beat)
 	}
 	// The claim wrote nothing: the item reads as the stop left it.
-	if _, got, _ := s.workReq(t, http.MethodGet, get, key, nil); !reflect.DeepEqual(got, stopping) {
+	if _, got, _ := s.managedWorkReq(t, http.MethodGet, get, nil); !reflect.DeepEqual(got, stopping) {
 		t.Errorf("after the claim the item reads %v, want the stop's %v", got, stopping)
 	}
 
@@ -1135,11 +1152,9 @@ func TestWorkStats(t *testing.T) {
 		t.Errorf("workers_polling after a header-less poll = %v, want still 1", body["workers_polling"])
 	}
 
-	// Auth: the management key is rejected on the work API.
-	res = s.doRaw(http.MethodGet, statsPath, nil, map[string]string{"x-api-key": testKey})
-	res.Body.Close()
-	if res.StatusCode != http.StatusUnauthorized {
-		t.Errorf("management key on stats = %d, want 401", res.StatusCode)
+	// Both lanes see the same stats. Only management consumes the read quota.
+	if status, stats := s.do(http.MethodGet, statsPath, nil); status != 200 || !reflect.DeepEqual(stats, getStats()) {
+		t.Fatalf("management stats: %d %v", status, stats)
 	}
 
 	// Scoping: a key for another environment cannot read this one's stats. A

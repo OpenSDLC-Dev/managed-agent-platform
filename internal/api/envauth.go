@@ -231,8 +231,8 @@ func canonicalPath(p string) string {
 // does not carry (2026-09-03 batch2 idx 4 `envkey.skills.collection-list` and
 // idx 2 `envkey.skills.get-anthropic`, 2026-09-04 batch2 idx 146
 // `rec81.envkey.skills.get.custom`, 2026-09-05 batch1 idx 51
-// `rec82.skills.list.envkey`). The scopes are the reference's; this platform
-// has no scope vocabulary of its own (#550).
+// `rec82.skills.list.envkey`). Environment keys have fixed per-route grants. These names
+// reproduce the reference's refusal (#550).
 const skillsScopeRefusal = "OAuth token does not meet scope requirement any_of(org:skills, user:developer, user:managed_agents, user:skills, workspace:developer, workspace:skills)"
 
 // environmentKeyRefusals is the reference's answer to a live environment key
@@ -281,9 +281,8 @@ func errNotSelfHostedKey(envID string) error {
 	return errNotFound("environment %s is not a self_hosted environment; only a self_hosted environment's key reaches its sessions and the files they mount", envID)
 }
 
-// requireEnvironmentKey is the worker-auth middleware guarding the work API:
-// every /work route needs a valid Authorization: Bearer environment key. The
-// resolved environment is stored in the request context; handlers assert it
+// requireEnvironmentKey authenticates the environment-key arm of work routes.
+// The resolved environment is stored in the request context. Handlers check it
 // matches the path's {id}, so a key scoped to one environment cannot drive
 // another's queue. A key of any kind is admitted, because the work API answers
 // a cloud environment's key route by route, as the reference was recorded
