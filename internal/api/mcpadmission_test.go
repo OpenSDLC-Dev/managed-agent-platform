@@ -75,8 +75,8 @@ func TestSessionCreateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 	}
 }
 
-// Recorded create and idle update under limited networking, with the
-// allow_mcp_servers flag off (2026-11-07-unicode-session-alternatives).
+// The flag-off cases follow 2026-11-07-unicode-session-alternatives.
+// With the flag enabled, preserve both existing admission paths.
 func TestPercentEncodedMCPHostAtSessionAdmission(t *testing.T) {
 	s := newTestServer(t)
 	plain, _ := fixture(t, s)
@@ -86,18 +86,26 @@ func TestPercentEncodedMCPHostAtSessionAdmission(t *testing.T) {
 	} {
 		endpoint := "https://" + tc.encoded + "/mcp"
 		declared := mcpAgent(t, s, [2]string{"unicode", endpoint})
-		createSession(t, s, map[string]any{"agent": declared, "environment_id": envWith(t, s, limited([]string{}, true))})
 		patch := map[string]any{"agent": map[string]any{"mcp_servers": []any{map[string]any{"type": "url", "name": "unicode", "url": endpoint}}}}
-		for _, allowed := range []string{tc.exact, "other.example", "*.example"} {
-			t.Run(tc.encoded+"/"+allowed, func(t *testing.T) {
-				env := envWith(t, s, limited([]string{allowed}, false))
+		for _, policy := range []struct {
+			name   string
+			config map[string]any
+			admits bool
+		}{
+			{tc.exact, limited([]string{tc.exact}, false), false},
+			{"other.example", limited([]string{"other.example"}, false), false},
+			{"*.example", limited([]string{"*.example"}, false), true},
+			{"allow_mcp_servers", limited([]string{}, true), true},
+		} {
+			t.Run(tc.encoded+"/"+policy.name, func(t *testing.T) {
+				env := envWith(t, s, policy.config)
 				sid := createSession(t, s, map[string]any{"agent": plain, "environment_id": env})["id"].(string)
 				check := func(path string, body any) {
 					t.Helper()
 					status, res := s.do(http.MethodPost, path, body)
-					if allowed == "*.example" {
+					if policy.admits {
 						if status != http.StatusOK {
-							t.Fatalf("wildcard: %d %v", status, res)
+							t.Fatalf("POST %s: %d %v", path, status, res)
 						}
 						return
 					}
