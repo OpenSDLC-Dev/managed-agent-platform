@@ -55,7 +55,7 @@ func checkDatabaseBinding(ctx context.Context, tx pgx.Tx) error {
 		if shared == group {
 			return nil
 		}
-		return errors.New("database requires the same externalDatabase.sharedId on every release")
+		return errors.New("database requires the same externalDatabase.sharedId on every release, including after rollback. Verify the target database and redeploy with the ID used to enable sharing")
 	}
 	if release == "" || owner != release {
 		return fmt.Errorf("database is bound to Helm release %q, check the target database and release namespace/name", owner)

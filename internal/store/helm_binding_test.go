@@ -125,6 +125,14 @@ func TestHelmDatabaseSharedID(t *testing.T) {
 					refuseDatabase(t, dsn, "externalDatabase.sharedId")
 				}
 			}
+			// A rollback can restore the owner's old values. Reapplying the
+			// committed ID must recover both releases without any SQL repair.
+			helmRelease(t, "one/app", "")
+			refuseDatabase(t, dsn, "redeploy with the ID used to enable sharing")
+			for _, release := range []string{"one/app", "two/other"} {
+				helmRelease(t, release, "common.1")
+				open(t, dsn)
+			}
 			helmRelease(t, "", "common.1")
 			refuseDatabase(t, dsn, "missing DATABASE_HELM_RELEASE")
 		})
