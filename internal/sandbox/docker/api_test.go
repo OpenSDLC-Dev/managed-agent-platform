@@ -1738,3 +1738,23 @@ func TestDemuxRejectsUnknownStreamID(t *testing.T) {
 		t.Error("a stdin frame was silently accepted as output")
 	}
 }
+
+func TestDockerBackendID(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"ID":"engine-a","Name":"local"}`, "docker:engine-a"},
+		{`{"Name":"local"}`, ""}, {`{"ID":" "}`, ""}, {`{"ID":"bad "}`, ""}, {"invalid", ""},
+	} {
+		p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" || r.URL.Path != "/info" {
+				t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, tc.body)
+		})
+		id, err := p.BackendID(t.Context())
+		if id != tc.want || (err != nil) != (tc.want == "") {
+			t.Errorf("engine %q: got %q, %v", tc.body, id, err)
+		}
+	}
+}

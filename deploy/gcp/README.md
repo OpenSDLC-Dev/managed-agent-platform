@@ -1022,7 +1022,7 @@ gcloud storage buckets add-iam-policy-binding "gs://${GCP_PROJECT_ID}_cloudbuild
 them is guarded twice, by systems that cannot see each other — which is why closing one gate
 only moves the error. The pair is
 [`executor-rbac.yaml`](../helm/managed-agent-platform/templates/executor-rbac.yaml), carrying
-the `pods` and `pods/exec` rules the Kubernetes sandbox provider needs.
+the sandbox Pod and exec rules and permission to read the sandbox namespace by name.
 
 **Cloud IAM answers first.** The deploy identity holds `roles/container.developer`, which
 carries `get` and `list` on `roles` and `rolebindings` and no write verb at all —
@@ -1070,11 +1070,9 @@ deploy identity, answers Kubernetes — and doubles as a reviewable ceiling, sin
 complete list of what CD is permitted to grant. It is not chart-managed: it is the permission
 that lets the chart be installed, so it cannot come from the chart.
 
-Keep its rules equal to the executor Role's in
-[`executor-rbac.yaml`](../helm/managed-agent-platform/templates/executor-rbac.yaml). Narrowing
-the executor Role is safe to land first; **widening it is not** — the basis is read before the
-patch is applied, so a rule the basis does not yet carry is refused, and CD goes red until a
-human adds it here. That ordering is the ceiling working as intended, not a defect.
+Review [the deployer's Role](./cd-executor-role.yaml) whenever the executor's
+permissions change. CI compares its rules with the rendered staging Role.
+An administrator must apply any additional grant **before** CD upgrades the chart.
 
 ```sh
 gcloud iam roles create mapCdRbacWriter --project="$GCP_PROJECT_ID" \
@@ -1089,9 +1087,9 @@ The custom role is granted at the **project**, because GKE offers no narrower sc
 permissions: a cluster takes no IAM policy of its own, and IAM has no namespace dimension —
 namespace scoping in GKE is Kubernetes RBAC, which is the basis Role's job.
 
-The deploy identity can bind these Pod permissions to any subject, including
-the executor ServiceAccount in `map`. The permissions apply only inside
-`map-sandboxes`.
+The deploy identity can bind these permissions to any subject, including
+the executor ServiceAccount in `map`. They cover Pods in `map-sandboxes`
+and a named read of that namespace.
 
 **What the basis does not bound is destruction**, and `delete` is not the only verb that
 reaches: the guard checks the rules being *granted* and never compares them with the object's
@@ -1112,29 +1110,20 @@ in place on uninstall. Keep the platform Secret in `map`.
 kubectl create namespace map-sandboxes
 ```
 
-For an existing release, save work and drain old session Pods before upgrading.
-After checking the new binding, retire the old `map-cd-deployer-rbac-basis`
-RoleBinding and Role in `map`. Rolling back to a chart that runs sandboxes in
-`map` requires restoring that basis first.
+For an existing release, save work, drain sessions and stop every old executor
+before upgrading. Keep the same `map-sandboxes` namespace object once the
+executor has bound its UID to the database.
+After verifying the new RoleBinding, retire the old `map-cd-deployer-rbac-basis`
+RoleBinding and Role in `map`. Keep old executors stopped on rollback.
 
-**Apply it as a principal that already holds these rules**, or one holding both `escalate` and
-`bind` — in practice the human with Owner who stood the cluster up. The deploy identity cannot
-apply its own basis: creating a Role granting `pods` and `pods/exec` trips the very guard this
-exists to satisfy, and the RoleBinding needs `bind` on the Role it references.
+**As an administrator, apply the basis from the repository root before CD.**
+Reapply it on existing installations before upgrading to the first executor
+that checks the namespace UID. The deploy identity cannot grant itself the
+missing rule.
 
 ```sh
+kubectl apply -f deploy/gcp/cd-executor-role.yaml
 kubectl apply -f - <<YAML
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata: { name: map-cd-deployer-rbac-basis, namespace: map-sandboxes }
-rules:
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["create", "get", "list", "delete"]
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
----
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: { name: map-cd-deployer-rbac-basis, namespace: map-sandboxes }

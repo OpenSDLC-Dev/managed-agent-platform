@@ -55,10 +55,12 @@ class SandboxNamespaceTest(unittest.TestCase):
         for doc in docs:
             if doc not in (role, binding):
                 self.assertNotRegex(doc, rf'(?m)^  namespace: "?{re.escape(target)}"?$')
-        self.assertEqual(re.findall(r"(?m)^  - apiGroups: (.*)$", role), ['[""]', '[""]'])
-        self.assertEqual(re.findall(r"(?m)^    resources: (.*)$", role), ['["pods"]', '["pods/exec"]'])
+        self.assertEqual(re.findall(r"(?m)^  - apiGroups: (.*)$", role), ['[""]', '[""]', '[""]'])
+        self.assertEqual(re.findall(r"(?m)^    resources: (.*)$", role), ['["namespaces"]', '["pods"]', '["pods/exec"]'])
         self.assertEqual(re.findall(r"(?m)^    verbs: (.*)$", role),
-                         ['["create", "get", "list", "delete"]', '["create"]'])
+                         ['["get"]', '["create", "get", "list", "delete"]', '["create"]'])
+        self.assertEqual(re.findall(r"(?m)^    resourceNames: (.*)$", role), [f'["{target}"]'])
+        self.assertIn(f'    resources: ["namespaces"]\n    resourceNames: ["{target}"]\n    verbs: ["get"]', role)
         ref, subjects = binding.split("\nsubjects:\n")
         self.assertEqual(field(ref.split("\nroleRef:\n")[1], "name"), field(role, "name"))
         self.assertIn("  kind: Role\n", ref)
@@ -90,6 +92,26 @@ class SandboxNamespaceTest(unittest.TestCase):
     def test_staging_uses_the_precreated_cd_namespace(self):
         self.check_release("map", "map", values=CHART.parents[1] / "gcp/staging-values.yaml",
                            existing="map-sandboxes")
+
+    def test_staging_cd_role_matches_executor_permissions(self):
+        # The installer has to hold every permission it grants. Keep the
+        # administrator's approved ceiling independent of the Helm release.
+        gcp = CHART.parents[1] / "gcp"
+        result = render("map", "map", "--show-only", "templates/executor-rbac.yaml",
+                        values=gcp / "staging-values.yaml")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        role, = [doc for doc in re.split(r"(?m)^---\s*$", result.stdout)
+                 if "\nkind: Role\n" in doc]
+        basis = (gcp / "cd-executor-role.yaml").read_text()
+        self.assertIn("\nkind: Role\n", basis)
+        self.assertIn("\n  name: map-cd-deployer-rbac-basis\n", basis)
+        self.assertIn("\n  namespace: map-sandboxes\n", basis)
+
+        def rules(doc):
+            _, block = doc.split("\nrules:\n")
+            return [line for line in block.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+        self.assertEqual(rules(basis), rules(role))
 
     def test_precreated_space_is_never_owned(self):
         self.check_release("worker", "blue", "--set", "sandboxNamespace=dedicated", existing="dedicated")

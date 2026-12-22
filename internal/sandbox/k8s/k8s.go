@@ -2156,3 +2156,20 @@ func (c *cappedBuffer) finish() ([]byte, bool) {
 	c.finished = true
 	return c.buf.Bytes(), c.truncated
 }
+
+// BackendID identifies the namespace object across replicas and distinguishes
+// an identically named replacement, even on the same cluster.
+func (p *Provider) BackendID(ctx context.Context) (string, error) {
+	name := p.client.namespace
+	if name == "" {
+		return "", errors.New("missing sandbox namespace")
+	}
+	ns, err := p.client.cs.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("identify sandbox namespace %q: %w", name, err)
+	}
+	if ns.Name != name || ns.UID == "" || ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating {
+		return "", fmt.Errorf("invalid or terminating sandbox namespace %q", name)
+	}
+	return "k8s:" + name + ":" + string(ns.UID), nil
+}

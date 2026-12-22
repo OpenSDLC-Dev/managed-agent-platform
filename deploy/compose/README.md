@@ -237,6 +237,14 @@ for why the default is off.
 
 ## The sandbox and the Docker socket
 
+Point every executor replica at the same Docker daemon. Startup checks the
+engine ID reported by Docker against the platform database. Identical socket
+paths on different hosts can refer to different engines.
+Before upgrading, stop all older executors and keep them stopped on rollback.
+Preserve the original engine while reusing the database. A failed identity
+check stops the executor at startup, before polling or before sandbox access.
+Changing daemons does not update the binding.
+
 The executor runs each session's tools in a per-session sandbox container. Under
 compose it uses the **docker** backend and mounts the host Docker socket
 (`/var/run/docker.sock`), launching sandbox containers as siblings on your host

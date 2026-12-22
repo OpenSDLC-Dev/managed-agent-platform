@@ -1598,3 +1598,16 @@ func (c *container) gone() error { return fmt.Errorf("%s: %w", c.id, sandbox.Err
 
 // shellQuote makes a path a single, literal shell word.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// BackendID comes from the server. Two different sockets may reach the same
+// engine, and the same socket path can mean different engines on two hosts.
+func (p *Provider) BackendID(ctx context.Context) (string, error) {
+	var info struct{ ID string }
+	if err := p.api.getJSON(ctx, "/info", &info); err != nil {
+		return "", fmt.Errorf("inspect Docker engine: %w", err)
+	}
+	if info.ID == "" || strings.TrimSpace(info.ID) != info.ID {
+		return "", errors.New("missing or invalid Docker engine ID")
+	}
+	return "docker:" + info.ID, nil
+}
