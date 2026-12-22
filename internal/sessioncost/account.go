@@ -5,6 +5,7 @@ package sessioncost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -109,38 +110,51 @@ type ModelRates struct {
 	Input, Output, CacheWrite, CacheRead pgtype.Numeric
 }
 
-// ReadModelRates accepts the same column order for new and pinned rates.
-func ReadModelRates(row pgx.Row) (ModelRates, error) {
-	var r ModelRates
-	err := row.Scan(&r.Currency, &r.Input, &r.Output, &r.CacheWrite, &r.CacheRead)
-	return r, err
-}
+var (
+	ErrDeploymentGone = errors.New("deployment no longer exists")
+	ErrBudgetPrice    = errors.New("deployment price does not meet the session budget requirements")
+)
 
-// Quote writes the actual upstream's exact decimal prices before the request.
-// An upstream refusal may reroute the still-unsettled call to another deployment.
-// A nil quote means the attempt is not admitted.
+// Quote reserves one request's price. Read the target, eligibility and
+// reservation from one snapshot so a price edit cannot change the reason
+// for refusal. Only the original request may replace an unsettled quote.
 func Quote(ctx context.Context, tx pgx.Tx, space, sid, thread, call, request, dep string) (*ModelRates, error) {
 	row := tx.QueryRow(ctx, `WITH rate AS (
-	  SELECT jsonb_build_object('currency',price_currency,'input',price_input,'output',price_output,
-	         'cache_read',price_cache_read,'cache_write',price_cache_write,'deployment',id,
-	         'provider',provider_id,'model',upstream_model,'effective_at',updated_at) AS terms,
-	         price_currency, num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)=4 AS complete
-	  FROM modelgateway.deployments WHERE id=$5
-	), quoted AS (
-	  INSERT INTO session_cost_entries(workspace_id,session_id,thread_id,kind,source_id,rates,gateway_request)
-	  SELECT s.workspace_id,s.id,$3,'model',$4,r.terms,$6 FROM sessions s CROSS JOIN rate r
-	  WHERE s.workspace_id=$1 AND s.id=$2 AND (s.budget_minor IS NULL OR (r.complete AND r.price_currency=s.billing_currency))
-	  ON CONFLICT (session_id,kind,source_id) DO UPDATE SET rates=EXCLUDED.rates
-	    WHERE NOT session_cost_entries.settled AND session_cost_entries.gateway_request=EXCLUDED.gateway_request RETURNING rates
- ) SELECT rates->>'currency', (rates->>'input')::numeric, (rates->>'output')::numeric,
-          (rates->>'cache_write')::numeric, (rates->>'cache_read')::numeric FROM quoted`, space, sid, thread, call, dep, request)
-	rates, err := ReadModelRates(row)
-	if err == pgx.ErrNoRows {
+      SELECT s.workspace_id,s.id AS session_id,d.id AS deployment,d.provider_id,d.upstream_model,d.updated_at,
+             d.price_currency,d.price_input,d.price_output,d.price_cache_write,d.price_cache_read,
+             s.budget_minor IS NULL OR (d.price_currency=s.billing_currency AND
+              num_nonnulls(d.price_input,d.price_output,d.price_cache_read,d.price_cache_write)=4) AS eligible
+        FROM sessions s LEFT JOIN modelgateway.deployments d ON d.id=$5
+       WHERE s.workspace_id=$1 AND s.id=$2
+    ), quoted AS (
+      INSERT INTO session_cost_entries(workspace_id,session_id,thread_id,kind,source_id,rates,gateway_request)
+      SELECT workspace_id,session_id,$3,'model',$4,
+             jsonb_build_object('currency',price_currency,'input',price_input,'output',price_output,
+               'cache_read',price_cache_read,'cache_write',price_cache_write,'deployment',deployment,
+               'provider',provider_id,'model',upstream_model,'effective_at',updated_at),$6
+        FROM rate WHERE deployment IS NOT NULL AND eligible
+      ON CONFLICT (session_id,kind,source_id) DO UPDATE SET rates=EXCLUDED.rates
+        WHERE NOT session_cost_entries.settled AND session_cost_entries.gateway_request=EXCLUDED.gateway_request
+      RETURNING 1
+    ) SELECT price_currency,price_input,price_output,price_cache_write,price_cache_read,
+             eligible,EXISTS (SELECT FROM quoted) FROM rate`, space, sid, thread, call, dep, request)
+	var rates ModelRates
+	var currency *string // NOT NULL on a deployment, NULL on a stale routing target.
+	var eligible, reserved bool
+	err := row.Scan(&currency, &rates.Input, &rates.Output, &rates.CacheWrite, &rates.CacheRead, &eligible, &reserved)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case currency == nil:
+		return nil, ErrDeploymentGone
+	case !eligible:
+		return nil, ErrBudgetPrice
+	case !reserved:
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
+	rates.Currency = *currency
 	return &rates, nil
 }
 

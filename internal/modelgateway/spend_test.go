@@ -10,6 +10,7 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/apikey"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/anthropics/anthropic-sdk-go"
 )
 
@@ -442,15 +443,28 @@ func TestMonthlySpendChargesTheDispatchQuote(t *testing.T) {
 // Route filtering precedes the first attempt. A retry must see the new
 // prices at dispatch and skip a fallback that lost its complete quote.
 func TestMonthlySpendRequotesOnFallback(t *testing.T) {
-	for _, source := range []string{"direct", "session"} {
-		t.Run(source, func(t *testing.T) {
+	for _, tc := range []struct {
+		source, change string
+	}{
+		{"direct", "withdraw"}, {"session", "withdraw"},
+		{"direct", "delete"}, {"session", "delete"}, {"budgeted", "delete"},
+	} {
+		t.Run(tc.source+"/"+tc.change, func(t *testing.T) {
 			e := newEnv(t)
 			up := newFake(t, func(w http.ResponseWriter, r *http.Request, c fakeCall) {
 				if c.Model == "primary" {
-					tag, err := e.pool.Exec(r.Context(), `UPDATE modelgateway.deployments
-      SET price_cache_write=CASE WHEN upstream_model='withdrawn' THEN NULL ELSE 0 END, price_input=4000
-      WHERE upstream_model IN ('withdrawn','backup')`)
-					if err != nil || tag.RowsAffected() != 2 {
+					edit := `UPDATE modelgateway.deployments SET price_input=4000 WHERE upstream_model='backup';`
+					switch tc.change {
+					case "withdraw":
+						edit += `UPDATE modelgateway.deployments SET price_cache_write=NULL WHERE upstream_model='withdrawn'`
+					case "delete":
+						edit += `DELETE FROM modelgateway.alias_targets
+                           WHERE deployment_id IN (SELECT id FROM modelgateway.deployments WHERE upstream_model='withdrawn');
+                          DELETE FROM modelgateway.deployments WHERE upstream_model='withdrawn'`
+					default:
+						t.Errorf("unexpected change %s", tc.change)
+					}
+					if tag, err := e.pool.Exec(r.Context(), edit); err != nil || tag.RowsAffected() != 1 {
 						t.Errorf("change fallback: %v %v", tag, err)
 					}
 					writeBody(w, 529, `{"type":"error","error":{"type":"overloaded_error","message":"Busy"}}`)
@@ -465,15 +479,32 @@ func TestMonthlySpendRequotesOnFallback(t *testing.T) {
 			e.credential(p, "sk-meter-backup", 1)
 			e.alias("meter", target(e.deployment(p, "primary", monthlyPrice), 0), target(e.deployment(p, "withdrawn", monthlyPrice), 1), target(e.deployment(p, "backup", monthlyPrice), 2))
 			key := e.key()
-			if source == "session" {
+			var sid string
+			if tc.source != "direct" {
 				_, it := e.delegated("principal_pgtest")
 				key = it.InferenceToken
+				sid = string(it.SessionID)
+				if tc.source == "budgeted" {
+					_, err := e.pool.Exec(e.ctx, `UPDATE sessions SET budget_minor='100' WHERE id=$1`, sid)
+					e.must(err)
+				}
 			}
 			fen := int64(2)
 			_, err := e.s.SetSpendLimit(e.ctx, &fen, nil)
 			e.must(err)
 			e.start()
 			resp, raw := e.do("POST", "/v1/messages", monthlyMessage, map[string]string{"x-api-key": key})
+			if sid != "" {
+				var healthy bool
+				e.must(e.pool.QueryRow(e.ctx, `SELECT NOT budget_price_unknown
+                 AND NOT EXISTS (SELECT FROM work_items WHERE session_id=$1 AND metadata ? 'budget_refusal_generation')
+                 AND (SELECT count(*)=1 AND bool_and(settled AND rates->>'model'='backup' AND (rates->>'input')::numeric=4000)
+                        FROM session_cost_entries WHERE session_id=$1 AND kind='model')
+                 FROM sessions WHERE id=$1`, sid).Scan(&healthy))
+				if !healthy {
+					t.Error("fallback needs a single settled backup quote and no budget refusal")
+				}
+			}
 			if resp.StatusCode != 200 {
 				t.Fatalf("message %d: %s", resp.StatusCode, raw)
 			}
@@ -481,6 +512,60 @@ func TestMonthlySpendRequotesOnFallback(t *testing.T) {
 			e.must(err)
 			if !v.Reached || v.SettledCNY != "0.02" || len(up.recorded()) != 2 {
 				t.Fatalf("settled %+v after %d calls", v, len(up.recorded()))
+			}
+		})
+	}
+}
+
+// The monthly filter must never turn a session denial into a retry.
+func TestMonthlySpendSessionDenials(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing bool
+	}{
+		{"session cap reached", false},
+		{"session price missing without an organization limit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			up := newFake(t, message("ok"))
+			p := e.provider(up.URL)
+			e.credential(p, "sk-session-price", 1)
+			primary := e.deployment(p, "primary", monthlyPrice)
+			e.alias("meter", target(primary, 0), target(e.deployment(p, "backup", monthlyPrice), 1))
+			q, it := e.delegated("principal_pgtest")
+			_, err := e.pool.Exec(e.ctx, `UPDATE sessions SET budget_minor='1' WHERE id=$1`, it.SessionID)
+			e.must(err)
+			e.start()
+			wantCalls := 0
+			if tc.missing {
+				_, err = e.pool.Exec(e.ctx, `UPDATE modelgateway.deployments SET price_cache_read=NULL WHERE id=$1`, primary.ID)
+				e.must(err)
+			} else {
+				fen := int64(100)
+				_, err = e.s.SetSpendLimit(e.ctx, &fen, nil)
+				e.must(err)
+				res, _ := e.do("POST", "/v1/messages", monthlyMessage, map[string]string{"x-api-key": it.InferenceToken})
+				if res.StatusCode != 200 {
+					t.Fatalf("first call = %d", res.StatusCode)
+				}
+				wantCalls++
+				e.must(q.Complete(e.ctx, e.pool, it))
+				_, err = q.Enqueue(e.ctx, e.pool, it.EnvironmentID, it.SessionID, queue.ModelTurn)
+				e.must(err)
+				it, err = q.Claim(e.ctx, queue.ModelTurn, time.Minute)
+				e.must(err)
+				if it == nil {
+					t.Fatal("missing next claim")
+				}
+			}
+			res, _ := e.do("POST", "/v1/messages", monthlyMessage, map[string]string{"x-api-key": it.InferenceToken})
+			var unknown, refused bool
+			e.must(e.pool.QueryRow(e.ctx, `SELECT s.budget_price_unknown,
+      w.metadata->>'budget_refusal_generation'=w.inference_generation::text
+      FROM sessions s JOIN work_items w ON w.session_id=s.id WHERE w.id=$1`, it.ID).Scan(&unknown, &refused))
+			if res.StatusCode != 400 || len(up.recorded()) != wantCalls || unknown != tc.missing || !refused {
+				t.Fatalf("status=%d calls=%d price unknown=%v budget refusal=%v", res.StatusCode, len(up.recorded()), unknown, refused)
 			}
 		})
 	}

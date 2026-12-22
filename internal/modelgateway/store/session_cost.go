@@ -33,7 +33,7 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 		// Read and lock its work item with a fresh snapshot before taking a quote.
 		var expires time.Time
 		err = tx.QueryRow(ctx, `SELECT lease_expires_at FROM work_items WHERE id=$1 AND session_id=$2
-			AND inference_generation=$3 AND state='active' FOR UPDATE`, c.Work, c.Session, c.Generation).Scan(&expires)
+			AND inference_generation=$3 AND workspace_id=$4 AND state='active' FOR UPDATE`, c.Work, c.Session, c.Generation, c.Workspace).Scan(&expires)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -54,26 +54,23 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 			}
 		}
 		rates, err := sessioncost.Quote(ctx, tx, c.Workspace, c.Session, sessioncost.Thread(c.Session, c.Thread), sessioncost.CallID(c.Work, c.Generation), request, dep)
-		if err != nil {
+		switch {
+		case errors.Is(err, sessioncost.ErrDeploymentGone):
+			if requireCNY {
+				return ErrUnpriced
+			}
+			return nil
+		case errors.Is(err, sessioncost.ErrBudgetPrice):
+			if _, err := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND workspace_id=$2`, c.Session, c.Workspace); err != nil {
+				return err
+			}
+			return c.recordBudgetRefusal(ctx, tx)
+		case err != nil || rates == nil:
 			return err
 		}
-		if rates != nil {
-			// Reject an incomplete required quote in the same transaction that
-			// reserved the session price. The previous attempt stays intact.
-			quote, err = priceQuote(dep, *rates, requireCNY)
-			return err
-		}
-		if cap != nil {
-			tag, updateErr := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND EXISTS
-			    (SELECT FROM modelgateway.deployments WHERE id=$2 AND
-			    (price_currency<>sessions.billing_currency OR num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)<4))`, c.Session, dep)
-			if updateErr != nil {
-				return updateErr
-			}
-			if tag.RowsAffected() > 0 {
-				return c.recordBudgetRefusal(ctx, tx)
-			}
-		}
+		// Roll back an ineligible organization quote without disturbing
+		// the previous attempt's reservation.
+		quote, err = priceQuote(dep, *rates, requireCNY)
 		return err
 	})
 	return quote, err
@@ -83,7 +80,7 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 // otherwise erase the reason between the HTTP response and its consumer.
 func (c SessionCall) recordBudgetRefusal(ctx context.Context, tx pgx.Tx) error {
 	_, err := tx.Exec(ctx, `UPDATE work_items SET metadata=jsonb_set(metadata,'{budget_refusal_generation}',to_jsonb(inference_generation))
-		WHERE id=$1 AND session_id=$2 AND inference_generation=$3`, c.Work, c.Session, c.Generation)
+		WHERE id=$1 AND session_id=$2 AND inference_generation=$3 AND workspace_id=$4`, c.Work, c.Session, c.Generation, c.Workspace)
 	return err
 }
 

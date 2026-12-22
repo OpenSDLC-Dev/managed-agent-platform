@@ -43,7 +43,8 @@ func priceQuote(dep string, rates sessioncost.ModelRates, requireCNY bool) (*Pri
 func (s *Store) QuoteDeployment(ctx context.Context, dep string, requireCNY bool) (*PriceQuote, error) {
 	row := s.pool.QueryRow(ctx, `SELECT price_currency, price_input, price_output, price_cache_write, price_cache_read
   FROM modelgateway.deployments WHERE id=$1`, dep)
-	rates, err := sessioncost.ReadModelRates(row)
+	var rates sessioncost.ModelRates
+	err := row.Scan(&rates.Currency, &rates.Input, &rates.Output, &rates.CacheWrite, &rates.CacheRead)
 	if errors.Is(err, pgx.ErrNoRows) {
 		rates = sessioncost.ModelRates{}
 	} else if err != nil {
