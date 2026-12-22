@@ -3620,3 +3620,27 @@ func runRangeScript(t *testing.T, env []string, p string, lines sandbox.LineRang
 	}
 	return readRangeData(b, lines)
 }
+
+func TestKubernetesBackendID(t *testing.T) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "first"}}
+	for _, uid := range []types.UID{"first", "second"} {
+		ns.UID = uid
+		p := fakeProvider(ns)
+		got, err := p.BackendID(t.Context())
+		if err != nil || got != "k8s:default:"+string(uid) {
+			t.Fatalf("backend %q, %v", got, err)
+		}
+	}
+	gone := ns.DeepCopy()
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	terminating := ns.DeepCopy()
+	terminating.Status.Phase = corev1.NamespaceTerminating
+	missingUID := ns.DeepCopy()
+	missingUID.UID = ""
+	for _, p := range []*Provider{fakeProvider(), fakeProvider(missingUID), fakeProvider(terminating), fakeProvider(gone)} {
+		if id, err := p.BackendID(t.Context()); err == nil || id != "" {
+			t.Errorf("admitted unavailable namespace %q", id)
+		}
+	}
+}

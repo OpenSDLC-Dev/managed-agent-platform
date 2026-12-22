@@ -55,10 +55,12 @@ class SandboxNamespaceTest(unittest.TestCase):
         for doc in docs:
             if doc not in (role, binding):
                 self.assertNotRegex(doc, rf'(?m)^  namespace: "?{re.escape(target)}"?$')
-        self.assertEqual(re.findall(r"(?m)^  - apiGroups: (.*)$", role), ['[""]', '[""]'])
-        self.assertEqual(re.findall(r"(?m)^    resources: (.*)$", role), ['["pods"]', '["pods/exec"]'])
+        self.assertEqual(re.findall(r"(?m)^  - apiGroups: (.*)$", role), ['[""]', '[""]', '[""]'])
+        self.assertEqual(re.findall(r"(?m)^    resources: (.*)$", role), ['["namespaces"]', '["pods"]', '["pods/exec"]'])
         self.assertEqual(re.findall(r"(?m)^    verbs: (.*)$", role),
-                         ['["create", "get", "list", "delete"]', '["create"]'])
+                         ['["get"]', '["create", "get", "list", "delete"]', '["create"]'])
+        self.assertEqual(re.findall(r"(?m)^    resourceNames: (.*)$", role), [f'["{target}"]'])
+        self.assertIn(f'    resources: ["namespaces"]\n    resourceNames: ["{target}"]\n    verbs: ["get"]', role)
         ref, subjects = binding.split("\nsubjects:\n")
         self.assertEqual(field(ref.split("\nroleRef:\n")[1], "name"), field(role, "name"))
         self.assertIn("  kind: Role\n", ref)

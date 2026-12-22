@@ -352,6 +352,13 @@ const MinPoolConns = sessionSlots + 2
 
 // Run drains in-flight work before releasing the provider and pool to its caller.
 func (e *Executor) Run(ctx context.Context) error {
+	if err := e.bindBackend(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+
 	// The reaper rides Run's lifetime: the derived cancel stops it when Run
 	// returns for any reason, not only a cancelled caller, and Run waits for
 	// it — a caller that closes the pool after Run must not race a reap pass

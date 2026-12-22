@@ -53,14 +53,31 @@ printf done > /workspace/state`, Timeout: 20 * time.Second})
 	if b, err := peer.ReadFile(ctx, "/workspace/state"); err != nil || string(b) != "started" {
 		t.Fatalf("workspace changed: %q %v", b, err)
 	}
-	// When the write finishes within the grace period, both observers
-	// must see the workspace become idle without waiting for one another.
+	// Open the release stream before either probe starts. Establishing
+	// a remote exec can itself take longer than the idle grace period.
+	// Hold back the final byte so the command still owns the workspace.
+	r, w := io.Pipe()
+	defer w.Close()
+	stopClose := context.AfterFunc(ctx, func() { r.CloseWithError(ctx.Err()) })
+	defer stopClose()
+	released := make(chan error, 1)
+	go func() {
+		err := sb.WriteFileStream(ctx, "/tmp/release", r, 2)
+		r.CloseWithError(err)
+		released <- err
+	}()
+	if _, err := io.WriteString(w, "o"); err != nil {
+		t.Fatalf("start release: %v", err)
+	}
+	// Both observers must see the command finish while they wait.
 	observed := make(chan error, 2)
 	for _, observer := range []sandbox.Sandbox{sb, peer} {
 		go func() { observed <- observer.WaitIdle(ctx) }()
 	}
-	released := make(chan error, 1)
-	timer := time.AfterFunc(200*time.Millisecond, func() { released <- sb.WriteFile(ctx, "/tmp/release", []byte("ok")) })
+	timer := time.AfterFunc(200*time.Millisecond, func() {
+		_, err := io.WriteString(w, "k")
+		w.CloseWithError(err)
+	})
 	defer timer.Stop()
 	for range 2 {
 		if err := <-observed; err != nil {

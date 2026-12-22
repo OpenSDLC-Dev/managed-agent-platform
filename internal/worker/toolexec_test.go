@@ -298,6 +298,8 @@ type fakeProvider struct {
 	lastSpec     sandbox.Spec // captured for the hardening-wiring assertion
 }
 
+func (*fakeProvider) BackendID(context.Context) (string, error) { return "test:shared", nil }
+
 func (p *fakeProvider) Provision(_ context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
 	p.provisions++
 	p.lastSpec = spec

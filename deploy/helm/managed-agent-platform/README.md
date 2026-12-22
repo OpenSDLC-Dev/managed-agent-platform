@@ -189,8 +189,12 @@ For IAP and SDK bypass, follow [the security guide](../../../docs/self-hosted-se
 
 Helm creates a dedicated namespace per release for session Pods. Its name
 appears in `helm get notes`. The executor ServiceAccount stays in the release
-namespace. Its Role and RoleBinding grant Pod management and exec only in
-the sandbox namespace. The gate reaches the control plane via the Service
+namespace. Its Role permits Pod management and exec only in the sandbox
+namespace and lets it read that namespace's UID by name. Every executor
+replica checks the same UID before claiming work. Recreating a namespace
+changes its UID even if the name stays the same.
+
+The gate reaches the control plane via the Service
 in the release namespace.
 
 Helm needs permission to manage Namespaces for this default. Uninstall
@@ -267,6 +271,9 @@ on every release. Quote the ID in YAML or use `--set-string` to preserve
 leading zeros. Upgrade the owner first to enable sharing on a private database.
 Once set, the ID must match on every startup, including the owner's.
 Use compatible versions across releases because they share schema upgrades.
+Sharing the database does not permit multiple sandbox namespaces. For
+releases with separate sandbox namespaces, run executors in the owning
+release only and set `executor.replicas: 0` on the others.
 
 **Recovery after enabling sharing.** Keep the chosen ID in the release values.
 A later startup failure, Helm rollback or uninstall leaves the committed

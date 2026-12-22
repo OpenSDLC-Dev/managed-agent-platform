@@ -794,6 +794,10 @@ type Sandbox interface {
 // Provider makes sandboxes. Every backend passes the same contract suite
 // (internal/sandbox/sandboxtest).
 type Provider interface {
+	// BackendID identifies the shared container or pod namespace, independent
+	// of a replica's connection settings. Only Cloud binds it to a database.
+	BackendID(ctx context.Context) (string, error)
+
 	// Provision returns the session's sandbox, creating it only if none is
 	// running. Concurrent executors provisioning the same session converge on
 	// one sandbox rather than racing to create two.

@@ -468,6 +468,8 @@ type fakeProvider struct {
 	calls          []string
 }
 
+func (*fakeProvider) BackendID(context.Context) (string, error) { return "test:shared", nil }
+
 func (p *fakeProvider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
 	p.provisions++
 	p.lastSpec = spec
@@ -1061,45 +1063,51 @@ func TestRunProcessesQueuedWorkAndStopsOnCancel(t *testing.T) {
 	}
 }
 
-// shutdownRaceCtx reproduces the #282 race deterministically: cancellation
-// lands between Run's loop-top liveness check and its inspection of the step
-// error — the window where a claim surfaces a transport-level failure instead
-// of context.Canceled. Err reports live exactly once (Run's loop-top check is
-// its first caller) and cancelled ever after; Done stays open so the claim
-// fails on the closed pool, not on the context.
-type shutdownRaceCtx struct {
-	done chan struct{}
-	errs atomic.Int32
-}
-
-func (c *shutdownRaceCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
-func (c *shutdownRaceCtx) Done() <-chan struct{}       { return c.done }
-func (c *shutdownRaceCtx) Value(any) any               { return nil }
-func (c *shutdownRaceCtx) Err() error {
-	if c.errs.Add(1) == 1 {
-		return nil
+// Keep the executor pool live for startup and fail only the queue's first
+// claim. Cancel there to reproduce #282 after Run checked for shutdown.
+func failClaim(t *testing.T, h *harness, cancel context.CancelFunc) error {
+	t.Helper()
+	failure := errors.New("queue connection dropped")
+	var attempts atomic.Int32
+	cfg := h.pool.Config()
+	cfg.PrepareConn = func(context.Context, *pgx.Conn) (bool, error) {
+		attempts.Add(1)
+		if cancel != nil {
+			cancel()
+		}
+		return true, failure
 	}
-	return context.Canceled
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		if n := attempts.Load(); n != 1 {
+			t.Errorf("claim attempts = %d, want 1", n)
+		}
+	})
+	h.exec.queue = queue.New(pool)
+	return failure
 }
 
 func TestRunTreatsClaimErrorDuringShutdownAsCleanStop(t *testing.T) {
-	// A claim racing shutdown can fail with a transport-level error from the
-	// dying connection — not context.Canceled — and Run must still stop clean
-	// (#282). The closed pool stands in for the dropped connection.
 	h := newHarness(t, nil)
-	h.pool.Close()
-	if err := h.exec.Run(&shutdownRaceCtx{done: make(chan struct{})}); err != nil {
-		t.Errorf("Run returned %v, want nil when shutdown races the claim failure", err)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	failClaim(t, h, cancel)
+	if err := h.exec.Run(ctx); err != nil || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("Run at shutdown = %v, context = %v", err, ctx.Err())
 	}
 }
 
 func TestRunReturnsClaimErrorWhileLive(t *testing.T) {
-	// The shutdown tolerance must not swallow a genuine claim failure: with the
-	// context live, a dead queue is still fatal to the loop.
 	h := newHarness(t, nil)
-	h.pool.Close()
-	if err := h.exec.Run(context.Background()); err == nil {
-		t.Error("Run returned nil, want the claim error while the context is live")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	failure := failClaim(t, h, nil)
+	if err := h.exec.Run(ctx); !errors.Is(err, failure) || ctx.Err() != nil {
+		t.Fatalf("Run while live = %v, context = %v, want %v", err, ctx.Err(), failure)
 	}
 }
 

@@ -411,6 +411,6 @@ func run(ctx context.Context) error {
 		slog.Warn("the grep tool cannot run in a linux/"+u.Arch+" sandbox in this build: every grep call there will be a tool error",
 			"arch", "linux/"+u.Arch, "error", u.Err)
 	}
-	slog.Info("executor running", "version", version.Version)
+	slog.Info("starting executor", "version", version.Version)
 	return executor.New(pool, events.NewLog(pool), queue.New(pool), provider, blobs, cipher, cfg).Run(ctx)
 }
