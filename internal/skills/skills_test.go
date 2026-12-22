@@ -365,6 +365,8 @@ func TestFromZipHappy(t *testing.T) {
 func TestFromZipRejects(t *testing.T) {
 	cases := map[string][]byte{
 		"NotAZip":                  []byte("PK but not really"),
+		"DuplicateManifest":        zipOf(t, [2]string{"s/SKILL.md", goodSkillMD}, [2]string{"s/SKILL.md", goodSkillMD}),
+		"CompetingManifests":       buildZip(t, map[string]string{"a/SKILL.md": goodSkillMD, "b/SKILL.md": goodSkillMD}),
 		"FileBelowFlatManifest":    buildZip(t, map[string]string{"SKILL.md": goodSkillMD, "SKILL.md/child": "x", "aux.py": "pass"}),
 		"FileBelowWrappedManifest": buildZip(t, map[string]string{"s/SKILL.md": goodSkillMD, "s/SKILL.md/child": "x"}),
 		"FileAsWrapper":            buildZip(t, map[string]string{"s": "file", "s/SKILL.md": goodSkillMD}),
@@ -390,16 +392,27 @@ func TestFromZipRejects(t *testing.T) {
 
 func TestFromZipRejectsNonPlainSkillMD(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		mode fs.FileMode
-		want string
+		name      string
+		mode      fs.FileMode
+		want      string
+		competing bool
 	}{
-		{"Symlink", 0o777 | fs.ModeSymlink, "archives must not contain symbolic links"},
-		{"Device", 0o644 | fs.ModeDevice, "SKILL.md must be a regular file"},
+		{"Symlink", 0o777 | fs.ModeSymlink, "archives must not contain symbolic links", false},
+		{"Device", 0o644 | fs.ModeDevice, "SKILL.md must be a regular file", false},
+		{"CompetingSymlinkManifest", 0o777 | fs.ModeSymlink, "SKILL.md not found in uploaded files", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			w := zip.NewWriter(&buf)
+			if tc.competing {
+				other, err := w.Create("other/SKILL.md")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := other.Write([]byte(goodSkillMD)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			h := &zip.FileHeader{Name: "financial-skill/SKILL.md", Method: zip.Deflate}
 			h.SetMode(tc.mode)
 			h.CreatorVersion = 3 << 8 // Unix host
