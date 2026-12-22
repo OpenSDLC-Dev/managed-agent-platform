@@ -243,6 +243,12 @@ func TestSentinelMatches(t *testing.T) {
 	if !SentinelMatches(context.Background(), read, "/ws", data, rs) {
 		t.Error("intact tree did not match")
 	}
+	// A version 2 installer could verify a FIFO archive, skip its manifest
+	// and leave a readable SKILL.md behind from a previous version.
+	stale := []byte(`{"v":2,"skills":[{"skill_id":"skill_x","version":"100"}]}`)
+	if SentinelMatches(context.Background(), read, "/ws", stale, rs) {
+		t.Error("trusted a marker from before FIFO manifest installation")
+	}
 	// The workdir is agent-writable: a deleted skill tree must void the
 	// sentinel even though the marker bytes still match.
 	delete(files, "/ws/skills/notes/SKILL.md")

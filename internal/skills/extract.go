@@ -308,20 +308,11 @@ type Resolved struct {
 	SHA256 string
 }
 
-// SentinelVersion is the marker's integrity generation — what a successful
-// materialization the marker records was actually guaranteed to have done.
-// Version 2 means "every recorded archive was verified against the digest the
-// registry holds for it, where one was recorded" (#155); version 1 was the
-// bare, unversioned JSON array written before any digest existed, and is no
-// longer accepted. Bumping this is how a marker written under a weaker
-// guarantee is stopped from satisfying a stronger one: it costs exactly one
-// re-materialization pass per live sandbox at upgrade — which is where the
-// stronger guarantee gets applied — and nothing at steady state. Recording the
-// digests themselves would be the alternative, and is not viable: the BYOC
-// worker learns a digest only from the download response, i.e. after the skip
-// decision, so it would have to spend a wire round trip per skill per pass to
-// answer a question this constant answers for free.
-const SentinelVersion = 2
+// SentinelVersion identifies the installation guarantees of a marker.
+// Version 2 added digest checks where available. Version 3 also installs
+// FIFO manifests as regular files. Both runtimes must refresh older trees,
+// even if SKILL.md from a previous version is still readable.
+const SentinelVersion = 3
 
 // markerFile is the marker's on-disk shape: the integrity generation plus the
 // materialized set.

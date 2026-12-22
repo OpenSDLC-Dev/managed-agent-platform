@@ -365,7 +365,7 @@ func TestFromZipHappy(t *testing.T) {
 func TestFromZipRejects(t *testing.T) {
 	cases := map[string][]byte{
 		"NotAZip":                  []byte("PK but not really"),
-		"DuplicateManifest":        zipOf(t, [2]string{"s/SKILL.md", goodSkillMD}, [2]string{"s/SKILL.md", goodSkillMD}),
+		"DuplicateManifest":        zipOf(t, [2]string{"financial-skill/SKILL.md", goodSkillMD}, [2]string{"financial-skill/SKILL.md", goodSkillMD}),
 		"CompetingManifests":       buildZip(t, map[string]string{"a/SKILL.md": goodSkillMD, "b/SKILL.md": goodSkillMD}),
 		"FileBelowFlatManifest":    buildZip(t, map[string]string{"SKILL.md": goodSkillMD, "SKILL.md/child": "x", "aux.py": "pass"}),
 		"FileBelowWrappedManifest": buildZip(t, map[string]string{"s/SKILL.md": goodSkillMD, "s/SKILL.md/child": "x"}),
