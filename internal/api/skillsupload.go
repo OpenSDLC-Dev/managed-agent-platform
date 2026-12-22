@@ -9,6 +9,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"path"
 	"unicode/utf8"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/skills"
@@ -29,7 +30,7 @@ const maxSkillBodyBytes = 32 << 20
 const maxDisplayNameChars = 255
 
 // skillUpload is a decoded multipart skill upload, one entry per files[]
-// part. Paths are the raw path-qualified filenames the client sent.
+// part. Paths are the raw filenames the client sent.
 type skillUpload struct {
 	displayName    string
 	displayNameSet bool
@@ -46,14 +47,13 @@ func (u *skillUpload) totalBytes() int64 {
 }
 
 // bundle validates the upload and normalizes it to the canonical archive.
-// One files[] part that is a zip archive (by magic bytes — where the reference
-// goes by the filename's extension, a recorded mismatch in
-// docs/DIVERGENCES.md) is the zip form; anything else is the
-// loose path-qualified form. A refusal is the skills package's own error, for
-// the caller to answer through refuse.
+// Only the extension of a single part selects the archive form.
 func (u *skillUpload) bundle() (*skills.Bundle, error) {
-	if len(u.files) == 1 && skills.IsZip(u.files[0].Data) {
-		return skills.FromZip(u.files[0].Data)
+	if len(u.files) == 1 {
+		switch path.Ext(u.files[0].Path) {
+		case ".zip", ".skill":
+			return skills.FromZip(u.files[0].Data)
+		}
 	}
 	return skills.FromFiles(u.files)
 }

@@ -10,10 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path"
 	"sort"
 	"strings"
-	"unicode/utf8"
 )
 
 // ExtractMaxBytes caps a skill archive's total decompressed content at
@@ -182,14 +182,8 @@ func BlobKey(skillID, version string) string {
 // ignored by reference clients (the SDK treats the body as opaque bytes).
 const ArchiveDigestHeader = "x-skill-archive-sha256"
 
-// Extract opens a stored skill archive (the canonical zip the registry
-// serves) and returns its files with slash-relative paths, the single
-// top-level wrapper directory stripped — the reference worker's extraction
-// semantics with its guards: escape ("slip") refusal, member/byte caps, and
-// only plain members materialized (a Unix-host symlink, FIFO or device entry
-// is skipped, never written out as a file holding its link target). Only
-// zip is accepted: this platform stores and serves canonical zips, so the
-// reference's tar fallback would be dead code here.
+// Extract strips the common wrapper directory and returns file contents.
+// A FIFO manifest supplies bytes for an ordinary file, never a named pipe.
 func Extract(data []byte) ([]File, error) {
 	return extractWithLimits(data, MaxMembers, ExtractMaxBytes)
 }
@@ -206,39 +200,20 @@ func extractWithLimits(data []byte, maxMembers int, maxBytes int64) ([]File, err
 		return nil, fmt.Errorf("skill archive has %d members; the maximum is %d", len(zr.File), maxMembers)
 	}
 
-	// Every member name must be a safe relative path before any strip/read
-	// decision — one hostile member rejects the whole archive, plain or not.
-	names := make([]string, 0, len(zr.File))
-	for _, f := range zr.File {
-		p := strings.TrimSuffix(f.Name, "/")
-		if p == "" || !utf8.ValidString(p) || strings.ContainsRune(p, 0) ||
-			strings.ContainsRune(p, '\\') || strings.HasPrefix(f.Name, "/") {
-			return nil, fmt.Errorf("refusing archive member %q", f.Name)
-		}
-		for _, seg := range strings.Split(p, "/") {
-			if seg == "" || seg == "." || seg == ".." {
-				return nil, fmt.Errorf("refusing archive member %q", f.Name)
-			}
-		}
-		if plain(f) {
-			names = append(names, p)
-		}
+	strip, err := archiveDirectory(zr.File)
+	if err != nil {
+		return nil, err
 	}
-
-	// Strip the single shared top-level directory when every member sits
-	// under one root and at least one is nested (the reference's
-	// archiveTopDir rule); flat or multi-root archives extract unchanged.
-	strip := topDir(names)
 
 	remaining := maxBytes
 	var files []File
 	for _, f := range zr.File {
-		if !f.Mode().IsRegular() { // directories and non-plain members alike
-			continue
-		}
 		p := f.Name
 		if strip != "" {
 			p = strings.TrimPrefix(p, strip+"/")
+		}
+		if !materializeMember(f, p) {
+			continue
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -260,15 +235,27 @@ func extractWithLimits(data []byte, maxMembers int, maxBytes int64) ([]File, err
 	return files, nil
 }
 
-// plain reports whether f is a regular file or a directory — the only members
-// extracted, the reference's zipEntryIsPlain rule (since anthropic-sdk-go
-// v1.63.0 — skillarchive.go zipEntryIsPlain). Unix type bits are honoured only
-// for entries a Unix host wrote, which is exactly what zip.FileHeader.Mode
-// observes; every other host's entry is data, and a Unix-host directory entry
-// is one with or without the trailing slash.
-func plain(f *zip.File) bool {
-	m := f.Mode()
-	return m.IsRegular() || m.IsDir()
+// Upload and installation must select the same SKILL.md. Check every path,
+// but skip auxiliary links and special files when detecting a wrapper.
+// Include candidate manifests so upload can reject an unsupported mode.
+func archiveDirectory(files []*zip.File) (string, error) {
+	names := make([]string, 0, len(files))
+	for _, f := range files {
+		p := strings.TrimSuffix(f.Name, "/")
+		if err := checkPath(p); err != nil {
+			return "", err
+		}
+		mode := f.Mode()
+		if mode.IsRegular() || mode.IsDir() || (path.Base(p) == skillMDName && strings.Count(p, "/") <= 1) {
+			names = append(names, p)
+		}
+	}
+	return topDir(names), nil
+}
+
+func materializeMember(f *zip.File, relative string) bool {
+	mode := f.Mode()
+	return mode.IsRegular() || (relative == skillMDName && mode.Type() == fs.ModeNamedPipe)
 }
 
 // topDir returns the single top-level directory shared by every member path,
