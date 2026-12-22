@@ -154,12 +154,19 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 		t.Errorf("token row names (%s, %s); want (%s, %s)", rowWork, rowSession, workID, sessionID)
 	}
 	// Every other retrieval path keeps null.
-	for _, path := range []string{"/v1/environments/" + envID + "/work/" + workID, "/v1/environments/" + envID + "/work"} {
-		res := s.doRaw(http.MethodGet, path, nil, asBearer(key))
+	work := "/v1/environments/" + envID + "/work"
+	for _, tc := range []struct {
+		path    string
+		headers map[string]string
+	}{
+		{work + "/" + workID, map[string]string{"x-api-key": s.managementKey()}},
+		{work, asBearer(key)},
+	} {
+		res := s.doRaw(http.MethodGet, tc.path, nil, tc.headers)
 		raw, _ := io.ReadAll(res.Body)
 		res.Body.Close()
 		if res.StatusCode != http.StatusOK || strings.Contains(string(raw), "sessions_token") || !strings.Contains(string(raw), `"secret":null`) {
-			t.Errorf("GET %s = %d %s; want secret null", path, res.StatusCode, raw)
+			t.Errorf("GET %s = %d %s; want secret null", tc.path, res.StatusCode, raw)
 		}
 	}
 }

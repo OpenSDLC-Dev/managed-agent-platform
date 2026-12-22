@@ -119,8 +119,8 @@ func (q *Queue) DispatchStopping(ctx context.Context, envID, workID, sid domain.
 func (q *Queue) GetWork(ctx context.Context, envID, workID domain.ID) (*Work, error) {
 	w, err := scanWork(q.pool.QueryRow(ctx,
 		`SELECT `+workColumns+` FROM work_items
-		 WHERE id = $1 AND environment_id = $2`+workAPIScope,
-		workID, envID))
+		 WHERE id = $1 AND environment_id = $2 AND workspace_id = $3`+workAPIScope,
+		workID, envID, workspace.ID(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrWorkNotFound
 	}
@@ -387,7 +387,7 @@ func (q *Queue) StopWith(ctx context.Context, db DB, envID, workID domain.ID, fo
 // resources. The patch is orthogonal to lifecycle: any item visible to the work
 // API (see workAPIScope) is patchable in any state. An item not visible is
 // ErrWorkNotFound.
-func (q *Queue) UpdateMetadata(ctx context.Context, envID, workID domain.ID, upserts map[string]string, deletes []string) (*Work, error) {
+func UpdateMetadata(ctx context.Context, db DB, envID, workID domain.ID, upserts map[string]string, deletes []string) (*Work, error) {
 	if upserts == nil {
 		upserts = map[string]string{} // marshal to {} not null, so `metadata || $` is a merge
 	}
@@ -398,13 +398,18 @@ func (q *Queue) UpdateMetadata(ctx context.Context, envID, workID domain.ID, ups
 	if err != nil {
 		return nil, fmt.Errorf("queue: update metadata %s: %w", workID, err)
 	}
-	w, err := scanWork(q.pool.QueryRow(ctx,
-		`UPDATE work_items
+	w, err := scanWork(db.QueryRow(ctx,
+		`WITH locked AS (
+		     SELECT id AS wid FROM work_items
+		     WHERE id = $1 AND environment_id = $2 AND workspace_id = $5`+workAPIScope+`
+		     FOR UPDATE
+		 )
+		 UPDATE work_items
 		 SET metadata   = (metadata || $3::jsonb) - $4::text[],
-		     updated_at = now()
-		 WHERE id = $1 AND environment_id = $2`+workAPIScope+`
+		     updated_at = clock_timestamp()
+		 FROM locked WHERE id = locked.wid
 		 RETURNING `+workColumns,
-		workID, envID, string(patch), deletes))
+		workID, envID, string(patch), deletes, workspace.ID(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrWorkNotFound
 	}

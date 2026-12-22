@@ -64,6 +64,7 @@ func (r matrixRoute) request() string {
 	}
 	return strings.NewReplacer(
 		"{id}", id,
+		"{work_id}", "work_nonexistent",
 		"{rid}", "sesrsc_nonexistent",
 		"{tid}", "sthr_nonexistent",
 		"{cid}", "vcrd_nonexistent",
@@ -115,6 +116,8 @@ func roleMatrix() []matrixRoute {
 		// Environments. The work API under /v1/environments/{id}/work is a
 		// different lane entirely and is covered by TestEnvironmentKeyLane below.
 		{"GET", "/v1/environments", d}, {"GET", env, d},
+		{"GET", env + "/work/stats", d}, {"GET", env + "/work/{work_id}", d},
+		{"POST", env + "/work/{work_id}", d},
 		{"POST", "/v1/environments", d}, {"POST", env, d},
 		{"DELETE", env, d}, {"POST", env + "/archive", d},
 

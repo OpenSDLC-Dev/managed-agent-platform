@@ -17,7 +17,8 @@ const (
 
 // serveConsoleProxy reuses the authenticated dispatcher, not the bare mux. The
 // cookie's context may enter its management arm only; it is never a worker key.
-func (s *server) serveConsoleProxy(next http.Handler) http.HandlerFunc {
+func (s *server) serveConsoleProxy(mux *http.ServeMux) http.HandlerFunc {
+	next := dispatchAuth(s.pool, mux)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, err := requireCookieSession(r); err != nil {
 			writeError(w, r, err)
@@ -39,11 +40,15 @@ func (s *server) serveConsoleProxy(next http.Handler) http.HandlerFunc {
 			return
 		}
 		target := "/" + strings.Join(parts[5:], "/")
-		if !consoleResourcePath(target) {
+		forwarded := r.Clone(r.Context())
+		forwarded.URL.Path, _ = url.PathUnescape(target)
+		forwarded.URL.RawPath = target
+		forwarded.RequestURI = forwarded.URL.RequestURI()
+		if !consoleResourcePath(target, managedWorkRoute(mux, forwarded)) {
 			writeError(w, r, errNotFound("Not found"))
 			return
 		}
-		decoded, _ := url.PathUnescape(target) // consoleResourcePath validated every segment.
+		decoded := forwarded.URL.Path
 		allowed := func(session login.Session) bool {
 			return consoleResourceAllowed(session.WorkspaceRole, r.Method, decoded)
 		}
@@ -57,10 +62,7 @@ func (s *server) serveConsoleProxy(next http.Handler) http.HandlerFunc {
 		if !consoleResourceAllowed(workspace.LimitedDeveloper, r.Method, decoded) {
 			ctx = context.WithValue(ctx, writeRoleKey{}, workspace.Developer)
 		}
-		forwarded := r.Clone(ctx)
-		forwarded.URL.Path, _ = url.PathUnescape(target)
-		forwarded.URL.RawPath = target
-		forwarded.RequestURI = forwarded.URL.RequestURI()
+		forwarded = forwarded.WithContext(ctx)
 		forwarded.Header.Del("x-api-key")
 		forwarded.Header.Del("Authorization")
 		if s.verifier != nil && s.verifier.AssertionHeader() != "" {
@@ -75,6 +77,9 @@ func consoleResourceAllowed(role workspace.Role, method, resourcePath string) bo
 	if role != workspace.LimitedDeveloper {
 		return role.CanUseResources()
 	}
+	if isWorkPath(resourcePath) {
+		return false
+	}
 	family, rest, _ := strings.Cut(strings.TrimPrefix(resourcePath, "/v1/"), "/")
 	switch family {
 	case "sessions", "memory_stores", "dreams", "deployments", "deployment_runs":
@@ -88,7 +93,7 @@ func consoleResourceAllowed(role workspace.Role, method, resourcePath string) bo
 // consoleResourcePath bounds both dispatch and redirect rewriting to management
 // families. Decode segments individually, as ServeMux does: encoded literals
 // work, while encoded separators and cleaning redirects cannot change lanes.
-func consoleResourcePath(escaped string) bool {
+func consoleResourcePath(escaped string, allowWork bool) bool {
 	parts := strings.Split(escaped, "/")
 	if len(parts) < 3 || parts[0] != "" {
 		return false
@@ -100,7 +105,7 @@ func consoleResourcePath(escaped string) bool {
 		}
 		parts[i] = value
 	}
-	if parts[1] != "v1" || isWorkPath(strings.Join(parts, "/")) {
+	if parts[1] != "v1" || !allowWork && isWorkPath(strings.Join(parts, "/")) {
 		return false
 	}
 	switch parts[2] {
@@ -131,7 +136,7 @@ func (w *consoleProxyWriter) WriteHeader(status int) {
 	w.Header().Set("Cache-Control", "no-store, private")
 	if status >= 300 && status < 400 {
 		u, err := url.Parse(w.Header().Get("Location"))
-		if err == nil && u.User == nil && u.Opaque == "" && consoleResourcePath(u.EscapedPath()) &&
+		if err == nil && u.User == nil && u.Opaque == "" && consoleResourcePath(u.EscapedPath(), false) &&
 			(u.Host == "" && u.Scheme == "" || u.Host == w.host && (u.Scheme == "" || u.Scheme == "http" || u.Scheme == "https")) {
 			escaped := w.prefix + u.EscapedPath()
 			u.Path, _ = url.PathUnescape(escaped)

@@ -119,13 +119,13 @@ func TestACloudEnvironmentKeyReachesOnlyWhatTheReferenceServesIt(t *testing.T) {
 		// explicitly refuses an environment Bearer before its origin check.
 		"POST /api/console/organizations/default/setup_code/redeem": {status: http.StatusForbidden, errType: "permission_error"},
 		// The work API: the reference's recorded answers on a cloud
-		// environment, and the work-item 404 on the item routes.
+		// environment. Item reads and updates require management scope.
 		"GET /v1/environments/{id}/work":           {status: http.StatusNotFound, errType: "not_found_error"},
 		"GET /v1/environments/{id}/work/poll":      {status: http.StatusBadRequest, errType: "invalid_request_error"},
 		"GET /v1/environments/{id}/work/stats":     {status: http.StatusOK},
-		"GET /v1/environments/{id}/work/{work_id}": workItem404,
+		"GET /v1/environments/{id}/work/{work_id}": {status: http.StatusForbidden, errType: "permission_error"},
 		"POST /v1/environments/{id}/work/{work_id}": {body: map[string]any{"metadata": map[string]any{"k": "v"}},
-			status: http.StatusNotFound, errType: "not_found_error"},
+			status: http.StatusForbidden, errType: "permission_error"},
 		"POST /v1/environments/{id}/work/{work_id}/ack":        workItem404,
 		"GET /v1/environments/{id}/work/{work_id}/stop-status": {query: "?session_id=" + domain.NewID(domain.PrefixSession).String(), status: http.StatusNotFound, errType: "not_found_error"},
 		"POST /v1/environments/{id}/work/{work_id}/tool-start": {body: map[string]any{"tool_use_id": domain.NewID(domain.PrefixEvent)}, status: http.StatusNotFound, errType: "not_found_error"},

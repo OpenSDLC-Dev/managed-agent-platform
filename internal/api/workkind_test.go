@@ -20,9 +20,9 @@ import (
 // 404 and its stats with a 200 whose workers_polling is null, archived or not
 // (2026-09-05 batch2 `rec83.active-key.work.*.beta`, idx 37–39, and
 // `rec83.archived-key.work.*.beta`, idx 33–35; batch8
-// `item2.workpoll.envkey.cloud-env-rejected`, idx 24), and so do we. Every
-// item route answers the cloud item with the work-item 404, which no recording
-// reaches, and the item stays the executor's.
+// `item2.workpoll.envkey.cloud-env-rejected`, idx 24), and so do we. A cloud key receives 403 on
+// item reads and updates. Management and lifecycle requests for a cloud
+// item receive 404. The item stays with the platform executor.
 func TestACloudEnvironmentKeyCannotTakeItsWork(t *testing.T) {
 	s := newTestServer(t)
 	ctx := context.Background()
@@ -101,6 +101,10 @@ func TestACloudEnvironmentKeyCannotTakeItsWork(t *testing.T) {
 			} {
 				t.Run(route, func(t *testing.T) {
 					status, body := readJSON(t, s.doRaw(req.method, req.path, req.body, bearer))
+					if req.path == item {
+						wantErr(t, status, body, http.StatusForbidden, "permission_error")
+						status, body = s.do(req.method, req.path, req.body)
+					}
 					wantErr(t, status, body, http.StatusNotFound, "not_found_error")
 				})
 			}

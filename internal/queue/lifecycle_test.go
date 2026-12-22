@@ -60,7 +60,7 @@ func TestAckTransitionsQueuedToStarting(t *testing.T) {
 }
 
 func TestHeartbeatClaimsAndExtendsWithOptimisticConcurrency(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -114,7 +114,7 @@ func TestHeartbeatClaimsAndExtendsWithOptimisticConcurrency(t *testing.T) {
 }
 
 func TestHeartbeatOnStoppingLearnsWithoutExtending(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -150,7 +150,7 @@ func TestHeartbeatOnStoppingLearnsWithoutExtending(t *testing.T) {
 // on to the rest of the item's life (#542): each takes created_at for a
 // missing stamp and leaves an existing one alone.
 func TestAckAndClaimHealAStamplessItem(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -249,7 +249,7 @@ func rowSnapshot(t *testing.T, pool *pgxpool.Pool, id domain.ID) string {
 }
 
 func TestStopForceAndGraceful(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 
@@ -375,7 +375,7 @@ func TestGracefulStopOfQueuedWorkStopsOutright(t *testing.T) {
 // the very next poll and be settled before a claim as late as the recorded one
 // (59 s after the stop) could arrive.
 func TestGracefulStopOfStartingWorkWindsDown(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	env, id := ackedItem(t, pool, q)
@@ -420,7 +420,7 @@ func TestGracefulStopOfStartingWorkWindsDown(t *testing.T) {
 // ttl_seconds echoes the TTL the claim asked for, as every non-extending beat
 // here does.
 func TestClaimOnNeverClaimedStoppingWorkLearnsTheStop(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	env, id := ackedItem(t, pool, q)
@@ -450,7 +450,7 @@ func TestClaimOnNeverClaimedStoppingWorkLearnsTheStop(t *testing.T) {
 // ever reached it or not. No recording reaches these; docs/DIVERGENCES.md
 // registers each as an inference. An item the work API cannot see stays a 404.
 func TestClaimRefusalsAroundAStop(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	for _, tc := range []struct {
@@ -503,7 +503,7 @@ func TestClaimRefusalsAroundAStop(t *testing.T) {
 // the settlement owes is the work API's, pinned by internal/api's
 // TestWorkGracefulStopOfStartingWorkReArmsOnce.
 func TestPollFinalizesANeverClaimedWindDown(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	env, id := ackedItem(t, pool, q)
@@ -564,7 +564,7 @@ func TestPollFinalizesANeverClaimedWindDown(t *testing.T) {
 // non-terminal forever (#25). It is finalized, never
 // handed back as work — the caller asked for it to stop.
 func TestPollFinalizesAnAbandonedWindDown(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	env, id := claimedItem(t, pool, q)
@@ -637,7 +637,7 @@ func TestPollFinalizesAnAbandonedWindDown(t *testing.T) {
 // migration 0014 has repaired the rows that predate it. With no lease to lapse,
 // only the finalizer's null arm can ever reach it.
 func TestPollFinalizesALeaselessWindDown(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -672,7 +672,7 @@ func TestPollFinalizesALeaselessWindDown(t *testing.T) {
 }
 
 func TestGetWorkScopingAndFields(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -705,12 +705,76 @@ func TestGetWorkScopingAndFields(t *testing.T) {
 	}
 }
 
+func TestUpdateMetadataAfterLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(workspace.WithID(t.Context(), workspace.Default), 10*time.Second)
+	defer cancel()
+	pool := pgtest.NewPool(t)
+	q := queue.New(pool)
+	sid, env := pgtest.NewSession(t, pool, "self_hosted")
+	if _, err := q.Enqueue(ctx, pool, env, sid, queue.ToolExec); err != nil {
+		t.Fatal(err)
+	}
+	item, err := q.Poll(ctx, env, time.Minute)
+	if err != nil || item == nil {
+		t.Fatalf("poll: %v %v", item, err)
+	}
+	// The management transaction may wait behind a worker on this row.
+	// Sampling clock_timestamp in the UPDATE target list alone is too
+	// early: PostgreSQL can evaluate it before acquiring the row lock.
+	lock, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback(context.Background())
+	var pid int
+	if err := lock.QueryRow(ctx, "SELECT pg_backend_pid() FROM work_items WHERE id=$1 FOR UPDATE", item.ID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := queue.UpdateMetadata(ctx, pool, env, item.ID, map[string]string{"phase": "working"}, nil)
+		done <- err
+	}()
+	// Observe the database wait directly so the check does not depend on a sleep duration.
+	var held time.Time
+	for {
+		var blocked bool
+		err = pool.QueryRow(ctx, `SELECT EXISTS(
+   SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+  ), clock_timestamp()`, pid).Scan(&blocked, &held)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatal("unexpected early write", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := lock.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var stamp time.Time
+	if err := pool.QueryRow(ctx, "SELECT updated_at FROM work_items WHERE id=$1", item.ID).Scan(&stamp); err != nil {
+		t.Fatal(err)
+	}
+	if stamp.Before(held) {
+		t.Fatalf("metadata timestamp %v predates the row lock release at or after %v", stamp, held)
+	}
+}
+
 // TestUpdateMetadataPatches pins the work-item metadata patch: a string value
 // upserts a key, an explicit delete removes it, absent keys are preserved, and
 // the merge is atomic (a single UPDATE, no read-modify-write). It is scoped like
 // the rest of the work API and leaves lifecycle state and timestamps untouched.
 func TestUpdateMetadataPatches(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -720,7 +784,7 @@ func TestUpdateMetadataPatches(t *testing.T) {
 	w, _ := q.Poll(ctx, env, time.Minute)
 
 	// Upsert two keys onto the default-empty metadata.
-	got, err := q.UpdateMetadata(ctx, env, w.ID, map[string]string{"a": "1", "b": "2"}, nil)
+	got, err := queue.UpdateMetadata(ctx, pool, env, w.ID, map[string]string{"a": "1", "b": "2"}, nil)
 	if err != nil {
 		t.Fatalf("update upsert: %v", err)
 	}
@@ -733,7 +797,7 @@ func TestUpdateMetadataPatches(t *testing.T) {
 	}
 
 	// A mixed patch: upsert a, delete b, add c.
-	got, err = q.UpdateMetadata(ctx, env, w.ID, map[string]string{"a": "9", "c": "3"}, []string{"b"})
+	got, err = queue.UpdateMetadata(ctx, pool, env, w.ID, map[string]string{"a": "9", "c": "3"}, []string{"b"})
 	if err != nil {
 		t.Fatalf("update mixed: %v", err)
 	}
@@ -742,7 +806,7 @@ func TestUpdateMetadataPatches(t *testing.T) {
 	}
 
 	// An empty patch is a no-op that still returns the item.
-	got, err = q.UpdateMetadata(ctx, env, w.ID, map[string]string{}, nil)
+	got, err = queue.UpdateMetadata(ctx, pool, env, w.ID, map[string]string{}, nil)
 	if err != nil || len(got.Metadata) != 2 {
 		t.Errorf("empty patch = %+v %v, want unchanged", got.Metadata, err)
 	}
@@ -752,7 +816,7 @@ func TestUpdateMetadataPatches(t *testing.T) {
 	// object into a JSON array) and nil deletes into an empty text[] (else
 	// `metadata - NULL` nulls the NOT NULL column). This exercises those guards,
 	// which no other caller reaches.
-	got, err = q.UpdateMetadata(ctx, env, w.ID, nil, nil)
+	got, err = queue.UpdateMetadata(ctx, pool, env, w.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("nil patch: %v", err)
 	}
@@ -761,11 +825,11 @@ func TestUpdateMetadataPatches(t *testing.T) {
 	}
 
 	// Scoping: an unknown id and a wrong-env id are both ErrWorkNotFound.
-	if _, err := q.UpdateMetadata(ctx, env, domain.NewID("work"), map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
+	if _, err := queue.UpdateMetadata(ctx, pool, env, domain.NewID("work"), map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
 		t.Errorf("update unknown = %v, want ErrWorkNotFound", err)
 	}
 	_, otherEnv := pgtest.NewSession(t, pool, "self_hosted")
-	if _, err := q.UpdateMetadata(ctx, otherEnv, w.ID, map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
+	if _, err := queue.UpdateMetadata(ctx, pool, otherEnv, w.ID, map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
 		t.Errorf("update wrong env = %v, want ErrWorkNotFound", err)
 	}
 }
@@ -777,7 +841,7 @@ func TestUpdateMetadataPatches(t *testing.T) {
 // re-ack, and re-claim it (NO_HEARTBEAT needs last_heartbeat cleared). An item
 // whose lease is still LIVE is never reclaimed: its worker still owns it.
 func TestPollReclaimsExpiredLeases(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -911,7 +975,7 @@ func TestPollReclaimsExpiredLeases(t *testing.T) {
 // so there is nothing to invalidate, and a client that listed the queued item
 // can still address it.
 func TestEveryReHandOutMintsAFreshWorkIdentity(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -933,7 +997,7 @@ func TestEveryReHandOutMintsAFreshWorkIdentity(t *testing.T) {
 		sessionID.String()).Scan(&enqueued); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.UpdateMetadata(ctx, env, domain.ID(enqueued), map[string]string{"k": "v"}, nil); err != nil {
+	if _, err := queue.UpdateMetadata(ctx, pool, env, domain.ID(enqueued), map[string]string{"k": "v"}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1009,7 +1073,7 @@ func TestEveryReHandOutMintsAFreshWorkIdentity(t *testing.T) {
 // endpoints cannot see or mutate the brain's model_turn rows (which share the
 // work_items table): acking one would wedge the brain's turn.
 func TestLifecycleEndpointsRejectModelTurn(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")
@@ -1034,7 +1098,7 @@ func TestLifecycleEndpointsRejectModelTurn(t *testing.T) {
 	if _, _, err := q.Stop(ctx, env, mtID, true); !errors.Is(err, queue.ErrWorkNotFound) {
 		t.Errorf("Stop(model_turn) = %v, want ErrWorkNotFound", err)
 	}
-	if _, err := q.UpdateMetadata(ctx, env, mtID, map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
+	if _, err := queue.UpdateMetadata(ctx, pool, env, mtID, map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
 		t.Errorf("UpdateMetadata(model_turn) = %v, want ErrWorkNotFound", err)
 	}
 	// The brain's item is untouched: still queued and claimable by the brain.
@@ -1049,7 +1113,7 @@ func TestLifecycleEndpointsRejectModelTurn(t *testing.T) {
 // to the work API even though it is tool_exec, so an errant cloud env key cannot
 // yank it from the executor mid-run.
 func TestLifecycleEndpointsRejectCloudToolExec(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, cloudEnv := pgtest.NewSession(t, pool, "cloud")
@@ -1071,7 +1135,7 @@ func TestLifecycleEndpointsRejectCloudToolExec(t *testing.T) {
 	if _, _, err := q.Stop(ctx, cloudEnv, id, true); !errors.Is(err, queue.ErrWorkNotFound) {
 		t.Errorf("Stop(cloud tool_exec) = %v, want ErrWorkNotFound", err)
 	}
-	if _, err := q.UpdateMetadata(ctx, cloudEnv, id, map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
+	if _, err := queue.UpdateMetadata(ctx, pool, cloudEnv, id, map[string]string{"x": "1"}, nil); !errors.Is(err, queue.ErrWorkNotFound) {
 		t.Errorf("UpdateMetadata(cloud tool_exec) = %v, want ErrWorkNotFound", err)
 	}
 	// Poll serves only self_hosted, so a cloud environment yields nothing.
@@ -1093,7 +1157,7 @@ func TestLifecycleEndpointsRejectCloudToolExec(t *testing.T) {
 // expected value, and a malformed expected value on a present item is a
 // mismatch (412), never a 500 from a failed SQL cast.
 func TestHeartbeatMissingAndMalformed(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	sessionID, env := pgtest.NewSession(t, pool, "self_hosted")

@@ -469,7 +469,7 @@ type workStatsWire struct {
 // statsWork reports work-queue statistics (GET .../work/stats): the queue depth
 // (items waiting to be picked up), the pending count (polled but not acked), the
 // oldest queued item's timestamp, and the number of workers that have polled in
-// the last 30s. Scoped and authed like the rest of the work API — a worker sees
+// the last 30s. Developers see queues in their workspace. A worker sees
 // only its own environment's self_hosted queue. A cloud environment's stats are
 // served, as the reference serves them: zero counts and a null
 // workers_polling, the reference's values there (2026-09-05 batch2
@@ -477,11 +477,11 @@ type workStatsWire struct {
 // `rec83.orphan.stats.before-delete`). They are answered without asking the
 // queue, which counts the worker's queue alone and so has nothing to count.
 func (s *server) statsWork(r *http.Request) (any, error) {
-	envID, _, err := s.workScope(r) // stats has no work_id path value; ignore it
+	envID, _, selfHosted, err := s.managedWorkScope(r)
 	if err != nil {
 		return nil, err
 	}
-	if !selfHostedKeyFrom(r.Context()) {
+	if !selfHosted {
 		return workStatsWire{Type: "work_queue_stats"}, nil
 	}
 	st, err := s.queue.Stats(r.Context(), envID)
@@ -495,6 +495,34 @@ func (s *server) statsWork(r *http.Request) (any, error) {
 		Type:           "work_queue_stats",
 		WorkersPolling: &st.WorkersPolling,
 	}, nil
+}
+
+// The reference uses the same named scope on work.get and work.update
+// (2026-09-02 batch2). The platform's equivalent is the developer role.
+const workScopeRefusal = "OAuth token does not meet scope requirement any_of(org:sessions:claude_code, user:developer, user:sessions:claude_code, workspace:developer)"
+
+// Work statistics are shared. The other two management routes require a
+// developer credential. Check the key's environment before its route scope.
+func (s *server) managedWorkScope(r *http.Request) (domain.ID, domain.ID, bool, error) {
+	ctx := r.Context()
+	if environmentFrom(ctx) != "" {
+		env, item, err := s.workScope(r)
+		if err == nil && item != "" {
+			err = errForbidden(workScopeRefusal)
+		}
+		return env, item, selfHostedKeyFrom(ctx), err
+	}
+	id := r.PathValue("id")
+	if err := checkEnvironmentID(id); err != nil {
+		return "", "", false, err
+	}
+	var selfHosted bool
+	err := s.pool.QueryRow(ctx, `SELECT kind='self_hosted' FROM environments
+ WHERE id=$1 AND workspace_id=$2`+notInternal, id, workspace.ID(ctx)).Scan(&selfHosted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errEnvironmentNotFound(id)
+	}
+	return domain.ID(id), domain.ID(r.PathValue("work_id")), selfHosted, err
 }
 
 // heartbeatWire is the BetaSelfHostedWorkHeartbeatResponse shape. The SDK
@@ -605,7 +633,7 @@ func refusedBeatState(m *queue.HeartbeatMismatchError) refusedBeatStateWire {
 
 // getWork returns one work item (GET .../work/{work_id}).
 func (s *server) getWork(r *http.Request) (any, error) {
-	envID, workID, err := s.workScope(r)
+	envID, workID, _, err := s.managedWorkScope(r)
 	if err != nil {
 		return nil, err
 	}
@@ -625,7 +653,7 @@ func (s *server) getWork(r *http.Request) (any, error) {
 // preserved — the same patch semantics as session/agent metadata. The patch is
 // orthogonal to lifecycle state; any item the work API can see is patchable.
 func (s *server) updateWork(r *http.Request) (any, error) {
-	envID, workID, err := s.workScope(r)
+	envID, workID, _, err := s.managedWorkScope(r)
 	if err != nil {
 		return nil, err
 	}
@@ -660,9 +688,18 @@ func (s *server) updateWork(r *http.Request) (any, error) {
 	if err := checkWorkID(workID); err != nil {
 		return nil, err
 	}
-	w, err := s.queue.UpdateMetadata(r.Context(), envID, workID, upserts, deletes)
+	ctx := r.Context()
+	tx, err := s.beginResourceWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	w, err := queue.UpdateMetadata(ctx, tx, envID, workID, upserts, deletes)
 	if err != nil {
 		return nil, mapWorkErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return toWire(w), nil
 }

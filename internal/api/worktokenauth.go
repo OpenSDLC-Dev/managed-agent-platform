@@ -22,9 +22,9 @@ import (
 // read besides, which the reference refuses an environment key but was never
 // recorded answering this token), and the memories of the stores its session
 // attaches — list and get on any attachment, create, update and delete only
-// on read_write attachments. Every other route refuses it — the rest
-// of the work API stays the environment key's; a store's own read, its
-// versions, its lifecycle and every management route stay the management key's.
+// on read_write attachments. Other work operations keep their own
+// environment-key or management requirements. A sessions token cannot read
+// a store itself, manage its versions or perform management operations.
 // The lane is chosen by path family and token shape (isWorkTokenBearer): a wtk_
 // prefix is what an environment key (sk-map-env01-…) and a JWT (two dots) can
 // never carry, so the dispatcher tries it first and nothing else is misrouted.

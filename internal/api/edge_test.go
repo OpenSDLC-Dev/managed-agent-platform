@@ -202,7 +202,7 @@ func TestMetadataRejectsNUL(t *testing.T) {
 		"work key":    map[string]any{"metadata": nulKey},
 		"work delete": map[string]any{"metadata": nulDelete},
 	} {
-		res, obj, raw := s.workReq(t, http.MethodPost, workPath, workKey, body)
+		res, obj, raw := s.managedWorkReq(t, http.MethodPost, workPath, body)
 		if res.StatusCode != http.StatusBadRequest {
 			t.Errorf("%s: status %d, want 400 (%s)", name, res.StatusCode, raw)
 			continue
@@ -315,7 +315,11 @@ func TestPathAndQueryRejectNUL(t *testing.T) {
 		"work heartbeat": {http.MethodPost, workNULID + "/heartbeat?expected_last_heartbeat=x", nil},
 		"work stop":      {http.MethodPost, workNULID + "/stop", nil},
 	} {
-		res, obj, raw := s.workReq(t, tc.method, tc.path, key, tc.body)
+		auth := asBearer(key)
+		if tc.path == workNULID {
+			auth = map[string]string{"x-api-key": s.managementKey()}
+		}
+		res, obj, raw := s.workReqAs(t, tc.method, tc.path, auth, tc.body)
 		if res.StatusCode != http.StatusNotFound {
 			t.Errorf("%s: status %d, want 404 (%s)", name, res.StatusCode, raw)
 			continue

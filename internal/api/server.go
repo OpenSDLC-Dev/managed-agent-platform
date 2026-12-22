@@ -282,7 +282,7 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 
 	// This new private surface is cookie-only. Its target re-enters dispatchAuth
 	// so worker/gate lanes are never bypassed by forwarding to the shared mux.
-	proxy := s.serveConsoleProxy(dispatchAuth(pool, mux))
+	proxy := s.serveConsoleProxy(mux)
 	mux.HandleFunc(consoleProxyPath, roleGate(identity.RoleDeveloper, proxy))
 	mux.HandleFunc(consoleProxyRootPath, roleGate(identity.RoleDeveloper, proxy))
 
@@ -388,17 +388,13 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 		})
 	}
 
-	// The work API is a separate auth domain — BYOC workers authenticate with an
-	// Authorization: Bearer environment key, not the management x-api-key — but
-	// it shares this one mux with the management routes so that auth (dispatched
-	// per path below) runs before any ServeMux path-cleaning or subtree-slash
-	// redirect. Splitting the routes across nested muxes let those redirects
-	// answer an unauthenticated request before auth ran.
+	// Execution stays on worker credentials. Developers can inspect stats
+	// and read or edit one item. Authenticate before any mux redirects.
 	mux.HandleFunc("GET /v1/environments/{id}/work", s.handle(identity.RoleNone, s.listWork))
 	mux.HandleFunc("GET /v1/environments/{id}/work/poll", noStore(roleGate(identity.RoleNone, s.pollWork))) // emits trace headers; not a typed handler
-	mux.HandleFunc("GET /v1/environments/{id}/work/stats", s.handle(identity.RoleNone, s.statsWork))        // literal segment beats {work_id}
-	mux.HandleFunc("GET /v1/environments/{id}/work/{work_id}", s.handle(identity.RoleNone, s.getWork))
-	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}", s.handle(identity.RoleNone, s.updateWork)) // metadata patch
+	mux.HandleFunc("GET /v1/environments/{id}/work/stats", s.handle(identity.RoleDeveloper, s.statsWork))   // literal segment beats {work_id}
+	mux.HandleFunc("GET /v1/environments/{id}/work/{work_id}", s.handle(identity.RoleDeveloper, s.getWork))
+	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}", s.handle(identity.RoleDeveloper, s.updateWork)) // metadata patch
 	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}/ack", s.handle(identity.RoleNone, s.ackWork))
 	mux.HandleFunc("POST /v1/environments/{id}/work/{work_id}/tool-start", s.handle(identity.RoleNone, s.startWorkerTool))
 	mux.HandleFunc("GET /v1/environments/{id}/work/{work_id}/stop-status", noStore(s.handle(identity.RoleNone, s.workerStopStatus)))
@@ -433,15 +429,33 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	return withRequestID(withTracing(s.dispatchLoginAuth(mux)))
 }
 
+// managedWorkRoute selects only the three management operations. Ask the
+// same router that will dispatch them so /poll stays worker-only, including
+// when a literal is percent-encoded or the method is HEAD.
+func managedWorkRoute(mux *http.ServeMux, r *http.Request) bool {
+	if !isWorkPath(r.URL.Path) || r.URL.EscapedPath() != canonicalPath(r.URL.EscapedPath()) {
+		return false
+	}
+	_, pattern := mux.Handler(r)
+	switch pattern {
+	case "GET /v1/environments/{id}/work/stats",
+		"GET /v1/environments/{id}/work/{work_id}",
+		"POST /v1/environments/{id}/work/{work_id}":
+		return true
+	}
+	return false
+}
+
 // dispatchAuth authenticates before ServeMux redirects or routes a request.
 // Worker-facing resource reads admit environment credentials or management
-// keys; work and gate routes retain their own credentials. Public management
+// keys; work management is shared, execution and Gate stay private. Public management
 // accepts owned keys in either header.
 // The router is needed to select the recorded environment-key refusal (#840).
 func dispatchAuth(pool *pgxpool.Pool, next *http.ServeMux) http.Handler {
 	work := requireEnvironmentKey(pool, next)
 	workToken := requireWorkToken(pool, next)
 	mgmt := dispatchManagementAuth(pool, next)
+	workManagement := dualAuth(work, mgmt)
 	gate := requireGateToken(pool, next)
 	// Worker session reads and events have a scoped credential. Owned keys
 	// and other management credentials use the shared management handler.
@@ -460,6 +474,8 @@ func dispatchAuth(pool *pgxpool.Pool, next *http.ServeMux) http.Handler {
 			// (worktokenauth.go); first, because its wtk_ shape is what no
 			// other credential carries, so nothing else is misrouted.
 			workToken.ServeHTTP(w, r)
+		case managedWorkRoute(next, r):
+			workManagement.ServeHTTP(w, r)
 		case isWorkPath(p):
 			work.ServeHTTP(w, r)
 		case isGateConfigPath(p):
@@ -773,7 +789,7 @@ func roleGate(min identity.Role, h http.HandlerFunc) http.HandlerFunc {
 // to owned keys and humans; scoped machine lanes keep their own checks.
 // RoleNone is a live denial: encoded literals can miss a machine dispatch
 // predicate while matching its ServeMux registration. The completeness test
-// requires real roles on resource routes and RoleNone on work/gate routes.
+// requires real roles on resource routes and RoleNone on worker-only and Gate routes.
 func (s *server) handle(min identity.Role, fn func(*http.Request) (any, error)) http.HandlerFunc {
 	return s.resourceHandler(min, func(w http.ResponseWriter, r *http.Request) {
 		v, err := fn(r)

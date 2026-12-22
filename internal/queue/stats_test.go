@@ -1,7 +1,7 @@
 package queue_test
 
 import (
-	"context"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"testing"
 	"time"
 
@@ -17,7 +17,7 @@ import (
 // workers_polling — is scoped to the environment's own self_hosted tool_exec
 // queue.
 func TestWorkStats(t *testing.T) {
-	ctx := context.Background()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	pool := pgtest.NewPool(t)
 	q := queue.New(pool)
 	s1, env := pgtest.NewSession(t, pool, "self_hosted")
