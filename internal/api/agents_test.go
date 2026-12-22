@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
+	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -162,13 +164,13 @@ func TestAgentToolConfigRefusalsAreTheReferences(t *testing.T) {
 		})
 	}
 
-	// Non-null web options retain the local refusal until #481.
+	// Type errors outside the recorded refusals retain the local message.
 	for _, tc := range []struct{ tool, field string }{
 		{"web_fetch", "allowed_domains"}, {"web_fetch", "blocked_domains"}, {"web_fetch", "max_content_tokens"},
 		{"web_search", "allowed_domains"}, {"web_search", "blocked_domains"}, {"web_search", "user_location"},
 	} {
 		t.Run(tc.tool+"."+tc.field, func(t *testing.T) {
-			config := map[string]any{"name": tc.tool, "type": tc.tool, tc.field: []any{"example.com"}}
+			config := map[string]any{"name": tc.tool, "type": tc.tool, tc.field: "example.com"}
 			tools := []any{map[string]any{"type": "agent_toolset_20260401", "configs": []any{config}}}
 			want := `agent_toolset_20260401: unknown field "` + tc.field + `" in configs[0]`
 			status, res := s.do(http.MethodPost, "/v1/agents", agentBody(map[string]any{"tools": tools}))
@@ -1346,7 +1348,6 @@ func TestAgentWebOptionErrors(t *testing.T) {
 	const schema = "tools.1.agent_toolset_20260401.tool_configs.1.web_fetch"
 	const host = "tools.1.agent_toolset_20260401.configs.1.allowed_domains.1: "
 	const invalidHost = host + `entry is not a plain hostname; the host component must be ASCII letters, digits, hyphens, underscores, and dots only (no scheme, port, userinfo, brackets, wildcards, whitespace, or leading/trailing dot; use the xn-- punycode form for internationalized names) — provide a plain hostname like "example.com"`
-	const local = `agent_toolset_20260401: unknown field "allowed_domains" in configs[1]`
 	for _, tc := range []struct {
 		name   string
 		config map[string]any
@@ -1357,8 +1358,6 @@ func TestAgentWebOptionErrors(t *testing.T) {
 		{"over-limit", map[string]any{"name": "web_fetch", "blocked_domains": hosts}, schema + ".blocked_domains: must contain no more than 64 item(s)"},
 		{"zero", map[string]any{"name": "web_fetch", "max_content_tokens": 0}, schema + ".max_content_tokens: must be greater than 0"},
 		{"negative", map[string]any{"name": "web_fetch", "max_content_tokens": -1}, schema + ".max_content_tokens: must be greater than 0"},
-		{"at-limit", map[string]any{"name": "web_fetch", "allowed_domains": hosts[:64]}, local},
-		{"search-path", map[string]any{"name": "web_search", "allowed_domains": []string{"docs.example.com/path"}}, local},
 		{"wildcard", map[string]any{"name": "web_fetch", "allowed_domains": []string{hosts[0], "*.example.com"}}, invalidHost},
 		{"port", map[string]any{"name": "web_fetch", "allowed_domains": []string{hosts[0], "example.com:443"}}, invalidHost},
 		{"scheme", map[string]any{"name": "web_fetch", "allowed_domains": []string{hosts[0], "https://example.com"}}, host + `entry includes a URL scheme; provide a plain hostname like "example.com"`},
@@ -1379,5 +1378,109 @@ func TestAgentWebOptionErrors(t *testing.T) {
 			}
 			wantUpdateRejected(t, s, id, in, update)
 		})
+	}
+}
+
+// The 2026-09-12 follow-ups exercised both lists at 64 on both tools.
+// A nullable field is absent in the response. Separate entries still merge.
+func TestAgentWebDomains(t *testing.T) {
+	s := newTestServer(t)
+	env := createEnvironment(t, s, map[string]any{"name": "web"})
+	domains := make([]any, 64)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("d%d.example.com", i)
+	}
+	for _, tool := range []string{"web_fetch", "web_search"} {
+		for _, list := range []string{"allowed_domains", "blocked_domains"} {
+			t.Run(tool+"/"+list, func(t *testing.T) {
+				values := append([]any(nil), domains...)
+				if tool == "web_search" {
+					values[0] = "example.com/docs"
+				}
+				configs := []any{map[string]any{"name": tool, list: []any{"first.example"}},
+					map[string]any{"name": tool, "type": tool, list: values},
+					map[string]any{"name": tool, list: nil, "permission_policy": map[string]any{"type": "always_ask"}}}
+				tools := []any{map[string]any{"type": "agent_toolset_20260401", "configs": configs}}
+				want := []any{map[string]any{"type": tool, "name": tool, "enabled": true, list: values, "permission_policy": map[string]any{"type": "always_ask"}}}
+				key, val := "max_content_tokens", any(float64(100))
+				if tool == "web_search" {
+					key, val = "user_location", map[string]any{"city": "Test City", "country": "US", "region": "West", "timezone": "UTC", "type": "approximate"}
+				}
+				configs[0].(map[string]any)[key] = val
+				configs[2].(map[string]any)[key] = nil
+				want[0].(map[string]any)[key] = val
+				check := func(where string, v any) {
+					t.Helper()
+					set := v.([]any)[0].(map[string]any)
+					if !reflect.DeepEqual(set["configs"], want) {
+						t.Errorf("%s: configs %v, want %v", where, set["configs"], want)
+					}
+				}
+				a := createAgent(t, s, agentBody(map[string]any{"tools": tools}))
+				check("create", a["tools"])
+				path := "/v1/agents/" + a["id"].(string)
+				status, update := s.do(http.MethodPost, path, map[string]any{"tools": tools})
+				if status != http.StatusOK {
+					t.Fatalf("%d %v", status, update)
+				}
+				check("update", update["tools"])
+				status, got := s.do(http.MethodGet, path, nil)
+				if status != http.StatusOK {
+					t.Fatalf("%d %v", status, got)
+				}
+				check("read", got["tools"])
+				session := createSession(t, s, map[string]any{"environment_id": env["id"], "agent": a["id"]})
+				check("session", session["agent"].(map[string]any)["tools"])
+			})
+		}
+	}
+	for _, tool := range []string{"web_fetch", "web_search"} {
+		for _, first := range []string{"allowed_domains", "blocked_domains"} {
+			second := "blocked_domains"
+			if first == second {
+				second = "allowed_domains"
+			}
+			tools := []any{map[string]any{"type": "agent_toolset_20260401", "configs": []any{
+				map[string]any{"name": tool, first: domains}, map[string]any{"name": tool, second: domains}}}}
+			status, out := s.do(http.MethodPost, "/v1/agents", agentBody(map[string]any{"tools": tools}))
+			if status != http.StatusBadRequest || !strings.Contains(fmt.Sprint(out), "Only one of allowed_domains or blocked_domains may be set.") {
+				t.Fatalf("merged conflict: %d %v", status, out)
+			}
+		}
+	}
+}
+
+func TestSDKWebToolConfiguration(t *testing.T) {
+	s := newTestServer(t)
+	c := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(testKey), option.WithMaxRetries(0))
+	tools := anthropic.BetaManagedAgentsAgentToolset20260401Params{Type: "agent_toolset_20260401", Configs: []anthropic.BetaManagedAgentsAgentToolConfigParamsUnion{
+		{OfWebFetch: &anthropic.BetaManagedAgentsWebFetchToolConfigParams{AllowedDomains: []string{"docs.example.com"}, MaxContentTokens: anthropic.Int(100)}},
+		{OfWebSearch: &anthropic.BetaManagedAgentsWebSearchToolConfigParams{BlockedDomains: []string{"example.org/guide"}, UserLocation: anthropic.BetaManagedAgentsUserLocationParam{
+			City: anthropic.String("Test City"), Country: anthropic.String("US"), Region: anthropic.String("West"), Timezone: anthropic.String("UTC"),
+		}}},
+	}}
+	a, err := c.Beta.Agents.New(t.Context(), anthropic.BetaAgentNewParams{Name: "web", Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "meter"}, Tools: []anthropic.BetaAgentNewParamsToolUnion{{OfAgentToolset20260401: &tools}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Beta.Agents.Get(t.Context(), a.ID, anthropic.BetaAgentGetParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, agent := range []*anthropic.BetaManagedAgentsAgent{a, got} {
+		if len(agent.Tools) != 1 {
+			t.Fatalf("echoed tools: %d", len(agent.Tools))
+		}
+		configs := agent.Tools[0].AsAgentToolset20260401().Configs
+		if len(configs) != 2 {
+			t.Fatalf("echoed configs: %d", len(configs))
+		}
+		f, s := configs[0].AsWebFetch(), configs[1].AsWebSearch()
+		if f.MaxContentTokens != 100 || !reflect.DeepEqual(f.AllowedDomains, []string{"docs.example.com"}) || !reflect.DeepEqual(s.BlockedDomains, []string{"example.org/guide"}) {
+			t.Fatalf("configs: %+v", configs)
+		}
+		if l := s.UserLocation; l.City != "Test City" || l.Country != "US" || l.Region != "West" || l.Timezone != "UTC" || l.Type != "approximate" {
+			t.Errorf("location: %+v", l)
+		}
 	}
 }

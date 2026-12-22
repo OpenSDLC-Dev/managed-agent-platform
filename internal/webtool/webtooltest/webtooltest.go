@@ -62,7 +62,7 @@ func RunSearcherContract(t *testing.T, b SearcherBackend) {
 		}
 		body, ct := b.Render(hits)
 		srv := serve(t, http.StatusOK, body, ct)
-		got, err := b.New(srv.URL, contractKey).Search(context.Background(), "q")
+		got, err := b.New(srv.URL, contractKey).Search(context.Background(), webtool.SearchRequest{Query: "q"})
 		if err != nil {
 			t.Fatalf("Search: %v", err)
 		}
@@ -74,7 +74,7 @@ func RunSearcherContract(t *testing.T, b SearcherBackend) {
 	t.Run("an empty result set is an answer, not an error", func(t *testing.T) {
 		body, ct := b.Render(nil)
 		srv := serve(t, http.StatusOK, body, ct)
-		got, err := b.New(srv.URL, contractKey).Search(context.Background(), "q")
+		got, err := b.New(srv.URL, contractKey).Search(context.Background(), webtool.SearchRequest{Query: "q"})
 		if err != nil {
 			t.Fatalf("Search: %v", err)
 		}
@@ -86,7 +86,7 @@ func RunSearcherContract(t *testing.T, b SearcherBackend) {
 	t.Run("an endpoint failure is an error without the credential", func(t *testing.T) {
 		srv := serve(t, http.StatusInternalServerError,
 			"upstream exploded holding "+contractKey, "text/plain")
-		_, err := b.New(srv.URL, contractKey).Search(context.Background(), "q")
+		_, err := b.New(srv.URL, contractKey).Search(context.Background(), webtool.SearchRequest{Query: "q"})
 		if err == nil {
 			t.Fatal("an endpoint 500 did not surface as an error")
 		}
@@ -106,7 +106,7 @@ func RunSearcherContract(t *testing.T, b SearcherBackend) {
 			body += strings.Repeat(" ", pad)
 		}
 		srv := serve(t, http.StatusOK, body, ct)
-		if _, err := b.New(srv.URL, contractKey).Search(context.Background(), "q"); err == nil {
+		if _, err := b.New(srv.URL, contractKey).Search(context.Background(), webtool.SearchRequest{Query: "q"}); err == nil {
 			t.Fatal("a response past MaxContentBytes did not surface as an error")
 		}
 	})
@@ -116,7 +116,7 @@ func RunSearcherContract(t *testing.T, b SearcherBackend) {
 		srv := serve(t, http.StatusOK, body, ct)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err := b.New(srv.URL, contractKey).Search(ctx, "q")
+		_, err := b.New(srv.URL, contractKey).Search(ctx, webtool.SearchRequest{Query: "q"})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want one wrapping context.Canceled", err)
 		}
@@ -128,7 +128,7 @@ func RunSearcherContract(t *testing.T, b SearcherBackend) {
 		// without one — this subtest exists to catch exactly that.
 		body, _ := b.Render([]webtool.SearchResult{{Title: "t", URL: "https://a.example/", Content: "c"}})
 		srv := serveTorn(t, body)
-		if _, err := b.New(srv.URL, contractKey).Search(context.Background(), "q"); err == nil {
+		if _, err := b.New(srv.URL, contractKey).Search(context.Background(), webtool.SearchRequest{Query: "q"}); err == nil {
 			t.Fatal("a mid-body connection close did not surface as an error")
 		}
 	})

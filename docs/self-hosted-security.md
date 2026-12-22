@@ -784,6 +784,13 @@ at the executor's own network, or by the backend endpoints you configure
 ([#47](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/47),
 [#225](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/225)).
 
+An agent can narrow that policy with `allowed_domains` or `blocked_domains`
+on each web tool. A bare agent entry covers the named host and its subdomains.
+Search can also match a path and its descendants. The executor applies these
+filters to the returned hits. A blocked fetch never reaches the reader.
+Of the optional `user_location` fields, only a supported country is forwarded
+to the search service. The original query stays unchanged.
+
 **MCP is the second egress path that does not leave the sandbox, and it is the
 one most easily missed.** A session's MCP servers are dialled **from the
 executor process**, with no sandbox involved, on `cloud` and `self_hosted`

@@ -577,6 +577,9 @@ func TestSessionUsageRendersActiveSeconds(t *testing.T) {
 	}
 	_, got := s.do(http.MethodGet, "/v1/sessions/"+id, nil)
 	usage, _ := got["usage"].(map[string]any)
+	if counters, ok := usage["server_tool_use"].(map[string]any); !ok || counters["web_fetch_requests"] != float64(0) || counters["web_search_requests"] != float64(0) {
+		t.Errorf("unused server tools = %v", counters)
+	}
 	if usage["active_seconds"] != 4.25 {
 		t.Errorf("GET usage.active_seconds = %v, want 4.25", usage["active_seconds"])
 	}

@@ -155,6 +155,7 @@ internal/executor/reaper.go.classifyForReap	79efadefbe7f6157	Host-wide sandbox r
 internal/executor/repos.go.emitRepoCloneError	1392141367b30198	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/repos.go.repoToken	d0f1b985d1c50341	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/reposkills.go.recordRepoSkills	21193ac8c3037a0e	The executor claim fixes the session and environment for its output, events and resource credentials.
+internal/executor/webpolicy.go.threadWebPolicies	8a505ebbc8bd785d cd4aef682cdce9dd	The executor reads the claimed session snapshot or a child agent matching both the claimed session and the issuing thread.
 internal/executor/webprovenance.go.webFetchSource	a1647fe051bfb062	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/gatetoken/gatetoken.go	de9e56d9587e6c8c	Internal credential lifecycle is keyed by its owning session, claim or generation.
 internal/gatetoken/gatetoken.go.Authenticate	d46064bfca1836e8	Hash authentication resolves a machine credential and its owning session.

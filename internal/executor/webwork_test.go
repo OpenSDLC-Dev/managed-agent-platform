@@ -49,6 +49,10 @@ func webHarness(t *testing.T, searchBody, fetchBody string) *harness {
 // agent.tool_use intents and one web_exec item, one transaction.
 func (h *harness) suspendWeb(t *testing.T, uses ...string) []domain.Event {
 	t.Helper()
+	// pgtest starts with no tools. A real web call comes from a configured toolset.
+	if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resolved_agent=jsonb_set(resolved_agent,'{tools}','[{"type":"agent_toolset_20260401"}]') WHERE id=$1 AND resolved_agent->'tools'='[]'`, h.sid.String()); err != nil {
+		t.Fatal(err)
+	}
 	var evs []events.NewEvent
 	for _, u := range uses {
 		evs = append(evs, events.NewEvent{Type: domain.EventAgentToolUse, Payload: json.RawMessage(u)})
@@ -279,6 +283,10 @@ func TestWebFetchAnswersWithDocumentBlock(t *testing.T) {
 	if err := h.pool.QueryRow(t.Context(), `SELECT fetches FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''`, h.sid.String()).Scan(&fetches); err != nil || fetches != 1 {
 		t.Fatalf("web fetch usage = %d, %v", fetches, err)
 	}
+	var count int
+	if err := h.pool.QueryRow(t.Context(), `SELECT (usage->'server_tool_use'->>'web_fetch_requests')::int FROM sessions WHERE id=$1`, h.sid.String()).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("public fetch count = %d, %v", count, err)
+	}
 	if len(r.Content) != 1 || r.Content[0].Type != "document" {
 		t.Fatalf("content = %+v, want one document block", r.Content)
 	}
@@ -453,7 +461,7 @@ func TestWebToolBadInputAnswersIsError(t *testing.T) {
 // jina adapter re-validates URL schemes.
 type stubSearcher struct{ hits []webtool.SearchResult }
 
-func (s stubSearcher) Search(context.Context, string) ([]webtool.SearchResult, error) {
+func (s stubSearcher) Search(context.Context, webtool.SearchRequest) ([]webtool.SearchResult, error) {
 	return s.hits, nil
 }
 
@@ -474,7 +482,7 @@ func TestWebSearchDropsAHitWhoseMetadataBustsTheBudget(t *testing.T) {
 		{Title: "small", URL: "https://small.example/", Content: "snippet"},
 	}}}
 
-	res := e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: json.RawMessage(`{"query":"golang"}`)})
+	res := e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: json.RawMessage(`{"query":"golang"}`)}, toolset.WebOptions{})
 
 	if res.IsError {
 		t.Fatalf("result = %+v, want a non-error answer", res)
@@ -487,7 +495,7 @@ func TestWebSearchDropsAHitWhoseMetadataBustsTheBudget(t *testing.T) {
 // countingSearcher records whether the executor reached the backend at all.
 type countingSearcher struct{ calls int }
 
-func (s *countingSearcher) Search(context.Context, string) ([]webtool.SearchResult, error) {
+func (s *countingSearcher) Search(context.Context, webtool.SearchRequest) ([]webtool.SearchResult, error) {
 	s.calls++
 	return []webtool.SearchResult{{Title: "t", URL: "https://example.com/", Content: "c"}}, nil
 }
@@ -517,7 +525,7 @@ func TestWebSearchHoldsTheSchemasMinimumQueryLength(t *testing.T) {
 		e := &Executor{searcher: s}
 		in, _ := json.Marshal(map[string]string{"query": tc.query})
 
-		res := e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: in})
+		res := e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: in}, toolset.WebOptions{})
 
 		if tc.ok {
 			if res.IsError || s.calls != 1 {
@@ -538,7 +546,7 @@ func TestWebFetchRejectsNonHTTPSchemesBeforeTheFetch(t *testing.T) {
 	f := &recordingFetcher{}
 	e := &Executor{fetcher: f}
 
-	res := e.runWebTool(context.Background(), "", toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"file:///etc/passwd"}`)})
+	res := e.runWebTool(context.Background(), "", toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"file:///etc/passwd"}`)}, toolset.WebOptions{})
 
 	if !res.IsError || !strings.Contains(res.Content, "http or https") {
 		t.Fatalf("result = %+v, want is_error naming the http-or-https requirement", res)
@@ -554,7 +562,7 @@ func TestWebFetchHandsTheAdapterTheTrimmedURL(t *testing.T) {
 	h.exec.fetcher = f
 	h.userSays(t, "https://example.com/page")
 
-	res := h.exec.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"  https://example.com/page  "}`)})
+	res := h.exec.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"  https://example.com/page  "}`)}, toolset.WebOptions{})
 
 	if res.IsError {
 		t.Fatalf("result = %+v, want a non-error answer", res)
@@ -671,7 +679,7 @@ func TestWebFetchOutsideAllowedDomainsAnswersIsError(t *testing.T) {
 	// Both provided, so only the allowlist decides.
 	h.userSays(t, "https://evil.test/x and https://docs.example.com/page")
 
-	denied := e.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"https://evil.test/x"}`)})
+	denied := e.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"https://evil.test/x"}`)}, toolset.WebOptions{})
 	if !denied.IsError || !strings.Contains(denied.Content, "allowed domains") {
 		t.Fatalf("denied result = %+v, want is_error naming the allowlist", denied)
 	}
@@ -679,7 +687,7 @@ func TestWebFetchOutsideAllowedDomainsAnswersIsError(t *testing.T) {
 		t.Errorf("fetcher calls = %d, want 0 — a denied host must never be fetched", f.calls)
 	}
 
-	allowed := e.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"https://docs.example.com/page"}`)})
+	allowed := e.runWebTool(context.Background(), h.sid, toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"https://docs.example.com/page"}`)}, toolset.WebOptions{})
 	if allowed.IsError || f.calls != 1 {
 		t.Errorf("allowed result = %+v (fetcher calls %d), want a fetch of the in-list host", allowed, f.calls)
 	}
@@ -694,7 +702,7 @@ func TestWebSearchFiltersHitsOutsideAllowedDomains(t *testing.T) {
 		webAllowed: egress.NewHostSet([]string{"*.example.com"}),
 	}
 
-	res := e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: json.RawMessage(`{"query":"golang"}`)})
+	res := e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: json.RawMessage(`{"query":"golang"}`)}, toolset.WebOptions{})
 
 	if res.IsError {
 		t.Fatalf("result = %+v, want a non-error answer", res)
@@ -706,7 +714,7 @@ func TestWebSearchFiltersHitsOutsideAllowedDomains(t *testing.T) {
 	// Every hit outside the list answers as the documented zero-hit shape, so
 	// the model reads an outcome, not an error.
 	e.searcher = stubSearcher{hits: []webtool.SearchResult{{Title: "out", URL: "https://evil.test/b", Content: "x"}}}
-	res = e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: json.RawMessage(`{"query":"golang"}`)})
+	res = e.runWebTool(context.Background(), "", toolUse{name: "web_search", input: json.RawMessage(`{"query":"golang"}`)}, toolset.WebOptions{})
 	if res.IsError || res.Content != "No results found." {
 		t.Errorf("all-filtered result = %+v, want the zero-hit text answer", res)
 	}
@@ -781,5 +789,155 @@ func TestAStalledWebPassKeepsTheCallsItPaidFor(t *testing.T) {
 	}
 	if n := h.liveOf(t, queue.ModelTurn); n != 0 {
 		t.Errorf("live model_turn = %d, want 0 (a call is still unanswered)", n)
+	}
+}
+
+func TestWebDomainsPerThread(t *testing.T) {
+	h := webHarness(t, "", "")
+	child := h.childThread(t, "running")
+	const mainTools = `[{"type":"agent_toolset_20260401","configs":[
+ {"name":"web_search","allowed_domains":["Docs.Example.com/guide"]},
+ {"name":"web_fetch","blocked_domains":["example.com"]}]}]`
+	const childTools = `[{"type":"agent_toolset_20260401","configs":[
+ {"name":"web_search","blocked_domains":["docs.example.com/guide"]},
+ {"name":"web_fetch","allowed_domains":["docs.example.com"],"max_content_tokens":2}]}]`
+	if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resolved_agent=jsonb_set(resolved_agent,'{tools}',$2::jsonb) WHERE id=$1`, h.sid.String(), mainTools); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(t.Context(), `UPDATE session_threads SET agent=jsonb_set(agent,'{tools}',$2::jsonb) WHERE id=$1`, child.String(), childTools); err != nil {
+		t.Fatal(err)
+	}
+	const inside = "https://sub.docs.example.com/guide/page?q=1"
+	const outside = "https://docs.example.com/guided"
+	h.exec.webAllowed = egress.NewHostSet([]string{"*.example.com"})
+	h.exec.searcher = stubSearcher{[]webtool.SearchResult{
+		{URL: inside}, {URL: outside}, {URL: "https://notexample.com/guide"}, {URL: "bad url"}}}
+	f := &recordingFetcher{}
+	h.exec.fetcher = f
+	h.userSays(t, "Read "+inside+" and https://example.com/page")
+	primary := h.suspendWeb(t, searchUse("search"), fetchUse(inside), fetchUse("https://outside.test/url"))
+	cs := h.appendOn(t, child, domain.EventAgentToolUse, searchUse("search"))
+	cf := h.appendOn(t, child, domain.EventAgentToolUse, fetchUse(inside))
+	denied := h.appendOn(t, child, domain.EventAgentToolUse, fetchUse("https://other.example.com/page"))
+	h.stepOnce(t)
+	byID := map[string]resultBody{}
+	for _, r := range h.toolResults(t) {
+		byID[r.ToolUseID] = r
+	}
+	if len(byID) != 6 {
+		t.Fatalf("results = %v", byID)
+	}
+	for id, want := range map[domain.ID]string{primary[0].ID: inside, cs: outside} {
+		r := byID[id.String()]
+		if r.IsError || len(r.Content) != 1 || r.Content[0].Type != "search_result" || r.Content[0].Source.OfString != want {
+			t.Errorf("search %s: %+v", id, r)
+		}
+	}
+	for id, reason := range map[domain.ID]string{
+		primary[1].ID: "Web fetch error: url_not_allowed — sub.docs.example.com is a domain this agent is blocked from fetching (blocked_domains). Retrying this or other URLs on that domain will not work.",
+		primary[2].ID: "WEBTOOL_ALLOWED_DOMAINS", denied: "(allowed_domains)"} {
+		r := byID[id.String()]
+		if !r.IsError || len(r.Content) != 1 || !strings.Contains(r.Content[0].Text, reason) {
+			t.Errorf("refusal %s: %+v", id, r)
+		}
+	}
+	if r := byID[cf.String()]; r.IsError || len(r.Content) != 1 || r.Content[0].Type != "document" || r.Content[0].Source.Data != "pa" || f.calls != 1 || f.lastURL != inside {
+		t.Errorf("fetch %v, provider %+v", r, f)
+	}
+	var searches int
+	if err := h.pool.QueryRow(t.Context(), `SELECT searches FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''`, h.sid.String()).Scan(&searches); err != nil || searches != 2 {
+		t.Fatalf("search usages = %d, %v", searches, err)
+	}
+}
+
+func TestWebDomainsFenceAllSearchHits(t *testing.T) {
+	h := webHarness(t, `{"results":[{"title":"not allowed","url":"https://a.notexample.com/path"}]}`, "")
+	if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resolved_agent=jsonb_set(resolved_agent,'{tools}','[{"type":"agent_toolset_20260401","configs":[{"name":"web_search","allowed_domains":["example.com"]}]}]') WHERE id=$1`, h.sid.String()); err != nil {
+		t.Fatal(err)
+	}
+	h.suspendWeb(t, searchUse("search"))
+	h.stepOnce(t)
+	results := h.toolResults(t)
+	if len(results) != 1 || results[0].IsError || len(results[0].Content) != 1 || results[0].Content[0].Text != "No results found." {
+		t.Fatalf("filtered: %v", results)
+	}
+	var searches int
+	if err := h.pool.QueryRow(t.Context(), `SELECT searches FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''`, h.sid.String()).Scan(&searches); err != nil || searches != 1 {
+		t.Fatalf("successful empty search usage: %d %v", searches, err)
+	}
+}
+
+func TestWebFetchContentBudget(t *testing.T) {
+	const text = "中😸word"
+	h := webHarness(t, "", text)
+	h.userSays(t, "https://example.com/page")
+	u := toolUse{name: "web_fetch", input: json.RawMessage(`{"url":"https://example.com/page"}`)}
+	for cap, want := range map[int64]string{0: text, 1: "", 2: "", 3: "中", 6: "中", 7: "中😸", 8: "中😸w", 11: text, 1<<63 - 1: text} {
+		got := h.exec.runWebTool(t.Context(), h.sid, u, toolset.WebOptions{MaxContentTokens: cap})
+		if want == "" {
+			if got.IsError || got.Document != nil || got.Content != toolset.NoOutput {
+				t.Errorf("limit %d: %+v, want empty-output text", cap, got)
+			}
+			continue
+		}
+		if got.IsError || got.Document == nil || got.Document.Source.Data != want {
+			t.Errorf("limit %d: %+v, want %q", cap, got, want)
+		}
+	}
+}
+
+type locationSearcher struct{ request webtool.SearchRequest }
+
+func (s *locationSearcher) Search(_ context.Context, req webtool.SearchRequest) ([]webtool.SearchResult, error) {
+	s.request = req
+	return nil, nil
+}
+
+func TestWebSearchLocation(t *testing.T) {
+	h := webHarness(t, "", "")
+	const configs = `[{"type":"agent_toolset_20260401","configs":[{"name":"web_search","user_location":{"type":"approximate","country":"GB","city":"Test City","region":"Test Region","timezone":"Europe/London"}}]}]`
+	if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resolved_agent=jsonb_set(resolved_agent,'{tools}',$2::jsonb) WHERE id=$1`, h.sid.String(), configs); err != nil {
+		t.Fatal(err)
+	}
+	s := &locationSearcher{}
+	h.exec.searcher = s
+	h.suspendWeb(t, searchUse("search"))
+	h.stepOnce(t)
+	if s.request != (webtool.SearchRequest{Query: "search", Country: "GB"}) {
+		t.Errorf("provider request = %+v", s.request)
+	}
+}
+
+func TestWebFetchNoCompleteCharacter(t *testing.T) {
+	const url = "https://example.com/page"
+	const tools = `[{"type":"agent_toolset_20260401","configs":[{"name":"web_fetch","max_content_tokens":2}]}]`
+	for _, tc := range []struct{ name, body string }{
+		{"first CJK character", "中tail"},
+		{"first emoji", "😸tail"},
+		{"empty page", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := webHarness(t, "", tc.body)
+			if _, err := h.pool.Exec(t.Context(), `UPDATE sessions SET resolved_agent=jsonb_set(resolved_agent,'{tools}',$2::jsonb) WHERE id=$1`, h.sid.String(), tools); err != nil {
+				t.Fatal(err)
+			}
+			h.userSays(t, url)
+			h.suspendWeb(t, fetchUse(url))
+			h.stepOnce(t)
+			results := h.toolResults(t)
+			if len(results) != 1 || results[0].IsError || len(results[0].Content) != 1 {
+				t.Fatalf("unexpected fetch result: %+v", results)
+			}
+			block := results[0].Content[0]
+			if block.Type != "text" || block.Text != toolset.NoOutput || block.JSON.Source.Valid() || block.JSON.Title.Valid() {
+				t.Fatalf("expected only an empty-output text block, got %s", block.RawJSON())
+			}
+			var internal, public int
+			if err := h.pool.QueryRow(t.Context(), `SELECT c.fetches, (s.usage->'server_tool_use'->>'web_fetch_requests')::int
+              FROM sessions s JOIN session_cost_totals c ON c.session_id=s.id AND c.scope_thread=''
+              WHERE s.id=$1`, h.sid.String()).Scan(&internal, &public); err != nil || internal != 1 || public != 0 {
+				t.Fatalf("internal %d, public %d, err %v", internal, public, err)
+			}
+		})
 	}
 }

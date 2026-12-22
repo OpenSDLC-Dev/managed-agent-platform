@@ -59,7 +59,7 @@ func TestSearchRequestShape(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	// The trailing slash on the base URL must not double up in the path.
-	if _, err := tavily.New(srv.URL+"/", "tvly-k1").Search(context.Background(), "how do magnets work"); err != nil {
+	if _, err := tavily.New(srv.URL+"/", "tvly-k1").Search(context.Background(), webtool.SearchRequest{Query: "how do magnets work"}); err != nil {
 		t.Fatalf("Search: %v", err)
 	}
 	if method != http.MethodPost || path != "/search" {
@@ -93,7 +93,7 @@ func TestSearchCapsTheHitCount(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	hits, err := tavily.New(srv.URL, "k").Search(context.Background(), "q")
+	hits, err := tavily.New(srv.URL, "k").Search(context.Background(), webtool.SearchRequest{Query: "q"})
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestSearchRejectsMalformedJSON(t *testing.T) {
 		w.Write([]byte("not json"))
 	}))
 	t.Cleanup(srv.Close)
-	if _, err := tavily.New(srv.URL, "k").Search(context.Background(), "q"); err == nil {
+	if _, err := tavily.New(srv.URL, "k").Search(context.Background(), webtool.SearchRequest{Query: "q"}); err == nil {
 		t.Fatal("a malformed response body did not surface as an error")
 	}
 }
@@ -119,7 +119,7 @@ func TestDefaultBaseURL(t *testing.T) {
 }
 
 func TestSearchRejectsUnusableBaseURL(t *testing.T) {
-	if _, err := tavily.New(":not-a-url", "k").Search(context.Background(), "q"); err == nil {
+	if _, err := tavily.New(":not-a-url", "k").Search(context.Background(), webtool.SearchRequest{Query: "q"}); err == nil {
 		t.Fatal("an unusable base URL did not surface as an error")
 	}
 }
@@ -132,10 +132,43 @@ func TestSearchDoesNotFollowRedirects(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	if _, err := tavily.New(srv.URL, "k").Search(context.Background(), "q"); err == nil {
+	if _, err := tavily.New(srv.URL, "k").Search(context.Background(), webtool.SearchRequest{Query: "q"}); err == nil {
 		t.Fatal("Search followed a redirect to success, want an HTTP error")
 	}
 	if hits != 1 {
 		t.Errorf("backend requests = %d, want 1 (the redirect not followed)", hits)
+	}
+}
+
+func TestSearchCountryPreference(t *testing.T) {
+	for code, country := range map[string]string{"US": "united states", "CN": "china", "GB": "united kingdom", "KR": "south korea", "CZ": "czech republic", "AQ": "", "ZZ": "", "": ""} {
+		t.Run(code, func(t *testing.T) {
+			const q = "where is Test City?"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				if req["query"] != q || req["max_results"] != float64(tavily.MaxResults) {
+					t.Errorf("search request = %v", req)
+				}
+				delete(req, "query")
+				delete(req, "max_results")
+				if country != "" {
+					if req["country"] != country {
+						t.Errorf("preference = %v, want %q", req, country)
+					}
+					delete(req, "country")
+				}
+				if len(req) != 0 {
+					t.Errorf("unexpected provider parameters: %v", req)
+				}
+				w.Write([]byte(`{"results":[]}`))
+			}))
+			defer srv.Close()
+			if _, err := tavily.New(srv.URL, "k").Search(t.Context(), webtool.SearchRequest{Query: q, Country: code}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

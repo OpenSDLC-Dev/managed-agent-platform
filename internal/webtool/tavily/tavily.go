@@ -60,8 +60,12 @@ func New(baseURL, key string) *Client {
 }
 
 // Search runs one Tavily search and maps its hits in order.
-func (c *Client) Search(ctx context.Context, query string) ([]webtool.SearchResult, error) {
-	body, err := json.Marshal(map[string]any{"query": query, "max_results": MaxResults})
+func (c *Client) Search(ctx context.Context, search webtool.SearchRequest) ([]webtool.SearchResult, error) {
+	body, err := json.Marshal(struct {
+		Query      string `json:"query"`
+		MaxResults int    `json:"max_results"`
+		Country    string `json:"country,omitempty"`
+	}{Query: search.Query, MaxResults: MaxResults, Country: countryNames[search.Country]})
 	if err != nil {
 		return nil, fmt.Errorf("tavily search: encoding request: %w", err)
 	}

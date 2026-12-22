@@ -396,3 +396,34 @@ func TestTracingMiddlewareContinuesRemoteTrace(t *testing.T) {
 		t.Errorf("span name = %q", span.Name())
 	}
 }
+
+func TestWebFetchPublicUsageForOldSessionsAndEvents(t *testing.T) {
+	const stored = `{"server_tool_use":{"web_fetch_requests":2,"web_search_requests":3,"future":9007199254740993},"other":123456789123456789}`
+	u, err := readUsage([]byte(stored))
+	if err != nil || u.ServerToolUse.WebFetchRequests != 0 || u.ServerToolUse.WebSearchRequests != 3 {
+		t.Fatalf("session usage %+v, %v", u, err)
+	}
+	payload := `{"usage":` + stored + `}`
+	ev := domain.Event{Type: domain.EventSessionUsage, Body: json.RawMessage(payload)}
+	wire, err := eventWire(ev, events.ScopeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{`"web_fetch_requests":0`, `"web_search_requests":3`, `"future":9007199254740993`, `"other":123456789123456789`} {
+		if !strings.Contains(string(wire), part) {
+			t.Errorf("missing %s in %s", part, wire)
+		}
+	}
+	if string(ev.Body) != payload {
+		t.Error("changed stored event")
+	}
+	empty, err := eventWire(domain.Event{Type: domain.EventSessionUsage, Body: json.RawMessage(`{"usage":{"output_tokens":20}}`)}, events.ScopeSession)
+	if err != nil || !strings.Contains(string(empty), `"web_fetch_requests":0`) || !strings.Contains(string(empty), `"web_search_requests":0`) {
+		t.Errorf("zero usage: %s, %v", empty, err)
+	}
+	ev.Type = domain.EventUserMessage
+	wire, err = eventWire(ev, events.ScopeSession)
+	if err != nil || !strings.Contains(string(wire), `"web_fetch_requests":2`) {
+		t.Errorf("non-usage event: %s, %v", wire, err)
+	}
+}
