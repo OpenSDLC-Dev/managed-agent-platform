@@ -1015,6 +1015,7 @@ func TestWorkLifecycleRoutesScopeAndMethod(t *testing.T) {
 		{http.MethodPost, base + "/ack"},
 		{http.MethodPost, base + "/heartbeat?expected_last_heartbeat=NO_HEARTBEAT"},
 		{http.MethodPost, base + "/stop"},
+		{http.MethodGet, base + "/stop-status?session_id=" + sessionID},
 	} {
 		res, body, _ := s.workReq(t, tc.method, tc.path, otherKey, nil)
 		wantErr(t, res.StatusCode, body, http.StatusForbidden, "permission_error")
@@ -1026,6 +1027,7 @@ func TestWorkLifecycleRoutesScopeAndMethod(t *testing.T) {
 		{http.MethodGet, base + "/ack"},
 		{http.MethodGet, base + "/heartbeat"},
 		{http.MethodGet, base + "/stop"},
+		{http.MethodPost, base + "/stop-status?session_id=" + sessionID},
 	} {
 		res, body, _ := s.workReq(t, tc.method, tc.path, key, nil)
 		wantErr(t, res.StatusCode, body, http.StatusMethodNotAllowed, "invalid_request_error")

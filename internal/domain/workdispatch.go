@@ -8,3 +8,11 @@ const WorkDispatchVersion = "v1"
 type WorkToolStart struct {
 	ToolUseID ID `json:"tool_use_id"`
 }
+
+// WorkStopStatus binds a stop check to the exact handout the worker knows.
+type WorkStopStatus struct {
+	ID            ID   `json:"id"`
+	EnvironmentID ID   `json:"environment_id"`
+	SessionID     ID   `json:"session_id"`
+	Stopping      bool `json:"stopping"`
+}

@@ -13,6 +13,32 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// A 409 on tool-start can mean either a stop or a lost claim. Expose only
+// the stop bit for an acknowledged handout and the IDs the caller supplied.
+func (s *server) workerStopStatus(r *http.Request) (any, error) {
+	envID, wid, err := s.workScope(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkWorkID(wid); err != nil {
+		return nil, err
+	}
+	q, err := queryValues(r)
+	if err != nil {
+		return nil, err
+	}
+	ids := q["session_id"]
+	if len(q) != 1 || len(ids) != 1 || !domain.WellFormedID(ids[0], domain.PrefixSession) {
+		return nil, errInvalid("expected only one valid session_id")
+	}
+	sid := domain.ID(ids[0])
+	stopping, err := s.queue.DispatchStopping(r.Context(), envID, wid, sid)
+	if err != nil {
+		return nil, mapWorkErr(err)
+	}
+	return domain.WorkStopStatus{ID: wid, EnvironmentID: envID, SessionID: sid, Stopping: stopping}, nil
+}
+
 // A worker that acknowledged the negotiated protocol must obtain a receipt
 // before each effect. A lost receipt can pause a call that never started.
 func (s *server) startWorkerTool(r *http.Request) (any, error) {

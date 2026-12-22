@@ -100,6 +100,20 @@ func (q *Queue) HasUndrainedWork(ctx context.Context, envID domain.ID) (bool, er
 	return undrained, nil
 }
 
+// DispatchStopping checks a negotiated handout after a tool-start conflict.
+// Do not renew a disputed lease. A replacement gets a different work ID.
+func (q *Queue) DispatchStopping(ctx context.Context, envID, workID, sid domain.ID) (bool, error) {
+	var stopping bool
+	err := q.pool.QueryRow(ctx, `SELECT state='stopping' FROM work_items
+ WHERE id=$1 AND environment_id=$2 AND session_id=$3 AND workspace_id=$4
+ AND dispatch_work_id=id AND acknowledged_at IS NOT NULL`+workAPIScope,
+		workID, envID, sid, workspace.ID(ctx)).Scan(&stopping)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrWorkNotFound
+	}
+	return stopping, err
+}
+
 // GetWork returns one work item visible to the work API (see workAPIScope), or
 // ErrWorkNotFound.
 func (q *Queue) GetWork(ctx context.Context, envID, workID domain.ID) (*Work, error) {
