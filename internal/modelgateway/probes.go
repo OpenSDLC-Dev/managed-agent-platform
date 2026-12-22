@@ -229,6 +229,23 @@ func (p prober) test(ctx context.Context, d store.Deployment, prov store.Provide
 		res.Error = &admin.ProbeError{Type: "api_error", Message: err.Error()}
 		return res
 	}
+	space := workspace.ID(ctx)
+	if space == "" {
+		space = workspace.Default
+	}
+	_, requireCNY, admissionErr := p.h.withinSpend(r, space, []catalog.Attempt{at})
+	if admissionErr != nil {
+		res.Error = &admin.ProbeError{Type: admissionErr.typ, Message: admissionErr.msg}
+		return res
+	}
+	quote, err := p.h.cfg.Store.QuoteDeployment(ctx, d.ID, requireCNY)
+	if err != nil {
+		res.Error = &admin.ProbeError{Type: "api_error", Message: "model pricing check failed"}
+		if errors.Is(err, store.ErrUnpriced) {
+			res.Error = &admin.ProbeError{Type: "invalid_request_error", Message: missingSpendPrice}
+		}
+		return res
+	}
 	f, _ := p.h.tracedAttempt(discard{http.Header{}}, r, cl, at, false)
 	latency := time.Since(start)
 	ms := latency.Milliseconds()
@@ -256,11 +273,7 @@ func (p prober) test(ctx context.Context, d store.Deployment, prov store.Provide
 	if t := out.tokens; t != nil {
 		res.Usage = &admin.TestUsage{InputTokens: t.Input, OutputTokens: t.Output, CacheWriteTokens: t.CacheWrite, CacheReadTokens: t.CacheRead}
 	}
-	space := workspace.ID(ctx)
-	if space == "" {
-		space = workspace.Default
-	}
-	u := store.Usage{WorkspaceID: space, RequestID: requestID(r), Model: d.UpstreamModel, DeploymentID: d.ID, CredentialID: c.ID,
+	u := store.Usage{Quote: quote, WorkspaceID: space, RequestID: requestID(r), Model: d.UpstreamModel, DeploymentID: d.ID, CredentialID: c.ID,
 		Protocol: string(in), Endpoint: testEndpoint, Status: status, ErrorType: ledgerText(errType), Tokens: out.tokens, Latency: latency}
 	if id := admin.PrincipalID(ctx); id != "" {
 		u.PrincipalID = id

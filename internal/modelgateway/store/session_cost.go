@@ -16,9 +16,10 @@ type SessionCall struct {
 }
 
 // AdmitSessionAttempt serializes model admission against sibling settlements
-// and cap writes. Only the authenticated claim supplies these identifiers.
-func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request, dep string) (bool, error) {
-	var allowed bool
+// and cap writes. A nil quote means admission was denied. Only the
+// authenticated claim supplies these identifiers.
+func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request, dep string, requireCNY bool) (*PriceQuote, error) {
+	var quote *PriceQuote
 	err := pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
 		var cap *string
 		err := tx.QueryRow(ctx, `SELECT budget_minor FROM sessions WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, c.Workspace, c.Session).Scan(&cap)
@@ -52,11 +53,17 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 				return c.recordBudgetRefusal(ctx, tx)
 			}
 		}
-		allowed, err = sessioncost.Quote(ctx, tx, c.Workspace, c.Session, sessioncost.Thread(c.Session, c.Thread), sessioncost.CallID(c.Work, c.Generation), request, dep)
+		rates, err := sessioncost.Quote(ctx, tx, c.Workspace, c.Session, sessioncost.Thread(c.Session, c.Thread), sessioncost.CallID(c.Work, c.Generation), request, dep)
 		if err != nil {
 			return err
 		}
-		if !allowed && cap != nil {
+		if rates != nil {
+			// Reject an incomplete required quote in the same transaction that
+			// reserved the session price. The previous attempt stays intact.
+			quote, err = priceQuote(dep, *rates, requireCNY)
+			return err
+		}
+		if cap != nil {
 			tag, updateErr := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND EXISTS
 			    (SELECT FROM modelgateway.deployments WHERE id=$2 AND
 			    (price_currency<>sessions.billing_currency OR num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)<4))`, c.Session, dep)
@@ -69,7 +76,7 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 		}
 		return err
 	})
-	return allowed, err
+	return quote, err
 }
 
 // Persist the reason with this generation before replying. A cap edit can

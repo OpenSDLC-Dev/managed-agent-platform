@@ -1,5 +1,5 @@
 // Package sessioncost settles managed-session consumption using the serving
-// deployment's recorded tariff. Gateway's own usage ledger has separate terms.
+// deployment's recorded tariff. The gateway ledger uses the same model quote.
 package sessioncost
 
 import (
@@ -11,6 +11,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type DB interface {
@@ -101,11 +102,25 @@ func CloseRuntime(ctx context.Context, tx pgx.Tx, sid string, since, at time.Tim
 	return err
 }
 
+// ModelRates keeps the serving deployment's exact numeric values. A missing
+// price is different from a zero rate, including for cache reads and writes.
+type ModelRates struct {
+	Currency                             string
+	Input, Output, CacheWrite, CacheRead pgtype.Numeric
+}
+
+// ReadModelRates accepts the same column order for new and pinned rates.
+func ReadModelRates(row pgx.Row) (ModelRates, error) {
+	var r ModelRates
+	err := row.Scan(&r.Currency, &r.Input, &r.Output, &r.CacheWrite, &r.CacheRead)
+	return r, err
+}
+
 // Quote writes the actual upstream's exact decimal prices before the request.
 // An upstream refusal may reroute the still-unsettled call to another deployment.
-func Quote(ctx context.Context, tx pgx.Tx, space, sid, thread, call, request, dep string) (bool, error) {
-	var allowed bool
-	err := tx.QueryRow(ctx, `WITH rate AS (
+// A nil quote means the attempt is not admitted.
+func Quote(ctx context.Context, tx pgx.Tx, space, sid, thread, call, request, dep string) (*ModelRates, error) {
+	row := tx.QueryRow(ctx, `WITH rate AS (
 	  SELECT jsonb_build_object('currency',price_currency,'input',price_input,'output',price_output,
 	         'cache_read',price_cache_read,'cache_write',price_cache_write,'deployment',id,
 	         'provider',provider_id,'model',upstream_model,'effective_at',updated_at) AS terms,
@@ -116,9 +131,17 @@ func Quote(ctx context.Context, tx pgx.Tx, space, sid, thread, call, request, de
 	  SELECT s.workspace_id,s.id,$3,'model',$4,r.terms,$6 FROM sessions s CROSS JOIN rate r
 	  WHERE s.workspace_id=$1 AND s.id=$2 AND (s.budget_minor IS NULL OR (r.complete AND r.price_currency=s.billing_currency))
 	  ON CONFLICT (session_id,kind,source_id) DO UPDATE SET rates=EXCLUDED.rates
-	    WHERE NOT session_cost_entries.settled AND session_cost_entries.gateway_request=EXCLUDED.gateway_request RETURNING 1
-	) SELECT EXISTS(SELECT FROM quoted)`, space, sid, thread, call, dep, request).Scan(&allowed)
-	return allowed, err
+	    WHERE NOT session_cost_entries.settled AND session_cost_entries.gateway_request=EXCLUDED.gateway_request RETURNING rates
+ ) SELECT rates->>'currency', (rates->>'input')::numeric, (rates->>'output')::numeric,
+          (rates->>'cache_write')::numeric, (rates->>'cache_read')::numeric FROM quoted`, space, sid, thread, call, dep, request)
+	rates, err := ReadModelRates(row)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rates, nil
 }
 
 // FinishModel records the actual serving gateway's observation. An event

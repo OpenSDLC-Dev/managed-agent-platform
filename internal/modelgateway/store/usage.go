@@ -33,6 +33,7 @@ type Tokens struct {
 // with the deployment's upstream id for its model and no alias: no inference
 // API key made it, and its tokens cost what a call's do.
 type Usage struct {
+	Quote        *PriceQuote // for settlement only, never returned by ListUsage
 	WorkspaceID  string
 	ID           int64
 	RequestID    string
@@ -49,7 +50,8 @@ type Usage struct {
 	Status       int    // the HTTP status the caller was given
 	ErrorType    string // the error the caller was given, "" when none
 	Tokens       *Tokens
-	Cost         *float64 // at the deployment's prices when written; nil with Tokens
+	Cost         *float64 // nil without tokens
+	CostCurrency *string  // nil on legacy rows or without a complete, denominated price
 	Latency      time.Duration
 	TTFT         time.Duration // zero when the answer was not streamed
 }
@@ -74,11 +76,23 @@ func (s *Store) exec(ctx context.Context, sql string, args ...any) error {
 // under the caller's deadline. They share the connection pool. All writes reuse
 // one database completion timestamp, including across minute/day boundaries.
 // Tokens feed the model window even if the ledger rejects the row.
-// Cost is computed here, at the prices the deployment has now, a
-// missing price costing nothing and missing tokens making no cost; it is
-// returned, nil when the row has none, was not written, or holds one no
-// float64 can.
+// Upstream requests carry their dispatch quote. A standalone ledger insert
+// without one takes a quote now. A missing rate costs nothing and missing
+// tokens make no cost. Only representable costs are returned as float64.
 func (s *Store) RecordUsage(ctx context.Context, u Usage) (*float64, error) {
+	q := u.Quote
+	if q == nil {
+		q = &PriceQuote{deployment: u.DeploymentID}
+		if u.Tokens != nil && u.DeploymentID != "" {
+			var err error
+			if q, err = s.QuoteDeployment(ctx, u.DeploymentID, false); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if q.deployment != u.DeploymentID {
+		return nil, errors.New("usage and price quote refer to different deployments")
+	}
 	var completed time.Time
 	if err := s.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&completed); err != nil {
 		return nil, err
@@ -112,13 +126,13 @@ func (s *Store) RecordUsage(ctx context.Context, u Usage) (*float64, error) {
 		WITH u AS (
 		  INSERT INTO modelgateway.usage (request_id, api_key_id, model, alias, deployment_id, credential_id,
 		      session_id, protocol, endpoint, status, error_type, input_tokens, output_tokens,
-		      cache_write_tokens, cache_read_tokens, cost, latency_us, ttft_us, principal_id, created_at, workspace_id)
+		      cache_write_tokens, cache_read_tokens, cost, latency_us, ttft_us, principal_id, created_at, workspace_id, cost_currency)
 		  SELECT $1, $2, $3, $4, $5, $6, NULLIF($7, ''), $8, $9, $10, NULLIF($11, ''),
 		         $12::bigint, $13::bigint, $14::bigint, $15::bigint,
-		         (coalesce(d.price_input, 0) * $12 + coalesce(d.price_output, 0) * $13
-		          + coalesce(d.price_cache_write, 0) * $14 + coalesce(d.price_cache_read, 0) * $15) / 1000000,
-		         $16, $17, NULLIF($18, ''), $19, $20
-		  FROM (VALUES (1)) one LEFT JOIN modelgateway.deployments d ON d.id = $5
+		         (coalesce($21::numeric, 0) * $12 + coalesce($22::numeric, 0) * $13
+		          + coalesce($23::numeric, 0) * $14 + coalesce($24::numeric, 0) * $15) * 0.000001,
+		         $16, $17, NULLIF($18, ''), $19, $20,
+		         CASE WHEN $12 IS NOT NULL THEN NULLIF($25::text,'') END
 		  RETURNING created_at, api_key_id, principal_id, alias, deployment_id, error_type, workspace_id,
 		            input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, cost
 		)
@@ -137,7 +151,8 @@ func (s *Store) RecordUsage(ctx context.Context, u Usage) (*float64, error) {
 		  cost = t.cost + EXCLUDED.cost
 		RETURNING (SELECT cost::text FROM u)`,
 			u.RequestID, u.APIKeyID, u.Model, u.Alias, u.DeploymentID, u.CredentialID, u.SessionID, u.Protocol,
-			u.Endpoint, u.Status, u.ErrorType, in, out, cw, cr, u.Latency.Microseconds(), ttft, u.PrincipalID, completed, u.WorkspaceID).Scan(&cost)
+			u.Endpoint, u.Status, u.ErrorType, in, out, cw, cr, u.Latency.Microseconds(), ttft, u.PrincipalID, completed, u.WorkspaceID,
+			q.rates.Input, q.rates.Output, q.rates.CacheWrite, q.rates.CacheRead, q.recordCurrency()).Scan(&cost)
 	})
 	windows.Wait()
 	windowErr := modelErr
@@ -193,7 +208,7 @@ func (s *Store) ListUsage(ctx context.Context, f UsageFilter, before int64, limi
 		SELECT id, request_id, created_at, api_key_id, model, alias, deployment_id, credential_id,
 		       coalesce(session_id, ''), protocol, endpoint, status, coalesce(error_type, ''),
 		       input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, cost::float8,
-		       latency_us, coalesce(ttft_us, 0), coalesce(principal_id, ''), workspace_id
+		       latency_us, coalesce(ttft_us, 0), coalesce(principal_id, ''), workspace_id, cost_currency
 		FROM modelgateway.usage
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY id DESC LIMIT $`+strconv.Itoa(len(args)), args...)
@@ -208,7 +223,7 @@ func (s *Store) ListUsage(ctx context.Context, f UsageFilter, before int64, limi
 		var latency, ttft int64
 		if err := rows.Scan(&u.ID, &u.RequestID, &u.CreatedAt, &u.APIKeyID, &u.Model, &u.Alias, &u.DeploymentID,
 			&u.CredentialID, &u.SessionID, &u.Protocol, &u.Endpoint, &u.Status, &u.ErrorType,
-			&in, &o, &cw, &cr, &u.Cost, &latency, &ttft, &u.PrincipalID, &u.WorkspaceID); err != nil {
+			&in, &o, &cw, &cr, &u.Cost, &latency, &ttft, &u.PrincipalID, &u.WorkspaceID, &u.CostCurrency); err != nil {
 			return nil, false, err
 		}
 		if in != nil {

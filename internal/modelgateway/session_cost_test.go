@@ -30,8 +30,8 @@ func TestLeaseExpiresWhileWaitingForSessionBillingLock(t *testing.T) {
 	}
 	finished := make(chan result, 1)
 	go func() {
-		ok, err := e.s.AdmitSessionAttempt(ctx, store.SessionCall{Workspace: "default", Session: item.SessionID.String(), Work: item.ID.String(), Generation: item.InferenceGeneration}, "waiting", dep.ID)
-		finished <- result{ok, err}
+		quote, err := e.s.AdmitSessionAttempt(ctx, store.SessionCall{Workspace: "default", Session: item.SessionID.String(), Work: item.ID.String(), Generation: item.InferenceGeneration}, "waiting", dep.ID, false)
+		finished <- result{quote != nil, err}
 	}()
 	poll := time.NewTicker(5 * time.Millisecond)
 	defer poll.Stop()
