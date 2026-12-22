@@ -54,9 +54,9 @@ func TestSkillUploadAndDownloadMetrics(t *testing.T) {
 	s := newTestServer(t)
 
 	created := s.createSkill(t) // one ok upload
-	ct, body := skillForm(t, nil, []upFile{{name: "SKILL.md", content: testSkillMD}})
+	ct, body := skillForm(t, nil, []upFile{{name: "README.md", content: testSkillMD}})
 	if status, _ := s.doForm("POST", "/v1/skills", ct, body); status != http.StatusBadRequest {
-		t.Fatalf("flat-basename upload = %d, want 400", status)
+		t.Fatalf("upload missing SKILL.md = %d, want 400", status)
 	}
 	id, _ := created["id"].(string)
 	version, _ := created["latest_version_id"].(string)

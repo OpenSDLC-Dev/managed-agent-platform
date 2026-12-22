@@ -138,8 +138,8 @@ func skillMD(name, description string) string {
 func TestFromFilesRejects(t *testing.T) {
 	huge := make([]byte, MaxTotalBytes+1)
 	cases := map[string][]File{
-		"Empty":        {},
-		"FlatBasename": {{Path: "SKILL.md", Data: []byte(goodSkillMD)}},
+		"Empty":           {},
+		"FlatWithoutName": {{Path: "SKILL.md", Data: []byte("---\ndescription: d\n---\n")}},
 		"MixedTopLevelDirs": {
 			{Path: "a/SKILL.md", Data: []byte(skillMD("a", "d"))},
 			{Path: "b/notes.md", Data: []byte("x")},
@@ -150,13 +150,15 @@ func TestFromFilesRejects(t *testing.T) {
 			{Path: "financial-skill/SKILL.md", Data: []byte(goodSkillMD)},
 			{Path: "financial-skill/SKILL.md", Data: []byte(goodSkillMD)},
 		},
-		"DotDotSegment":         {{Path: "financial-skill/../SKILL.md", Data: []byte(goodSkillMD)}},
-		"AbsolutePath":          {{Path: "/financial-skill/SKILL.md", Data: []byte(goodSkillMD)}},
-		"Backslash":             {{Path: `financial-skill\SKILL.md`, Data: []byte(goodSkillMD)}},
-		"EmptySegment":          {{Path: "financial-skill//SKILL.md", Data: []byte(goodSkillMD)}},
-		"TrailingSlash":         {{Path: "financial-skill/SKILL.md/", Data: []byte(goodSkillMD)}},
-		"OversizedTotal":        {{Path: "financial-skill/SKILL.md", Data: []byte(goodSkillMD)}, {Path: "financial-skill/big.bin", Data: huge}},
-		"DirectoryNameMismatch": {{Path: "other-dir/SKILL.md", Data: []byte(goodSkillMD)}},
+		"DotDotSegment":     {{Path: "financial-skill/../SKILL.md", Data: []byte(goodSkillMD)}},
+		"AbsolutePath":      {{Path: "/financial-skill/SKILL.md", Data: []byte(goodSkillMD)}},
+		"Backslash":         {{Path: `financial-skill\SKILL.md`, Data: []byte(goodSkillMD)}},
+		"EmptySegment":      {{Path: "financial-skill//SKILL.md", Data: []byte(goodSkillMD)}},
+		"TrailingSlash":     {{Path: "financial-skill/SKILL.md/", Data: []byte(goodSkillMD)}},
+		"OversizedTotal":    {{Path: "financial-skill/SKILL.md", Data: []byte(goodSkillMD)}, {Path: "financial-skill/big.bin", Data: huge}},
+		"FileBelowManifest": {{Path: "s/SKILL.md", Data: []byte(goodSkillMD)}, {Path: "s/SKILL.md/other", Data: []byte("x")}},
+		"FileAsWrapper":     {{Path: "other", Data: []byte("extra")}, {Path: "other/SKILL.md", Data: []byte(goodSkillMD)}},
+		"MixedLayout":       {{Path: "SKILL.md", Data: []byte(goodSkillMD)}, {Path: "s/z", Data: []byte("extra")}},
 	}
 	for name, files := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -255,7 +257,7 @@ func TestAMissingNameFallsBackToTheDirectory(t *testing.T) {
 	if !errors.As(err, &tooLong) || tooLong.Field != "name" {
 		t.Errorf("a 65-character directory as the name: err = %v, want the name's *LengthError", err)
 	}
-	// The directory is read as checkDirectoryName reads it, so one that would
+	// The directory retains the catalog normalization, so one that would
 	// name a SKILL.md carrying a name names one without it.
 	b, err := FromFiles([]File{{Path: "My_Skill/SKILL.md", Data: []byte(md)}})
 	if err != nil || b.Name != "my-skill" || b.Directory != "My_Skill" {
@@ -362,8 +364,13 @@ func TestFromZipHappy(t *testing.T) {
 
 func TestFromZipRejects(t *testing.T) {
 	cases := map[string][]byte{
-		"NotAZip":     []byte("PK but not really"),
-		"TwoTopLevel": buildZip(t, map[string]string{"a/SKILL.md": goodSkillMD, "b/x": "y"}),
+		"NotAZip":                  []byte("PK but not really"),
+		"DuplicateManifest":        zipOf(t, [2]string{"financial-skill/SKILL.md", goodSkillMD}, [2]string{"financial-skill/SKILL.md", goodSkillMD}),
+		"CompetingManifests":       buildZip(t, map[string]string{"a/SKILL.md": goodSkillMD, "b/SKILL.md": goodSkillMD}),
+		"FileBelowFlatManifest":    buildZip(t, map[string]string{"SKILL.md": goodSkillMD, "SKILL.md/child": "x", "aux.py": "pass"}),
+		"FileBelowWrappedManifest": buildZip(t, map[string]string{"s/SKILL.md": goodSkillMD, "s/SKILL.md/child": "x"}),
+		"FileAsWrapper":            buildZip(t, map[string]string{"s": "file", "s/SKILL.md": goodSkillMD}),
+		"TwoTopLevel":              buildZip(t, map[string]string{"a/SKILL.md": goodSkillMD, "b/x": "y"}),
 		"MissingSkillMD": buildZip(t, map[string]string{
 			"financial-skill/notes.md": "x",
 		}),
@@ -383,26 +390,29 @@ func TestFromZipRejects(t *testing.T) {
 	}
 }
 
-// TestFromZipRejectsNonPlainSkillMD: extraction skips a member whose Unix type
-// bits say symlink or FIFO (the reference's zipEntryIsPlain rule, mirrored by
-// Extract), so an archive whose only SKILL.md is such an entry would validate
-// here and then materialize without a manifest. Validation shares the
-// predicate for the one member it requires, and words its two arms apart: the
-// symlink in the reference's sentence (2026-09-12-followups skills-api.json #5
-// `rec.skill-upload.create.symlink-manifest`, #15 the version twin), the FIFO,
-// which the reference accepts (#6, #16), in ours.
 func TestFromZipRejectsNonPlainSkillMD(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		mode fs.FileMode
-		want string
+		name      string
+		mode      fs.FileMode
+		want      string
+		competing bool
 	}{
-		{"Symlink", 0o777 | fs.ModeSymlink, "archives must not contain symbolic links"},
-		{"FIFO", 0o644 | fs.ModeNamedPipe, "SKILL.md must be a regular file"},
+		{"Symlink", 0o777 | fs.ModeSymlink, "archives must not contain symbolic links", false},
+		{"Device", 0o644 | fs.ModeDevice, "SKILL.md must be a regular file", false},
+		{"CompetingSymlinkManifest", 0o777 | fs.ModeSymlink, "SKILL.md not found in uploaded files", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			w := zip.NewWriter(&buf)
+			if tc.competing {
+				other, err := w.Create("other/SKILL.md")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := other.Write([]byte(goodSkillMD)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			h := &zip.FileHeader{Name: "financial-skill/SKILL.md", Method: zip.Deflate}
 			h.SetMode(tc.mode)
 			h.CreatorVersion = 3 << 8 // Unix host
@@ -444,13 +454,91 @@ func TestFromZipRejectsTooManyMembers(t *testing.T) {
 	}
 }
 
-func TestIsZip(t *testing.T) {
-	if !IsZip(buildZip(t, map[string]string{"a/SKILL.md": goodSkillMD})) {
-		t.Error("IsZip = false for a real zip")
+func TestUploadManifestName(t *testing.T) {
+	for _, prefix := range []string{"", "other-dir/"} {
+		files := []File{{Path: prefix + "SKILL.md", Data: []byte(goodSkillMD)}}
+		b, err := FromFiles(files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		z, err := FromZip(b.Zip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bundle := range []*Bundle{b, z} {
+			if bundle.Name != "financial-skill" || bundle.Directory != strings.TrimSuffix(prefix, "/") {
+				t.Errorf("name %q directory %q", bundle.Name, bundle.Directory)
+			}
+		}
+		if _, err := FromCatalog(files); err == nil {
+			t.Errorf("catalog accepted %q", files[0].Path)
+		}
 	}
-	for _, data := range [][]byte{nil, []byte("PK"), []byte("---\nname: a\n---\n")} {
-		if IsZip(data) {
-			t.Errorf("IsZip = true for %q", data)
+}
+
+func TestInstallFIFOManifest(t *testing.T) {
+	for _, prefix := range []string{"", "other/"} {
+		for _, extra := range []bool{false, true} {
+			var buf bytes.Buffer
+			w := zip.NewWriter(&buf)
+			add := func(name string, mode fs.FileMode, data string) {
+				t.Helper()
+				h := &zip.FileHeader{Name: prefix + name, Method: zip.Deflate}
+				h.SetMode(mode | 0644)
+				f, err := w.CreateHeader(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.Write([]byte(data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			add("SKILL.md", fs.ModeNamedPipe, goodSkillMD)
+			if extra {
+				add("scripts/x.py", 0, "source")
+				add("link", fs.ModeSymlink, "SKILL.md")
+				add("docs/unused", fs.ModeNamedPipe, "unused")
+				add("docs/SKILL.md", fs.ModeNamedPipe, "nested")
+				if prefix != "" {
+					// An ignored link outside the wrapper does not select a different manifest.
+					h := &zip.FileHeader{Name: "link-outside"}
+					h.SetMode(fs.ModeSymlink | 0777)
+					f, err := w.CreateHeader(h)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := f.Write([]byte(prefix + "SKILL.md")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b, err := FromZip(buf.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.Name != "financial-skill" || !bytes.Equal(b.Zip, buf.Bytes()) {
+				t.Fatalf("original archive or name changed: %q", b.Name)
+			}
+			if _, err := extractWithLimits(b.Zip, MaxMembers, int64(len(goodSkillMD)-1)); err == nil {
+				t.Error("manifest did not count against the extracted size")
+			}
+			files, err := Extract(b.Zip)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) == 0 || files[0].Path != "SKILL.md" || string(files[0].Data) != goodSkillMD {
+				t.Fatalf("missing manifest for %q: %v", prefix, files)
+			}
+			if extra {
+				if len(files) != 2 || files[1].Path != "scripts/x.py" || string(files[1].Data) != "source" {
+					t.Fatalf("unexpected extra members for %q: %v", prefix, files)
+				}
+			} else if len(files) != 1 {
+				t.Fatalf("unexpected files %v", files)
+			}
 		}
 	}
 }

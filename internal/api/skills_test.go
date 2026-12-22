@@ -376,10 +376,9 @@ func TestSkillUploadRejects(t *testing.T) {
 		files       []upFile
 	}{
 		"NoFiles":          {nil, nil},
-		"FlatBasename":     {nil, []upFile{{name: "SKILL.md", content: testSkillMD}}},
+		"FlatWithoutName":  {nil, []upFile{{name: "SKILL.md", content: "---\ndescription: missing name\n---\n"}}},
 		"MissingSkillMD":   {nil, []upFile{{name: "dir/notes.md", content: "x"}}},
 		"BadName":          {nil, []upFile{{name: "Financial/SKILL.md", content: "---\nname: Financial\ndescription: d\n---\n"}}},
-		"DirMismatch":      {nil, []upFile{{name: "other/SKILL.md", content: testSkillMD}}},
 		"EmptyDisplayName": {&empty, []upFile{{name: "financial-skill/SKILL.md", content: testSkillMD}}},
 		"BadZip":           {nil, []upFile{{name: "s.zip", content: "PK\x03\x04 corrupt"}}},
 	}

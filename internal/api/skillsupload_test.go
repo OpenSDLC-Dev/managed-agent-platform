@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/skills"
 	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 )
@@ -131,9 +132,7 @@ func TestSkillCreateRequiresFilesPart(t *testing.T) {
 // `rec.skill-upload.create.long-description`, 18 and 19 the version twins],
 // naming neither the field nor the cap, so the rejection log line carries
 // both. A manifest stored as a symbolic link gets the archive-wide sentence
-// [5 `rec.skill-upload.create.symlink-manifest`, 15 the version twin]; the
-// recorded archive's entries were flat, which ours refuses earlier for want
-// of a top-level directory (#630), so the fixture here is path-qualified.
+// [5 and 15], even when the archive has no wrapper directory.
 func TestSkillUploadRefusesInReferenceWords(t *testing.T) {
 	s := newTestServer(t)
 	skillID, _ := s.createSkill(t)["id"].(string)
@@ -178,7 +177,7 @@ func TestSkillUploadRefusesInReferenceWords(t *testing.T) {
 
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
-	h := &zip.FileHeader{Name: "financial-skill/SKILL.md", Method: zip.Deflate}
+	h := &zip.FileHeader{Name: "SKILL.md", Method: zip.Deflate}
 	h.SetMode(0o777 | fs.ModeSymlink)
 	h.CreatorVersion = 3 << 8 // Unix host, so the type bits are read
 	f, err := w.CreateHeader(h)
@@ -310,5 +309,97 @@ func TestSkillArchiveThroughSDK(t *testing.T) {
 				t.Error("download differs from the original archive")
 			}
 		})
+	}
+}
+
+func TestSkillManifestAndArchiveSelection(t *testing.T) {
+	s := newTestServer(t)
+	archive := testZip(t, map[string]string{"other/SKILL.md": testSkillMD})
+	const unreadable = `archive must be a readable, unencrypted zip using "DEFLATE" or "STORE" compression`
+	for _, tc := range []struct {
+		file, data, refusal string
+	}{
+		{"SKILL.md", testSkillMD, ""},
+		{"other/SKILL.md", testSkillMD, ""},
+		{"archive.zip", string(archive), ""},
+		{"archive.skill", string(archive), ""},
+		{"archive.txt", string(archive), "SKILL.md not found in uploaded files"},
+		{"archive.zip", testSkillMD, unreadable},
+		{"archive.skill", testSkillMD, unreadable},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			id := s.createSkill(t)["id"].(string)
+			for _, route := range []string{"/v1/skills", "/v1/skills/" + id + "/versions"} {
+				ct, form := skillForm(t, nil, []upFile{{tc.file, tc.data}})
+				r := s.doRaw("POST", route, form, map[string]string{"Content-Type": ct, "x-api-key": s.managementKey()})
+				status, body := s.decode(r)
+				if tc.refusal != "" {
+					wantErrMsg(t, status, body, 400, "invalid_request_error", tc.refusal)
+					if r.Header.Get("x-should-retry") != "false" {
+						t.Errorf("retry header %q", r.Header.Get("x-should-retry"))
+					}
+					continue
+				}
+				field := "name"
+				if route == "/v1/skills" {
+					field = "display_name"
+				}
+				if status != 200 || body[field] != "financial-skill" {
+					t.Fatalf("%s: %d %v", route, status, body)
+				}
+			}
+		})
+	}
+}
+
+func TestSkillFIFOArchiveThroughSDK(t *testing.T) {
+	s := newTestServer(t)
+	client := sdk.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(s.managementKey()), option.WithMaxRetries(0))
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for _, item := range []struct {
+		path, data string
+		mode       fs.FileMode
+	}{
+		{"SKILL.md", testSkillMD, fs.ModeNamedPipe},
+		{"scripts/x.py", "source", 0},
+		{"link", "scripts/x.py", fs.ModeSymlink},
+	} {
+		h := &zip.FileHeader{Name: item.path, Method: zip.Store}
+		h.SetMode(item.mode | 0644)
+		f, err := w.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, item.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upload := func() []io.Reader {
+		return []io.Reader{sdk.File(bytes.NewReader(buf.Bytes()), "archive.zip", "text/plain")}
+	}
+	created, err := client.Beta.Skills.New(t.Context(), sdk.BetaSkillNewParams{Files: upload()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := client.Beta.Skills.Versions.New(t.Context(), created.ID, sdk.BetaSkillVersionNewParams{Files: upload()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.DisplayName != "financial-skill" || v.Name != created.DisplayName {
+		t.Fatalf("unexpected names: %q and %q", created.DisplayName, v.Name)
+	}
+	for _, id := range []string{created.LatestVersionID, v.ID} {
+		data, digest := s.downloadArchive(t, created.ID, id)
+		if !bytes.Equal(data, buf.Bytes()) || digest != skills.Digest(data) {
+			t.Fatal("archive changed on download")
+		}
+		files, err := skills.Extract(data)
+		if err != nil || len(files) != 2 || files[0].Path != "SKILL.md" || string(files[0].Data) != testSkillMD || files[1].Path != "scripts/x.py" || string(files[1].Data) != "source" {
+			t.Fatalf("extracted %v, err=%v", files, err)
+		}
 	}
 }

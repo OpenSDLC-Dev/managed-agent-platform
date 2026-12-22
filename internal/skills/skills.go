@@ -1,11 +1,5 @@
-// Package skills validates skill uploads and normalizes them into the
-// canonical archive form the registry stores: a zip whose single top-level
-// entry is the skill directory, with SKILL.md at its root. Both the /v1/skills
-// upload forms (loose path-qualified files, or one zip archive) and the slice-3
-// operator import funnel through here, so the validation rules — the
-// skills-guide's published constraints on name/description/size — cannot drift
-// between entry points. Every error returned by this package is caused by the
-// upload's content and is safe to echo to the client as a 400.
+// Package skills validates and materializes uploaded skills. A manifest
+// can be at the root or one directory below it.
 package skills
 
 import (
@@ -14,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -62,13 +57,17 @@ var nameRe = regexp.MustCompile(`^[a-z0-9-]+$`)
 // in prose stays legal.
 var xmlTagRe = regexp.MustCompile(`</?[a-zA-Z][^>]*>`)
 
-// IsZip reports whether data begins with the zip local-file-header magic. The
-// API uses it to pick the upload form when exactly one file part arrives. That
-// was an inference until a recording refuted it: the reference picks the form
-// from the filename's extension instead, so this is a known mismatch rather
-// than an unchecked guess — docs/DIVERGENCES.md, converge or register in #630.
-func IsZip(data []byte) bool {
-	return bytes.HasPrefix(data, []byte("PK\x03\x04"))
+// FromCatalog keeps operator imports tied to their catalog directory.
+// Public uploads use the name declared in the manifest.
+func FromCatalog(files []File) (*Bundle, error) {
+	b, err := FromFiles(files)
+	if err != nil {
+		return nil, err
+	}
+	if normName(b.Directory) != b.Name {
+		return nil, fmt.Errorf("top-level directory %q does not match the skill name %q", b.Directory, b.Name)
+	}
+	return b, nil
 }
 
 // FromFiles validates the loose-files upload form and builds the canonical
@@ -80,19 +79,14 @@ func FromFiles(files []File) (*Bundle, error) {
 	if len(files) > MaxMembers {
 		return nil, fmt.Errorf("upload has %d files; the maximum is %d", len(files), MaxMembers)
 	}
-	dir := ""
+	names := make([]string, 0, len(files))
 	seen := make(map[string]bool, len(files))
 	var total int64
 	for _, f := range files {
-		top, err := checkPath(f.Path)
-		if err != nil {
+		if err := checkPath(f.Path); err != nil {
 			return nil, err
 		}
-		if dir == "" {
-			dir = top
-		} else if top != dir {
-			return nil, fmt.Errorf("all files must share one top-level directory (found %q and %q)", dir, top)
-		}
+		names = append(names, f.Path)
 		if seen[f.Path] {
 			return nil, fmt.Errorf("duplicate file %q", f.Path)
 		}
@@ -102,20 +96,25 @@ func FromFiles(files []File) (*Bundle, error) {
 	if total > MaxTotalBytes {
 		return nil, fmt.Errorf("upload is %d bytes; the maximum total is %d", total, MaxTotalBytes)
 	}
+	dir := topDir(names)
+	if (dir == "" && len(files) > 1) || seen[dir] {
+		return nil, fmt.Errorf("all files must share one top-level directory")
+	}
+	manifest := path.Join(dir, skillMDName)
 	var skillMD []byte
 	for _, f := range files {
-		if f.Path == dir+"/"+skillMDName {
+		if strings.HasPrefix(f.Path, manifest+"/") {
+			return nil, fmt.Errorf("file %q conflicts with the manifest", f.Path)
+		}
+		if f.Path == manifest {
 			skillMD = f.Data
 		}
 	}
 	if skillMD == nil {
-		return nil, fmt.Errorf("missing %s at the root of directory %q", skillMDName, dir)
+		return nil, fmt.Errorf("SKILL.md not found in uploaded files")
 	}
 	name, description, err := parseFrontmatter(skillMD, dir)
 	if err != nil {
-		return nil, err
-	}
-	if err := checkDirectoryName(dir, name); err != nil {
 		return nil, err
 	}
 
@@ -148,7 +147,7 @@ func FromFiles(files []File) (*Bundle, error) {
 func FromZip(data []byte) (*Bundle, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, fmt.Errorf("upload is not a readable zip archive")
+		return nil, fmt.Errorf(`archive must be a readable, unencrypted zip using "DEFLATE" or "STORE" compression`)
 	}
 	if len(zr.File) == 0 {
 		return nil, fmt.Errorf("zip archive is empty")
@@ -156,56 +155,44 @@ func FromZip(data []byte) (*Bundle, error) {
 	if len(zr.File) > MaxMembers {
 		return nil, fmt.Errorf("zip archive has %d entries; the maximum is %d", len(zr.File), MaxMembers)
 	}
-	dir := ""
+	dir, err := archiveDirectory(zr.File)
+	if err != nil {
+		return nil, err
+	}
 	var total uint64
+	for _, f := range zr.File {
+		if !strings.HasSuffix(f.Name, "/") {
+			if f.UncompressedSize64 > MaxTotalBytes-total {
+				return nil, fmt.Errorf("archive content exceeds the %d-byte limit", MaxTotalBytes)
+			}
+			total += f.UncompressedSize64
+		}
+	}
+	manifest := path.Join(dir, skillMDName)
 	var skillMD *zip.File
 	for _, f := range zr.File {
-		isDir := strings.HasSuffix(f.Name, "/")
-		p := strings.TrimSuffix(f.Name, "/")
-		var top string
-		if isDir && !strings.Contains(p, "/") {
-			// The top-level directory's own entry: a single segment is fine
-			// here (files still must be path-qualified beneath it).
-			if p == "" || p == "." || p == ".." || strings.ContainsRune(p, '\\') ||
-				!utf8.ValidString(p) || strings.ContainsRune(p, 0) {
-				return nil, fmt.Errorf("invalid zip entry %q", f.Name)
-			}
-			top = p
-		} else {
-			var err error
-			if top, err = checkPath(p); err != nil {
-				return nil, err
-			}
+		if f.Name == dir && !f.Mode().IsDir() {
+			return nil, fmt.Errorf("file %q conflicts with the skill directory", dir)
 		}
-		if dir == "" {
-			dir = top
-		} else if top != dir {
-			return nil, fmt.Errorf("zip archive must contain the skill directory as its single top-level entry (found %q and %q)", dir, top)
+		if f.Mode().IsRegular() && strings.HasPrefix(f.Name, manifest+"/") {
+			return nil, fmt.Errorf("file %q conflicts with the manifest", f.Name)
 		}
-		if !strings.HasSuffix(f.Name, "/") {
-			total += f.UncompressedSize64
-			if f.Name == dir+"/"+skillMDName {
-				skillMD = f
+		if f.Name == manifest {
+			if skillMD != nil {
+				return nil, fmt.Errorf("duplicate file %q", manifest)
 			}
+			skillMD = f
 		}
-	}
-	if total > MaxTotalBytes {
-		return nil, fmt.Errorf("archive content is %d bytes uncompressed; the maximum total is %d", total, MaxTotalBytes)
 	}
 	if skillMD == nil {
-		return nil, fmt.Errorf("missing %s at the root of directory %q", skillMDName, dir)
+		return nil, fmt.Errorf("SKILL.md not found in uploaded files")
 	}
-	// Extraction (ours and the reference worker's alike) skips a member whose
-	// type bits are not a regular file's, so a manifest stored as a symlink or
-	// FIFO entry would validate here and never materialize. The reference
-	// refuses the symlink in its own words, which name the archive rather than
-	// the manifest (2026-09-12-followups skills-api.json #5, #15; #540); it
-	// accepts the FIFO (#6, #16), so that arm is a refusal of ours alone and
-	// keeps our wording (#630). Only the manifest is checked, not every entry.
+	// Upload and installation agree on the one non-regular member
+	// whose content is used. No special filesystem object is created.
 	if skillMD.Mode()&fs.ModeSymlink != 0 {
 		return nil, fmt.Errorf("archives must not contain symbolic links")
 	}
-	if !skillMD.Mode().IsRegular() {
+	if !materializeMember(skillMD, skillMDName) {
 		return nil, fmt.Errorf("%s must be a regular file", skillMDName)
 	}
 	rc, err := skillMD.Open()
@@ -222,45 +209,27 @@ func FromZip(data []byte) (*Bundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkDirectoryName(dir, name); err != nil {
-		return nil, err
-	}
 	return &Bundle{Name: name, Description: description, Directory: dir,
 		Zip: data, SHA256: Digest(data)}, nil
 }
 
-// checkPath validates one slash-separated file path — path-qualified, no
-// escapes, storable — and returns its top-level directory segment.
-func checkPath(p string) (top string, err error) {
+// checkPath validates a relative member name before wrapper detection.
+func checkPath(p string) error {
 	if !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
-		return "", fmt.Errorf("file path is not valid UTF-8 text")
+		return fmt.Errorf("file path is not valid UTF-8 text")
 	}
 	if strings.ContainsRune(p, '\\') {
-		return "", fmt.Errorf("file path %q must use forward slashes", p)
+		return fmt.Errorf("file path %q must use forward slashes", p)
 	}
-	segs := strings.Split(p, "/")
-	if len(segs) < 2 {
-		return "", fmt.Errorf("file %q must be path-qualified under the skill's top-level directory", p)
-	}
-	for _, s := range segs {
-		if s == "" || s == "." || s == ".." {
-			return "", fmt.Errorf("file path %q contains an empty, relative, or parent segment", p)
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("file path %q contains an empty, relative, or parent segment", p)
 		}
-	}
-	return segs[0], nil
-}
-
-// checkDirectoryName enforces the skills-guide rule that the uploaded
-// directory names the skill: compared to SKILL.md's name case- and
-// underscore-insensitively.
-func checkDirectoryName(dir, name string) error {
-	if normName(dir) != normName(name) {
-		return fmt.Errorf("top-level directory %q does not match the skill name %q", dir, name)
 	}
 	return nil
 }
 
-// normName is the reading under which a directory names a skill: lower case,
+// normName supplies a fallback name from the directory: lower case,
 // '_' read as '-'.
 func normName(s string) string { return strings.ReplaceAll(strings.ToLower(s), "_", "-") }
 
@@ -277,18 +246,8 @@ func (e *LengthError) Error() string {
 	return fmt.Sprintf("%s must be at most %d characters", e.Field, e.Limit)
 }
 
-// parseFrontmatter extracts and validates name/description from SKILL.md's
-// YAML frontmatter. Unknown keys are tolerated. A frontmatter without a name
-// takes the skill directory's, as the reference was recorded resolving one on
-// both upload routes (2026-09-12-followups skills-api.json #7, #17, #25
-// `rec.skill-upload.*.missing-name`: `rec-followup-upload/SKILL.md` carrying
-// only a description became a version named `rec-followup-upload`). The
-// fallback is the directory as checkDirectoryName reads it (normName), so a
-// directory that would name a SKILL.md carrying a name names one without it
-// — `My_Skill/` is `my-skill`, an inference, the recording's directory being
-// already lower-case. It is then held to every rule a frontmatter name is,
-// and a refusal of a name the client never wrote says where it came from. A
-// missing description has no recorded fallback and stays a refusal.
+// A directory can supply a missing name. Its normalization is inferred
+// from the existing catalog convention. Descriptions have no fallback.
 func parseFrontmatter(md []byte, dir string) (name, description string, err error) {
 	body, ok := frontmatterBlock(md)
 	if !ok {
@@ -303,6 +262,9 @@ func parseFrontmatter(md []byte, dir string) (name, description string, err erro
 	}
 	from := ""
 	if fm.Name == "" {
+		if dir == "" {
+			return "", "", fmt.Errorf("%s frontmatter is missing name", skillMDName)
+		}
 		fm.Name, from = normName(dir), " (name taken from the directory, as "+skillMDName+" has none)"
 	}
 	// The pattern first: it admits ASCII alone, so the cap after it counts

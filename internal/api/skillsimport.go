@@ -33,8 +33,8 @@ type ImportSummary struct {
 
 // ImportAnthropicSkills is the controlplane's run-once operator import
 // (docs/plan/06_skills.md slice 3): each dir is a skill directory from a
-// local checkout of github.com/anthropics/skills, validated exactly like an
-// upload and landed as a source='anthropic' skill whose id is the SKILL.md
+// local checkout of github.com/anthropics/skills. Each directory must match
+// the manifest and becomes a source='anthropic' skill whose id is the SKILL.md
 // name (the reference catalog's short-name ids) at the given date-based
 // version. Idempotent per (skill, version): an existing version is skipped
 // without touching storage. A directory that fails to validate is logged and
@@ -84,7 +84,7 @@ func importSkillDir(ctx context.Context, pool *pgxpool.Pool, blobs blob.Store, d
 	if err != nil {
 		return "", err
 	}
-	bundle, err := skills.FromFiles(files)
+	bundle, err := skills.FromCatalog(files)
 	if err != nil {
 		return "", err
 	}
