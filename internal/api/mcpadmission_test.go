@@ -75,6 +75,45 @@ func TestSessionCreateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 	}
 }
 
+// Simulate a row written before URLs were checked on the wire (#614).
+// Reading a declaration and using it for a new session are separate decisions.
+func TestMCPStoredUnicodeHostRemainsReadable(t *testing.T) {
+	s := newTestServer(t)
+	agent := mcpAgent(t, s, [2]string{"docs", "https://k.example/mcp"})
+	env := envWith(t, s, limited([]string{"k.example"}, false))
+	req := map[string]any{"agent": agent, "environment_id": env}
+	sid := createSession(t, s, req)["id"].(string)
+	const raw = "https://K.example/mcp"
+	if _, err := s.pool.Exec(t.Context(), `WITH changed AS (
+		    UPDATE agents SET spec = jsonb_set(spec, '{mcp_servers,0,url}', to_jsonb($1::text))
+		     WHERE id = $2 RETURNING id, spec, version
+		), saved AS (
+		    UPDATE agent_versions v SET spec = c.spec FROM changed c
+		     WHERE v.agent_id = c.id AND v.version = c.version
+		)
+		UPDATE sessions SET resolved_agent = jsonb_set(resolved_agent, '{mcp_servers,0,url}', to_jsonb($1::text))
+		 WHERE id = $3`, raw, agent, sid); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1/agents/" + agent, "/v1/sessions/" + sid} {
+		code, row := s.do(http.MethodGet, path, nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s: %d %v", path, code, row)
+		}
+		if strings.HasPrefix(path, "/v1/sessions/") {
+			row = row["agent"].(map[string]any)
+		}
+		if got := row["mcp_servers"].([]any)[0].(map[string]any)["url"]; got != raw {
+			t.Fatalf("GET %s returned %q", path, got)
+		}
+	}
+	code, res := s.do(http.MethodPost, "/v1/sessions", req)
+	wantErr(t, code, res, http.StatusBadRequest, "invalid_request_error")
+	if n := sessionCount(t, s); n != 1 {
+		t.Fatalf("sessions after refusal: %d", n)
+	}
+}
+
 // The flag-off cases follow 2026-11-07-unicode-session-alternatives.
 // With the flag enabled, preserve both existing admission paths.
 func TestPercentEncodedMCPHostAtSessionAdmission(t *testing.T) {
@@ -400,6 +439,15 @@ func TestSDKMCPQualifiedURLRoundTrip(t *testing.T) {
 // Deployments pin a version. Publishing a corrected agent does not change
 // what an existing deployment will resolve on its next run.
 func TestMCPStoredDeploymentRecordsShortNameFailure(t *testing.T) {
+	testMCPStoredDeploymentFailure(t, "https://docs/mcp")
+}
+
+func TestMCPStoredDeploymentRecordsUnicodeFailure(t *testing.T) {
+	testMCPStoredDeploymentFailure(t, "https://bücher.example/mcp")
+}
+
+func testMCPStoredDeploymentFailure(t *testing.T, raw string) {
+	t.Helper()
 	s := newTestServer(t)
 	agentID := mcpAgent(t, s, [2]string{"docs", "https://docs.example/mcp"})
 	envID := envWith(t, s, limited(nil, true))
@@ -409,8 +457,8 @@ func TestMCPStoredDeploymentRecordsShortNameFailure(t *testing.T) {
 		t.Fatalf("publish v2: %d %v", code, res)
 	}
 	if _, err := s.pool.Exec(t.Context(),
-		`UPDATE agent_versions SET spec = jsonb_set(spec, '{mcp_servers,0,url}', '"https://docs/mcp"')
-		  WHERE agent_id = $1 AND version = 1`, agentID); err != nil {
+		`UPDATE agent_versions SET spec = jsonb_set(spec, '{mcp_servers,0,url}', to_jsonb($2::text))
+		  WHERE agent_id = $1 AND version = 1`, agentID, raw); err != nil {
 		t.Fatal(err)
 	}
 
