@@ -89,10 +89,11 @@ tests and the reference design commits to.
   false` — the agent's commands cannot inherit any RBAC, because the pod holds no
   ServiceAccount token; the provider drives the cluster with its own credentials,
   not the pod's (`internal/sandbox/k8s/k8s.go`). The pod uses `restartPolicy:
-  Never`, and the executor's own RBAC is namespaced and minimal (`create`/`get`/
-  `list`/`delete` on `pods` — `list` is the reaper's enumeration of owned pods
-  by label (plan 24) — and `create` on `pods/exec`, nothing cluster-wide;
-  `deploy/helm/managed-agent-platform/templates/executor-rbac.yaml`). One
+  Never`. The [executor Role](../deploy/helm/managed-agent-platform/templates/executor-rbac.yaml)
+  allows `create`, `get`, `list` and `delete` on sandbox Pods and `create` on
+  `pods/exec`. The reaper lists owned Pods by label (plan 24). To check the
+  namespace UID at startup, the executor can also `get` that namespace by name.
+  The Role grants no namespace listing or access to other namespaces. One
   consequence to place deliberately: the ownership label is what authorizes the
   reap — `Reap` deletes every pod in the namespace carrying the session's
   label, by design (a renamed or manually recreated pod is still the session's

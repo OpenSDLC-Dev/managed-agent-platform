@@ -16,7 +16,7 @@ The platform runs general-purpose agents on infrastructure the operator controls
 
 Committed rows carry the work. PostgreSQL notifications wake listeners so they can reread those rows. This lets a customer host a worker without exposing an inbound service. The cloud and customer-hosted flows run end to end in the [topology acceptance tests](../acceptance/topology_e2e_test.go).
 
-Cloud executor replicas for one platform share one Docker engine or one Kubernetes sandbox namespace. Each executor [checks the backend identity](../internal/executor/backend.go) against PostgreSQL before claiming work or reaping sandboxes. Stop older executors before enabling this check. [Replica continuity tests](../internal/executor/backend_test.go) cover first startup and handoff.
+Cloud executor replicas for one platform share one Docker engine or one Kubernetes sandbox namespace. Each executor [checks the backend identity](../internal/executor/backend.go) against PostgreSQL at startup. It rechecks the endpoint against that identity before polling and before sandbox operations. A failed check stops the executor. Stop older executors before enabling this check. [Replica continuity tests](../internal/executor/backend_test.go) cover first startup and handoff.
 
 ## Execution flow
 

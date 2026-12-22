@@ -191,25 +191,28 @@ Helm creates a dedicated namespace per release for session Pods. Its name
 appears in `helm get notes`. The executor ServiceAccount stays in the release
 namespace. Its Role permits Pod management and exec only in the sandbox
 namespace and lets it read that namespace's UID by name. Every executor
-replica checks the same UID before claiming work. Recreating a namespace
+replica checks the same UID at startup, before polling for work and before
+provisioning or reaping. A failed check stops the executor. Recreating a namespace
 changes its UID even if the name stays the same.
 
-The gate reaches the control plane via the Service
-in the release namespace.
-
-Helm needs permission to manage Namespaces for this default. Uninstall
-deletes the generated namespace and its contents. To keep the namespace
-after uninstall, set `sandboxNamespace` to a different, existing namespace
-reserved for this release's sandboxes. Provide registry pull Secrets there
-separately.
+**Before the first executor starts**, decide whether the database will
+outlive the release. Helm needs permission to manage the default namespace.
+Uninstall or a failed atomic installation can delete it and its contents.
+To reuse the database after reinstalling, set `sandboxNamespace` up front
+to a precreated, dedicated namespace and keep that object. Provide registry
+pull Secrets there separately. The gate reaches the control plane through
+the Service in the release namespace.
 `sandboxImagePullSecrets: null` inherits only the names.
 
-Drain sessions and save their work before upgrading, changing the target
-or uninstalling. Upgrade from a shared namespace with your values file or
-`--reset-then-reuse-values` so Helm picks up the new namespace default.
-Existing Pods do not move. Check for old session Pods in the previous
-namespace. Switching away from a Helm-created namespace can delete its
-contents.
+**When introducing the binding**, save work, drain sessions and stop every
+old executor before upgrading. Older executors do not check the binding.
+If the database is still unbound and sandboxes share the platform namespace,
+choose a dedicated namespace in the values file. Existing Pods do not move.
+
+**After binding**, keep the original namespace object. Draining sessions
+does not clear the binding. Changing the target can delete the old namespace,
+and a new UID prevents executor startup even after a rollback. This version
+has no command to change the binding.
 
 ## The model gateway (`modelgateway.enabled`)
 
@@ -257,7 +260,9 @@ bundled instance).
 --set externalDatabase.url='postgres://user:pass@host:5432/db?sslmode=require'
 ```
 
-Upgrade the intended owner first. The first committed migration transaction
+Stop old executors in **every** release. Then upgrade the intended owner first.
+Keep them stopped during rollback. Start only executors that check the same
+sandbox backend. The first committed migration transaction
 binds the external database to the Helm namespace and release name, including
 with `existingSecret` or Cloud SQL Proxy. The owner needs permission to create
 `public.map_helm_binding`. All releases must be able to read it. The binding
@@ -271,9 +276,9 @@ on every release. Quote the ID in YAML or use `--set-string` to preserve
 leading zeros. Upgrade the owner first to enable sharing on a private database.
 Once set, the ID must match on every startup, including the owner's.
 Use compatible versions across releases because they share schema upgrades.
-Sharing the database does not permit multiple sandbox namespaces. For
-releases with separate sandbox namespaces, run executors in the owning
-release only and set `executor.replicas: 0` on the others.
+For releases with separate sandbox namespaces, set `executor.replicas: 0`
+on every secondary release before any executor starts. Start executors only
+in the owning release. The first executor to bind selects the namespace.
 
 **Recovery after enabling sharing.** Keep the chosen ID in the release values.
 A later startup failure, Helm rollback or uninstall leaves the committed
@@ -283,7 +288,8 @@ then run `helm upgrade` for the owner with a known working chart and image
 that support the binding. Use the previous working values plus
 `--set-string externalDatabase.sharedId="$SHARED_ID"`, with the exact ID from
 the sharing upgrade. Wait for the owner to become ready before starting
-other releases. No database edits are needed.
+other releases. Restoring the sharing ID leaves the sandbox binding intact.
+The executor still requires the original namespace object.
 
 Run `controlplane -import-anthropic-skills` with the same database settings
 as the release. Outside its pods, pass `DATABASE_HELM_RELEASE=namespace/name`

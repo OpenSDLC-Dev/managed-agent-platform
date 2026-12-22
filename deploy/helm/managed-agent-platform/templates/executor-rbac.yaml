@@ -27,7 +27,8 @@ metadata:
     {{- include "map.labels" . | nindent 4 }}
     app.kubernetes.io/component: executor
 rules:
-  # Read the UID of exactly the sandbox namespace before claiming work.
+  # The API server sets the request namespace on a named Namespace GET.
+  # The kind job exercises this RoleBinding with the executor identity.
   - apiGroups: [""]
     resources: ["namespaces"]
     resourceNames: [{{ include "map.sandboxNamespace" . | quote }}]

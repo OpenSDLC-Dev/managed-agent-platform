@@ -352,19 +352,31 @@ const MinPoolConns = sessionSlots + 2
 
 // Run drains in-flight work before releasing the provider and pool to its caller.
 func (e *Executor) Run(ctx context.Context) error {
-	if err := e.bindBackend(ctx); err != nil {
+	id, err := e.bindBackend(ctx)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
 		return err
 	}
+	work, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	// Keep the binding local to this run. A subsequent startup must bind again.
+	bound := *e
+	bound.provider = &boundBackend{target: e.provider, id: id, stop: stop}
+	err = bound.runBound(work)
+	if cause := context.Cause(work); cause != nil && ctx.Err() == nil {
+		return cause
+	}
+	return err
+}
 
+func (e *Executor) runBound(ctx context.Context) error {
 	// The reaper rides Run's lifetime: the derived cancel stops it when Run
 	// returns for any reason, not only a cancelled caller, and Run waits for
 	// it — a caller that closes the pool after Run must not race a reap pass
-	// still in flight. The work loop keeps checking the caller's own ctx —
-	// wrapping it would put a second Err between Run and the shutdown-race
-	// semantics #282 pinned.
+	// still in flight. Caller cancellation and a failed backend check both
+	// stop the claim loop and cancel in-flight operations.
 	if e.cfg.SandboxIdleTTL > 0 && e.blobs == nil {
 		slog.Warn("idle-TTL sandbox reaping disabled: no object store configured to hold checkpoints")
 	}
@@ -422,6 +434,9 @@ func (e *Executor) Run(ctx context.Context) error {
 // Rotate the first kind after each pass so steady traffic in one queue
 // cannot starve another. FIFO applies within each kind.
 func (e *Executor) claimNext(ctx context.Context, busy []string) (*queue.Item, error) {
+	if _, err := e.provider.BackendID(ctx); err != nil {
+		return nil, err
+	}
 	kinds := [...]queue.Kind{queue.WebExec, queue.ToolExec, queue.OutputsHarvest, queue.MCPExec, queue.IdleOutputsHarvest}
 	start := e.kindOffset
 	e.kindOffset = (start + 1) % len(kinds)

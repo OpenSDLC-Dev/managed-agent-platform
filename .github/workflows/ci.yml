@@ -1796,6 +1796,28 @@ jobs:
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           cluster_name: map-ci
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: executor can read only its sandbox namespace on kind
+        run: |
+          set -euo pipefail
+          kube=(kubectl --context kind-map-ci)
+          "${kube[@]}" create namespace map-sandboxes
+          helm template map deploy/helm/managed-agent-platform --namespace default \
+            -f deploy/gcp/staging-values.yaml --show-only templates/executor-rbac.yaml \
+            | "${kube[@]}" create -f -
+          uid=$("${kube[@]}" get namespace map-sandboxes -o jsonpath='{.metadata.uid}')
+          reader=("${kube[@]}" --as=system:serviceaccount:default:map-managed-agent-platform-executor)
+          # Allow the authorizer to observe the new RoleBinding.
+          for attempt in {1..10}; do
+            got=$("${reader[@]}" get namespace map-sandboxes -o jsonpath='{.metadata.uid}') && break
+            sleep 1
+          done
+          test -n "$uid"
+          test "$got" = "$uid"
+          for path in /api/v1/namespaces/default /api/v1/namespaces; do
+            err=$("${reader[@]}" get --raw "$path" 2>&1) && exit 1
+            grep -qi forbidden <<<"$err"
+          done
       # Both steps live in the Makefile — the single executable source of the
       # gate (denominator exclusions and the exact-percentage awk documented
       # there); the verifier runs the same targets via `make verify`.
