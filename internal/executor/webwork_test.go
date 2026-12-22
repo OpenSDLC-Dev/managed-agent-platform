@@ -941,3 +941,38 @@ func TestWebFetchNoCompleteCharacter(t *testing.T) {
 		})
 	}
 }
+
+// Compare a decoded path exactly once. Keep the original link in the
+// search result, including its query and escaped spelling.
+func TestWebSearchConfiguredPathEncoding(t *testing.T) {
+	for _, tc := range []struct{ entry, link string }{
+		{"two%20words", "two%20words"}, {"two words", "two%20words"},
+		{"%E6%96%87", "%E6%96%87"}, {"文", "%E6%96%87"},
+		{"a+b", "a+b"}, {"100%", "100%25"}, {"two%2520words", "two%2520words"},
+	} {
+		for _, key := range []string{"allowed_domains", "blocked_domains"} {
+			t.Run(key+"/"+tc.entry, func(t *testing.T) {
+				config := map[string]any{"name": "web_search", key: []string{"docs.example/" + tc.entry}}
+				raw, err := json.Marshal(map[string]any{"type": "agent_toolset_20260401", "configs": []any{config}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts, err := toolset.WebPolicies([]json.RawMessage{raw})
+				if err != nil {
+					t.Fatal(err)
+				}
+				matched := "https://docs.example/" + tc.link + "/guide?q=1"
+				sibling := "https://docs.example/" + tc.link + "s"
+				e := &Executor{searcher: stubSearcher{hits: []webtool.SearchResult{{URL: matched}, {URL: sibling}}}}
+				got := e.runWebTool(t.Context(), "", toolUse{name: "web_search", input: json.RawMessage(`{"query":"guide"}`)}, opts["web_search"])
+				want := matched
+				if key == "blocked_domains" {
+					want = sibling
+				}
+				if got.IsError || len(got.SearchResults) != 1 || got.SearchResults[0].Source != want {
+					t.Fatalf("entry %q: got %v want only %q", tc.entry, got.SearchResults, want)
+				}
+			})
+		}
+	}
+}

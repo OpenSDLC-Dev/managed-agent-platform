@@ -784,6 +784,13 @@ at the executor's own network, or by the backend endpoints you configure
 ([#47](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/47),
 [#225](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/225)).
 
+Before enabling per-agent web settings, upgrade every control plane, brain
+and executor replica. Wait for the old processes to exit. Older executors
+can claim queued web calls and ignore the new settings. Older control planes
+and brains can reject agents that use them. Before rolling back, drain those
+sessions and their queued calls, and keep agents with these settings off
+older replicas.
+
 An agent can narrow that policy with `allowed_domains` or `blocked_domains`
 on each web tool. A bare agent entry covers the named host and its subdomains.
 Search can also match a path and its descendants. The executor applies these

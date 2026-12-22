@@ -46,6 +46,11 @@ func matchWebDomain(names []string, host, requestPath string) bool {
 		if !withPath {
 			return true
 		}
+		// URL.Path has already been decoded once. Match that representation,
+		// keeping a literal percent sign when the entry is plain text.
+		if decoded, err := url.PathUnescape(suffix); err == nil {
+			suffix = decoded
+		}
 		prefix := path.Clean("/" + suffix)
 		if prefix == "/" || requestPath == prefix || strings.HasPrefix(requestPath, prefix+"/") {
 			return true
