@@ -907,8 +907,10 @@ func heartbeatRetryWait(err error, interval time.Duration, failures int) time.Du
 func (w *Worker) stopRequested(ctx context.Context, work *workerClaim) bool {
 	path := "v1/environments/" + url.PathEscape(w.cfg.EnvironmentID) + "/work/" + url.PathEscape(work.ID) + "/stop-status?session_id=" + url.QueryEscape(work.Data.ID)
 	var status domain.WorkStopStatus
-	err := w.client.Get(ctx, path, nil, &status, option.WithMaxRetries(0))
-	return err == nil && status.Stopping && status.ID.String() == work.ID &&
+	var resp *http.Response
+	err := w.client.Get(ctx, path, nil, &status, option.WithMaxRetries(0), option.WithResponseInto(&resp))
+	return err == nil && resp != nil && resp.StatusCode == http.StatusOK &&
+		status.Stopping && status.ID.String() == work.ID &&
 		status.EnvironmentID.String() == w.cfg.EnvironmentID && status.SessionID.String() == work.Data.ID
 }
 

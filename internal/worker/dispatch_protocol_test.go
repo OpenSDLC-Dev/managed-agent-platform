@@ -157,7 +157,7 @@ func isWorkLookup(r *http.Request) bool {
 // A start can lose to a graceful stop on either side of the claim. Order the
 // two requests explicitly, without relying on a particular scheduler.
 func TestWorkerDispatchConflict(t *testing.T) {
-	for _, mode := range []string{"before-claim", "after-claim", "active", "lost-lease", "gone", "unavailable", "id", "environment_id", "session_id", "cancel"} {
+	for _, mode := range []string{"before-claim", "after-claim", "active", "lost-lease", "gone", "unavailable", "accepted", "redirect", "id", "environment_id", "session_id", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -168,6 +168,7 @@ func TestWorkerDispatchConflict(t *testing.T) {
 			checked := make(chan struct{})
 			holdClaim := mode == "before-claim" || mode == "lost-lease"
 			stop := mode == "before-claim" || mode == "after-claim"
+			unconfirmed := mode == "accepted" || mode == "redirect"
 			await := func(r *http.Request, ready <-chan struct{}) bool {
 				t.Helper()
 				select {
@@ -205,7 +206,7 @@ func TestWorkerDispatchConflict(t *testing.T) {
 						if !holdClaim && !await(r, claimed) {
 							return
 						}
-						if !stop {
+						if !stop && !unconfirmed {
 							http.Error(w, "conflict", http.StatusConflict)
 							return
 						}
@@ -233,6 +234,19 @@ func TestWorkerDispatchConflict(t *testing.T) {
 						}
 						reads.Add(1)
 						switch mode {
+						case "accepted", "redirect":
+							// Keep the matching IDs and stop flag from the real response.
+							rec := httptest.NewRecorder()
+							next.ServeHTTP(rec, r)
+							if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"stopping":true`) {
+								t.Errorf("expected a pending stop: %d %s", rec.Code, rec.Body.String())
+							}
+							rec.Code = http.StatusAccepted
+							if mode == "redirect" {
+								rec.Code = http.StatusFound
+							}
+							relay(w, rec)
+							return
 						case "gone":
 							http.Error(w, "gone", 404)
 							return
@@ -305,6 +319,8 @@ func TestWorkerDispatchConflict(t *testing.T) {
 			wantState, wantStops := "active", int32(0)
 			if stop {
 				wantState, wantStops = "stopped", 1
+			} else if unconfirmed {
+				wantState = "stopping"
 			} else if mode == "lost-lease" {
 				wantState = "starting"
 			}
