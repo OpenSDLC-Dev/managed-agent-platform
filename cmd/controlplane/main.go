@@ -55,8 +55,9 @@
 // github.com/anthropics/skills, the binary imports the -import-skills
 // directories as anthropic-source skills (validated exactly like uploads,
 // date-based version from the checkout's last commit unless -import-version
-// overrides) and exits instead of serving. Needs DATABASE_URL and the BLOB_*
-// object storage; this run-once path does not serve browser login.
+// overrides) and exits instead of serving. Use the serving process's database
+// and object storage settings, including its DATABASE_HELM_* values if set.
+// This run-once path does not serve browser login.
 package main
 
 import (

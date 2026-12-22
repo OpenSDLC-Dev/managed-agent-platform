@@ -218,7 +218,7 @@ spec:
             {{- include "map.secretsEnv" . | nindent 12 }}
             {{- with .Values.executor.extraEnv }}
             {{- range . }}
-            {{- if has .name (list "EXECUTOR_GATE_IMAGE" "CONTROLPLANE_URL" "SANDBOX_K8S_NAMESPACE") }}
+            {{- if has .name (list "EXECUTOR_GATE_IMAGE" "CONTROLPLANE_URL" "SANDBOX_K8S_NAMESPACE" "DATABASE_URL" "DATABASE_HELM_RELEASE" "DATABASE_HELM_SHARED_ID") }}
             {{- fail (printf "executor.extraEnv cannot override %s" .name) }}
             {{- end }}
             {{- end }}

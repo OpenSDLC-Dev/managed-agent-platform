@@ -253,9 +253,34 @@ bundled instance).
 --set externalDatabase.url='postgres://user:pass@host:5432/db?sslmode=require'
 ```
 
-This is a deliberate divergence from bundling a Postgres subchart: a self-hostable,
-air-gap-friendly platform should not require pulling an external chart from a repo, and
-production operators run their own database anyway.
+Upgrade the intended owner first. The first committed migration transaction
+binds the external database to the Helm namespace and release name, including
+with `existingSecret` or Cloud SQL Proxy. The owner needs permission to create
+`public.map_helm_binding`. All releases must be able to read it. The binding
+covers every search path. A different release stops before migrations.
+Older binaries cannot check the binding. Use distinct namespace/name pairs
+across clusters that can reach the same database. Identical pairs identify
+the same owner, even across clusters.
+
+For intentional sharing, set the same non-secret `externalDatabase.sharedId`
+on every release. Quote the ID in YAML or use `--set-string` to preserve
+leading zeros. Upgrade the owner first to enable sharing on a private database.
+Once set, the ID must match on every startup, including the owner's.
+Use compatible versions across releases because they share schema upgrades.
+
+**Recovery after enabling sharing.** Keep the chosen ID in the release values.
+A later startup failure, Helm rollback or uninstall leaves the committed
+binding and shared ID in place. Even an automatic rollback can restore values
+that omit the ID and prevent pods from starting. Verify the target database,
+then run `helm upgrade` for the owner with a known working chart and image
+that support the binding. Use the previous working values plus
+`--set-string externalDatabase.sharedId="$SHARED_ID"`, with the exact ID from
+the sharing upgrade. Wait for the owner to become ready before starting
+other releases. No database edits are needed.
+
+Run `controlplane -import-anthropic-skills` with the same database settings
+as the release. Outside its pods, pass `DATABASE_HELM_RELEASE=namespace/name`
+and, for a shared database, `DATABASE_HELM_SHARED_ID` as well.
 
 **SQL you run by hand against the files tables** meets one rule of migration 0046 (#578),
 which the platform's own transactions follow. It holds for any Postgres the platform runs

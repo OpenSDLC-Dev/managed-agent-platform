@@ -184,11 +184,46 @@ jobs:
               || { echo "brain.gatewayRoute.$k refused for the wrong reason: $err" >&2; exit 1; }
           done
           echo "ok: the gateway route on, the Secret's routes off"
-      - name: external-database path renders
+      - name: bind the external database in each migrator
         run: |
-          helm template t "$CHART" -f "$VALUES" \
-            --set postgresql.enabled=false \
-            --set externalDatabase.url='postgres://u:p@db.example:5432/x?sslmode=require' > /dev/null
+          external=(--set postgresql.enabled=false --set externalDatabase.url='postgres://u:p@db.example:5432/x?sslmode=require')
+          private="$(helm template west "$CHART" -n blue -f "$VALUES" "${external[@]}")"
+          shared="$(helm template east "$CHART" -n green -f "$VALUES" --set postgresql.enabled=false \
+            --set minio.enabled=false --set openbao.enabled=false --set existingSecret=provided \
+            -f - <<< 'externalDatabase: {sharedId: "00012345678901234567"}')"
+          bundled="$(helm template west "$CHART" -n blue -f "$VALUES")"
+          [[ "$bundled" != *DATABASE_HELM_* && "$private" != *DATABASE_HELM_SHARED_ID* ]]
+          check_binding() {
+            awk -v key="$1" -v value="\"$2\"" '
+              $1=="-" && $2=="name:" && $3==key {
+                if (getline > 0 && $1=="value:" && $2==value) n++
+                else exit 1
+              }
+              END { if (n!=4) exit 1 }
+            '
+          }
+          check_binding DATABASE_HELM_RELEASE blue/west <<<"$private"
+          # A release upgrading with older values may have no sharedId key.
+          inherited="$(helm template west "$CHART" -n blue -f "$VALUES" "${external[@]}" --set externalDatabase.sharedId=null)"
+          [[ "$inherited" != *DATABASE_HELM_SHARED_ID* ]]
+          check_binding DATABASE_HELM_RELEASE blue/west <<<"$inherited"
+          check_binding DATABASE_HELM_RELEASE green/east <<<"$shared"
+          check_binding DATABASE_HELM_SHARED_ID 00012345678901234567 <<<"$shared"
+          for invalid in 12345678901234567 1.5; do
+            if err="$(helm template t "$CHART" -f "$VALUES" "${external[@]}" -f - \
+                <<< "externalDatabase: {sharedId: $invalid}" 2>&1)"; then
+              echo "accepted a numeric externalDatabase.sharedId" >&2
+              exit 1
+            fi
+            [[ "$err" == *"externalDatabase.sharedId must be a string"* ]]
+          done
+          for name in DATABASE_URL DATABASE_HELM_RELEASE DATABASE_HELM_SHARED_ID; do
+            if err="$(helm template t "$CHART" -f "$VALUES" "${external[@]}" \
+                --set "executor.extraEnv[0].name=$name" --set-string 'executor.extraEnv[0].value=no' 2>&1)"; then
+              exit 1
+            fi
+            [[ "$err" == *"executor.extraEnv cannot override $name"* ]]
+          done
       - name: pre-created-bucket mode is off by default, complete when set, and refuses a region-less render
         run: |
           key() { grep "^  $1:" | awk '{print $2}' | tr -d '"' | base64 -d; }
