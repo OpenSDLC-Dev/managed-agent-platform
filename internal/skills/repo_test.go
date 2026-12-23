@@ -39,6 +39,18 @@ func TestRepoDescription(t *testing.T) {
 	}
 }
 
+// The valid repository fixtures from 2026-10-18 had distinct ends.
+// A length check alone would also accept the last 2,000 characters.
+func TestRepoDescriptionKeepsRecordedPrefix(t *testing.T) {
+	for _, size := range []int{2000, 3000, 5000} {
+		description := "begin" + strings.Repeat("x", size-8) + "end"
+		md := "---\nname: boundary\ndescription: " + description + "\n---\n"
+		if got := RepoDescription([]byte(md)); got != description[:2000] {
+			t.Errorf("input length %d, expected the first 2000 characters, got %d bytes", size, len(got))
+		}
+	}
+}
+
 // TestRepoName pins the name a repository skill is announced under: its
 // frontmatter's, as the agent in a reference session reported `other-name`
 // announced from a directory named dir-name (managed-agents-wire-recordings

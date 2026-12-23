@@ -628,43 +628,37 @@ func TestListToolsKeepsOneToolPerName(t *testing.T) {
 
 func TestConnectOpensNoStandaloneStream(t *testing.T) {
 	t.Parallel()
-	// DisableStandaloneSSE is doing real work on every fixture in this suite,
-	// which is the opposite of what it looks like. go-sdk serves the 2026-07-28
-	// revision only from a stateless handler, so a default
-	// sdk.NewStreamableHTTPHandler never answers server/discover, every
-	// connection here falls back to the legacy initialize and negotiates
-	// 2025-11-25 — and that is exactly the era in which the SDK opens a
-	// standalone GET stream after initializing. Without the setting it opens one
-	// per connection; this asserts on it rather than trusting the reading.
-	var gets atomic.Int32
-	inner := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server {
-		return sdk.NewServer(&sdk.Implementation{Name: "sse-server", Version: "1"}, nil)
-	}, nil)
+	// The 2026-10-18 recording reached tools/call over a stateful session
+	// without a standalone GET. Check the session header so a switch to a
+	// stateless server cannot make the assertion pass by construction.
+	server := sdk.NewServer(&sdk.Implementation{Name: "sse-server", Version: "1"}, nil)
+	server.AddTool(tool("marker", "Return a marker"), func(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		if req.Extra == nil || req.Extra.Header.Get("Mcp-Session-Id") == "" || req.Extra.Header.Get("Mcp-Protocol-Version") != "2025-11-25" {
+			t.Error("expected a POST with a session ID under 2025-11-25")
+		}
+		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "marker received"}}}, nil
+	})
+	inner := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, nil)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			gets.Add(1)
+			t.Error("unexpected request for standalone GET streams")
 		}
 		inner.ServeHTTP(w, r)
 	}))
 	defer ts.Close()
 
-	conn, err := mcp.Connect(context.Background(), mcp.Config{URL: ts.URL, HTTPClient: loopbackClient()})
+	conn, err := mcp.Connect(t.Context(), mcp.Config{URL: ts.URL, HTTPClient: loopbackClient()})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if _, err := conn.ListTools(context.Background()); err != nil {
-		t.Fatalf("ListTools: %v", err)
+	defer conn.Close()
+	tools, err := conn.ListTools(t.Context())
+	if err != nil || len(tools) != 1 || tools[0].Name != "marker" {
+		t.Fatalf("ListTools got %v, err=%v", tools, err)
 	}
-	// The stream is opened from a goroutine of the SDK's own, so a bare read
-	// here could miss one that is merely late rather than absent. Close is a
-	// round trip of its own, and the poll after it turns "never opened" into
-	// something the assertion can actually distinguish from "not yet".
-	_ = conn.Close()
-	for i := 0; i < 50 && gets.Load() == 0; i++ {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := gets.Load(); got != 0 {
-		t.Errorf("server saw %d standalone GET streams, want none", got)
+	result, err := conn.CallTool(t.Context(), tools[0].Name, json.RawMessage(`{}`))
+	if err != nil || result == nil || result.IsError || len(result.Content) != 1 || result.Content[0].Text != "marker received" {
+		t.Fatalf("CallTool got %v, err=%v", result, err)
 	}
 }
 

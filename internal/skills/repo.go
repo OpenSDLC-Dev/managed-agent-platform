@@ -44,11 +44,8 @@ func RepoDescription(md []byte) string {
 	return d
 }
 
-// maxRepoDescriptionLen is where a repository skill's description is cut. The
-// agent in a reference session reported descriptions of 500, 1,000 and 2,000
-// characters announced whole (managed-agents-wire-recordings
-// 2026-10-15-repo-followups, setup[58]); its bound above that is unrecorded,
-// so the longest one seen whole is ours.
+// Two recorded ASCII descriptions yielded exact 2,000-character prefixes.
+// The Unicode counting rule is local. See docs/DIVERGENCES.md.
 const maxRepoDescriptionLen = 2000
 
 // RepoName is the name a repository skill's SKILL.md frontmatter gives it, as
