@@ -227,21 +227,16 @@ func TestSatisfiedOutcomeSessionUsage(t *testing.T) {
 	wantModelOnlyUsage(t, "after acknowledgment", idle, 89, 615, 44361, 5436)
 	wantModelOnlyUsage(t, "last snapshot", lastEventOfType(t, s, sid, "session.usage"), 89, 615, 44361, 5436)
 
-	var start, end map[string]any
+	var spans []map[string]any
 	var order []string
 	for _, ev := range eventList(t, s, sid) {
 		typ, _ := ev["type"].(string)
 		switch typ {
-		case "span.outcome_evaluation_start":
-			start = ev
-		case "span.outcome_evaluation_end":
-			end = ev
-		case "span.model_request_start", "span.model_request_end":
-		// Keep the agent turns on either side of grading.
-		default:
-			continue
+		case "span.model_request_start", "span.model_request_end",
+			"span.outcome_evaluation_start", "span.outcome_evaluation_end":
+			spans = append(spans, ev)
+			order = append(order, typ)
 		}
-		order = append(order, typ)
 	}
 	if !sameStrings(order, []string{
 		"span.model_request_start", "span.model_request_end",
@@ -251,6 +246,28 @@ func TestSatisfiedOutcomeSessionUsage(t *testing.T) {
 		t.Fatalf("expected a response, one grading cycle and an acknowledgment, got %v", order)
 	}
 
+	checkUsage := func(label string, raw any, input, output, read, written float64) {
+		t.Helper()
+		usage, _ := raw.(map[string]any)
+		if usage["input_tokens"] != input || usage["output_tokens"] != output ||
+			usage["cache_read_input_tokens"] != read || usage["cache_creation_input_tokens"] != written {
+			t.Errorf("%s usage = %v, want %v input, %v output, %v read, %v written", label, raw, input, output, read, written)
+		}
+	}
+	if reflect.DeepEqual(spans[0]["id"], spans[4]["id"]) {
+		t.Error("the report and acknowledgment share a request ID")
+	}
+	for _, i := range []int{0, 4} {
+		requestID, _ := spans[i]["id"].(string)
+		if requestID == "" || spans[i+1]["model_request_start_id"] != requestID {
+			t.Errorf("unlinked model request at span %d: %v / %v", i, spans[i], spans[i+1])
+		}
+	}
+	checkUsage("report", spans[1]["model_usage"], 57, 43, 17147, 107)
+	checkUsage("grade", spans[3]["usage"], 22, 432, 9960, 5193)
+	checkUsage("acknowledgment", spans[5]["model_usage"], 10, 140, 17254, 136)
+
+	start, end := spans[2], spans[3]
 	wantExactKeys(t, start, "type", "id", "processed_at", "outcome_id", "iteration")
 	wantExactKeys(t, end, "type", "id", "processed_at", "outcome_id", "iteration", "outcome_evaluation_start_id", "explanation", "result", "usage")
 	startID, _ := start["id"].(string)
@@ -263,11 +280,6 @@ func TestSatisfiedOutcomeSessionUsage(t *testing.T) {
 		if !reflect.DeepEqual(end[key], entry[key]) {
 			t.Errorf("end %s = %v, want %v", key, end[key], entry[key])
 		}
-	}
-	usage, _ := end["usage"].(map[string]any)
-	if usage["input_tokens"] != 22.0 || usage["output_tokens"] != 432.0 ||
-		usage["cache_read_input_tokens"] != 9960.0 || usage["cache_creation_input_tokens"] != 5193.0 {
-		t.Errorf("expected only the grading call's tokens, got %v", usage)
 	}
 }
 
