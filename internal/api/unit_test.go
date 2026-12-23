@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -65,6 +66,8 @@ func TestCursorRoundTrip(t *testing.T) {
 		"unknown list":         base64.RawURLEncoding.EncodeToString([]byte("k3|default|unknown|n|t|5|id")),
 		"bad direction":        base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|x|t|5|id")),
 		"bad kind":             base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|z|5")),
+		"missing time field":   base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|t|5")),
+		"extra time parts":     base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|t|5|id|extra")),
 		"missing id":           base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|t|5|")),
 		"non-numeric time":     base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|t|abc|id")),
 		"zero version":         base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|0")),
@@ -74,11 +77,13 @@ func TestCursorRoundTrip(t *testing.T) {
 		"extra path parts":     base64.RawURLEncoding.EncodeToString([]byte("k3|default|memories|n|m|" + inner + "|junk")),
 		"unstorable path":      base64.RawURLEncoding.EncodeToString([]byte("k3|default|memories|n|m|" + base64.RawURLEncoding.EncodeToString([]byte("/a\x00")))),
 		"invalid UTF-8 path":   base64.RawURLEncoding.EncodeToString([]byte("k3|default|memories|n|m|" + base64.RawURLEncoding.EncodeToString([]byte("/a\xff")))),
+		"missing event field":  base64.RawURLEncoding.EncodeToString([]byte("k3|default|session_events|n|s|a|1|sthr_abc")),
+		"invalid event order":  base64.RawURLEncoding.EncodeToString([]byte("k3|default|session_events|n|s|x|1|sthr_abc|sevt_abc")),
 		"event without thread": base64.RawURLEncoding.EncodeToString([]byte("k3|default|session_events|n|s|a|1||sevt_abc")),
 		"invalid event ID":     base64.RawURLEncoding.EncodeToString([]byte("k3|default|session_events|n|s|a|1|sthr_abc|invalid")),
 	} {
-		if _, err := decodeCursor(cursor); err == nil {
-			t.Errorf("%s: decodeCursor accepted %q", name, cursor)
+		if got, err := decodeCursor(cursor); got != nil || !errors.Is(err, errPageDecode) || !errors.Is(err, errPageCursor) {
+			t.Errorf("%s: decodeCursor returned %+v, %v, want a wrapped decode error", name, got, err)
 		}
 	}
 }
