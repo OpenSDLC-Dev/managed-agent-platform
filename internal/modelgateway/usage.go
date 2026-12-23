@@ -19,6 +19,7 @@ import (
 // outcome is what one admitted request reports to the ledger, filled in as
 // it is served.
 type outcome struct {
+	quote         *store.PriceQuote
 	sessionQuoted bool
 	finishReceipt func(*store.Tokens, bool) error
 	completeUsage bool
@@ -67,7 +68,7 @@ func (h *handler) record(w http.ResponseWriter, r *http.Request, c caller, alias
 	_ = rc.SetWriteDeadline(time.Time{})
 	defer func() { _ = rc.SetWriteDeadline(time.Now().Add(time.Duration(writeStall.Load()))) }()
 	u := store.Usage{
-		WorkspaceID: c.workspaceID, RequestID: requestID(r), APIKeyID: c.keyID, PrincipalID: c.principalID, Model: ledgerText(model), Alias: alias,
+		Quote: out.quote, WorkspaceID: c.workspaceID, RequestID: requestID(r), APIKeyID: c.keyID, PrincipalID: c.principalID, Model: ledgerText(model), Alias: alias,
 		SessionID: r.Header.Get(SessionHeader), Protocol: string(proto), Endpoint: routes[path].endpoint,
 		Status: out.status, ErrorType: ledgerText(out.errType), Tokens: out.tokens, Latency: time.Since(start), TTFT: out.ttft,
 	}
@@ -267,4 +268,52 @@ func errorTypeOf(b []byte, status int) string {
 		}
 	}
 	return "api_error"
+}
+
+const missingSpendPrice = "The organization spending limit requires a complete CNY price for the serving deployment."
+
+// Apply the organization's settled spend before the upstream protocol and
+// capability filters. In-flight calls can finish above the cap.
+func (h *handler) withinSpend(r *http.Request, space string, attempts []catalog.Attempt) ([]catalog.Attempt, bool, *apiError) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+	defer cancel()
+	v, err := h.cfg.Store.SpendLimit(ctx, space)
+	if err != nil {
+		return nil, false, internal(r, "monthly spend check failed", err)
+	}
+	if v.Reached {
+		if v.LimitMinor != nil && *v.LimitMinor == 0 {
+			return nil, false, invalid("Your organization has paused model requests with a zero spending limit. Ask an organization administrator to change the limit. Monthly usage resets on %s at 00:00 UTC.", v.ResetsAt.Format(time.DateOnly))
+		}
+		return nil, false, invalid("You have reached your specified organization API usage limits. You will regain access on %s at 00:00 UTC.", v.ResetsAt.Format(time.DateOnly))
+	}
+	if v.LimitMinor == nil {
+		return attempts, false, nil
+	}
+	ids := make([]string, 0, len(attempts))
+	for _, at := range attempts {
+		ids = append(ids, at.Deployment.ID)
+	}
+	prices, err := h.cfg.Store.PricedDeployments(ctx, ids)
+	if err != nil {
+		return nil, false, internal(r, "model pricing check failed", err)
+	}
+	kept := attempts[:0]
+	for _, at := range attempts {
+		if prices[at.Deployment.ID] {
+			kept = append(kept, at)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, false, invalid(missingSpendPrice)
+	}
+	return kept, true, nil
+}
+
+// A public request can outlive a disconnected client. Bound this read
+// independently just like the ledger write.
+func (h *handler) quoteDeployment(r *http.Request, dep string, requireCNY bool) (*store.PriceQuote, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+	defer cancel()
+	return h.cfg.Store.QuoteDeployment(ctx, dep, requireCNY)
 }

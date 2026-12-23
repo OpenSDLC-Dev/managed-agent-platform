@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 85
+const wantMigrations = 86
 
 func TestSessionNetworkingUpgrade(t *testing.T) {
 	ctx := t.Context()

@@ -295,6 +295,14 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		writeError(w, r, &apiError{http.StatusServiceUnavailable, "api_error", msg})
 		return
 	}
+	attempts, requireCNY, spendErr := h.withinSpend(r, c.workspaceID, attempts)
+	if spendErr != nil {
+		if spendErr.status == http.StatusBadRequest {
+			w.Header().Set("x-should-retry", "false")
+		}
+		writeError(w, r, spendErr)
+		return
+	}
 	// An attempt on another protocol converts the request (convert): a
 	// count has no Chat Completions or Gemini counterpart, so it is the
 	// passthrough attempts' to make, and a request a conversion cannot carry
@@ -449,20 +457,32 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		if n > 0 && !h.backoff(r.Context(), n) {
 			break
 		}
-		n++
-		if c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens" {
-			allowed, err := h.cfg.Store.AdmitSessionAttempt(r.Context(), c.sessionCall(), requestID(r), at.Deployment.ID)
-			if err != nil {
-				writeError(w, r, internal(r, "session budget admission failed", err))
-				return
-			}
-			if !allowed {
-				out.sessionQuoted = false
-				writeError(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
-				return
-			}
-			out.sessionQuoted = true
+		// Quote after backoff. Each retry or fallback can serve a different
+		// price from the one seen when the routing plan was filtered.
+		delegated := c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens"
+		var quote *store.PriceQuote
+		var err error
+		if delegated {
+			quote, err = h.cfg.Store.AdmitSessionAttempt(r.Context(), c.sessionCall(), requestID(r), at.Deployment.ID, requireCNY)
+		} else {
+			quote, err = h.quoteDeployment(r, at.Deployment.ID, requireCNY)
 		}
+		if errors.Is(err, store.ErrUnpriced) {
+			continue
+		}
+		if err != nil {
+			out.status, out.errType = http.StatusInternalServerError, "api_error"
+			writeError(w, r, internal(r, "model price admission failed", err))
+			return
+		}
+		if quote == nil {
+			out.sessionQuoted = false
+			out.status, out.errType = http.StatusBadRequest, "invalid_request_error"
+			writeError(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
+			return
+		}
+		out.quote, out.sessionQuoted = quote, delegated
+		n++
 		f, retry := h.tracedAttempt(w, r, call, at, strip)
 		if f == nil {
 			return
@@ -481,6 +501,12 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		}
 		slog.InfoContext(r.Context(), "modelgateway: attempt failed", "alias", a.Name,
 			"deployment", at.Deployment.ID, "credential", at.Credential.ID, "status", f.status, "error", f.err)
+	}
+	if last == nil {
+		w.Header().Set("x-should-retry", "false")
+		out.status, out.errType = http.StatusBadRequest, "invalid_request_error"
+		writeError(w, r, invalid(missingSpendPrice))
+		return
 	}
 	call.fail(w, r, last)
 }
