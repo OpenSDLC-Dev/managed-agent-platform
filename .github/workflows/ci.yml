@@ -373,7 +373,11 @@ jobs:
           # rejects as malformed and refuses to start on. A --set-only assertion is
           # blind to that, which is how it shipped.
           cat > /tmp/hardening-values.yaml <<'YAML'
+          controlplane:
+            dreamMaxInputBytes: 67108864
           executor:
+            checkpointMaxBytes: 4294967297
+            repoCloneMaxBytes: 2147483649
             sandboxHardening:
               cpuMillis: 1000
               memoryBytes: 21474836480
@@ -381,11 +385,13 @@ jobs:
               runAsUser: 10001
           YAML
           fileOut="$(helm template t "$CHART" -f "$VALUES" -f /tmp/hardening-values.yaml \
-            --show-only templates/executor-deployment.yaml)"
+            --show-only templates/executor-deployment.yaml --show-only templates/controlplane-deployment.yaml)"
           for pair in 'SANDBOX_CPU_MILLIS 1000' 'SANDBOX_MEMORY_BYTES 21474836480' \
-                      'SANDBOX_EPHEMERAL_STORAGE_BYTES 1073741824' 'SANDBOX_RUN_AS_USER 10001'; do
+                      'SANDBOX_EPHEMERAL_STORAGE_BYTES 1073741824' 'SANDBOX_RUN_AS_USER 10001' \
+                      'EXECUTOR_CHECKPOINT_MAX_BYTES 4294967297' 'EXECUTOR_REPO_CLONE_MAX_BYTES 2147483649' \
+                      'DREAM_MAX_INPUT_BYTES 67108864'; do
             set -- $pair
-            echo "$fileOut" | grep -A1 "name: $1" | grep "value: \"$2\"" > /dev/null \
+            echo "$fileOut" | grep -A1 "name: $1" | grep -F "value: \"$2\"" > /dev/null \
               || { echo "$1 from a values file did not render as a plain integer (scientific notation?)" >&2
                    echo "$fileOut" | grep -A1 "name: $1" >&2; exit 1; }
           done
@@ -395,17 +401,23 @@ jobs:
           # uid 0 and runs every sandbox as root, where the value was supposed to
           # fail startup. It has to arrive as written so the executor refuses it.
           cat > /tmp/hardening-fractional.yaml <<'YAML'
+          controlplane:
+            dreamMaxInputBytes: 1.5
           executor:
+            checkpointMaxBytes: 3.5
+            repoCloneMaxBytes: 4.5
             sandboxHardening:
               cpuMillis: 2.5
               runAsUser: -0.4
           YAML
           fracOut="$(helm template t "$CHART" -f "$VALUES" -f /tmp/hardening-fractional.yaml \
-            --show-only templates/executor-deployment.yaml)"
-          for pair in 'SANDBOX_CPU_MILLIS 2.5' 'SANDBOX_RUN_AS_USER -0.4'; do
+            --show-only templates/executor-deployment.yaml --show-only templates/controlplane-deployment.yaml)"
+          for pair in 'SANDBOX_CPU_MILLIS 2.5' 'SANDBOX_RUN_AS_USER -0.4' \
+                      'EXECUTOR_CHECKPOINT_MAX_BYTES 3.5' 'EXECUTOR_REPO_CLONE_MAX_BYTES 4.5' \
+                      'DREAM_MAX_INPUT_BYTES 1.5'; do
             set -- $pair
-            echo "$fracOut" | grep -A1 "name: $1" | grep "value: \"$2\"" > /dev/null \
-              || { echo "$1 was rounded instead of reaching the executor as written" >&2
+            echo "$fracOut" | grep -A1 "name: $1" | grep -F "value: \"$2\"" > /dev/null \
+              || { echo "$1 was rounded instead of reaching the binary as written" >&2
                    echo "$fracOut" | grep -A1 "name: $1" >&2; exit 1; }
           done
           # Sandbox placement: the operator writes Kubernetes shapes (a map, a

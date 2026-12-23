@@ -57,7 +57,7 @@ spec:
             {{- $maxInput := .Values.controlplane.dreamMaxInputBytes }}
             {{- if and (not (kindIs "invalid" $maxInput)) (ne (toString $maxInput) "") }}
             - name: DREAM_MAX_INPUT_BYTES
-              value: {{ $maxInput | quote }}
+              value: {{ include "map.integerEnvValue" $maxInput }}
             {{- end }}
             {{- include "map.commonEnv" . | nindent 12 }}
             {{- include "map.blobEnv" . | nindent 12 }}
