@@ -457,7 +457,6 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 				return
 			}
 			if !allowed {
-				out.sessionQuoted = false
 				writeError(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
 				return
 			}
