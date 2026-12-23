@@ -389,15 +389,19 @@ jobs:
             shift 2
             rendered="$(helm template t "$CHART" -f "$VALUES" -f "$file" \
               --show-only "templates/$component-deployment.yaml")"
-            while (( $# )); do
-              awk -v container="$component" -v key="$1" -v want="\"$2\"" '
-                /^        - name: / { selected = ($3 == container) }
-                selected && /^            - name: / && $3 == key { found++; line = NR }
-                line && NR == line + 1 && $1 == "value:" && $2 == want { matched = 1 }
-                END { exit !(found == 1 && matched) }
-              ' <<< "$rendered" || { echo "expected $component to receive $1 as \"$2\" from $file" >&2; exit 1; }
-              shift 2
-            done
+            ruby -ryaml -e '
+              component = ARGV.shift
+              deployment = YAML.safe_load(STDIN.read)
+              containers = deployment.dig("spec", "template", "spec", "containers")
+              matches = containers.select { |c| c.fetch("name") == component }
+              abort "expected one #{component} container" unless matches.size == 1
+              env = matches.first.fetch("env").group_by { |e| e.fetch("name") }
+              ARGV.each_slice(2) do |key, expected|
+                unless expected && env[key] == [{"name" => key, "value" => expected}]
+                  abort "expected #{component} to receive #{key} as #{expected.inspect} exactly once"
+                end
+              end
+            ' "$component" "$@" <<< "$rendered"
           }
           check_numeric_env executor /tmp/hardening-values.yaml \
             SANDBOX_CPU_MILLIS 1000 SANDBOX_MEMORY_BYTES 21474836480 \
