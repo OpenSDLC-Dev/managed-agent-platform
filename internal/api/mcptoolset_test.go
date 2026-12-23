@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -391,30 +392,41 @@ func TestSessionToolsetConfigHistory(t *testing.T) {
 	check("session", session["agent"], both)
 	path := "/v1/sessions/" + sid
 	changes := [][]string{read, both, read, both, read}
+	// The recorded configurations read the same in reverse. Remember the
+	// ID of each new event so even identical snapshots have a known order.
+	var ids []string
 	for i, names := range changes {
 		status, updated := s.do(http.MethodPost, path, map[string]any{"agent": map[string]any{"tools": tools(names)}})
 		if status != http.StatusOK {
 			t.Fatalf("update %d: %d %v", i, status, updated)
 		}
 		check(fmt.Sprintf("update %d", i), updated["agent"], names)
+		id, _ := lastEventOfType(t, s, sid, "session.updated")["id"].(string)
+		if id == "" || slices.Contains(ids, id) {
+			t.Fatalf("update %d: expected a new event ID, got %q after %v", i, id, ids)
+		}
+		ids = append(ids, id)
 	}
 	status, history := s.do(http.MethodGet, path+"/events?order=asc", nil)
 	if status != http.StatusOK {
 		t.Fatalf("events: %d %v", status, history)
 	}
-	var snapshots []any
+	var snapshots []map[string]any
 	for _, ev := range listData(t, history) {
 		if ev["type"] == "session.updated" {
-			snapshots = append(snapshots, ev["agent"])
+			snapshots = append(snapshots, ev)
 		}
 	}
 	if len(snapshots) != len(changes) {
 		t.Fatalf("got %d session.updated events, want %d", len(snapshots), len(changes))
 	}
 	for i, snapshot := range snapshots {
-		check(fmt.Sprintf("session.updated %d", i), snapshot, changes[i])
+		if snapshot["id"] != ids[i] {
+			t.Errorf("session.updated %d: got ID %v, want %s", i, snapshot["id"], ids[i])
+		}
+		check(fmt.Sprintf("session.updated %d", i), snapshot["agent"], changes[i])
 	}
-	check("latest", createGetSession(t, s, sid)["agent"], read)
+	check("latest", createGetSession(t, s, sid)["agent"], changes[len(changes)-1])
 }
 
 // TestSessionUpdatedEventCarriesResolvedAgent pins the one surface that ships a
