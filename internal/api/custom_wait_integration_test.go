@@ -287,12 +287,26 @@ func TestSelfHostedToolWaitUntilResult(t *testing.T) {
 			e := createEnvironment(t, s, map[string]any{"name": "worker-env", "config": map[string]any{"type": "self_hosted"}})
 			sid := createSession(t, s, map[string]any{"agent": a["id"], "environment_id": e["id"]})["id"].(string)
 			sendEvents(t, s, sid, userMessage("run bash"))
-			b := newScriptedBrain(t, s.pool, []provider.Chunk{{Kind: provider.KindToolUse, ToolUse: &provider.ToolUse{ID: "toolu_bash", Name: "bash", Input: json.RawMessage(`{"command":"true"}`)}}, {Kind: provider.KindDone, StopReason: "tool_use", Usage: &domain.ModelUsage{InputTokens: 1, OutputTokens: 1}}})
+			// The allow case follows sessW.events.after-tool_result in the
+			// 2026-09-02 recording. Also exercise the approval wait.
+			b := newScriptedBrain(t, s.pool, []provider.Chunk{
+				{Kind: provider.KindThinkingDelta, Text: "plan"},
+				{Kind: provider.KindToolUse, Index: 1, ToolUse: &provider.ToolUse{
+					ID: "toolu_bash", Name: "bash", Input: json.RawMessage(`{"command":"true"}`)}},
+				{Kind: provider.KindDone, StopReason: "tool_use",
+					Usage: &domain.ModelUsage{InputTokens: 10, OutputTokens: 103, CacheCreationInputTokens: 5249}},
+			})
 			if found, err := b.RunOnce(context.Background()); err != nil || !found {
 				t.Fatalf("brain: %v %v", found, err)
 			}
 			if got := s.sessionStatus(sid); got != "idle" {
 				t.Fatalf("worker wait=%s want idle", got)
+			}
+			if n := countEventType(t, s, sid, "agent.thinking"); n != 1 {
+				t.Fatalf("thinking events before tool result = %d, want 1", n)
+			}
+			if n := countEventType(t, s, sid, "agent.message"); n != 0 {
+				t.Fatalf("tool-only turn emitted %d messages", n)
 			}
 			use := lastEventOfType(t, s, sid, "agent.tool_use")["id"].(string)
 			idle := lastEventOfType(t, s, sid, "session.status_idle")
@@ -309,7 +323,58 @@ func TestSelfHostedToolWaitUntilResult(t *testing.T) {
 			if s.sessionStatus(sid) != "running" {
 				t.Fatal("worker result did not resume")
 			}
+
+			finish := newScriptedBrain(t, s.pool, []provider.Chunk{
+				{Kind: provider.KindTextDelta, Text: "Finished."},
+				{Kind: provider.KindDone, StopReason: "end_turn",
+					Usage: &domain.ModelUsage{InputTokens: 6, OutputTokens: 15, CacheReadInputTokens: 5249, CacheCreationInputTokens: 126}},
+			})
+			if found, err := finish.RunOnce(t.Context()); err != nil || !found {
+				t.Fatalf("resume: found=%v err=%v", found, err)
+			}
+			checkWorkerTurnHistory(t, s, sid)
 		})
+	}
+}
+
+// Each model span carries a flat count. Both idle snapshots must survive
+// the resume with the cumulative counts as of their own turn.
+func checkWorkerTurnHistory(t *testing.T, s *tserver, sid string) {
+	t.Helper()
+	status, body := s.do(http.MethodGet, "/v1/sessions/"+sid+"/events?order=asc&limit=100", nil)
+	if status != http.StatusOK {
+		t.Fatalf("events: %d", status)
+	}
+	var spans, snapshots, messages []any
+	for _, ev := range listData(t, body) {
+		switch ev["type"] {
+		case "agent.message":
+			messages = append(messages, ev["content"])
+		case "span.model_request_end":
+			usage, _ := ev["model_usage"].(map[string]any)
+			spans = append(spans, usage["cache_creation_input_tokens"])
+		case "session.usage":
+			usage, _ := ev["usage"].(map[string]any)
+			snapshots = append(snapshots, usage["cache_creation"])
+		}
+	}
+	if !reflect.DeepEqual(messages, []any{[]any{map[string]any{"type": "text", "text": "Finished."}}}) {
+		t.Errorf("unexpected agent messages: %v", messages)
+	}
+	if !reflect.DeepEqual(spans, []any{5249.0, 126.0}) {
+		t.Errorf("cache writes per request: %v", spans)
+	}
+	want := []any{
+		map[string]any{"ephemeral_1h_input_tokens": 0.0, "ephemeral_5m_input_tokens": 5249.0},
+		map[string]any{"ephemeral_1h_input_tokens": 0.0, "ephemeral_5m_input_tokens": 5375.0},
+	}
+	if !reflect.DeepEqual(snapshots, want) {
+		t.Errorf("cache snapshots: got %v, want %v", snapshots, want)
+	}
+	session := createGetSession(t, s, sid)
+	usage, _ := session["usage"].(map[string]any)
+	if session["status"] != "idle" || !reflect.DeepEqual(usage["cache_creation"], want[1]) {
+		t.Errorf("final status %v, cache writes %v", session["status"], usage["cache_creation"])
 	}
 }
 
