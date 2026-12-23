@@ -54,6 +54,7 @@ type usageView struct {
 	CacheWriteTokens *int64    `json:"cache_write_tokens"`
 	CacheReadTokens  *int64    `json:"cache_read_tokens"`
 	Cost             *float64  `json:"cost"`
+	CostCurrency     *string   `json:"cost_currency"`
 	LatencyMS        float64   `json:"latency_ms"`
 	TTFTMS           *float64  `json:"ttft_ms"`
 }
@@ -184,7 +185,7 @@ func (h *handler) listUsage(r *http.Request) (any, error) {
 	for _, u := range rows {
 		v := usageView{WorkspaceID: u.WorkspaceID, ID: u.ID, RequestID: u.RequestID, CreatedAt: u.CreatedAt, APIKeyID: u.APIKeyID, PrincipalID: nonEmpty(u.PrincipalID), Model: u.Model,
 			Alias: u.Alias, DeploymentID: u.DeploymentID, CredentialID: u.CredentialID, SessionID: nonEmpty(u.SessionID),
-			Protocol: u.Protocol, Endpoint: u.Endpoint, Status: u.Status, ErrorType: nonEmpty(u.ErrorType), Cost: u.Cost,
+			Protocol: u.Protocol, Endpoint: u.Endpoint, Status: u.Status, ErrorType: nonEmpty(u.ErrorType), Cost: u.Cost, CostCurrency: u.CostCurrency,
 			LatencyMS: millis(u.Latency)}
 		if t := u.Tokens; t != nil {
 			v.InputTokens, v.OutputTokens, v.CacheWriteTokens, v.CacheReadTokens = &t.Input, &t.Output, &t.CacheWrite, &t.CacheRead
