@@ -113,8 +113,14 @@ func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err er
 		// idle, so on a blob-less deploy it is the ordinary case, not a
 		// misconfiguration — log it at debug (item 6 of the #263 review).
 		if item.ChainGrading {
-			if err := e.checkUnstoredWorkspace(ctx, item.SessionID); err != nil {
-				return fmt.Errorf("inspect workspace before grading: %w", err)
+			// Waiting for the workspace lock can outlast the original lease.
+			kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
+			inspectErr := e.checkUnstoredWorkspace(kctx, item.SessionID)
+			if err := keeper.Close(); err != nil {
+				return fmt.Errorf("lease keeper: %w", err)
+			}
+			if inspectErr != nil {
+				return fmt.Errorf("inspect workspace before grading: %w", inspectErr)
 			}
 			slog.WarnContext(ctx, "executor: no blob store configured; grading outputs harvest skipped",
 				"session", item.SessionID)
@@ -390,6 +396,12 @@ func (e *Executor) settleHarvest(ctx context.Context, item *queue.Item, files []
 		item.SessionID.String(), item.WorkspaceID, item.ChainGrading && !replace).Scan(&evalsJSON, &blocked); err != nil {
 		return err
 	}
+	// Notify on commit even when an archive keeps protected downloads.
+	if item.ArchiveHarvest {
+		if err := events.NotifyReapKick(ctx, tx); err != nil {
+			return err
+		}
+	}
 	var evals []domain.OutcomeEvaluation
 	// An archive has already settled outcomes and frozen the session. Its
 	// harvest cannot hand the one live slot over to a grading cycle.
@@ -523,11 +535,6 @@ func (e *Executor) settleHarvest(ctx context.Context, item *queue.Item, files []
 	}
 	if err := e.queue.Complete(ctx, tx, item); err != nil {
 		return err
-	}
-	if item.ArchiveHarvest {
-		if err := events.NotifyReapKick(ctx, tx); err != nil {
-			return err
-		}
 	}
 	// The replaced snapshot's bytes go unreferenced the moment these deletes
 	// commit, and the rows are the objects' only names, bar a copy another

@@ -1,23 +1,44 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api/apitest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 )
 
 func TestCloudArchiveHarvest(t *testing.T) {
+	t.Run("current", func(t *testing.T) { checkArchiveHarvest(t, false) })
+	t.Run("protected downloads", func(t *testing.T) { checkArchiveHarvest(t, true) })
+}
+
+func checkArchiveHarvest(t *testing.T, protected bool) {
 	const filename, contents = "report.txt", "finished before the archive"
-	h := newHarness(t, &fakeSandbox{files: map[string]string{outputsDir + "/" + filename: contents}})
+	sb := &fakeSandbox{files: map[string]string{outputsDir + "/" + filename: contents}}
+	h := newHarness(t, sb)
 	ctx := t.Context()
 	h.prov.owned = []domain.ID{h.sid}
 	h.prov.markRunning(h.sid)
+	if protected {
+		h.enqueueIdleHarvest(t)
+		h.stepOnce(t)
+		sb.files = map[string]string{}
+		if _, err := h.pool.Exec(ctx, `INSERT INTO session_sandbox_instances(workspace_id,session_id,output_state)
+   SELECT workspace_id,id,'needs_tool' FROM sessions WHERE id=$1
+   ON CONFLICT(workspace_id,session_id) DO UPDATE SET output_state='needs_tool'`, h.sid); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// A queued harvest from an earlier idle still holds the session's slot.
 	h.enqueueIdleHarvest(t)
 	child := pgtest.NewChildThread(t, h.pool, h.sid)
@@ -65,8 +86,24 @@ func TestCloudArchiveHarvest(t *testing.T) {
 	if got := h.prov.reapedSnapshot(); len(got) != 0 {
 		t.Errorf("reaped before the harvest = %v", got)
 	}
+	// Start listening after the first kick. The completed harvest must
+	// wake the reaper even when it keeps the previous downloads.
+	conn, err := pgx.ConnectConfig(ctx, h.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err = conn.Exec(ctx, "LISTEN "+events.ChannelReapKick); err != nil {
+		t.Fatal(err)
+	}
 	if worked, err := h.exec.step(ctx); err != nil || !worked {
 		t.Errorf("executor step = %v, %v, want an archive harvest", worked, err)
+	}
+
+	kick, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := conn.WaitForNotification(kick); err != nil {
+		t.Errorf("no reap kick after archive harvest: %v", err)
 	}
 
 	var files struct {

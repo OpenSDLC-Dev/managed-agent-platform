@@ -2803,7 +2803,7 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 	})
 	spec := sandbox.Spec{SessionID: sid, Image: "img",
 		Networking: domain.Networking{Type: domain.NetLimited}, Gate: gateSpecFixture(m),
-		GateTokenRevoker: m}
+		GateTokenRetirer: m}
 	if _, err := p.Provision(context.Background(), spec); !errors.Is(err, sandbox.ErrGateShapeMismatch) || !errors.Is(err, sandbox.ErrSpecMismatch) {
 		t.Fatalf("provision (ungated→gated) = %v, want ErrGateShapeMismatch/ErrSpecMismatch", err)
 	}
@@ -2814,7 +2814,7 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 	if hasGateSidecar(pod) {
 		t.Error("refused ungated pod was replaced with a gated pod")
 	}
-	if deletes != 0 || m.generated != 0 || len(m.persisted) != 0 || len(m.revoked) != 0 {
+	if deletes != 0 || m.generated != 0 || len(m.persisted) != 0 || len(m.revoked) != 0 || len(m.retired) != 0 {
 		t.Errorf("ungated→gated refusal mutated state: deletes=%d generated=%d persisted=%v revoked=%v",
 			deletes, m.generated, m.persisted, m.revoked)
 	}
@@ -2829,12 +2829,8 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 		gatedDeletes++
 		return false, nil, nil
 	})
-	revokes := 0
-	specUngated := sandbox.Spec{SessionID: sid, Image: "img",
-		GateTokenRevoker: revokerFunc(func(context.Context, domain.ID) error {
-			revokes++
-			return nil
-		})}
+	retirer := &mintRecorder{}
+	specUngated := sandbox.Spec{SessionID: sid, Image: "img", GateTokenRetirer: retirer}
 	if _, err := pg.Provision(context.Background(), specUngated); !errors.Is(err, sandbox.ErrGateShapeMismatch) || !errors.Is(err, sandbox.ErrSpecMismatch) {
 		t.Fatalf("provision (gated→ungated) = %v, want ErrGateShapeMismatch/ErrSpecMismatch", err)
 	}
@@ -2845,8 +2841,8 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 	if !hasGateSidecar(pod) {
 		t.Error("existing gated pod was replaced on refusal")
 	}
-	if gatedDeletes != 0 || revokes != 0 {
-		t.Errorf("gated→ungated refusal mutated state: deletes=%d revokes=%d", gatedDeletes, revokes)
+	if gatedDeletes != 0 || len(retirer.retired) != 0 || len(retirer.revoked) != 0 {
+		t.Errorf("gated→ungated refusal mutated state: deletes=%d revokes=%d", gatedDeletes, len(retirer.retired))
 	}
 }
 

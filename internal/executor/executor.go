@@ -825,17 +825,14 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		progress()
 	}
 	spec := sandbox.Spec{
-		SessionID:  sessionID,
-		Image:      e.cfg.Image,
-		Workdir:    e.cfg.Workdir,
-		Networking: sess.networking,
-		Env:        env,
-		Hardening:  e.cfg.Hardening,
-		Gate:       e.gateSpec(sess),
-		// Kept populated for backwards compatibility with providers; gate-shape
-		// changes now go through migrateGateShape → Reap, which revokes via the
-		// provider's revoker before removing containers/pods.
-		GateTokenRevoker: gateTokenMinter{pool: e.pool},
+		SessionID:        sessionID,
+		Image:            e.cfg.Image,
+		Workdir:          e.cfg.Workdir,
+		Networking:       sess.networking,
+		Env:              env,
+		Hardening:        e.cfg.Hardening,
+		Gate:             e.gateSpec(sess),
+		GateTokenRetirer: gateTokenMinter{pool: e.pool},
 	}
 	sb, err := e.provider.Provision(ctx, spec)
 	if errors.Is(err, sandbox.ErrGateShapeMismatch) && !restore {

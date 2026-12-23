@@ -147,14 +147,14 @@ func TestUnrestrictedSessionProvisionsWithGate(t *testing.T) {
 	if spec.Env != nil {
 		t.Errorf("unrestricted vault-less session carried unexpected spec.Env=%v", spec.Env)
 	}
-	if spec.GateTokenRevoker == nil {
-		t.Error("spec carries no GateTokenRevoker")
+	if spec.GateTokenRetirer == nil {
+		t.Error("spec carries no GateTokenRetirer")
 	}
 }
 
 // TestUnrestrictedSessionWithoutGateConfigProvisionsUngated verifies explicit
 // gate opt-out (empty GateImage): the session provisions without a gate and
-// still carries GateTokenRevoker so any previously gated pair's token is
+// still carries GateTokenRetirer so any previously gated pair's token is
 // revoked on dismantle (#197).
 func TestUnrestrictedSessionWithoutGateConfigProvisionsUngated(t *testing.T) {
 	prov := &fakeProvider{sb: &fakeSandbox{}}
@@ -168,8 +168,8 @@ func TestUnrestrictedSessionWithoutGateConfigProvisionsUngated(t *testing.T) {
 	if spec := h.prov.lastSpec; spec.Gate != nil || spec.Env != nil {
 		t.Errorf("ungated session provisioned with gate=%v env=%v", spec.Gate, spec.Env)
 	}
-	if h.prov.lastSpec.GateTokenRevoker == nil {
-		t.Error("ungated spec carries no GateTokenRevoker — a dismantled gate's token could never be revoked")
+	if h.prov.lastSpec.GateTokenRetirer == nil {
+		t.Error("ungated spec carries no GateTokenRetirer — a dismantled gate's token could never be revoked")
 	}
 }
 

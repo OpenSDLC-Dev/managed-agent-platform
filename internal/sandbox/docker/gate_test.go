@@ -1144,7 +1144,7 @@ func TestStoppedGateRetirementPreservesRetryOwnership(t *testing.T) {
 func TestProvisionRefusesMispairedSandboxIntact(t *testing.T) {
 	m := &fakeMinter{token: "gtk_test"}
 	s := gatedSpec(m)
-	s.GateTokenRevoker = m
+	s.GateTokenRetirer = m
 	gateName, sbName := "map-gate-"+string(s.SessionID), "map-"+string(s.SessionID)
 
 	var removed []string
@@ -1184,8 +1184,8 @@ func TestProvisionRefusesMispairedSandboxIntact(t *testing.T) {
 	if m.generated != 0 {
 		t.Errorf("Generate called %d times while adopting a healthy gate, want 0", m.generated)
 	}
-	if len(m.revoked) != 0 {
-		t.Errorf("gated-direction refusal revoked %v; want none", m.revoked)
+	if len(m.revoked) != 0 || len(m.scopedRevokes) != 0 {
+		t.Errorf("gated refusal revoked %d sessions and %d tokens", len(m.revoked), len(m.scopedRevokes))
 	}
 }
 
@@ -1199,11 +1199,8 @@ func TestProvisionRefusesUngatedReshapeIntact(t *testing.T) {
 	sbName := "map-" + string(s.SessionID)
 
 	var removed []string
-	revokes := 0
-	s.GateTokenRevoker = revokerFunc(func(_ context.Context, _ domain.ID) error {
-		revokes++
-		return nil
-	})
+	m := &fakeMinter{}
+	s.GateTokenRetirer = m
 	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodDelete:
@@ -1228,8 +1225,8 @@ func TestProvisionRefusesUngatedReshapeIntact(t *testing.T) {
 	if len(removed) != 0 {
 		t.Errorf("gated pair was removed inside Provision (removed=%v)", removed)
 	}
-	if revokes != 0 {
-		t.Errorf("ungated refusal revoked %d times; Reap owns revocation on migration", revokes)
+	if len(m.revoked) != 0 || len(m.scopedRevokes) != 0 {
+		t.Errorf("ungated refusal revoked %d sessions and %d tokens", len(m.revoked), len(m.scopedRevokes))
 	}
 }
 

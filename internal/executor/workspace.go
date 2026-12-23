@@ -72,10 +72,15 @@ func (e *Executor) pauseAfterReset(ctx context.Context, tx pgx.Tx, sid domain.ID
 // If grading skips provision, also check known identities. A NULL identity
 // in needs_tool is a loss we already reported before creating a replacement.
 func (e *Executor) identifyWorkspace(ctx context.Context, conn *pgxpool.Conn, sid domain.ID, checkKnown bool) error {
+	// A prior holder may have seen a replacement and lost its lease
+	// before notifying the user. Refresh that identity under the lock
+	// so this notice covers any further loss before it was delivered.
 	var previous string
-	err := conn.QueryRow(ctx, `SELECT COALESCE(instance_id,'') FROM session_sandbox_instances
-        WHERE workspace_id=$1 AND session_id=$2 AND NOT reset_pending AND output_state='current'
-          AND (instance_id IS NULL OR $3)`, workspace.ID(ctx), sid.String(), checkKnown).Scan(&previous)
+	var pending bool
+	err := conn.QueryRow(ctx, `SELECT COALESCE(instance_id,''), reset_pending FROM session_sandbox_instances
+        WHERE workspace_id=$1 AND session_id=$2 AND (
+          (output_state='current' AND NOT reset_pending AND (instance_id IS NULL OR $3))
+          OR (reset_pending AND $3))`, workspace.ID(ctx), sid.String(), checkKnown).Scan(&previous, &pending)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -91,10 +96,10 @@ func (e *Executor) identifyWorkspace(ctx context.Context, conn *pgxpool.Conn, si
 	if previous != "" && previous == found {
 		return nil
 	}
-	lost := found == "" || (previous != "" && previous != found)
+	lost := pending || found == "" || (previous != "" && previous != found)
 	tag, err := conn.Exec(ctx, `UPDATE session_sandbox_instances
  SET instance_id=NULLIF($3::text,''),reset_pending=$5
- WHERE workspace_id=$1 AND session_id=$2 AND COALESCE(instance_id,'')=$4 AND NOT reset_pending`, workspace.ID(ctx), sid.String(), found, previous, lost)
+ WHERE workspace_id=$1 AND session_id=$2 AND COALESCE(instance_id,'')=$4 AND reset_pending=$6`, workspace.ID(ctx), sid.String(), found, previous, lost, pending)
 	if err != nil {
 		return err
 	}

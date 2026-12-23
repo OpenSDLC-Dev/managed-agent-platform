@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -288,13 +289,13 @@ func checkOutputState(t *testing.T, h *harness, want string) {
 }
 
 func TestGradeChecksWorkspaceEvenWithoutStorage(t *testing.T) {
-	for _, mode := range []string{"replaced", "missing", "legacy missing", "same", "stopped", "ready"} {
+	for _, mode := range []string{"replaced", "missing", "legacy missing", "pending missing", "pending replacement", "pending unassigned", "same", "stopped", "ready"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := fixtureWorkspace(t.Context())
 			h, sb, check := lostReport(t)
 			storage := h.exec.blobs
 			h.exec.blobs = nil
-			if mode == "missing" || mode == "legacy missing" || mode == "stopped" || mode == "ready" {
+			if mode == "missing" || mode == "legacy missing" || mode == "pending missing" || mode == "stopped" || mode == "ready" {
 				h.prov.mu.Lock()
 				h.prov.owned = nil
 				h.prov.running = nil
@@ -303,7 +304,13 @@ func TestGradeChecksWorkspaceEvenWithoutStorage(t *testing.T) {
 				}
 				h.prov.mu.Unlock()
 			}
-			if mode == "legacy missing" {
+			if strings.HasPrefix(mode, "pending ") {
+				// A previous claimant saw a reset but did not deliver its notice.
+				if _, err := h.pool.Exec(ctx, "UPDATE session_sandbox_instances SET reset_pending=true WHERE session_id=$1", h.sid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "legacy missing" || mode == "pending unassigned" {
 				if _, err := h.pool.Exec(ctx, "UPDATE session_sandbox_instances SET instance_id=NULL WHERE session_id=$1", h.sid); err != nil {
 					t.Fatal(err)
 				}
@@ -322,7 +329,7 @@ func TestGradeChecksWorkspaceEvenWithoutStorage(t *testing.T) {
 			h.enqueueHarvest(t)
 			h.stepOnce(t)
 			check()
-			blocked := mode == "replaced" || mode == "missing" || mode == "legacy missing"
+			blocked := mode == "replaced" || mode == "missing" || mode == "legacy missing" || strings.HasPrefix(mode, "pending ")
 			turns, notices := h.liveOf(t, queue.ModelTurn), len(h.sessionErrors(t))
 
 			if blocked && (turns != 0 || notices != 1) || !blocked && (turns != 1 || notices != 0) || h.liveHarvests(t) != 0 {
@@ -343,6 +350,49 @@ func TestGradeChecksWorkspaceEvenWithoutStorage(t *testing.T) {
 				}
 				checkOutputState(t, h, "needs_harvest")
 			}
+		})
+	}
+}
+
+// A reaper may hold the lock longer than the claim. Cover the lock wait
+// with the same renewal and stall limits as the sandbox inspection.
+func TestUnstoredGradingLease(t *testing.T) {
+	for _, mode := range []string{"stalled", "renewed"} {
+		t.Run(mode, func(t *testing.T) {
+			h, _, check := lostReport(t)
+			h.exec.blobs = nil
+			h.exec.cfg.LeaseTTL = 1500 * time.Millisecond
+			h.exec.cfg.StallTimeout = 10 * time.Second
+			if mode == "stalled" {
+				h.exec.cfg.StallTimeout = 100 * time.Millisecond
+			}
+			h.seedOutcome(t, domain.OutcomeResultEvaluating)
+			h.enqueueHarvest(t)
+			ctx, cancel := context.WithTimeout(fixtureWorkspace(t.Context()), 4*time.Second)
+			defer cancel()
+			lock, err := h.exec.lockSandbox(ctx, h.sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Release()
+			defer unlockSession(lock, h.sid)
+			item, err := h.queue.Claim(ctx, queue.OutputsHarvest, h.exec.cfg.LeaseTTL)
+			if err != nil || item == nil {
+				t.Fatalf("claim grading: %v", err)
+			}
+			start := item.Lease
+			err = h.exec.processHarvest(ctx, item)
+			if mode == "stalled" {
+				if !errors.Is(err, queue.ErrWorkStalled) {
+					t.Fatalf("unbounded lock wait: %v", err)
+				}
+			} else if ctx.Err() == nil || !item.Lease.After(start) {
+				t.Fatalf("no renewal during lock wait: %v", err)
+			}
+			if h.liveOf(t, queue.ModelTurn) != 0 || len(h.sessionErrors(t)) != 0 || h.liveHarvests(t) != 1 {
+				t.Fatal("incomplete inspection settled the grading work")
+			}
+			check()
 		})
 	}
 }
