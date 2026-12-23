@@ -453,11 +453,11 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		if c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens" {
 			allowed, err := h.cfg.Store.AdmitSessionAttempt(r.Context(), c.sessionCall(), requestID(r), at.Deployment.ID)
 			if err != nil {
-				writeError(w, r, internal(r, "session budget admission failed", err))
+				out.reject(w, r, internal(r, "session budget admission failed", err))
 				return
 			}
 			if !allowed {
-				writeError(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
+				out.reject(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
 				return
 			}
 			out.sessionQuoted = true
@@ -589,6 +589,11 @@ func (f *failure) errorType() string {
 		return errorTypeOf(f.body, f.status)
 	}
 	return f.typ
+}
+
+func (o *outcome) reject(w http.ResponseWriter, r *http.Request, e *apiError) {
+	o.status, o.errType = e.status, e.typ
+	writeError(w, r, e)
 }
 
 // write answers the caller with the failure, and tells out what the caller

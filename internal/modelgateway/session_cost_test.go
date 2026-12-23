@@ -209,7 +209,7 @@ func TestTwoAdmittedThreadsFinishAcrossTheSharedBudget(t *testing.T) {
 	}
 }
 
-func TestSessionBudgetRefusalSettlesOnlyDispatchedCalls(t *testing.T) {
+func TestSessionBudgetRefusalSettlesOnlyAdmittedAttempts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		attempts int
@@ -247,6 +247,20 @@ func TestSessionBudgetRefusalSettlesOnlyDispatchedCalls(t *testing.T) {
 			res, raw := e.do("POST", "/v1/messages", `{"model":"meter","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`, map[string]string{"x-api-key": it.InferenceToken})
 			if res.StatusCode != http.StatusBadRequest || len(up.recorded()) != tc.attempts {
 				t.Fatalf("status %d, attempts %d, response %s", res.StatusCode, len(up.recorded()), raw)
+			}
+			rows := e.ledger()
+			if len(rows) != 1 {
+				t.Fatalf("gateway recorded %d requests", len(rows))
+			}
+			u := rows[0]
+			if u.RequestID != res.Header.Get("request-id") || u.SessionID != it.SessionID.String() ||
+				u.Status != res.StatusCode || u.ErrorType != "invalid_request_error" || u.Tokens != nil || u.Cost != nil {
+				t.Errorf("gateway recorded the wrong refusal: %+v", u)
+			}
+			days, _, err := e.s.ListDailyUsage(e.ctx, store.UsageFilter{PrincipalID: "principal_pgtest"}, u.CreatedAt, u.CreatedAt, 10)
+			e.must(err)
+			if len(days) != 1 || days[0].Requests != 1 || days[0].Errors != 1 {
+				t.Errorf("daily usage = %+v, want one failed request", days)
 			}
 			e.must(q.Complete(e.ctx, e.pool, it))
 
