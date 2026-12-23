@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -59,11 +60,50 @@ func TestAWakingOutcomeFollowsItsRunningPair(t *testing.T) {
 	s := newTestServer(t)
 	sid := eventsFixture(t, s)
 
-	sendEvents(t, s, sid, defineOutcome("Build a DCF model", nil))
+	echo := sendEvents(t, s, sid, defineOutcome("Build a DCF model", nil))
 
 	want := []string{"session.status_running", "session.thread_status_running", "user.define_outcome"}
 	if got := s.eventTypes(sid); !sameStrings(got, want) {
 		t.Fatalf("event log = %v, want %v", got, want)
+	}
+
+	// The local echo and the pending history entry agree. The September 2
+	// recording returned an earlier, distinct timestamp on the POST.
+	pending := lastEventOfType(t, s, sid, "user.define_outcome")
+	if len(echo) != 1 || !reflect.DeepEqual(echo[0], pending) {
+		t.Fatalf("echo %v differs from pending outcome %v", echo, pending)
+	}
+	checkPrimaryInputStamp(t, s, sid, pending)
+}
+
+// The request stamps its input one microsecond before its own start.
+// See 2026-09-02/batch2.json, sessT.events.after-outcome, events 72–73,
+// and 2026-11-01-thread-archive-controls/setup.json [24], events 15–16.
+func checkPrimaryInputStamp(t *testing.T, s *tserver, sid string, pending map[string]any) {
+	t.Helper()
+	typ := pending["type"].(string)
+	if id, _ := pending["id"].(string); id == "" {
+		t.Fatalf("pending %s has no event ID", typ)
+	}
+	if v, ok := pending["processed_at"]; !ok || v != nil {
+		t.Fatalf("pending %s processed_at = %v (present %t), want an explicit null", typ, v, ok)
+	}
+	ctx, req, err := events.NewLog(s.pool).StartModelRequestOn(t.Context(), domain.ID(sid), "", events.Backend{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Finish(ctx, false, nil)
+	input := lastEventOfType(t, s, sid, typ)
+	start := lastEventOfType(t, s, sid, "span.model_request_start")
+	if start["id"] != req.StartEventID().String() {
+		t.Fatalf("request start = %v, want %s", start["id"], req.StartEventID())
+	}
+	if gap := stamp(t, start["processed_at"]).Sub(stamp(t, input["processed_at"])); gap != time.Microsecond {
+		t.Errorf("request started %v after its %s, want 1 µs", gap, typ)
+	}
+	input["processed_at"] = nil
+	if !reflect.DeepEqual(input, pending) {
+		t.Errorf("processing changed %s from %v to %v beyond its timestamp", typ, pending, input)
 	}
 }
 

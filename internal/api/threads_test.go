@@ -226,6 +226,19 @@ func TestThreadStatsAndUsageAreNullUntilTheFirstTransition(t *testing.T) {
 	}
 }
 
+func wantModelOnlyUsage(t *testing.T, label string, obj map[string]any, input, output, read, written float64) {
+	t.Helper()
+	usage, _ := obj["usage"].(map[string]any)
+	created, _ := usage["cache_creation"].(map[string]any)
+	tools, _ := usage["server_tool_use"].(map[string]any)
+	if usage["input_tokens"] != input || usage["output_tokens"] != output ||
+		usage["cache_read_input_tokens"] != read || created["ephemeral_5m_input_tokens"] != written ||
+		created["ephemeral_1h_input_tokens"] != 0.0 || tools["web_search_requests"] != 0.0 || tools["web_fetch_requests"] != 0.0 {
+		t.Errorf("%s usage = %v, want %v input, %v output, %v cache reads, %v 5m writes and zero tool requests or 1h writes",
+			label, usage, input, output, read, written)
+	}
+}
+
 // The primary already reports counters on its first running read. Its two
 // model calls and one child's usage reconcile to the session totals in
 // 2026-10-18-running-child-archive/setup.json, run.threads.1 through run.threads.2.
@@ -233,18 +246,6 @@ func TestRunningPrimaryAndChildUsage(t *testing.T) {
 	s := newTestServer(t)
 	sid := rosterSession(t, s, "cloud")
 	sendEvents(t, s, sid, userMessage("ask the worker"))
-	check := func(label string, obj map[string]any, input, output, read, written float64) {
-		t.Helper()
-		usage, _ := obj["usage"].(map[string]any)
-		created, _ := usage["cache_creation"].(map[string]any)
-		tools, _ := usage["server_tool_use"].(map[string]any)
-		if usage["input_tokens"] != input || usage["output_tokens"] != output ||
-			usage["cache_read_input_tokens"] != read || created["ephemeral_5m_input_tokens"] != written ||
-			created["ephemeral_1h_input_tokens"] != 0.0 || tools["web_search_requests"] != 0.0 || tools["web_fetch_requests"] != 0.0 {
-			t.Errorf("%s usage = %v, want %v input, %v output, %v cache reads, %v 5m writes and zero tool requests or 1h writes",
-				label, usage, input, output, read, written)
-		}
-	}
 	first := listThreads(t, s, sid)
 	if len(first) != 1 || first[0]["parent_thread_id"] != nil || first[0]["status"] != "running" {
 		t.Fatalf("expected only a running primary, got %v", first)
@@ -253,7 +254,7 @@ func TestRunningPrimaryAndChildUsage(t *testing.T) {
 	if _, ok := first[0]["stats"].(map[string]any); !ok {
 		t.Errorf("running stats = %v, want an object", first[0]["stats"])
 	}
-	check("primary before usage", first[0], 0, 0, 0, 0)
+	wantModelOnlyUsage(t, "primary before usage", first[0], 0, 0, 0, 0)
 
 	// Park on the child to make the worker's turn precede the coordinator's reply.
 	run := func(chunks ...provider.Chunk) {
@@ -296,10 +297,10 @@ func TestRunningPrimaryAndChildUsage(t *testing.T) {
 	if parent["id"] != primary || child["parent_thread_id"] != primary || parent["status"] != "idle" || child["status"] != "idle" {
 		t.Fatalf("expected the idle primary and its child, got %v", threads)
 	}
-	check("primary", parent, 15, 380, 4097, 4559)
-	check("child", child, 2226, 249, 0, 0)
-	check("session", createGetSession(t, s, sid), 2241, 629, 4097, 4559)
-	check("last snapshot", lastEventOfType(t, s, sid, "session.usage"), 2241, 629, 4097, 4559)
+	wantModelOnlyUsage(t, "primary", parent, 15, 380, 4097, 4559)
+	wantModelOnlyUsage(t, "child", child, 2226, 249, 0, 0)
+	wantModelOnlyUsage(t, "session", createGetSession(t, s, sid), 2241, 629, 4097, 4559)
+	wantModelOnlyUsage(t, "last snapshot", lastEventOfType(t, s, sid, "session.usage"), 2241, 629, 4097, 4559)
 }
 
 // A thread born running has transitioned at birth: a session created with
