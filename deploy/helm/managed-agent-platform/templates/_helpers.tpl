@@ -28,6 +28,20 @@ a long release name would otherwise render an invalid > 63-char Service name.
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{/*
+A YAML values file can give Helm a float64 where --set gives it an int64.
+Go's integer parsers reject scientific notation. Format only integral floats
+so malformed fractions still fail validation. Quote values above 2^53 in the
+file to keep the YAML decoder from losing precision.
+*/}}
+{{- define "map.integerEnvValue" -}}
+{{- if and (kindIs "float64" .) (eq . (floor .)) -}}
+{{- printf "%.0f" . | quote -}}
+{{- else -}}
+{{- . | quote -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Labels shared by every object. */}}
 {{- define "map.labels" -}}
 helm.sh/chart: {{ include "map.chart" . }}

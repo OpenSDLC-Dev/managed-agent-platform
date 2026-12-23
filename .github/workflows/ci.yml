@@ -373,41 +373,60 @@ jobs:
           # rejects as malformed and refuses to start on. A --set-only assertion is
           # blind to that, which is how it shipped.
           cat > /tmp/hardening-values.yaml <<'YAML'
+          controlplane:
+            dreamMaxInputBytes: 67108864
           executor:
+            checkpointMaxBytes: 4294967297
+            repoCloneMaxBytes: 2147483649
             sandboxHardening:
               cpuMillis: 1000
               memoryBytes: 21474836480
               ephemeralStorageBytes: 1073741824
               runAsUser: 10001
           YAML
-          fileOut="$(helm template t "$CHART" -f "$VALUES" -f /tmp/hardening-values.yaml \
-            --show-only templates/executor-deployment.yaml)"
-          for pair in 'SANDBOX_CPU_MILLIS 1000' 'SANDBOX_MEMORY_BYTES 21474836480' \
-                      'SANDBOX_EPHEMERAL_STORAGE_BYTES 1073741824' 'SANDBOX_RUN_AS_USER 10001'; do
-            set -- $pair
-            echo "$fileOut" | grep -A1 "name: $1" | grep "value: \"$2\"" > /dev/null \
-              || { echo "$1 from a values file did not render as a plain integer (scientific notation?)" >&2
-                   echo "$fileOut" | grep -A1 "name: $1" >&2; exit 1; }
-          done
+          check_numeric_env() {
+            local component="$1" file="$2" rendered
+            shift 2
+            rendered="$(helm template t "$CHART" -f "$VALUES" -f "$file" \
+              --show-only "templates/$component-deployment.yaml")"
+            ruby -ryaml -e '
+              component = ARGV.shift
+              deployment = YAML.safe_load(STDIN.read)
+              containers = deployment.dig("spec", "template", "spec", "containers")
+              matches = containers.select { |c| c.fetch("name") == component }
+              abort "expected one #{component} container" unless matches.size == 1
+              env = matches.first.fetch("env").group_by { |e| e.fetch("name") }
+              ARGV.each_slice(2) do |key, expected|
+                unless expected && env[key] == [{"name" => key, "value" => expected}]
+                  abort "expected #{component} to receive #{key} as #{expected.inspect} exactly once"
+                end
+              end
+            ' "$component" "$@" <<< "$rendered"
+          }
+          check_numeric_env executor /tmp/hardening-values.yaml \
+            SANDBOX_CPU_MILLIS 1000 SANDBOX_MEMORY_BYTES 21474836480 \
+            SANDBOX_EPHEMERAL_STORAGE_BYTES 1073741824 SANDBOX_RUN_AS_USER 10001 \
+            EXECUTOR_CHECKPOINT_MAX_BYTES 4294967297 EXECUTOR_REPO_CLONE_MAX_BYTES 2147483649
+          check_numeric_env controlplane /tmp/hardening-values.yaml DREAM_MAX_INPUT_BYTES 67108864
           # ...and the other half of that fix: a FRACTIONAL value must NOT be
           # normalised. Rounding one turns malformed input into valid input —
           # `runAsUser: -0.4` would reach the executor as "-0", which parses as
           # uid 0 and runs every sandbox as root, where the value was supposed to
           # fail startup. It has to arrive as written so the executor refuses it.
           cat > /tmp/hardening-fractional.yaml <<'YAML'
+          controlplane:
+            dreamMaxInputBytes: 1.5
           executor:
+            checkpointMaxBytes: 3.5
+            repoCloneMaxBytes: 4.5
             sandboxHardening:
               cpuMillis: 2.5
               runAsUser: -0.4
           YAML
-          fracOut="$(helm template t "$CHART" -f "$VALUES" -f /tmp/hardening-fractional.yaml \
-            --show-only templates/executor-deployment.yaml)"
-          for pair in 'SANDBOX_CPU_MILLIS 2.5' 'SANDBOX_RUN_AS_USER -0.4'; do
-            set -- $pair
-            echo "$fracOut" | grep -A1 "name: $1" | grep "value: \"$2\"" > /dev/null \
-              || { echo "$1 was rounded instead of reaching the executor as written" >&2
-                   echo "$fracOut" | grep -A1 "name: $1" >&2; exit 1; }
-          done
+          check_numeric_env executor /tmp/hardening-fractional.yaml \
+            SANDBOX_CPU_MILLIS 2.5 SANDBOX_RUN_AS_USER -0.4 \
+            EXECUTOR_CHECKPOINT_MAX_BYTES 3.5 EXECUTOR_REPO_CLONE_MAX_BYTES 4.5
+          check_numeric_env controlplane /tmp/hardening-fractional.yaml DREAM_MAX_INPUT_BYTES 1.5
           # Sandbox placement: the operator writes Kubernetes shapes (a map, a
           # list) and the chart encodes them into the two strings the executor
           # parses. Nothing else would notice the two sides drifting, so the
