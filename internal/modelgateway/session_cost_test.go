@@ -208,3 +208,74 @@ func TestTwoAdmittedThreadsFinishAcrossTheSharedBudget(t *testing.T) {
 		t.Fatalf("next admission = %d, %d upstream calls", res.StatusCode, len(up.recorded()))
 	}
 }
+
+func TestSessionBudgetRefusalSettlesOnlyAdmittedAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+	}{
+		{"before_first_attempt", 0},
+		{"after_overload", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			const withdraw = `UPDATE modelgateway.deployments SET price_input=NULL WHERE upstream_model=$1`
+			up := newFake(t, func(w http.ResponseWriter, r *http.Request, c fakeCall) {
+				if c.Model != "primary" {
+					t.Errorf("unexpected deployment %s", c.Model)
+				}
+				if tag, err := e.pool.Exec(r.Context(), withdraw, "backup"); err != nil || tag.RowsAffected() != 1 {
+					t.Errorf("withdraw backup price: %v %v", tag, err)
+				}
+				writeBody(w, 529, `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`)
+			})
+			p := e.provider(up.URL)
+			e.credential(p, "sk-fallback", 1)
+			price := func(d *store.Deployment) {
+				d.PriceCurrency = "CNY"
+				d.Prices = store.Prices{Input: priced(1), Output: priced(1), CacheRead: priced(0), CacheWrite: priced(0)}
+			}
+			e.alias("meter", target(e.deployment(p, "primary", price), 0), target(e.deployment(p, "backup", price), 1))
+			q, it := e.delegated("principal_pgtest")
+			_, err := e.pool.Exec(e.ctx, `UPDATE sessions SET budget_minor='100' WHERE id=$1`, it.SessionID)
+			e.must(err)
+			e.start()
+			if tc.attempts == 0 {
+				_, err := e.pool.Exec(e.ctx, withdraw, "primary")
+				e.must(err)
+			}
+			res, raw := e.do("POST", "/v1/messages", `{"model":"meter","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`, map[string]string{"x-api-key": it.InferenceToken})
+			if res.StatusCode != http.StatusBadRequest || len(up.recorded()) != tc.attempts {
+				t.Fatalf("status %d, attempts %d, response %s", res.StatusCode, len(up.recorded()), raw)
+			}
+			rows := e.ledger()
+			if len(rows) != 1 {
+				t.Fatalf("gateway recorded %d requests", len(rows))
+			}
+			u := rows[0]
+			if u.RequestID != res.Header.Get("request-id") || u.SessionID != it.SessionID.String() ||
+				u.Status != res.StatusCode || u.ErrorType != "invalid_request_error" || u.Tokens != nil || u.Cost != nil {
+				t.Errorf("gateway recorded the wrong refusal: %+v", u)
+			}
+			days, _, err := e.s.ListDailyUsage(e.ctx, store.UsageFilter{PrincipalID: "principal_pgtest"}, u.CreatedAt, u.CreatedAt, 10)
+			e.must(err)
+			if len(days) != 1 || days[0].Requests != 1 || days[0].Errors != 1 {
+				t.Errorf("daily usage = %+v, want one failed request", days)
+			}
+			e.must(q.Complete(e.ctx, e.pool, it))
+
+			// The 529 had no usage. Only that call can contribute an unknown cost.
+			var entries, settled, unknown int
+			var orphan, unpriced bool
+			e.must(e.pool.QueryRow(e.ctx, `SELECT count(*), count(*) FILTER (
+        WHERE settled AND rates->>'model'='primary' AND quantities IS NULL AND units IS NULL)
+        FROM session_cost_entries WHERE session_id=$1 AND kind='model'`, it.SessionID).Scan(&entries, &settled))
+			e.must(e.pool.QueryRow(e.ctx, `SELECT budget_price_unknown, session_cost_has_orphan(id,''),
+        COALESCE((SELECT unknown_count FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''),0)
+        FROM sessions WHERE id=$1`, it.SessionID).Scan(&unpriced, &orphan, &unknown))
+			if entries != tc.attempts || settled != tc.attempts || unknown != tc.attempts || orphan || !unpriced {
+				t.Errorf("attempts=%d entries=%d settled=%d unknown=%d orphan=%t unpriced=%t", tc.attempts, entries, settled, unknown, orphan, unpriced)
+			}
+		})
+	}
+}
