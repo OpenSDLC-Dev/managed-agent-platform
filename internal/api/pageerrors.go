@@ -1,64 +1,68 @@
 package api
 
-// A foreign cursor can fail different decoders on the same endpoint. These
-// messages come from the source/target pairs in the 2026-10-31 cursor-parent
-// binding recording. Pairs with the same message as the target's existing
-// fallback need no entry.
-var foreignCursorWords = map[cursorList]map[cursorList]string{
+var (
+	errEnvPageBase64 = noRetry(errInvalid("Invalid page token: invalid base64 encoding"))
+	errVaultPage     = errInvalid("page: invalid cursor")
+	errMemoryPage    = errInvalid(pageTokenInvalid)
+)
+
+// The 2026-10-31 cursor-parent-binding recording gives both the message
+// and the retry header for each pair. Unrecorded pairs keep the target's fallback.
+var foreignCursorErrors = map[cursorList]map[cursorList]error{
 	cursorAgents: {
-		cursorEnvironments:     "invalid page cursor",
-		cursorMemoryStores:     "unsupported page token version 2",
-		cursorVaults:           "invalid page cursor",
-		cursorSkills:           "invalid page cursor",
-		cursorVaultCredentials: "invalid page cursor",
-		cursorAgentVersions:    pageTokenOtherEndpoint,
-		cursorSkillVersions:    "invalid page cursor",
-		cursorMemories:         "unsupported page token version 10",
-		cursorMemoryVersions:   "invalid page cursor",
-		cursorSessionEvents:    pageTokenOtherEndpoint,
+		cursorEnvironments:     errPageCursor,
+		cursorMemoryStores:     errInvalid("unsupported page token version 2"),
+		cursorVaults:           errPageCursor,
+		cursorSkills:           errPageCursor,
+		cursorVaultCredentials: errPageCursor,
+		cursorAgentVersions:    errInvalid(pageTokenOtherEndpoint),
+		cursorSkillVersions:    errPageCursor,
+		cursorMemories:         errInvalid("unsupported page token version 10"),
+		cursorMemoryVersions:   errPageCursor,
+		cursorSessionEvents:    errInvalid(pageTokenOtherEndpoint),
 	},
 	cursorEnvironments: {
-		cursorAgents:       "Invalid page token: invalid base64 encoding",
-		cursorSessions:     "Invalid page token: invalid base64 encoding",
-		cursorMemoryStores: "Invalid page token: invalid base64 encoding",
-		cursorVaults:       "Invalid page token: invalid base64 encoding",
-		cursorSkills:       "Invalid page token format: expected 'env_id|version'",
+		cursorAgents:       errEnvPageBase64,
+		cursorSessions:     errEnvPageBase64,
+		cursorMemoryStores: errEnvPageBase64,
+		cursorVaults:       errEnvPageBase64,
+		cursorSkills:       noRetry(errInvalid("Invalid page token format: expected 'env_id|version'")),
 	},
 	cursorSessions: {
-		cursorEnvironments: "invalid page cursor",
-		cursorMemoryStores: "invalid page cursor",
-		cursorVaults:       "invalid page cursor",
-		cursorSkills:       "invalid page cursor",
+		cursorEnvironments: errPageCursor,
+		cursorMemoryStores: errPageCursor,
+		cursorVaults:       errPageCursor,
+		cursorSkills:       errPageCursor,
 	},
 	cursorMemoryStores: {
-		cursorEnvironments: pageTokenInvalid,
-		cursorVaults:       pageTokenInvalid,
-		cursorSkills:       pageTokenInvalid,
+		cursorEnvironments: errMemoryPage,
+		cursorVaults:       errMemoryPage,
+		cursorSkills:       errMemoryPage,
 	},
 	cursorVaults: {
-		cursorAgents:       "page: invalid cursor",
-		cursorEnvironments: "page: invalid cursor",
-		cursorSessions:     "page: invalid cursor",
-		cursorMemoryStores: "page: invalid cursor",
-		cursorSkills:       "page: invalid cursor",
+		cursorAgents:       errVaultPage,
+		cursorEnvironments: errVaultPage,
+		cursorSessions:     errVaultPage,
+		cursorMemoryStores: errVaultPage,
+		cursorSkills:       errVaultPage,
 	},
 	cursorVaultCredentials: {
-		cursorAgents: "page: invalid cursor",
+		cursorAgents: errVaultPage,
 	},
 	cursorAgentVersions: {
-		cursorAgents: pageTokenOtherEndpoint,
+		cursorAgents: errInvalid(pageTokenOtherEndpoint),
 	},
 	cursorSkillVersions: {
-		cursorAgents: "page is not a valid page token.",
+		cursorAgents: errSkillsPageToken,
 	},
 	cursorMemoryVersions: {
-		cursorAgents: pageTokenInvalid,
+		cursorAgents: errMemoryPage,
 	},
 }
 
 func foreignCursorError(target cursorList, c *cursor, fallback string) error {
-	if words := foreignCursorWords[target][c.list]; words != "" {
-		return errInvalid("%s", words)
+	if err := foreignCursorErrors[target][c.list]; err != nil {
+		return err
 	}
 	return errInvalid("%s", fallback)
 }

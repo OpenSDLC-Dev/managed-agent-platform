@@ -39,9 +39,14 @@ const (
 // it from parsePage's limit refusal (errors.Is) and answer in its own words.
 var errPageCursor = errInvalid("invalid page cursor")
 
+// A few lists have recorded messages for undecodable tokens. Preserve their
+// existing errors for decoded positions from another workspace or with an
+// unstorable id. Callers matching errPageCursor still cover both cases.
+var errPageDecode = fmt.Errorf("decode page token: %w", errPageCursor)
+
 // The 2026-10-24 tool-name-page-tokens recording supplied the refusal words
 // used by #983. The 2026-10-31 cursor-parent-binding recording also varied
-// the source list. Those source/target overrides are in foreignCursorWords.
+// the source list. Those source/target overrides are in foreignCursorErrors.
 const (
 	// The memory stores and memories lists, for a token that does not decode.
 	pageTokenInvalid = "invalid page token"
@@ -208,64 +213,64 @@ func encodeSeqCursor(space string, list cursorList, threadID domain.ID, desc boo
 func decodeCursor(s string) (*cursor, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
-		return nil, errPageCursor
+		return nil, errPageDecode
 	}
 	parts := strings.Split(string(raw), "|")
 	if len(parts) < 6 || parts[0] != "k3" || (parts[3] != dirNext && parts[3] != dirPrev) {
-		return nil, errPageCursor
+		return nil, errPageDecode
 	}
 	space := parts[1]
 	parts = parts[2:]
 	list := cursorList(parts[0])
 	if !list.valid() {
-		return nil, errPageCursor
+		return nil, errPageDecode
 	}
 	c := &cursor{space: space, list: list, dir: parts[1]}
 	key := parts[3:]
 	switch parts[2] {
 	case "t":
 		if len(key) != 2 {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		nanos, err := strconv.ParseInt(key[0], 10, 64)
 		if err != nil || key[1] == "" {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		c.t, c.id = time.Unix(0, nanos).UTC(), key[1]
 	case "v":
 		if len(key) != 1 {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		version, err := strconv.ParseInt(key[0], 10, 64)
 		if err != nil || version < 1 {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		c.versioned, c.version = true, version
 	case "m":
 		if len(key) != 1 {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		path, err := base64.RawURLEncoding.DecodeString(key[0])
 		// storableText here rather than in parsePageWith, which guards the id
 		// field: a crafted cursor carrying an unstorable byte would otherwise
 		// bind into the keyset comparison as a 500 (#135).
 		if err != nil || len(path) == 0 || !storableText(string(path)) {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		c.pathKeyed, c.path = true, string(path)
 	case "s":
 		if len(key) != 4 || (key[0] != "a" && key[0] != "d") {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		seq, err := strconv.ParseInt(key[1], 10, 64)
 		if err != nil || seq < 1 || !domain.WellFormedID(key[2], domain.PrefixSessionThread) ||
 			!domain.WellFormedID(key[3], domain.PrefixEvent) {
-			return nil, errPageCursor
+			return nil, errPageDecode
 		}
 		c.seqKeyed, c.seqDesc, c.seq = true, key[0] == "d", seq
 		c.threadID, c.eventID = domain.ID(key[2]), domain.ID(key[3])
 	default:
-		return nil, errPageCursor
+		return nil, errPageDecode
 	}
 	return c, nil
 }

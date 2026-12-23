@@ -692,6 +692,9 @@ func (s *server) listEnvironments(r *http.Request) (any, error) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	page, err := parsePage(workspace.ID(r.Context()), q)
+	if errors.Is(err, errPageDecode) && !strings.HasPrefix(q.Get("page"), "page_") {
+		return nil, noRetry(errInvalid("Invalid page token: missing prefix 'page_'"))
+	}
 	if err != nil {
 		return nil, err
 	}

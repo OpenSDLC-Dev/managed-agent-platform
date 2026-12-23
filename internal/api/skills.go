@@ -338,10 +338,8 @@ func parseSkillsPage(space string, q url.Values) (pageParams, error) {
 // is the page token's. Both carry `x-should-retry: false` as recorded (#842).
 var errSkillsLimit = noRetry(errInvalid("limit must be between 1 and %d", maxSkillLimit))
 
-// errSkillsPageToken is the skills collection list's refusal of a page token
-// it cannot use, in the reference's words (2026-09-04 batch1 #28
-// `rec81.skills.list.bad-cursor`; #540). Recorded on this list alone, so the
-// shared cursor helpers and the versions list keep ours.
+// Both skills lists refuse malformed tokens this way (2026-10-31
+// cursor-parent-binding, rows 136 and 139).
 var errSkillsPageToken = noRetry(errInvalid("page is not a valid page token."))
 
 // errSkillsUnavailable answers the storage-backed skill routes on a
@@ -782,6 +780,9 @@ func (s *server) listSkillVersions(r *http.Request) (any, error) {
 	// Both skills lists cap at 1000 and phrase an out-of-range limit the
 	// reference's way, which is not parsePageWith's shared wording.
 	page, err := parseSkillsPage(workspace.ID(r.Context()), r.URL.Query())
+	if errors.Is(err, errPageDecode) {
+		return nil, errSkillsPageToken
+	}
 	if err != nil {
 		return nil, err
 	}
