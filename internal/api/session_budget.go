@@ -7,6 +7,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -35,11 +36,11 @@ func parseBudget(raw json.RawMessage) (*string, error) {
 }
 
 func checkBudgetPrices(ctx context.Context, tx pgx.Tx, agent domain.ResolvedAgent) error {
-	ok, err := sessioncost.Priceable(ctx, tx, agent)
+	prices, err := sessioncost.CheckPrices(ctx, tx, agent, domain.SessionCurrency)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if prices != sessioncost.PricesReady {
 		return errInvalid("Cannot set a budget: a required model, runtime, or search price is unavailable")
 	}
 	return nil
@@ -82,8 +83,8 @@ func changeBudget(ctx context.Context, tx pgx.Tx, row *sessionRow, raw json.RawM
 // Queue only threads with a saved budget continuation. The session lock and
 // the queue's live-item uniqueness fence concurrent updates, retries and restarts.
 func (s *server) resumeBudget(ctx context.Context, tx pgx.Tx, row sessionRow) error {
-	rows, err := tx.Query(ctx, `SELECT id FROM session_threads WHERE session_id=$1 AND archived_at IS NULL
-	    AND status='idle' AND stop_reason->>'type'='budget_reached' ORDER BY id`, row.id)
+	rows, err := tx.Query(ctx, `SELECT id FROM session_threads WHERE session_id=$1 AND workspace_id=$2 AND archived_at IS NULL
+	    AND status='idle' AND NOT awaiting_tool_message AND stop_reason->>'type'='budget_reached' ORDER BY id`, row.id, workspace.ID(ctx))
 	if err != nil {
 		return err
 	}

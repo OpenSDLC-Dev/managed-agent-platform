@@ -568,7 +568,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 		a, tid, status := at(th.id), th.id, th.status
 		isPrimary := tid == ""
 		if isPrimary && th.awaitingToolMessage && hasDefineOutcome && !a.message {
-			return nil, errInvalid("The primary thread is paused after an unknown tool outcome. Send a new user.message to continue.")
+			return nil, errInvalid("The primary thread is paused. Send a new user.message to continue.")
 		}
 		settle, settles := settling[tid]
 		switch {

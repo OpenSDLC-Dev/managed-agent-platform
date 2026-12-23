@@ -82,6 +82,24 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 	return quote, err
 }
 
+// RecordSpendRefusal ties a gateway decision to the authenticated turn.
+// A reclaimed item carries a new inference generation.
+func (s *Store) RecordSpendRefusal(ctx context.Context, c SessionCall, message string) error {
+	// A WHERE predicate on UPDATE alone can run before a row lock wait.
+	tag, err := s.pool.Exec(ctx, `WITH claim AS MATERIALIZED (
+			SELECT id,lease_expires_at FROM work_items WHERE id=$1 AND session_id=$2
+				AND inference_generation=$3 AND workspace_id=$4 AND kind='model_turn' AND state='active'
+			FOR UPDATE
+		) UPDATE work_items w SET metadata=w.metadata || jsonb_build_object(
+			'spend_refusal_generation',w.inference_generation,'spend_refusal_message',$5::text)
+		FROM claim WHERE w.id=claim.id AND claim.lease_expires_at>clock_timestamp()`,
+		c.Work, c.Session, c.Generation, c.Workspace, message)
+	if err == nil && tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return err
+}
+
 // Persist the reason with this generation before replying. A cap edit can
 // otherwise erase the reason between the HTTP response and its consumer.
 func (c SessionCall) recordBudgetRefusal(ctx context.Context, tx pgx.Tx) error {

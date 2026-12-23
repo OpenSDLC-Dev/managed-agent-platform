@@ -310,6 +310,23 @@ func (h *handler) withinSpend(r *http.Request, space string, attempts []catalog.
 	return kept, true, nil
 }
 
+// Only a local refusal before the first attempt can certify zero usage.
+// A provider can return the same error text after a billable call.
+func (h *handler) spendRefusal(w http.ResponseWriter, r *http.Request, c caller, delegated bool, refusal *apiError) *apiError {
+	if refusal.status != http.StatusBadRequest {
+		return refusal
+	}
+	w.Header().Set("x-should-retry", "false")
+	if delegated {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+		defer cancel()
+		if err := h.cfg.Store.RecordSpendRefusal(ctx, c.sessionCall(), refusal.msg); err != nil {
+			return internal(r, "recording spending limit refusal failed", err)
+		}
+	}
+	return refusal
+}
+
 // A public request can outlive a disconnected client. Bound this read
 // independently just like the ledger write.
 func (h *handler) quoteDeployment(r *http.Request, dep string, requireCNY bool) (*store.PriceQuote, error) {

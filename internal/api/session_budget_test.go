@@ -2,12 +2,15 @@ package api_test
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 func budgetLimit(cents string) map[string]any {
@@ -223,6 +226,31 @@ func TestBudgetValidatesEveryEligiblePrice(t *testing.T) {
 	}
 }
 
+func TestBudgetWithOrganizationLimitNeedsOnePricePerModel(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	priceBudgetFixture(t, s)
+	check := func(sql string, want int) {
+		t.Helper()
+		if _, err := s.pool.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+		status, v := s.do("POST", "/v1/sessions", map[string]any{"agent": agent, "environment_id": env, "budget": budgetLimit("9")})
+		if status != want {
+			t.Fatalf("create after %s = %d %v, want %d", sql, status, v, want)
+		}
+	}
+	check(`INSERT INTO modelgateway.deployments(id,provider_id,upstream_model,kind,price_currency)
+		    VALUES ('fallback','provider','second','chat','CNY');
+		INSERT INTO modelgateway.alias_targets(alias,deployment_id,priority) VALUES ('claude-opus-4-8','fallback',1);
+		INSERT INTO modelgateway.spend_limits(org_id,limit_minor) VALUES ('other',900)`, 400)
+	check(`INSERT INTO modelgateway.spend_limits(org_id,limit_minor) SELECT org_id,900 FROM workspaces WHERE id='default'`, 200)
+	check(`UPDATE modelgateway.deployments SET price_cache_read=NULL WHERE id='serving'`, 400)
+	check(`UPDATE modelgateway.deployments SET price_input=0,price_output=0,price_cache_read=0,price_cache_write=0 WHERE id='fallback'`, 200)
+	check(`UPDATE modelgateway.deployments SET price_currency='USD' WHERE id='serving'`, 200)
+	check(`UPDATE modelgateway.spend_limits SET limit_minor=NULL`, 400)
+}
+
 func TestSettledPricesAndRuntimeTariffBoundaries(t *testing.T) {
 	s := newTestServer(t)
 	sid := eventsFixture(t, s)
@@ -421,4 +449,66 @@ func TestAuthoritativeReceiptWinsBothCompletionOrders(t *testing.T) {
 			t.Fatalf("%s finished first: unknown=%t, %v", first, unknown, err)
 		}
 	}
+}
+
+func TestSpendPausedChildNeedsItsOwnMessage(t *testing.T) {
+	s := newTestServer(t)
+	sid := eventsFixture(t, s)
+	child, sibling := insertChild(t, s, sid, "running"), insertChild(t, s, sid, "running")
+	ctx := workspace.WithID(t.Context(), workspace.Default)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE id=$1 FOR UPDATE`, sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := events.NewLog(s.pool).PauseForSpend(ctx, tx, domain.ID(sid), domain.ID(child), "Limit reached."); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var notices int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE session_id=$1 AND thread_id=$2 AND type='session.error'
+		AND cross_posted AND payload->'error'->>'message' LIKE 'Limit reached.%'`, sid, child).Scan(&notices); err != nil || notices != 1 {
+		t.Fatalf("child refusal notice=%d %v", notices, err)
+	}
+	sendEvents(t, s, sid, userMessage("continue the coordinator"))
+	if s.threadStatus(t, child) != "idle" || s.threadStatus(t, sibling) != "running" || !slices.Equal(s.liveTurns(t, sid), []string{""}) {
+		t.Fatalf("unrelated message changed the child: %v", s.liveTurns(t, sid))
+	}
+	resume := userMessage("resume this thread")
+	resume["session_thread_id"] = child
+	sendEvents(t, s, sid, resume)
+	if s.threadStatus(t, child) != "running" || !slices.Equal(s.liveTurns(t, sid), []string{"", child}) {
+		t.Fatalf("missing child turn: %v", s.liveTurns(t, sid))
+	}
+}
+
+func TestBothCapsRequireEveryCallableModel(t *testing.T) {
+	s := newTestServer(t)
+	priceBudgetFixture(t, s)
+	ctx := workspace.WithID(t.Context(), workspace.Default)
+	var agent domain.ResolvedAgent
+	agent.Model.ID = "claude-opus-4-8"
+	agent.Multiagent = []byte(`{"agents":[{"model":"research"}]}`)
+	check := func(sql string, want sessioncost.PriceStatus) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+		got, err := sessioncost.CheckPrices(ctx, s.pool, agent, domain.SessionCurrency)
+		if err != nil || got != want {
+			t.Fatalf("after %s eligibility = %v %v want %v", sql, got, err, want)
+		}
+	}
+	check(`INSERT INTO modelgateway.spend_limits(org_id,limit_minor) SELECT DISTINCT org_id,100 FROM workspaces;
+		INSERT INTO modelgateway.aliases(name,kind) VALUES ('*','chat'),('research','chat');
+		INSERT INTO modelgateway.alias_targets(alias,deployment_id) VALUES ('*','serving')`, sessioncost.NoPricedTarget)
+	check(`INSERT INTO modelgateway.alias_targets(alias,deployment_id) VALUES ('research','serving')`, sessioncost.PricesReady)
+	agent.Multiagent = []byte(`{"agents":[{"model":"research","tools":[{"type":"agent_toolset_20260401"}]}]}`)
+	check(`DELETE FROM modelgateway.alias_targets WHERE alias='*'`, sessioncost.MissingPrice)
+	check(`INSERT INTO modelgateway.session_tariffs(runtime_per_hour,search_per_request) VALUES (0,0)`, sessioncost.PricesReady)
 }

@@ -670,6 +670,12 @@ func TestMonthlySpendRequotesBeforeFirstSessionCall(t *testing.T) {
 			if total != 1 {
 				t.Error("expected exactly one request in the gateway audit log")
 			}
+			var beforeDispatch bool
+			e.must(e.pool.QueryRow(ctx, `SELECT coalesce(metadata->>'spend_refusal_generation'=inference_generation::text,false)
+				FROM work_items WHERE id=$1`, it.ID).Scan(&beforeDispatch))
+			if beforeDispatch != (change == "all") {
+				t.Errorf("incorrect organization refusal on claim: %v", beforeDispatch)
+			}
 			if unknown != expectBlock || refusal != expectBlock || orphan || unsettled != 0 {
 				t.Errorf("incorrect session refusal: unknown=%t refused=%t orphan=%t unsettled=%d", unknown, refusal, orphan, unsettled)
 			}
@@ -690,5 +696,106 @@ func TestMonthlySpendRequotesBeforeFirstSessionCall(t *testing.T) {
 				t.Errorf("admission %d calls=%v receipts=%d ledger=%d charged=%s reached=%t", w.Code, calls, receipts, ledger, v.SettledCNY, v.Reached)
 			}
 		})
+	}
+}
+
+// A real provider can return exactly the same 400 as local enforcement.
+func TestMonthlySpendRefusalBelongsToOneClaim(t *testing.T) {
+	e := newEnv(t)
+	const reason = "The organization spending limit requires a complete CNY price for the serving deployment."
+	up := newFake(t, func(w http.ResponseWriter, _ *http.Request, _ fakeCall) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-should-retry", "false")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"` + reason + `"}}`))
+	})
+	p := e.provider(up.URL)
+	e.credential(p, "sk-refusal", 1)
+	e.alias("meter", target(e.deployment(p, "meter"), 0))
+	q, it := e.delegated("principal_pgtest")
+	limit := int64(50)
+	_, err := e.s.SetSpendLimit(e.ctx, &limit, nil)
+	e.must(err)
+	e.start()
+	check := func(path string, marker bool, count int) {
+		t.Helper()
+		res, body := e.do("POST", path, monthlyMessage, map[string]string{"x-api-key": it.InferenceToken})
+		var tagged bool
+		e.must(e.pool.QueryRow(e.ctx, `SELECT coalesce(metadata->>'spend_refusal_generation'=inference_generation::text,false)
+			FROM work_items WHERE id=$1`, it.ID).Scan(&tagged))
+		if res.StatusCode != 400 || !strings.Contains(string(body), reason) || len(up.recorded()) != count || tagged != marker {
+			t.Fatalf("refusal %d %s calls=%d tagged=%t", res.StatusCode, body, len(up.recorded()), tagged)
+		}
+	}
+	check("/v1/messages/count_tokens", false, 0)
+	check("/v1/messages", true, 0)
+	stale := store.SessionCall{Workspace: it.WorkspaceID, Session: it.SessionID.String(), Work: it.ID.String(), Generation: it.InferenceGeneration}
+	e.must(q.Requeue(e.ctx, e.pool, it))
+	it, err = q.Claim(e.ctx, queue.ModelTurn, time.Minute)
+	e.must(err)
+	if it == nil || it.InferenceGeneration == stale.Generation || it.ID.String() != stale.Work {
+		t.Fatal("expected a new claim of the same item")
+	}
+	if err = e.s.RecordSpendRefusal(e.ctx, stale, reason); err == nil {
+		t.Fatal("stale claim changed refusal metadata")
+	}
+	_, err = e.pool.Exec(e.ctx, `UPDATE modelgateway.deployments SET price_currency='CNY',price_input=0,price_output=0,price_cache_read=0,price_cache_write=0`)
+	e.must(err)
+	check("/v1/messages", false, 1)
+	var unknown bool
+	e.must(e.pool.QueryRow(e.ctx, `SELECT gateway_request IS NOT NULL AND settled AND units IS NULL FROM session_cost_entries
+		WHERE session_id=$1 AND kind='model'`, it.SessionID).Scan(&unknown))
+	if !unknown {
+		t.Fatal("upstream refusal lost its unmetered charge")
+	}
+}
+
+// Hold the row without modifying it. PostgreSQL can otherwise recheck a
+// stale UPDATE predicate when the locker writes a new row version.
+func TestMonthlySpendRefusalChecksLeaseAfterWait(t *testing.T) {
+	e := newEnv(t)
+	_, item := e.delegated("principal_pgtest")
+	call := store.SessionCall{Workspace: item.WorkspaceID, Session: item.SessionID.String(), Work: item.ID.String(), Generation: item.InferenceGeneration}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx, err := e.pool.Begin(ctx)
+	e.must(err)
+	defer tx.Rollback(e.ctx)
+	_, err = e.pool.Exec(ctx, `UPDATE work_items SET lease_expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1`, item.ID)
+	e.must(err)
+	_, err = tx.Exec(ctx, `SELECT 1 FROM work_items WHERE id=$1 FOR UPDATE`, item.ID)
+	e.must(err)
+	done := make(chan error, 1)
+	go func() { done <- e.s.RecordSpendRefusal(ctx, call, "limit reached") }()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	blocked := false
+	for {
+		var waiting, live bool
+		e.must(e.pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $2::integer=ANY(pg_blocking_pids(pid))),
+			lease_expires_at>clock_timestamp() FROM work_items WHERE id=$1`, item.ID, tx.Conn().PgConn().PID()).Scan(&waiting, &live))
+		if !live {
+			break
+		}
+		blocked = blocked || waiting
+		select {
+		case err := <-done:
+			t.Fatalf("refusal finished before release: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-tick.C:
+		}
+	}
+	if !blocked {
+		t.Fatal("refusal did not wait for the work item before expiry")
+	}
+	e.must(tx.Commit(ctx))
+	if err := <-done; err == nil {
+		t.Fatal("refusal accepted an expired lease")
+	}
+	var marked bool
+	e.must(e.pool.QueryRow(ctx, `SELECT metadata ? 'spend_refusal_generation' FROM work_items WHERE id=$1`, item.ID).Scan(&marked))
+	if marked {
+		t.Fatal("expired turn left a refusal marker")
 	}
 }

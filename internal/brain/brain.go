@@ -644,14 +644,15 @@ func (b *Brain) claimLiveSession(ctx context.Context, item *queue.Item) (agentJS
 	var cap *string
 	var archivedAt, threadArchivedAt *time.Time
 	var threadAgent []byte
+	var waitingForMessage bool
 	err = tx.QueryRow(ctx,
 		`SELECT s.resolved_agent, s.resources, s.outcome_evaluations, COALESCE(t.status, s.status),
-		        s.archived_at, t.archived_at, t.agent, e.kind,coalesce(t.stop_reason->>'type',''),s.budget_minor
+		        s.archived_at, t.archived_at, t.agent, e.kind,coalesce(t.stop_reason->>'type',''),s.budget_minor,coalesce(t.awaiting_tool_message,false)
 		   FROM sessions s JOIN environments e ON e.id = s.environment_id
 		   LEFT JOIN session_threads t ON t.session_id = s.id AND t.id = $2
-		  WHERE s.id = $1 FOR UPDATE OF s`,
-		item.SessionID.String(), tid.String()).Scan(&agentJSON, &resourcesJSON, &outcomesJSON, &status,
-		&archivedAt, &threadArchivedAt, &threadAgent, &envKind, &stop, &cap)
+		  WHERE s.id = $1 AND s.workspace_id=$3 FOR UPDATE OF s`,
+		item.SessionID.String(), tid.String(), item.WorkspaceID).Scan(&agentJSON, &resourcesJSON, &outcomesJSON, &status,
+		&archivedAt, &threadArchivedAt, &threadAgent, &envKind, &stop, &cap, &waitingForMessage)
 	if err != nil {
 		return nil, nil, nil, "", false, fmt.Errorf("load session: %w", err)
 	}
@@ -668,7 +669,7 @@ func (b *Brain) claimLiveSession(ctx context.Context, item *queue.Item) (agentJS
 		}
 		agentJSON = threadAgent
 	}
-	if status == string(domain.SessionIdle) && stop == string(domain.StopBudgetReached) && archivedAt == nil && threadArchivedAt == nil {
+	if status == string(domain.SessionIdle) && stop == string(domain.StopBudgetReached) && !waitingForMessage && archivedAt == nil && threadArchivedAt == nil {
 		ready := true
 		if cap != nil {
 			sum, err := sessioncost.Current(ctx, tx, item.SessionID.String(), cap)
@@ -721,14 +722,11 @@ func (b *Brain) claimLiveSession(ctx context.Context, item *queue.Item) (agentJS
 		return nil, nil, nil, "", false, nil
 	}
 	if cap != nil {
-		blocked, err := b.budgetBlocks(ctx, tx, item, agentJSON, cap)
+		blocked, err := b.pauseIfBlocked(ctx, tx, item, agentJSON, cap)
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
 		if blocked {
-			if err := b.pauseBudget(ctx, tx, item); err != nil {
-				return nil, nil, nil, "", false, err
-			}
 			return nil, nil, nil, "", false, tx.Commit(ctx)
 		}
 	}

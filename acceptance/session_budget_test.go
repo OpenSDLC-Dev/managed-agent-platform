@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api/apitest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob/blobtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/brain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
@@ -26,14 +29,44 @@ import (
 // answer drains without a second upstream request. A new brain then resumes
 // the saved continuation using the updated budget and the second tariff.
 func TestBudgetedGatewayPauseAndResume(t *testing.T) {
-	testBudgetedGateway(t, false)
+	testBudgetedGateway(t, budgetPause)
 }
 
 func TestRaisingBudgetWhileGatewayRefusalIsInFlight(t *testing.T) {
-	testBudgetedGateway(t, true)
+	testBudgetedGateway(t, budgetRaiseInFlight)
 }
 
-func testBudgetedGateway(t *testing.T, raceRaise bool) {
+func TestBudgetedGatewayResumesWithUnpricedFallback(t *testing.T) {
+	testBudgetedGateway(t, budgetLoseFallback)
+}
+
+type budgetScenario int
+
+const (
+	budgetPause budgetScenario = iota
+	budgetRaiseInFlight
+	budgetLoseFallback
+)
+
+func sessionLimit(s string) any {
+	return map[string]any{"type": "limit", "max_list_cost": map[string]any{"amount": s, "currency": "CNY"}}
+}
+
+func budgetMessage(s string) any {
+	return map[string]any{"type": "user.message", "content": []any{map[string]any{"type": "text", "text": s}}}
+}
+
+type budgetPlatform struct {
+	pool   *pgxpool.Pool
+	blobs  blob.Store
+	key    string
+	cp, gw *httptest.Server
+	up     *scriptedAnthropicUpstream
+	call   func(method, path string, body any, want int) map[string]any
+}
+
+func newBudgetPlatform(t *testing.T, turns []sseTurn) budgetPlatform {
+	t.Helper()
 	ctx := t.Context()
 	pool := pgtest.NewPool(t)
 	blobs := blobtest.Mem()
@@ -44,45 +77,8 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	cp := httptest.NewServer(api.NewHandler(pool, blobs, cipher, nil, apitest.PasswordLogin(pool)))
 	t.Cleanup(cp.Close)
 	key := apitest.SetupKey(t, pool, cp.URL)
-	up := newScriptedAnthropicUpstream(t, []sseTurn{{toolID: "toolu_budget", toolName: "receipt", toolInput: "{}", stop: "tool_use"}, {text: "settled", stop: "end_turn"}})
+	up := newScriptedAnthropicUpstream(t, turns)
 	gw, _ := startGateway(t, ctx, pool, cipher, up.srv.URL)
-	gatewayURL := gw.URL
-	beforeGateway, admit := make(chan struct{}), make(chan struct{})
-	denied, release := make(chan int, 1), make(chan struct{})
-	if raceRaise {
-		var requests atomic.Int32
-		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if requests.Add(1) != 1 {
-				gw.Config.Handler.ServeHTTP(w, r)
-				return
-			}
-			close(beforeGateway)
-			select {
-			case <-admit:
-			case <-r.Context().Done():
-				return
-			}
-			recorded := httptest.NewRecorder()
-			gw.Config.Handler.ServeHTTP(recorded, r)
-			denied <- recorded.Code
-			select {
-			case <-release:
-			case <-r.Context().Done():
-				return
-			}
-			for k, vs := range recorded.Header() {
-				w.Header()[k] = vs
-			}
-			w.WriteHeader(recorded.Code)
-			_, _ = w.Write(recorded.Body.Bytes())
-		}))
-		t.Cleanup(proxy.Close)
-		gatewayURL = proxy.URL
-	}
-	reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{Protocol: "anthropic", BaseURL: gatewayURL, DelegatedInference: true}}}, map[string]provider.Factory{"anthropic": provideranthropic.New})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if _, err = pool.Exec(ctx, `INSERT INTO session_billing_routes(routes) VALUES ('{"*":""}'); UPDATE modelgateway.deployments SET price_currency='CNY',price_input=1000,price_output=0,price_cache_read=0,price_cache_write=0;
 	  INSERT INTO modelgateway.session_tariffs(runtime_per_hour) VALUES(0)`); err != nil {
 		t.Fatal(err)
@@ -115,20 +111,70 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 		}
 		return v
 	}
+	return budgetPlatform{pool: pool, blobs: blobs, key: key, cp: cp, gw: gw, up: up, call: call}
+}
+
+func testBudgetedGateway(t *testing.T, scenario budgetScenario) {
+	raceRaise := scenario == budgetRaiseInFlight
+	ctx := t.Context()
+	f := newBudgetPlatform(t, []sseTurn{{toolID: "toolu_budget", toolName: "receipt", toolInput: "{}", stop: "tool_use"}, {text: "settled", stop: "end_turn"}})
+	pool, up, call := f.pool, f.up, f.call
+	gatewayURL := f.gw.URL
+	beforeGateway, admit := make(chan struct{}), make(chan struct{})
+	denied, release := make(chan int, 1), make(chan struct{})
+	if raceRaise {
+		var requests atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) != 1 {
+				f.gw.Config.Handler.ServeHTTP(w, r)
+				return
+			}
+			close(beforeGateway)
+			select {
+			case <-admit:
+			case <-r.Context().Done():
+				return
+			}
+			recorded := httptest.NewRecorder()
+			f.gw.Config.Handler.ServeHTTP(recorded, r)
+			denied <- recorded.Code
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			for k, vs := range recorded.Header() {
+				w.Header()[k] = vs
+			}
+			w.WriteHeader(recorded.Code)
+			_, _ = w.Write(recorded.Body.Bytes())
+		}))
+		t.Cleanup(proxy.Close)
+		gatewayURL = proxy.URL
+	}
+	reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{Protocol: "anthropic", BaseURL: gatewayURL, DelegatedInference: true}}}, map[string]provider.Factory{"anthropic": provideranthropic.New})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scenario == budgetLoseFallback {
+		// Both targets qualify at creation. The next turn will have just one.
+		if _, err := pool.Exec(ctx, `INSERT INTO modelgateway.spend_limits(org_id,limit_minor)
+				SELECT DISTINCT org_id,1000 FROM workspaces;
+			INSERT INTO modelgateway.deployments(id,provider_id,upstream_model,kind,price_input,price_output,price_cache_read,price_cache_write,price_currency)
+				SELECT 'standby',provider_id,'standby','chat',1000,0,0,0,'CNY' FROM modelgateway.deployments;
+			INSERT INTO modelgateway.alias_targets(alias,deployment_id,priority)
+				SELECT alias,'standby',1 FROM modelgateway.alias_targets`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	env := call("POST", "/v1/environments", map[string]any{"name": "budget-env", "config": map[string]any{"type": "self_hosted"}}, 200)
 	agent := call("POST", "/v1/agents", map[string]any{"name": "budget-agent", "model": topologyModelAlias, "tools": []any{map[string]any{"type": "custom", "name": "receipt", "description": "Read a receipt", "input_schema": map[string]any{"type": "object"}}}}, 200)
-	limit := func(s string) any {
-		return map[string]any{"type": "limit", "max_list_cost": map[string]any{"amount": s, "currency": "CNY"}}
-	}
-	text := func(s string) any {
-		return map[string]any{"type": "user.message", "content": []any{map[string]any{"type": "text", "text": s}}}
-	}
-	session := call("POST", "/v1/sessions", map[string]any{"agent": agent["id"], "environment_id": env["id"], "budget": limit("1"), "initial_events": []any{text("read receipt")}}, 200)
+	session := call("POST", "/v1/sessions", map[string]any{"agent": agent["id"], "environment_id": env["id"], "budget": sessionLimit("1"), "initial_events": []any{budgetMessage("read receipt")}}, 200)
 	id := session["id"].(string)
 	path := "/v1/sessions/" + id
 	step := func(want bool) {
 		t.Helper()
-		b := brain.New(pool, reg, blobs, brain.Config{LeaseTTL: time.Minute})
+		b := brain.New(pool, reg, f.blobs, brain.Config{LeaseTTL: time.Minute})
 		found, err := b.RunOnce(ctx)
 		if err != nil || found != want {
 			t.Fatalf("brain step = %v %v, want %v", found, err, want)
@@ -152,7 +198,7 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	if raceRaise {
 		handled := make(chan error, 1)
 		go func() {
-			b := brain.New(pool, reg, blobs, brain.Config{LeaseTTL: time.Minute})
+			b := brain.New(pool, reg, f.blobs, brain.Config{LeaseTTL: time.Minute})
 			_, err := b.RunOnce(ctx)
 			handled <- err
 		}()
@@ -190,7 +236,7 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 		case <-timer.C:
 			t.Fatal("no gateway refusal")
 		}
-		call("POST", path, map[string]any{"budget": limit("10")}, 200)
+		call("POST", path, map[string]any{"budget": sessionLimit("10")}, 200)
 		close(release)
 		select {
 		case err := <-handled:
@@ -231,11 +277,11 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	post := func(event any, status int) {
 		call("POST", path+"/events", map[string]any{"events": []any{event}}, status)
 	}
-	post(text("must not be replayed"), 400)
+	post(budgetMessage("must not be replayed"), 400)
 	post(map[string]any{"type": "user.custom_tool_result", "custom_tool_use_id": tool, "content": []any{map[string]any{"type": "text", "text": "done"}}}, 200)
 	step(true)
 	reason, _ = latest()
-	client := anthropic.NewClient(option.WithAPIKey(key), option.WithBaseURL(cp.URL))
+	client := anthropic.NewClient(option.WithAPIKey(f.key), option.WithBaseURL(f.cp.URL))
 	paused, err := client.Beta.Sessions.Get(ctx, id, anthropic.BetaSessionGetParams{})
 	if err != nil {
 		t.Fatal(err)
@@ -252,12 +298,17 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 			t.Fatal("idle interrupt was persisted")
 		}
 	}
-	call("POST", path, map[string]any{"budget": limit("1")}, 400)
+	if scenario == budgetLoseFallback {
+		if _, err := pool.Exec(ctx, `UPDATE modelgateway.deployments SET price_cache_write=NULL WHERE id='standby'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call("POST", path, map[string]any{"budget": sessionLimit("1")}, 400)
 	if _, err = pool.Exec(ctx, `UPDATE modelgateway.deployments SET price_input=2000`); err != nil {
 		t.Fatal(err)
 	}
-	call("POST", path, map[string]any{"budget": limit("10")}, 200)
-	call("POST", path, map[string]any{"budget": limit("10")}, 200)
+	call("POST", path, map[string]any{"budget": sessionLimit("10")}, 200)
+	call("POST", path, map[string]any{"budget": sessionLimit("10")}, 200)
 	step(true)
 	step(false)
 	reason, _ = latest()
@@ -267,5 +318,125 @@ func testBudgetedGateway(t *testing.T, raceRaise bool) {
 	}
 	if reason != "end_turn" || len(up.recordedCalls()) != 2 || final.Usage.ListCost.Amount != "5" {
 		t.Fatalf("resumed %s, calls %d, cost %+v", reason, len(up.recordedCalls()), final.Usage.ListCost)
+	}
+	if scenario == budgetLoseFallback {
+		var ok bool
+		if err := pool.QueryRow(ctx, `SELECT NOT s.budget_price_unknown AND m.cost_cny=0.045
+			FROM sessions s JOIN workspaces w ON w.id=s.workspace_id
+			JOIN modelgateway.monthly_spend m ON m.org_id=w.org_id WHERE s.id=$1`, id).Scan(&ok); err != nil || !ok {
+			t.Fatalf("session and organization did not settle both calls: %v %v", ok, err)
+		}
+	}
+}
+
+// A refusal before dispatch must leave the thread recoverable without
+// inventing a model charge or producing a grading verdict.
+func TestOrganizationSpendPause(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		grade, budget bool
+		stop          string
+		reason        string
+	}{
+		{"zero", false, false, "UPDATE modelgateway.spend_limits SET limit_minor=0", "zero spending limit"},
+		{"settled", true, true, "UPDATE modelgateway.spend_limits SET limit_minor=1", "usage limits"},
+		{"no price", false, true, "UPDATE modelgateway.deployments SET price_input=NULL", "complete CNY price"},
+		{"grading without price", true, true, "UPDATE modelgateway.deployments SET price_currency='USD'", "complete CNY price"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			turn := sseTurn{text: "work", stop: "end_turn"}
+			f := newBudgetPlatform(t, []sseTurn{turn, turn, {text: "Complete.\nVERDICT: satisfied", stop: "end_turn"}})
+			exec := func(sql string) {
+				t.Helper()
+				if _, err := f.pool.Exec(ctx, sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`INSERT INTO modelgateway.spend_limits(org_id,limit_minor) SELECT DISTINCT org_id,100 FROM workspaces`)
+			reg, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: provider.Config{Protocol: "anthropic", BaseURL: f.gw.URL, DelegatedInference: true}}}, map[string]provider.Factory{"anthropic": provideranthropic.New})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step := func(want bool) {
+				t.Helper()
+				found, err := brain.New(f.pool, reg, f.blobs, brain.Config{}).RunOnce(ctx)
+				if err != nil || found != want {
+					t.Fatalf("brain step = %v %v, want %v", found, err, want)
+				}
+			}
+			env := f.call("POST", "/v1/environments", map[string]any{"name": "meter", "config": map[string]any{"type": "self_hosted"}}, 200)
+			agent := f.call("POST", "/v1/agents", map[string]any{"name": "meter", "model": topologyModelAlias}, 200)
+			setup := map[string]any{"agent": agent["id"], "environment_id": env["id"]}
+			if tc.budget {
+				setup["budget"] = sessionLimit("30")
+			}
+			id := f.call("POST", "/v1/sessions", setup, 200)["id"].(string)
+			path := "/v1/sessions/" + id
+			send := func(event any) {
+				t.Helper()
+				f.call("POST", path+"/events", map[string]any{"events": []any{event}}, 200)
+			}
+			if tc.grade {
+				send(map[string]any{"type": "user.define_outcome", "description": "Complete", "rubric": map[string]string{"type": "text", "content": "Complete the task."}, "max_iterations": 2})
+			} else {
+				send(budgetMessage("begin"))
+			}
+			step(true)
+			exec(tc.stop)
+			if !tc.grade {
+				send(budgetMessage("second"))
+			}
+			step(true)
+			step(false)
+			events := f.call("GET", path+"/events?limit=100", nil, 200)["data"].([]any)
+			var notices int
+			for _, raw := range events {
+				ev := raw.(map[string]any)
+				switch ev["type"] {
+				case "session.error":
+					if !strings.Contains(ev["error"].(map[string]any)["message"].(string), tc.reason) {
+						t.Fatalf("wrong refusal: %v", ev)
+					}
+					notices++
+				case "session.outcome_evaluation_ended", "session.status_terminated":
+					t.Fatalf("premature settlement: %v", ev)
+				}
+			}
+			view := f.call("GET", path, nil, 200)
+			if view["status"] != "idle" || notices != 1 || len(f.up.recordedCalls()) != 1 {
+				t.Fatalf("status=%v notices=%d calls=%d", view["status"], notices, len(f.up.recordedCalls()))
+			}
+			var clean bool
+			if err := f.pool.QueryRow(ctx, `SELECT NOT s.budget_price_unknown AND t.awaiting_tool_message
+					AND t.stop_reason->>'type'='budget_reached'
+					AND (SELECT count(*)=1 AND bool_and(settled AND units IS NOT NULL) FROM session_cost_entries WHERE session_id=s.id AND kind='model')
+					FROM sessions s JOIN session_threads t ON t.session_id=s.id WHERE s.id=$1`, id).Scan(&clean); err != nil || !clean {
+				t.Fatalf("waiting thread and one known charge = %v %v", clean, err)
+			}
+			outcome := func(v map[string]any) any { return v["outcome_evaluations"].([]any)[0].(map[string]any)["result"] }
+			if tc.grade && outcome(view) != "running" {
+				t.Fatalf("blocked grading: %v", view["outcome_evaluations"])
+			}
+			exec(`UPDATE modelgateway.spend_limits SET limit_minor=100; UPDATE modelgateway.deployments SET price_input=1000,price_currency='CNY'`)
+			if tc.budget {
+				f.call("POST", path, map[string]any{"budget": sessionLimit("60")}, 200)
+			}
+			step(false)
+			send(budgetMessage("continue"))
+			step(true)
+			want := 2
+			if tc.grade {
+				step(true)
+				want++
+				if v := f.call("GET", path, nil, 200); outcome(v) != "satisfied" {
+					t.Fatalf("grading after recovery: %v", v["outcome_evaluations"])
+				}
+			}
+			step(false)
+			if len(f.up.recordedCalls()) != want {
+				t.Fatalf("calls after recovery=%d, want %d", len(f.up.recordedCalls()), want)
+			}
+		})
 	}
 }

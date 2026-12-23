@@ -295,12 +295,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		writeError(w, r, &apiError{http.StatusServiceUnavailable, "api_error", msg})
 		return
 	}
+	delegated := c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens"
 	attempts, requireCNY, spendErr := h.withinSpend(r, c.workspaceID, attempts)
 	if spendErr != nil {
-		if spendErr.status == http.StatusBadRequest {
-			w.Header().Set("x-should-retry", "false")
-		}
-		writeError(w, r, spendErr)
+		writeError(w, r, h.spendRefusal(w, r, c, delegated, spendErr))
 		return
 	}
 	// An attempt on another protocol converts the request (convert): a
@@ -459,7 +457,6 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		}
 		// Quote after backoff. Each retry or fallback can serve a different
 		// price from the one seen when the routing plan was filtered.
-		delegated := c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens"
 		var quote *store.PriceQuote
 		var err error
 		if delegated {
@@ -500,8 +497,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 			"deployment", at.Deployment.ID, "credential", at.Credential.ID, "status", f.status, "error", f.err)
 	}
 	if last == nil {
-		w.Header().Set("x-should-retry", "false")
-		out.reject(w, r, invalid(missingSpendPrice))
+		out.reject(w, r, h.spendRefusal(w, r, c, delegated, invalid(missingSpendPrice)))
 		return
 	}
 	call.fail(w, r, last)

@@ -11,27 +11,37 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func (b *Brain) budgetBlocks(ctx context.Context, tx pgx.Tx, item *queue.Item, raw []byte, cap *string) (bool, error) {
+func (b *Brain) pauseIfBlocked(ctx context.Context, tx pgx.Tx, item *queue.Item, raw []byte, cap *string) (bool, error) {
 	sum, err := sessioncost.Current(ctx, tx, item.SessionID.String(), cap)
-	if err != nil || sum.Blocked {
-		return sum.Blocked, err
+	if err != nil {
+		return false, err
+	}
+	if sum.Blocked {
+		return true, b.pauseBudget(ctx, tx, item)
 	}
 	var agent domain.ResolvedAgent
 	if err := json.Unmarshal(raw, &agent); err != nil {
 		return false, err
 	}
 	desc, route := b.registry.Describe(agent.Model.ID)
-	ok := false
+	prices := sessioncost.MissingPrice
 	if route && desc.Delegated {
-		ok, err = sessioncost.Priceable(ctx, tx, agent)
+		prices, err = sessioncost.CheckPrices(ctx, tx, agent, sum.Currency)
 		if err != nil {
 			return false, err
 		}
 	}
-	if !ok {
-		_, err = tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1`, item.SessionID.String())
+	switch prices {
+	case sessioncost.PricesReady:
+		return false, nil
+	case sessioncost.NoPricedTarget:
+		return true, b.pauseForSpend(ctx, tx, item, "A required model has no eligible deployment with a complete CNY price.")
+	default:
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND workspace_id=$2`, item.SessionID.String(), item.WorkspaceID); err != nil {
+			return false, err
+		}
+		return true, b.pauseBudget(ctx, tx, item)
 	}
-	return !ok, err
 }
 
 func (b *Brain) pauseBudget(ctx context.Context, tx pgx.Tx, item *queue.Item) error {
@@ -41,6 +51,13 @@ func (b *Brain) pauseBudget(ctx context.Context, tx pgx.Tx, item *queue.Item) er
 		return err
 	}
 	if _, err = b.log.AppendInTx(ctx, tx, item.SessionID, pair, events.AppendOptions{}); err != nil {
+		return err
+	}
+	return b.queue.Complete(ctx, tx, item)
+}
+
+func (b *Brain) pauseForSpend(ctx context.Context, tx pgx.Tx, item *queue.Item, message string) error {
+	if err := b.log.PauseForSpend(ctx, tx, item.SessionID, item.ThreadID, message); err != nil {
 		return err
 	}
 	return b.queue.Complete(ctx, tx, item)
@@ -56,13 +73,19 @@ func (b *Brain) pauseAfterRefusal(ctx context.Context, item *queue.Item, span *e
 	defer tx.Rollback(ctx)
 	var cap *string
 	var denied bool
-	if err = tx.QueryRow(ctx, `SELECT s.budget_minor, EXISTS (SELECT FROM work_items w WHERE w.session_id=s.id AND w.id=$2
-		AND w.metadata->>'budget_refusal_generation'=$3::bigint::text) FROM sessions s WHERE s.id=$1 FOR UPDATE OF s`,
-		item.SessionID.String(), item.ID.String(), item.InferenceGeneration).Scan(&cap, &denied); err != nil || !denied {
-		return false, err
-	}
-	sum, err := sessioncost.Current(ctx, tx, item.SessionID.String(), cap)
-	if err != nil {
+	var spend *string
+	// A real reservation takes precedence over a refusal on the same claim.
+	// An admitted attempt with unavailable usage must remain unpriced.
+	err = tx.QueryRow(ctx, `SELECT s.budget_minor, coalesce(w.metadata->>'budget_refusal_generation'=$3::bigint::text,false),
+			CASE WHEN w.metadata->>'spend_refusal_generation'=$3::bigint::text AND NOT EXISTS (
+				SELECT FROM session_cost_entries x WHERE x.workspace_id=s.workspace_id AND x.session_id=s.id
+				AND x.kind='model' AND x.source_id=$5) THEN w.metadata->>'spend_refusal_message' END
+		FROM sessions s LEFT JOIN work_items w ON w.session_id=s.id AND w.workspace_id=s.workspace_id
+			AND w.id=$2 AND w.inference_generation=$3
+		WHERE s.id=$1 AND s.workspace_id=$4 FOR UPDATE OF s`,
+		item.SessionID.String(), item.ID.String(), item.InferenceGeneration, item.WorkspaceID,
+		sessioncost.CallID(item.ID.String(), item.InferenceGeneration)).Scan(&cap, &denied, &spend)
+	if err != nil || !denied && spend == nil {
 		return false, err
 	}
 	if err = b.queue.Assert(ctx, tx, item); err != nil {
@@ -77,6 +100,16 @@ func (b *Brain) pauseAfterRefusal(ctx context.Context, item *queue.Item, span *e
 		if _, err = b.log.AppendInTx(ctx, tx, item.SessionID, []events.NewEvent{end}, events.AppendOptions{}); err != nil {
 			return false, err
 		}
+	}
+	if spend != nil {
+		if err = b.pauseForSpend(ctx, tx, item, *spend); err != nil {
+			return false, err
+		}
+		return true, tx.Commit(ctx)
+	}
+	sum, err := sessioncost.Current(ctx, tx, item.SessionID.String(), cap)
+	if err != nil {
+		return false, err
 	}
 	if sum.Blocked {
 		err = b.pauseBudget(ctx, tx, item)

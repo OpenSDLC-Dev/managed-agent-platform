@@ -1464,18 +1464,26 @@ generation and token counting return HTTP 400. Model lists stay available.
 Calls already admitted can finish above the cap.
 
 Set all four per-million token prices in CNY on each deployment before enabling
-the cap. Zero rates are valid. With a cap, the gateway skips incomplete and
-foreign quotes and refuses the call if none qualify. A session with a CNY
-budget follows the same rule. If the first target or a fallback loses its
-quote before dispatch, the gateway tries the next eligible target. Losing a
-quote alone leaves the session budget available for later calls.
+the cap. Zero rates are valid. The gateway skips incomplete and foreign
+quotes, including prices that change between routing and dispatch. With both
+limits active, each model in the session roster needs at least one eligible
+target. Runtime and search prices still apply to the session budget.
+
+If the organization has no remaining allowance or no eligible price exists,
+a session gets a `session.error`. The affected thread pauses with
+`budget_reached` and incurs no model charge for the refused call. Grading
+leaves the outcome open. Restore the price or allowance and send a new
+`user.message` to continue. For a paused child, include its
+`session_thread_id`. Editing a limit alone does not resume these threads.
+Missing usage after an actual upstream call still leaves its cost unknown.
 
 Each attempt locks its own rates before dispatch. Settlement uses the model
 usage reported at completion, including session calls and paid deployment
 tests. Token counts, sandbox time and web searches do not add charges to this
 total.
 
-Drain old gateway replicas before relying on the cap. Migration 0086 leaves
+Drain old gateway and brain replicas before enabling the cap. Older brains
+can terminate a session after a refusal. Migration 0086 leaves
 earlier usage unclassified. Only calls with complete CNY quotes recorded by
 updated replicas enter the monthly total, including while the cap is disabled.
 Deleting expired request rows does not lower that total.
