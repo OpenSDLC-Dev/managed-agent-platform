@@ -21,10 +21,24 @@ func waitForIdleSandbox(t *testing.T, sb sandbox.Sandbox, h Harness, sid domain.
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		// A client's lifetime can end even without a cancellation signal.
+		// Wait for two CheckIdle groups (bash -p -c script map-idle)
+		// before finishing the write. Each probe forks a subshell, so count
+		// only its group leader. Hold the write across another scan.
+		// A release sent by a separate exec can outlast the probes.
 		res, err := sb.Exec(context.WithoutCancel(ctx), sandbox.ExecRequest{Command: `
 printf started > /workspace/state
-while [ ! -e /tmp/release ]; do sleep 0.05; done
+while :; do
+  probes=0
+  for proc in /proc/[0-9]*; do
+    read -r pid _ _ _ group _ 2>/dev/null < "$proc/stat" || continue
+    [[ $pid == "$group" ]] || continue
+    mapfile -d '' -t args 2>/dev/null < "$proc/cmdline" || continue
+    if [[ ${args[4]-} == map-idle ]]; then ((probes+=1)); fi
+  done
+  (( probes >= 2 )) && break
+  sleep 0.02
+done
+sleep 0.1
 printf done > /workspace/state`, Timeout: 20 * time.Second})
 		if err == nil && (res.ExitCode != 0 || res.TimedOut) {
 			err = errors.New("previous command did not finish normally")
@@ -53,32 +67,11 @@ printf done > /workspace/state`, Timeout: 20 * time.Second})
 	if b, err := peer.ReadFile(ctx, "/workspace/state"); err != nil || string(b) != "started" {
 		t.Fatalf("workspace changed: %q %v", b, err)
 	}
-	// Open the release stream before either probe starts. Establishing
-	// a remote exec can itself take longer than the idle grace period.
-	// Hold back the final byte so the command still owns the workspace.
-	r, w := io.Pipe()
-	defer w.Close()
-	stopClose := context.AfterFunc(ctx, func() { r.CloseWithError(ctx.Err()) })
-	defer stopClose()
-	released := make(chan error, 1)
-	go func() {
-		err := sb.WriteFileStream(ctx, "/tmp/release", r, 2)
-		r.CloseWithError(err)
-		released <- err
-	}()
-	if _, err := io.WriteString(w, "o"); err != nil {
-		t.Fatalf("start release: %v", err)
-	}
 	// Both observers must see the command finish while they wait.
 	observed := make(chan error, 2)
 	for _, observer := range []sandbox.Sandbox{sb, peer} {
 		go func() { observed <- observer.WaitIdle(ctx) }()
 	}
-	timer := time.AfterFunc(200*time.Millisecond, func() {
-		_, err := io.WriteString(w, "k")
-		w.CloseWithError(err)
-	})
-	defer timer.Stop()
 	for range 2 {
 		if err := <-observed; err != nil {
 			t.Errorf("concurrent idle check: %v", err)
@@ -86,9 +79,6 @@ printf done > /workspace/state`, Timeout: 20 * time.Second})
 	}
 	if b, err := peer.ReadFile(ctx, "/workspace/state"); err != nil || string(b) != "done" {
 		t.Fatalf("adopted before the write finished: %q %v", b, err)
-	}
-	if err := <-released; err != nil {
-		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
