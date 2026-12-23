@@ -1449,6 +1449,66 @@ Removing an owner archives every owned key; restoring the owner restores no key.
 Removing a human issuer does not archive keys owned by a service account.
 Compose and Helm pin the published native-only Console image.
 
+#### Organization spending limit
+
+An organization admin can read `GET /admin/v1/spend-limit` with a native browser
+session. Send `PUT /admin/v1/spend-limit` with the same cookie, Origin, CSRF and
+`{"limit_minor":10000}` for a monthly cap of 100 yuan. Use `0` to pause model
+calls until an admin changes the limit, even across monthly resets. Use `null`
+to disable the cap. Disabling the cap preserves settled usage.
+
+The response shows `currency` (CNY), `limit_minor` (whole fen), `settled_cny`
+(exact yuan as a decimal string), `reached` and `resets_at` (the next UTC month).
+The gateway checks the total across all workspaces at admission. At the cap,
+generation and token counting return HTTP 400. Model lists stay available.
+Calls already admitted can finish above the cap.
+
+Set all four per-million token prices in CNY on each deployment before enabling
+the cap. Zero rates are valid. The gateway skips incomplete and foreign
+quotes, including prices that change between routing and dispatch. With both
+limits active, each model in the session roster needs at least one eligible
+target. Runtime and search prices still apply to the session budget.
+If you turn off the organization cap, each session with a CNY budget needs
+complete prices on every eligible target again. A missing model price
+pauses the affected thread and preserves its budget. Restore the prices or
+re-enable the cap, then send a new message to that thread.
+
+If the organization has no remaining allowance or no eligible price exists,
+a session gets a `session.error`. The affected thread pauses with
+`budget_reached` and incurs no model charge for the refused call. Grading
+leaves the outcome open. Restore the price or allowance and send a new
+`user.message` to continue. For a paused child, include its
+`session_thread_id`. Editing a limit alone does not resume these threads.
+Missing usage after an actual upstream call still leaves its cost unknown.
+
+Each attempt locks its own rates before dispatch. Settlement uses the model
+usage reported at completion, including session calls and paid deployment
+tests. Token counts, sandbox time and web searches do not add charges to this
+total.
+
+The gateway saves priced CNY usage in `modelgateway.pending_usage` before
+posting the ledger and rollups. Recovery preserves the price and completion
+time. If the receipt insert fails before commit, the gateway tries the
+ledger directly. A lost commit reply rules out that fallback to avoid double
+billing. An outage before either write succeeds can leave usage unrecorded.
+Never retry a model call to repair the ledger.
+
+The gateway retries pending receipts at startup and hourly. With an active
+limit it also reconciles them before admitting new calls. If settlement still
+fails, new model requests return HTTP 400 and affected session threads wait
+for a new message. Uncapped organizations can continue making requests.
+
+Drain old gateway and brain replicas before enabling the cap. Older brains
+can terminate a session after a refusal. Migration 0087 leaves
+earlier usage unclassified. Only calls with complete CNY quotes recorded by
+updated replicas enter the monthly total, including while the cap is disabled.
+Deleting expired request rows does not lower that total.
+
+In `GET /admin/v1/usage/requests`, `cost_currency` identifies the currency
+recorded at settlement. It is `null` for historical rows, missing usage or
+incomplete prices. Daily sums can combine currencies. Use the spend limit
+endpoint for the monthly CNY total.
+
 #### Gateway model budgets and usage
 
 Organization budgets apply to each public model alias across keys and protocols.

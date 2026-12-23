@@ -154,6 +154,8 @@ func TestAccountPermissionsMatchConsole(t *testing.T) {
 			}{
 				{"gateway:view", "GET", "profiles", 200},
 				{"gateway:manage", "PUT", "session-tariff", 400},
+				{"spend_limit:manage", "GET", "spend-limit", 200},
+				{"spend_limit:manage", "PUT", "spend-limit", 400},
 				{"workspace_usage:view", "GET", "usage/daily", 200},
 				{"usage_requests:view", "GET", "usage/requests", 200},
 			} {
@@ -180,8 +182,9 @@ func TestAccountPermissionsMatchConsole(t *testing.T) {
 				"workspace_members:manage": workspaceAdmin, "workspace:edit": workspaceAdmin,
 				"environment_keys:manage": workspaceAdmin, "memory_versions:redact": workspaceAdmin, "scoped_api_keys:manage_all": workspaceAdmin,
 				"organization_usage:view": tc.org == "billing" || tc.org == "admin", "gateway:view": tc.org == "developer" || tc.org == "admin",
-				"gateway:manage": tc.org == "admin", "deployment_initiator:manage": tc.org == "admin",
-				"workspaces:create": tc.org == "admin", "workspaces:archive": tc.org == "admin", "workspace_usage:view": tc.grant != "user",
+				"gateway:manage": tc.org == "admin", "spend_limit:manage": tc.org == "admin",
+				"deployment_initiator:manage": tc.org == "admin",
+				"workspaces:create":           tc.org == "admin", "workspaces:archive": tc.org == "admin", "workspace_usage:view": tc.grant != "user",
 				"usage_requests:view": full || tc.grant == "limited_developer", "playground:use": out.PlaygroundAccess,
 			} {
 				if actual, ok := got[name]; !ok || actual != want {
@@ -200,6 +203,7 @@ func blockedOrganizationPermissions() map[string]bool {
 		"workspaces:archive":      false,
 		"gateway:view":            false,
 		"gateway:manage":          false,
+		"spend_limit:manage":      false,
 		"organization_usage:view": false,
 	}
 }
@@ -318,14 +322,14 @@ func TestAccountPermissionsChangeWithAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, got = readPermissions(t, s, h)
-	if !got["members:manage"] || !got["gateway:manage"] || !got["organization_usage:view"] || !got["memory_versions:redact"] || out.WorkspaceRole != "admin" {
+	if !got["members:manage"] || !got["gateway:manage"] || !got["spend_limit:manage"] || !got["organization_usage:view"] || !got["memory_versions:redact"] || out.WorkspaceRole != "admin" {
 		t.Fatal("promotion did not apply on the same cookie")
 	}
 	if _, err := s.pool.Exec(t.Context(), `UPDATE principals SET role='billing' WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
 	out, got = readPermissions(t, s, h)
-	if out.WorkspaceRole != "billing" || got["members:manage"] || got["gateway:view"] || got["usage_requests:view"] || !got["workspace_usage:view"] || !got["organization_usage:view"] {
+	if out.WorkspaceRole != "billing" || got["members:manage"] || got["gateway:view"] || got["spend_limit:manage"] || got["usage_requests:view"] || !got["workspace_usage:view"] || !got["organization_usage:view"] {
 		t.Fatal("billing is summary-only")
 	}
 	// A billing role overrides ordinary workspace grants. Only an explicit
@@ -338,7 +342,7 @@ func TestAccountPermissionsChangeWithAuthority(t *testing.T) {
 		out, got = readPermissions(t, s, h)
 		admin := grant == "admin"
 		if (out.WorkspaceRole == "admin") != admin || got["workspace:edit"] != admin || got["usage_requests:view"] != admin ||
-			got["sessions:manage"] != admin || got["members:manage"] || got["gateway:view"] || !got["organization_usage:view"] {
+			got["sessions:manage"] != admin || got["members:manage"] || got["spend_limit:manage"] || got["gateway:view"] || !got["organization_usage:view"] {
 			t.Fatalf("billing with %s grant returned %s and %v", grant, out.WorkspaceRole, got)
 		}
 	}

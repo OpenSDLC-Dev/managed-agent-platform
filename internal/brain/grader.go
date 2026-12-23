@@ -178,7 +178,7 @@ func (b *Brain) runGrading(ctx context.Context, item *queue.Item, agent domain.R
 		return fmt.Errorf("grader lease keeper: %w", err)
 	}
 	if streamErr != nil {
-		if paused, err := b.pauseAfterRefusal(ctx, item, nil); err != nil || paused {
+		if paused, err := b.pauseAfterRefusal(ctx, item, nil, streamErr); err != nil || paused {
 			oe.Finish("", err)
 			return err
 		}

@@ -16,12 +16,14 @@ type SessionCall struct {
 }
 
 // AdmitSessionAttempt serializes model admission against sibling settlements
-// and cap writes. Only the authenticated claim supplies these identifiers.
-func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request, dep string) (bool, error) {
-	var allowed bool
+// and cap writes. A nil quote means admission was denied. Only the
+// authenticated claim supplies these identifiers.
+func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request, dep string, requireCNY bool) (*PriceQuote, error) {
+	var quote *PriceQuote
 	err := pgx.BeginTxFunc(ctx, s.pool, readCommitted, func(tx pgx.Tx) error {
 		var cap *string
-		err := tx.QueryRow(ctx, `SELECT budget_minor FROM sessions WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, c.Workspace, c.Session).Scan(&cap)
+		var currency string
+		err := tx.QueryRow(ctx, `SELECT budget_minor,billing_currency FROM sessions WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, c.Workspace, c.Session).Scan(&cap, &currency)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -32,7 +34,7 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 		// Read and lock its work item with a fresh snapshot before taking a quote.
 		var expires time.Time
 		err = tx.QueryRow(ctx, `SELECT lease_expires_at FROM work_items WHERE id=$1 AND session_id=$2
-			AND inference_generation=$3 AND state='active' FOR UPDATE`, c.Work, c.Session, c.Generation).Scan(&expires)
+			AND inference_generation=$3 AND workspace_id=$4 AND state='active' FOR UPDATE`, c.Work, c.Session, c.Generation, c.Workspace).Scan(&expires)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -52,31 +54,67 @@ func (s *Store) AdmitSessionAttempt(ctx context.Context, c SessionCall, request,
 				return c.recordBudgetRefusal(ctx, tx)
 			}
 		}
-		allowed, err = sessioncost.Quote(ctx, tx, c.Workspace, c.Session, sessioncost.Thread(c.Session, c.Thread), sessioncost.CallID(c.Work, c.Generation), request, dep)
-		if err != nil {
+		rates, err := sessioncost.Quote(ctx, tx, c.Workspace, c.Session, sessioncost.Thread(c.Session, c.Thread), sessioncost.CallID(c.Work, c.Generation), request, dep)
+		switch {
+		case errors.Is(err, sessioncost.ErrDeploymentGone):
+			if requireCNY || cap != nil && currency == domain.SessionCurrency {
+				return ErrUnpriced
+			}
+			return nil
+		case errors.Is(err, sessioncost.ErrBudgetPrice):
+			// With both caps in CNY this target lost its quote. Skip it
+			// without marking the session as permanently unpriceable.
+			if requireCNY && currency == "CNY" {
+				return ErrUnpriced
+			}
+			// Before the first attempt a missing CNY quote is recoverable.
+			// Keep the existing budget block for legacy sessions and for
+			// actual calls that already hold a reservation.
+			tag, err := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true
+				WHERE id=$1 AND workspace_id=$2 AND (billing_currency <> 'CNY' OR EXISTS (
+					SELECT FROM session_cost_entries WHERE session_id=$1 AND workspace_id=$2
+					AND kind='model' AND source_id=$3))`, c.Session, c.Workspace, sessioncost.CallID(c.Work, c.Generation))
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return ErrUnpriced
+			}
+			return c.recordBudgetRefusal(ctx, tx)
+		case err != nil || rates == nil:
 			return err
 		}
-		if !allowed && cap != nil {
-			tag, updateErr := tx.Exec(ctx, `UPDATE sessions SET budget_price_unknown=true WHERE id=$1 AND EXISTS
-			    (SELECT FROM modelgateway.deployments WHERE id=$2 AND
-			    (price_currency<>sessions.billing_currency OR num_nonnulls(price_input,price_output,price_cache_read,price_cache_write)<4))`, c.Session, dep)
-			if updateErr != nil {
-				return updateErr
-			}
-			if tag.RowsAffected() > 0 {
-				return c.recordBudgetRefusal(ctx, tx)
-			}
-		}
+		// Roll back an ineligible organization quote without disturbing
+		// the previous attempt's reservation.
+		quote, err = priceQuote(dep, *rates, requireCNY)
 		return err
 	})
-	return allowed, err
+	return quote, err
+}
+
+// RecordSpendRefusal ties a gateway decision to the authenticated turn.
+// A reclaimed item carries a new inference generation.
+func (s *Store) RecordSpendRefusal(ctx context.Context, c SessionCall, message string) error {
+	// A WHERE predicate on UPDATE alone can run before a row lock wait.
+	tag, err := s.pool.Exec(ctx, `WITH claim AS MATERIALIZED (
+			SELECT id,lease_expires_at FROM work_items WHERE id=$1 AND session_id=$2
+				AND inference_generation=$3 AND workspace_id=$4 AND kind='model_turn' AND state='active'
+			FOR UPDATE
+		) UPDATE work_items w SET metadata=w.metadata || jsonb_build_object(
+			'spend_refusal_generation',w.inference_generation,'spend_refusal_message',$5::text)
+		FROM claim WHERE w.id=claim.id AND claim.lease_expires_at>clock_timestamp()`,
+		c.Work, c.Session, c.Generation, c.Workspace, message)
+	if err == nil && tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return err
 }
 
 // Persist the reason with this generation before replying. A cap edit can
 // otherwise erase the reason between the HTTP response and its consumer.
 func (c SessionCall) recordBudgetRefusal(ctx context.Context, tx pgx.Tx) error {
 	_, err := tx.Exec(ctx, `UPDATE work_items SET metadata=jsonb_set(metadata,'{budget_refusal_generation}',to_jsonb(inference_generation))
-		WHERE id=$1 AND session_id=$2 AND inference_generation=$3`, c.Work, c.Session, c.Generation)
+		WHERE id=$1 AND session_id=$2 AND inference_generation=$3 AND workspace_id=$4`, c.Work, c.Session, c.Generation, c.Workspace)
 	return err
 }
 

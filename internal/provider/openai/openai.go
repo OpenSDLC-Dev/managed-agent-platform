@@ -52,6 +52,7 @@ func New(cfg provider.Config) (provider.Provider, error) {
 		return nil, fmt.Errorf("openai provider requires a model")
 	}
 	return &openaiProvider{
+		delegated: cfg.DelegatedInference,
 		endpoint:  strings.TrimRight(cfg.BaseURL, "/") + "/v1/chat/completions",
 		apiKey:    cfg.APIKey,
 		model:     cfg.Model,
@@ -64,11 +65,12 @@ func New(cfg provider.Config) (provider.Provider, error) {
 }
 
 type openaiProvider struct {
-	endpoint string
-	apiKey   string
-	model    string
-	headers  map[string]string
-	client   *http.Client
+	delegated bool
+	endpoint  string
+	apiKey    string
+	model     string
+	headers   map[string]string
+	client    *http.Client
 	// stall is how long this endpoint may say nothing before the turn is
 	// abandoned; zero takes provider.DefaultStallTimeout. It bounds the request
 	// rather than the client because http.DefaultClient is shared with every
@@ -175,6 +177,9 @@ func (p *openaiProvider) Generate(ctx context.Context, req provider.Request) (pr
 		if readErr != nil {
 			return nil, fmt.Errorf("openai endpoint returned %s, and its error body could not be read: %w",
 				p.redact.String(resp.Status), p.redact.Error(readErr))
+		}
+		if refusal := provider.ReadSpendRefusal(p.delegated, resp, msg, p.redact); refusal != nil {
+			return nil, refusal
 		}
 		quoted := p.redact.String(strings.TrimSpace(string(msg)))
 		if len(quoted) > quotedBodyLimit {
