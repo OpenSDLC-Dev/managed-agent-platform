@@ -79,7 +79,7 @@ func TestExportWorksOnAStoppedContainer(t *testing.T) {
 		t.Fatalf("container is %q before the export, want it exited", state)
 	}
 
-	rc, err := provider.Export(ctx, sid, "/workspace")
+	rc, err := provider.Export(ctx, sid, sb.InstanceID(), "/workspace")
 	if err != nil {
 		t.Fatalf("export after stop: %v", err)
 	}

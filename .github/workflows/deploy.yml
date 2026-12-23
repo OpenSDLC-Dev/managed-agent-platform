@@ -403,6 +403,10 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         if: env.POWERED_OFF != 'true'
 
+      - name: Check executor shutdown and the Helm rollback target before migration 0086
+        if: env.POWERED_OFF != 'true'
+        run: python3 -I deploy/helm/check_executor_upgrade.py "$HELM_RELEASE" "$K8S_NAMESPACE"
+
       # Whether this deploy runs the model gateway, read off the chart's render
       # rather than off staging-values.yaml: the chart turns the gateway on by
       # default, so a values file that merely lost its `modelgateway:` key runs

@@ -529,7 +529,7 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 	// Result, memory, skill and thread changes all roll back if the
 	// lease changed hands while we waited for the session lock.
 	if err := e.commitRun(ctx, e.pool, item, &run, func(ctx context.Context, tx pgx.Tx) error {
-		opts := drainOptions{leaveLive: faultErr != nil, unknown: run.unknown}
+		opts := drainOptions{leaveLive: faultErr != nil, unknown: run.unknown, reset: run.reset}
 		if faultErr != nil || run.unknown.ID != "" {
 			opts.dispatch = domain.EventAgentToolUse
 		}
@@ -568,6 +568,7 @@ func consumerSpan(ctx context.Context, item *queue.Item, name string) (context.C
 }
 
 type toolRun struct {
+	reset            *workspaceReset
 	interruptedWrite bool
 	unknown          events.UnknownTool
 	results          []events.NewEvent
@@ -579,8 +580,8 @@ type toolRun struct {
 
 // Setup failures and normal dispatch must both leave web tools to
 // their driver and delegation calls to the coordinator.
-func (e *Executor) runnableSandboxUses(ctx context.Context, sid domain.ID) ([]toolUse, error) {
-	uses, err := e.runnableToolUses(ctx, sid)
+func runnableSandboxUses(ctx context.Context, q events.Querier, sid domain.ID) ([]toolUse, error) {
+	uses, err := runnableToolUses(ctx, q, sid)
 	if err != nil {
 		return nil, err
 	}
@@ -593,8 +594,12 @@ func (e *Executor) runnableSandboxUses(ctx context.Context, sid domain.ID) ([]to
 func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess sessionRun, keeper *queue.LeaseKeeper) (toolRun, error, error) {
 	progress := keeper.Progress
 	sb, err := e.provisionSandbox(ctx, item.SessionID, sess, progress)
+	var reset *workspaceReset
+	if errors.As(err, &reset) {
+		return toolRun{reset: reset}, nil, nil
+	}
 	if errors.Is(err, sandbox.ErrSandboxBusy) {
-		uses, err := e.runnableSandboxUses(ctx, item.SessionID)
+		uses, err := runnableSandboxUses(ctx, e.pool, item.SessionID)
 		if err != nil {
 			return toolRun{}, nil, err
 		}
@@ -666,7 +671,7 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		}
 	}
 	progress()
-	uses, err := e.runnableSandboxUses(ctx, item.SessionID)
+	uses, err := runnableSandboxUses(ctx, e.pool, item.SessionID)
 	if err != nil {
 		return toolRun{}, nil, err
 	}
@@ -804,6 +809,11 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		return nil, errors.New("session has a ready checkpoint but this executor has no object store configured")
 	}
 	restore := marker == "ready"
+	if !restore {
+		if err := e.identifyWorkspace(ctx, conn, sessionID, false); err != nil {
+			return nil, fmt.Errorf("identify previous sandbox: %w", err)
+		}
+	}
 	if restore {
 		if _, err := e.attachIdle(ctx, sessionID); err != nil {
 			return nil, fmt.Errorf("check sandbox before restore: %w", err)
@@ -815,17 +825,14 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		progress()
 	}
 	spec := sandbox.Spec{
-		SessionID:  sessionID,
-		Image:      e.cfg.Image,
-		Workdir:    e.cfg.Workdir,
-		Networking: sess.networking,
-		Env:        env,
-		Hardening:  e.cfg.Hardening,
-		Gate:       e.gateSpec(sess),
-		// Kept populated for backwards compatibility with providers; gate-shape
-		// changes now go through migrateGateShape → Reap, which revokes via the
-		// provider's revoker before removing containers/pods.
-		GateTokenRevoker: gateTokenMinter{pool: e.pool},
+		SessionID:        sessionID,
+		Image:            e.cfg.Image,
+		Workdir:          e.cfg.Workdir,
+		Networking:       sess.networking,
+		Env:              env,
+		Hardening:        e.cfg.Hardening,
+		Gate:             e.gateSpec(sess, conn),
+		GateTokenRetirer: gateTokenRevoker{pool: e.pool},
 	}
 	sb, err := e.provider.Provision(ctx, spec)
 	if errors.Is(err, sandbox.ErrGateShapeMismatch) && !restore {
@@ -847,6 +854,9 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		if err := e.restoreCheckpoint(ctx, conn, sessionID, blobKey, sb, progress); err != nil {
 			return nil, fmt.Errorf("restore checkpoint: %w", err)
 		}
+	}
+	if err := observeInstance(ctx, conn, sessionID, sb.InstanceID()); err != nil {
+		return nil, err
 	}
 	// Install after restoration, still holding the session lock. The
 	// lock serializes live holders. WaitIdle above also checks for a
@@ -884,13 +894,22 @@ func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, ses
 		return nil, "", false, fmt.Errorf("check sandbox before gate-shape migration: %w", err)
 	}
 	progress()
+	// A replacement may also need a different gate. Check it before a
+	// migration could make that replacement look like a valid restore.
+	current, err := e.existingInstance(ctx, sessionID, existing)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("identify sandbox before gate-shape migration: %w", err)
+	}
+	if err := observeInstance(ctx, conn, sessionID, current); err != nil {
+		return nil, "", false, err
+	}
 	if existing != nil && len(sess.memories) > 0 {
 		if err := e.syncMemoryNow(ctx, conn, existing, sessionID, sess.memories, progress); err != nil {
 			return nil, "", false, fmt.Errorf("sync memory before gate-shape migration: %w", err)
 		}
 		progress()
 	}
-	if err := e.captureCheckpoint(ctx, sessionID); err != nil {
+	if err := e.captureCheckpoint(ctx, sessionID, current); err != nil {
 		return nil, "", false, fmt.Errorf("checkpoint sandbox before gate-shape migration: %w", err)
 	}
 	progress()
@@ -953,40 +972,42 @@ func (e *Executor) sandboxEnv(ctx context.Context, sessionID domain.ID, vaultIDs
 
 // gateSpec is independent of the session's policy and vaults. Only in-process
 // fixtures can omit gate configuration. The deployed executor checks it at startup.
-func (e *Executor) gateSpec(_ sessionRun) *sandbox.GateSpec {
+func (e *Executor) gateSpec(_ sessionRun, locked *pgxpool.Conn) *sandbox.GateSpec {
 	if e.cfg.GateImage == "" || e.cfg.ControlplaneURL == "" {
 		return nil
 	}
 	return &sandbox.GateSpec{
 		Image:           e.cfg.GateImage,
 		ControlplaneURL: e.cfg.ControlplaneURL,
-		TokenMinter:     gateTokenMinter{pool: e.pool},
+		TokenMinter:     gateTokenMinter{gateTokenRevoker: gateTokenRevoker{pool: e.pool}, locked: locked},
 		OTelEndpoint:    e.cfg.OTelEndpoint,
 		OTelInsecure:    e.cfg.OTelInsecure,
 	}
 }
 
-// gateTokenMinter implements sandbox.GateTokenMinter and sandbox.GateTokenRevoker
-// over the executor's pool. Generate returns a fresh in-memory token; Persist
-// records it as the session's live gate token, and the provider calls Persist
-// only after it has won the create race for the gate container — so a
-// re-provision that adopts a running gate never revokes the token that gate is
-// authenticating with. Revoke is the no-successor teardown: the provider calls
-// it when it dismantles a session's gate without replacing it (gated→ungated),
-// the one path where Ensure's revoke-on-re-mint never runs.
-type gateTokenMinter struct{ pool *pgxpool.Pool }
+// Mint on the connection holding this session's sandbox lock. If it
+// closes after creation, Persist must fail before it can revoke a
+// successor's credential. Cleanup can still retire the old hash by pool.
+type gateTokenMinter struct {
+	gateTokenRevoker
+	locked *pgxpool.Conn
+}
+type gateTokenRevoker struct{ pool *pgxpool.Pool }
 
 func (m gateTokenMinter) Generate() string { return gatetoken.Mint() }
 
 func (m gateTokenMinter) Persist(ctx context.Context, sessionID domain.ID, token string) error {
-	return gatetoken.Ensure(ctx, m.pool, sessionID.String(), token)
+	if m.locked == nil {
+		return errors.New("missing sandbox lock connection")
+	}
+	return gatetoken.Ensure(ctx, m.locked, sessionID.String(), token)
 }
 
-func (m gateTokenMinter) RevokeIfCurrent(ctx context.Context, sessionID domain.ID, token string) error {
+func (m gateTokenRevoker) RevokeIfCurrent(ctx context.Context, sessionID domain.ID, token string) error {
 	return gatetoken.RevokeIfCurrent(ctx, m.pool, sessionID.String(), token)
 }
 
-func (m gateTokenMinter) Revoke(ctx context.Context, sessionID domain.ID) error {
+func (m gateTokenRevoker) Revoke(ctx context.Context, sessionID domain.ID) error {
 	return gatetoken.Revoke(ctx, m.pool, sessionID.String())
 }
 
@@ -996,7 +1017,7 @@ func (m gateTokenMinter) Revoke(ctx context.Context, sessionID domain.ID) error 
 // revoker so Reap can revoke a session's gate token before removing its
 // containers (plan 24).
 func GateTokenRevoker(pool *pgxpool.Pool) sandbox.GateTokenRevoker {
-	return gateTokenMinter{pool: pool}
+	return gateTokenRevoker{pool: pool}
 }
 
 // runTools runs each runnable tool use in order, returning the result events

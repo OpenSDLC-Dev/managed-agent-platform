@@ -42,7 +42,8 @@ type fakeSandbox struct {
 	unscripted sandboxtest.ExecLedger
 }
 
-func (f *fakeSandbox) ID() string { return "fake" }
+func (f *fakeSandbox) ID() string         { return "fake" }
+func (f *fakeSandbox) InstanceID() string { return f.ID() }
 
 func (f *fakeSandbox) Exec(_ context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
 	// A backend refuses a command too long to run before anything runs.

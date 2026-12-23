@@ -17,6 +17,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webtool"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/jackc/pgx/v5"
 )
@@ -617,7 +618,7 @@ func TestToolExecPassHealsAStrayWebCall(t *testing.T) {
 	if err != nil || item == nil {
 		t.Fatalf("claim tool_exec: %+v %v", item, err)
 	}
-	if err := h.exec.process(context.Background(), item); err != nil {
+	if err := h.exec.process(workspace.WithID(t.Context(), item.WorkspaceID), item); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 

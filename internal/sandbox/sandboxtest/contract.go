@@ -1965,7 +1965,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "ln -s keep.txt " + workdir + "/keep.link"}); err != nil || res.ExitCode != 0 {
 			t.Fatalf("symlink: %v (exit %d)", err, res.ExitCode)
 		}
-		rc, err := h.Provider.Export(ctx, sid, workdir)
+		rc, err := h.Provider.Export(ctx, sid, sb.InstanceID(), workdir)
 		if err != nil {
 			t.Fatalf("export: %v", err)
 		}
@@ -2010,15 +2010,27 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 	})
 
 	t.Run("ExportMissingRootAnswersFileNotExist", func(t *testing.T) {
-		_, h, sid := provision(t, unrestricted)
-		if _, err := h.Provider.Export(context.Background(), sid, "/no/such/checkpoint-root"); !errors.Is(err, sandbox.ErrFileNotExist) {
+		sb, h, sid := provision(t, unrestricted)
+		if _, err := h.Provider.Export(context.Background(), sid, sb.InstanceID(), "/no/such/checkpoint-root"); !errors.Is(err, sandbox.ErrFileNotExist) {
 			t.Errorf("export of a missing root: %v, want ErrFileNotExist", err)
+		}
+	})
+
+	t.Run("ExportRequiresTheAdmittedInstance", func(t *testing.T) {
+		sb, h, sid := provision(t, unrestricted)
+		for _, id := range []string{"", sb.InstanceID() + "-old"} {
+			if r, err := h.Provider.Export(t.Context(), sid, id, workdir); !errors.Is(err, sandbox.ErrNotFound) {
+				if r != nil {
+					r.Close()
+				}
+				t.Fatalf("export from another instance: %v", err)
+			}
 		}
 	})
 
 	t.Run("ExportUnknownSessionAnswersNotFound", func(t *testing.T) {
 		h := newHarness(t)
-		if _, err := h.Provider.Export(context.Background(), domain.NewID("sesn"), workdir); !errors.Is(err, sandbox.ErrNotFound) {
+		if _, err := h.Provider.Export(context.Background(), domain.NewID("sesn"), "unknown", workdir); !errors.Is(err, sandbox.ErrNotFound) {
 			t.Errorf("export for a never-provisioned session: %v, want ErrNotFound", err)
 		}
 	})
@@ -2033,7 +2045,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		if res, err := sb.Exec(ctx, sandbox.ExecRequest{Command: "ln -s /nowhere /tmp/dangling"}); err != nil || res.ExitCode != 0 {
 			t.Fatalf("create dangling symlink: %v (exit %d)", err, res.ExitCode)
 		}
-		rc, err := h.Provider.Export(ctx, sid, "/tmp/dangling")
+		rc, err := h.Provider.Export(ctx, sid, sb.InstanceID(), "/tmp/dangling")
 		if err != nil {
 			t.Fatalf("export of a dangling-symlink root: %v", err)
 		}

@@ -163,10 +163,20 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 		if aerr := ours(existing, spec.SessionID); aerr != nil {
 			return nil, aerr
 		}
-		if hasGateSidecar(existing) == gated {
-			if err := checkGuard(existing); err != nil {
+		if err := checkGuard(existing); err != nil {
+			return nil, err
+		}
+		hadGate := hasGateSidecar(existing)
+		// Matching gated pods already have a guarded reclaim path below
+		// that also reports identity refusals. Other finished pods cannot
+		// come back up or provide a checkpoint for a change of Gate.
+		if (!gated || !hadGate) && sandboxFinished(existing) {
+			if err := p.removeFinished(ctx, existing, spec); err != nil {
 				return nil, err
 			}
+			break
+		}
+		if hadGate == gated {
 			// A restarting gate does not stop a running sandbox. Report a
 			// previous writer before waiting for the sidecar's full timeout.
 			if gated && podReady(existing, false) && !podReady(existing, true) {
@@ -174,7 +184,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 					return nil, err
 				}
 			}
-			if err := p.waitReady(ctx, name, gated, &history); err != nil {
+			if err := p.waitReady(ctx, name, gated, existing.UID, &history); err != nil {
 				if gated {
 					// A gated pod that never turns ready may be wedged for good: an
 					// executor that crashed between the pod create and the token
@@ -199,7 +209,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			if aerr := adoptable(existing, spec, workdir); aerr != nil {
 				return nil, aerr
 			}
-			return p.attach(name, workdir, gated), nil
+			return p.attach(name, workdir, gated, existing.UID), nil
 		}
 		// The pod's gate shape no longer matches the session's (a pre-gate pod
 		// for a now-gated session, or the reverse) — refuse intact rather than
@@ -207,11 +217,8 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 		// checkpointing, reaping (which revokes any gate token), re-provisioning,
 		// and restoring. A legacy gated pod lacking the UID guard still surfaces
 		// plain ErrSpecMismatch so it is never auto-migrated.
-		if err := checkGuard(existing); err != nil {
-			return nil, err
-		}
 		return nil, fmt.Errorf("k8s: pod %s has gate sidecar %v where session %s asked for %v: %w (%w)",
-			existing.Name, hasGateSidecar(existing), spec.SessionID, gated, sandbox.ErrGateShapeMismatch, sandbox.ErrSpecMismatch)
+			existing.Name, hadGate, spec.SessionID, gated, sandbox.ErrGateShapeMismatch, sandbox.ErrSpecMismatch)
 	case !apierrors.IsNotFound(err):
 		return nil, fmt.Errorf("k8s: get pod %s: %w", name, err)
 	}
@@ -248,6 +255,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			return nil, aerr
 		}
 		// The loser's generated token is discarded unpersisted; the winner's stays.
+		created = existing
 	} else if createErr != nil {
 		return nil, fmt.Errorf("k8s: create pod %s: %w", name, createErr)
 	}
@@ -261,7 +269,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 				p.discardFailedGate(cleanupCtx, name, created.UID, spec, gateToken))
 		}
 	}
-	if err := p.waitReady(ctx, name, gated, &history); err != nil {
+	if err := p.waitReady(ctx, name, gated, created.UID, &history); err != nil {
 		if createErr == nil {
 			// We created this pod and it never came up — a bad image wedges it in
 			// ImagePullBackOff, and RestartPolicyNever never retries. Reclaim it so
@@ -273,7 +281,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 		}
 		return nil, err
 	}
-	return p.attach(name, workdir, gated), nil
+	return p.attach(name, workdir, gated, created.UID), nil
 }
 
 // A pod created with an image-selected entrypoint cannot supply evidence of
@@ -448,20 +456,24 @@ func (p *Provider) Reap(ctx context.Context, sessionID domain.ID) error {
 // stopped-container path, so an unexecable pod surfaces its error and the
 // caller degrades to reap-without-checkpoint (plan 24 D8). tar is the image
 // contract's one guaranteed archiver.
-func (p *Provider) Export(ctx context.Context, sessionID domain.ID, root string) (io.ReadCloser, error) {
+func (p *Provider) Export(ctx context.Context, sessionID domain.ID, instanceID, root string) (io.ReadCloser, error) {
 	pods, err := p.client.cs.CoreV1().Pods(p.client.namespace).List(ctx,
 		metav1.ListOptions{LabelSelector: sessionLabel + "=" + string(sessionID)})
 	if err != nil {
 		return nil, fmt.Errorf("k8s: list session %s pods: %w", sessionID, err)
 	}
-	if len(pods.Items) == 0 {
+	i := slices.IndexFunc(pods.Items, func(obj corev1.Pod) bool {
+		return obj.UID != "" && "k8s:"+string(obj.UID) == instanceID
+	})
+	if i < 0 {
 		return nil, sandbox.ErrNotFound
 	}
-	name := pods.Items[0].Name
-	if err := checkGuard(&pods.Items[0]); err != nil {
+	obj := &pods.Items[i]
+	name := obj.Name
+	if err := checkGuard(obj); err != nil {
 		return nil, err
 	}
-	client := p.client.forSandbox(hasGateSidecar(&pods.Items[0]))
+	client := p.client.forSandbox(hasGateSidecar(obj), obj.UID)
 	// A three-way probe, not a bare `test -e`: an exit-1 there conflates a
 	// genuinely missing root with one an unsearchable ancestor hides (an
 	// agent chmod-000ing a directory it owns), and skipping the latter would
@@ -574,13 +586,43 @@ func (p *Provider) deleteAndWaitGone(ctx context.Context, name string, uid types
 	}
 }
 
+// Recheck ownership and termination before retiring a credential.
+// Delete only the observed UID. A later create can still lose to a
+// concurrent replacement and must go through the usual adoption checks.
+func (p *Provider) removeFinished(ctx context.Context, initial *corev1.Pod, spec sandbox.Spec) error {
+	pod, err := p.client.cs.CoreV1().Pods(p.client.namespace).Get(ctx, initial.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("k8s: confirm finished pod %s: %w", initial.Name, err)
+	}
+	if pod.UID == "" || pod.UID != initial.UID || !sandboxFinished(pod) || hasGateSidecar(pod) != hasGateSidecar(initial) {
+		return fmt.Errorf("k8s: pod %s changed during cleanup", initial.Name)
+	}
+	if err := ours(pod, spec.SessionID); err != nil {
+		return err
+	}
+	if err := checkGuard(pod); err != nil {
+		return err
+	}
+	if hasGateSidecar(pod) {
+		return p.discardPodGate(ctx, pod, spec)
+	}
+	return p.deleteAndWaitGone(ctx, pod.Name, pod.UID)
+}
+
 // discardFailedGate retires only the credential of this pod. If the store
 // cannot confirm that, keep the pod visible to a retry and the session reaper.
 func (p *Provider) discardFailedGate(ctx context.Context, name string, uid types.UID, spec sandbox.Spec, token string) error {
 	if uid == "" || token == "" {
 		return fmt.Errorf("k8s: cannot identify the failed gate in pod %s", name)
 	}
-	if err := spec.Gate.TokenMinter.RevokeIfCurrent(ctx, spec.SessionID, token); err != nil {
+	retirer := spec.GateTokenRetirer
+	if spec.Gate != nil {
+		retirer = spec.Gate.TokenMinter
+	}
+	if retirer == nil {
+		return fmt.Errorf("k8s: cannot retire gate token for pod %s", name)
+	}
+	if err := retirer.RevokeIfCurrent(ctx, spec.SessionID, token); err != nil {
 		return fmt.Errorf("k8s: revoke failed gate for pod %s: %w", name, err)
 	}
 	return p.deleteAndWaitGone(ctx, name, uid)
@@ -655,17 +697,7 @@ func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, histor
 			}
 			pod = current
 		}
-		for _, c := range pod.Spec.InitContainers {
-			if c.Name != gateContainerName {
-				continue
-			}
-			for _, e := range c.Env {
-				if e.Name == "GATE_TOKEN" {
-					return p.discardFailedGate(ctx, name, uid, spec, e.Value)
-				}
-			}
-		}
-		return fmt.Errorf("k8s: refused pod %s has no gate token to retire", name)
+		return p.discardPodGate(ctx, pod, spec)
 	}
 	zero := int64(0)
 	_ = pods.Delete(ctx, name, metav1.DeleteOptions{
@@ -673,6 +705,20 @@ func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, histor
 		Preconditions:      &metav1.Preconditions{UID: &uid},
 	})
 	return nil
+}
+
+func (p *Provider) discardPodGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec) error {
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name != gateContainerName {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name == "GATE_TOKEN" {
+				return p.discardFailedGate(ctx, pod.Name, pod.UID, spec, e.Value)
+			}
+		}
+	}
+	return fmt.Errorf("k8s: refused pod %s has no gate token to retire", pod.Name)
 }
 
 type refusalHistory struct {
@@ -710,6 +756,14 @@ func (h *refusalHistory) observe(pod *corev1.Pod) (refused, preserve bool) {
 
 func podFinished(pod *corev1.Pod) bool {
 	return pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
+}
+
+// An old exit or the Gate exiting alone does not establish workspace
+// loss. A terminal Pod cannot restart its terminated sandbox.
+func sandboxFinished(pod *corev1.Pod) bool {
+	return podFinished(pod) && slices.ContainsFunc(pod.Status.ContainerStatuses, func(c corev1.ContainerStatus) bool {
+		return c.Name == containerName && c.State.Terminated != nil
+	})
 }
 
 // The platform sets Never, but admission can override a container's
@@ -1234,7 +1288,10 @@ fi
 // fails, or the deadline passes. A newly-created pod schedules and pulls
 // asynchronously, so unlike the docker backend the sandbox is not usable the
 // moment Provision's create call returns.
-func (p *Provider) waitReady(ctx context.Context, name string, gated bool, history *refusalHistory) error {
+func (p *Provider) waitReady(ctx context.Context, name string, gated bool, uid types.UID, history *refusalHistory) error {
+	if uid == "" {
+		return errors.New("k8s: missing workspace pod UID")
+	}
 	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
@@ -1242,6 +1299,9 @@ func (p *Provider) waitReady(ctx context.Context, name string, gated bool, histo
 		pod, err := pods.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return fmt.Errorf("k8s: wait ready %s: %w", name, err)
+		}
+		if pod.UID != uid {
+			return fmt.Errorf("k8s: pod %s was replaced during admission: %w", name, sandbox.ErrNotFound)
 		}
 		if gated {
 			if refused, _ := history.observe(pod); refused {
@@ -1294,6 +1354,9 @@ func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.San
 }
 
 func (p *Provider) localSandbox(existing *corev1.Pod) (sandbox.Sandbox, error) {
+	if existing.UID == "" {
+		return nil, errors.New("k8s: missing workspace pod UID")
+	}
 	name := existing.Name
 	gated := hasGateSidecar(existing)
 	if err := checkGuard(existing); err != nil {
@@ -1321,23 +1384,19 @@ func (p *Provider) localSandbox(existing *corev1.Pod) (sandbox.Sandbox, error) {
 		return nil, fmt.Errorf("k8s: pod %s carries no %s container: %w",
 			name, containerName, sandbox.ErrSpecMismatch)
 	}
-	return p.attach(name, workdir, gated), nil
+	return p.attach(name, workdir, gated, existing.UID), nil
 }
 
-func (p *Provider) attach(name, workdir string, gated bool) *pod {
-	return &pod{
-		client: p.client.forSandbox(gated), name: name, workdir: workdir,
+func (p *Provider) attach(name, workdir string, gated bool, uid types.UID) *pod {
+	return &pod{uid: uid,
+		client: p.client.forSandbox(gated, uid), name: name, workdir: workdir,
 		killGrace: defaultKillGrace, overrunSlop: defaultOverrunSlop, probeLead: defaultProbeLead,
 	}
 }
 
-// pod is a handle to one session's sandbox, keyed by the derived pod name rather
-// than an immutable UID. A stale handle whose pod was destroyed and whose name a
-// later provision reused would therefore act on the new pod — a known limitation
-// versus the docker backend's immutable container id. In v1 a handle is dropped
-// at Destroy and never outlives its pod, so this stays theoretical; a UID
-// precondition is the fix for when that no longer holds.
+// The client also checks this UID on every exec connection.
 type pod struct {
+	uid         types.UID
 	client      *client
 	name        string
 	workdir     string
@@ -1347,27 +1406,31 @@ type pod struct {
 }
 
 func (pd *pod) ID() string { return pd.name }
+func (pd *pod) InstanceID() string {
+	if pd.uid == "" {
+		return ""
+	}
+	return "k8s:" + string(pd.uid)
+}
 
-// Destroy deletes the pod. A NotFound is success: removal has one way to miss,
-// and the pod's absence is the outcome asked for. It deletes with a zero grace
-// period so the pod object is gone at once rather than lingering in Terminating
-// for the default grace window. The finality is at the API-object level: the pod
-// is gone from the API and its derived name is free to reuse the moment Destroy
-// returns. On a healthy node the kubelet tears the container down promptly; a
-// force delete does not block on the kubelet's confirmation, so a partitioned
-// node could in principle keep the old processes a while longer — they are
-// unreachable through this handle either way, and reaped when the node recovers.
+// Destroy removes only this Pod. A same-named successor may already be
+// using the name when a caller retries a successful delete. A zero grace
+// period removes the API object without waiting for kubelet confirmation.
 func (pd *pod) Destroy(ctx context.Context) error {
 	zero := int64(0)
-	err := pd.client.cs.CoreV1().Pods(pd.client.namespace).Delete(ctx, pd.name,
-		metav1.DeleteOptions{GracePeriodSeconds: &zero})
-	if apierrors.IsNotFound(err) {
+	pods := pd.client.cs.CoreV1().Pods(pd.client.namespace)
+	err := pods.Delete(ctx, pd.name, metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pd.uid}})
+	if err == nil || apierrors.IsNotFound(err) {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("k8s: delete pod %s: %w", pd.name, err)
+	if apierrors.IsConflict(err) {
+		current, checkErr := pods.Get(ctx, pd.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(checkErr) || (checkErr == nil && pd.uid != "" && current.UID != "" && current.UID != pd.uid) {
+			return nil
+		}
+		err = errors.Join(err, checkErr)
 	}
-	return nil
+	return fmt.Errorf("k8s: delete pod %s: %w", pd.name, err)
 }
 
 // gone maps a vanished pod to the contract's sentinel.
@@ -1384,7 +1447,7 @@ func (pd *pod) execErr(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, sandbox.ErrStalled) {
+	if errors.Is(err, sandbox.ErrStalled) || errors.Is(err, sandbox.ErrNotFound) {
 		return err
 	}
 	if apierrors.IsNotFound(err) {
@@ -2172,4 +2235,27 @@ func (p *Provider) BackendID(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("invalid or terminating sandbox namespace %q", name)
 	}
 	return "k8s:" + name + ":" + string(ns.UID), nil
+}
+
+func (p *Provider) ExistingInstanceID(ctx context.Context, sid domain.ID) (string, error) {
+	if sid.IsZero() {
+		return "", errors.New("k8s: inspect workspace needs a session id")
+	}
+	obj, err := p.client.cs.CoreV1().Pods(p.client.namespace).Get(ctx, podName(sid), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", sandbox.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := ours(obj, sid); err != nil {
+		return "", err
+	}
+	if obj.UID == "" {
+		return "", errors.New("k8s: missing workspace pod UID")
+	}
+	if sandboxFinished(obj) {
+		return "", sandbox.ErrNotFound
+	}
+	return "k8s:" + string(obj.UID), nil
 }

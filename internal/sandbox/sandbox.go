@@ -252,16 +252,9 @@ type Spec struct {
 	// without vaults) whenever configured; both backends consume it — Docker as
 	// a gate-pair the sandbox joins, K8s as a native sidecar in the sandbox's pod.
 	Gate *GateSpec
-	// GateTokenRevoker revokes the session's persisted gate token when a
-	// provision dismantles its gate without replacing it — the gated→ungated
-	// reshape, the one transition where no re-mint (whose revoke-on-re-mint
-	// covers every other path) will ever run, so the token would otherwise
-	// stay live until the session archives. It cannot live on GateSpec the way
-	// TokenMinter does: the provision that needs it is precisely the one with
-	// Gate == nil. The executor sets it on every spec (the transition is only
-	// discoverable inside the provider, which inspects the previous shape);
-	// nil skips revocation.
-	GateTokenRevoker GateTokenRevoker
+	// A finished Pod may still carry a Gate even if its replacement
+	// does not. Retire only that Pod's token before removing it.
+	GateTokenRetirer GateTokenRetirer
 }
 
 // Default resource limits applied to every egress-gate sidecar container
@@ -349,19 +342,20 @@ type GateSpec struct {
 // call after the first) never calls either method, so it never revokes the token
 // the running gate is already authenticating with — and a create that loses the
 // race (409) discards its generated token unpersisted, leaving the winner's
-// intact. It lives on GateSpec rather than on the provider because minting is a
-// per-provision concern both backends share, with Persist needing the executor's
-// DB pool; the executor supplies an implementation backed by
-// internal/gatetoken (a random token from Generate, its hash written by Ensure in
-// Persist, over its pool).
+// intact. The executor binds Persist to the session lock connection
+// for the lifetime of this Provision call.
 type GateTokenMinter interface {
 	// Generate returns a fresh gate token in memory, with no durable effect.
 	Generate() string
 	// Persist records token as sessionID's live gate token (by hash). The provider
 	// calls it only after creating the gate container with that token.
 	Persist(ctx context.Context, sessionID domain.ID, token string) error
-	// RevokeIfCurrent invalidates this gate's token during failed admission.
-	// A replacement gate may already have persisted a different token.
+	GateTokenRetirer
+}
+
+// GateTokenRetirer invalidates one credential. A replacement Gate may
+// already have persisted a different token for the same session.
+type GateTokenRetirer interface {
 	RevokeIfCurrent(ctx context.Context, sessionID domain.ID, token string) error
 }
 
@@ -658,6 +652,9 @@ type Sandbox interface {
 
 	// ID identifies the sandbox to the backend (a container id, a pod name).
 	ID() string
+	// InstanceID identifies this writable layer across adoptions. Unlike ID,
+	// a reused pod name must not identify a replacement.
+	InstanceID() string
 	// Exec runs one command to completion and reports what it did (ExecRequest,
 	// ExecResult). A command that fails is not an error here: a non-zero exit,
 	// output on stderr, and a command killed at its deadline are all a finished
@@ -798,6 +795,11 @@ type Provider interface {
 	// of a replica's connection settings. Only Cloud binds it to a database.
 	BackendID(ctx context.Context) (string, error)
 
+	// ExistingInstanceID identifies a workspace without starting it or
+	// creating a replacement. A stopped Docker container still owns its files.
+	// Only an absent workspace returns ErrNotFound.
+	ExistingInstanceID(ctx context.Context, sessionID domain.ID) (string, error)
+
 	// Provision returns the session's sandbox, creating it only if none is
 	// running. Concurrent executors provisioning the same session converge on
 	// one sandbox rather than racing to create two.
@@ -832,8 +834,8 @@ type Provider interface {
 	// lag the force delete). Idempotent: reaping a session that owns nothing
 	// is a no-op.
 	Reap(ctx context.Context, sessionID domain.ID) error
-	// Export streams one directory root out of the session's sandbox as an
-	// uncompressed tar whose members all live under a single top-level
+	// Export streams one root from the specified instance. A replacement
+	// returns ErrNotFound. The uncompressed tar has a single top-level
 	// directory named after the root's base name (Docker's archive endpoint
 	// shapes it so; the K8s backend matches it) — the checkpoint engine
 	// strips that prefix and re-roots members itself (plan 24). It needs no
@@ -844,5 +846,5 @@ type Provider interface {
 	// normal, not an error; a sandbox that does not exist answers
 	// ErrNotFound. The caller owns the stream and must close it; a transfer
 	// that dies mid-stream surfaces on Read, not here.
-	Export(ctx context.Context, sessionID domain.ID, root string) (io.ReadCloser, error)
+	Export(ctx context.Context, sessionID domain.ID, instanceID, root string) (io.ReadCloser, error)
 }

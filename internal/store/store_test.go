@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 85
+const wantMigrations = 86
 
 func TestSessionNetworkingUpgrade(t *testing.T) {
 	ctx := t.Context()
@@ -1891,5 +1891,46 @@ func TestWorkerDispatchUpgradePreservesActiveLease(t *testing.T) {
 	if err := db.QueryRow(ctx, `SELECT state='active' AND acknowledged_at IS NOT NULL AND dispatch_work_id IS NULL AND recovery_deferred_at IS NULL AND lease_expires_at IS NOT DISTINCT FROM $1
         FROM work_items WHERE id='work_pre_dispatch'`, expiry).Scan(&stock); err != nil || !stock {
 		t.Fatalf("legacy work: %v %v", stock, err)
+	}
+}
+
+func TestLegacyWorkspaceMigration(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, pgtest.FreshDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := store.MigrateThrough(ctx, pool, "0085_executor_backend.sql"); err != nil {
+		t.Fatal(err)
+	}
+	seedSessionChain(t, pool)
+	if _, err := pool.Exec(ctx, `
+ INSERT INTO environments(id,name,kind,config) VALUES ('local','local','self_hosted','{"type":"self_hosted"}');
+ INSERT INTO sessions(id,agent_id,agent_version,resolved_agent,environment_id)
+ SELECT id,'agent_1',1,'{}',CASE WHEN id='worker' THEN 'local' ELSE 'env_1' END
+ FROM unnest(ARRAY['read','started','web','worker','pending','denied','saved']) id;
+ INSERT INTO events(id,session_id,seq,type,payload,tool_dispatched)
+ SELECT 'call-'||id,id,1,'agent.tool_use',jsonb_build_object('name',
+        CASE id WHEN 'read' THEN 'read' WHEN 'web' THEN 'web_fetch' ELSE 'write' END),
+        id IN ('worker','started')
+ FROM sessions WHERE id NOT IN ('sesn_1','saved');
+ INSERT INTO events(id,session_id,seq,type,payload)
+ SELECT 'result-'||id,id,2,'agent.tool_result',jsonb_build_object('tool_use_id','call-'||id,'is_error',id='denied')
+ FROM sessions WHERE id IN ('read','web','denied');
+ INSERT INTO session_checkpoints(session_id,blob_key,state) VALUES('saved','workspace','ready')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	var unknown bool
+	if err := pool.QueryRow(ctx, `SELECT array_agg(session_id ORDER BY session_id),
+ bool_and(instance_id IS NULL AND NOT reset_pending AND output_state='current') FROM session_sandbox_instances`).Scan(&ids, &unknown); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ids, []string{"read", "saved", "started"}) || !unknown {
+		t.Fatalf("workspaces %v unknown %v", ids, unknown)
 	}
 }

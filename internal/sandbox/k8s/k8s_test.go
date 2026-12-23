@@ -127,7 +127,7 @@ chmod +x /tmp/bin/{cat,tar}`})
 		}
 	})
 	t.Run("ExportClose", func(t *testing.T) {
-		rc, err := p.Export(ctx, sid, "/workspace")
+		rc, err := p.Export(ctx, sid, sb.InstanceID(), "/workspace")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -717,5 +717,57 @@ func TestK8sExecUnderAFloodingStartupIsAnError(t *testing.T) {
 		if !errors.As(err, &startup) || !startup.Ran {
 			t.Errorf("%s under a flooding startup = exit %d, timed out %v, %v; want a StartupOutputError of a command that ran", command, res.ExitCode, res.TimedOut, err)
 		}
+	}
+}
+
+// The name can be reused while the executor still has its original handle.
+func TestK8sReplacedPodRejectsOldHandle(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+	defer stop()
+	p, err := k8s.New(k8s.Config{Context: os.Getenv("MAP_K8S_CONTEXT"), Namespace: os.Getenv("MAP_K8S_NAMESPACE")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := domain.NewID("sesn")
+	t.Cleanup(func() {
+		if err := p.Reap(context.Background(), sid); err != nil {
+			t.Error(err)
+		}
+	})
+	open := func() sandbox.Sandbox {
+		s, err := p.Provision(ctx, sandbox.Spec{SessionID: sid, Image: testImage, Workdir: "/workspace", Networking: domain.Networking{Type: domain.NetUnrestricted}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	old := open()
+	if err := p.Reap(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	fresh := open()
+	if old.ID() != fresh.ID() || old.InstanceID() == fresh.InstanceID() {
+		t.Fatal("expected a new Pod with the same name")
+	}
+	const path = "/workspace/current"
+	if err := fresh.WriteFile(ctx, path, []byte("current")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.ReadFile(ctx, path); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("stale read: %v", err)
+	}
+	if err := old.WriteFile(ctx, path, []byte("stale")); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("stale write: %v", err)
+	}
+	if _, err := old.Exec(ctx, sandbox.ExecRequest{Command: "echo stale-exec > /workspace/current"}); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("stale exec: %v", err)
+	}
+	for range 2 {
+		if err := old.Destroy(ctx); err != nil {
+			t.Errorf("destroy prior instance: %v", err)
+		}
+	}
+	if got, err := fresh.ReadFile(ctx, path); err != nil || string(got) != "current" {
+		t.Errorf("replacement data: %q, %v", got, err)
 	}
 }

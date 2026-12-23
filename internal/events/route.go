@@ -45,7 +45,7 @@ func refuse(format string, args ...any) error {
 // claim). An interrupt's claim names the one thread it ends: it must be a live
 // thread of this session (a *ThreadNotFoundError when it names none); the
 // primary's own id means the primary. A user.message normally addresses
-// the primary. Only an unknown-effect pause admits a message to a child.
+// the primary. A child can receive one only while waiting for an addressed message.
 // A child-scoped interrupt or message is cross-posted: the client sent it through
 // the session, so the session view shows it with the thread named, the
 // child's own view with null — as the answers to a cross-posted call are
@@ -130,7 +130,7 @@ func RouteInbound(ctx context.Context, q Querier, sessionID domain.ID, evs []New
 				return nil, refuse("events[%d]: thread %s is terminated", i, claim)
 			}
 			if ev.Type == domain.EventUserMessage && (!awaiting || status != string(domain.SessionIdle)) {
-				return nil, refuse("events[%d]: thread %s is not waiting for a message after an unknown tool outcome", i, claim)
+				return nil, refuse("events[%d]: thread %s is not waiting for a recovery message", i, claim)
 			}
 			ev.CrossPosted = true
 		}

@@ -23,6 +23,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/codes"
 )
@@ -89,6 +90,7 @@ type harvestFile struct {
 // tools and wrote deliverables); with none it settles as a no-op, publishing
 // nothing and replacing nothing.
 func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err error) {
+	ctx = workspace.WithID(ctx, item.WorkspaceID)
 	ctx, span := consumerSpan(ctx, item, "outputs_harvest")
 	defer func() {
 		if err != nil {
@@ -103,22 +105,33 @@ func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err er
 		return err
 	}
 
-	if e.blobs == nil {
-		// A storage-less deploy cannot publish deliverables (the same posture
-		// as materializeFiles): skip the snapshot — leaving any previous one
-		// untouched, since there is nothing to replace it with — but still
-		// settle, so a grading cycle chains its turn and runs transcript-only
-		// instead of stalling the session, and an idle-triggered pass simply
-		// completes.
-		//
-		// A grading harvest expected storage to be there, so its skip is a
-		// warning an operator should see; an idle harvest fires on every cloud
-		// idle, so on a blob-less deploy it is the ordinary case, not a
-		// misconfiguration — log it at debug (item 6 of the #263 review).
+	// Without storage, or while waiting for the first successful tool,
+	// skip collection. Grading still needs the current identity, including
+	// when a previous holder lost its lease before reporting a reset.
+	var held bool
+	if e.blobs != nil {
+		if err := e.pool.QueryRow(ctx, `SELECT EXISTS (
+            SELECT 1 FROM session_sandbox_instances
+            WHERE session_id=$1 AND workspace_id=$2 AND output_state='needs_tool'
+        )`, item.SessionID, item.WorkspaceID).Scan(&held); err != nil {
+			return err
+		}
+	}
+	if e.blobs == nil || held {
 		if item.ChainGrading {
-			slog.WarnContext(ctx, "executor: no blob store configured; grading outputs harvest skipped",
-				"session", item.SessionID)
-		} else {
+			kctx, keeper := e.queue.KeepLease(ctx, item, e.cfg.LeaseTTL, e.cfg.StallTimeout)
+			inspectErr := e.checkWorkspaceBeforeGrading(kctx, item.SessionID)
+			if err := keeper.Close(); err != nil {
+				return fmt.Errorf("lease keeper: %w", err)
+			}
+			if inspectErr != nil {
+				return fmt.Errorf("inspect workspace before grading: %w", inspectErr)
+			}
+			if e.blobs == nil {
+				slog.WarnContext(ctx, "executor: no blob store configured; grading outputs harvest skipped",
+					"session", item.SessionID)
+			}
+		} else if e.blobs == nil {
 			slog.DebugContext(ctx, "executor: no blob store configured; idle outputs harvest skipped",
 				"session", item.SessionID)
 		}
@@ -133,6 +146,15 @@ func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err er
 	if runErr == nil && walk {
 		files, runErr = e.collectOutputs(kctx, item, sb, keeper.Progress)
 	}
+	// The sandbox can stop or disappear between Attach and the last read.
+	// Confirm the miss before releasing the idle claim. Otherwise a stale
+	// harvest fences the next tool batch until lease expiry.
+	if !item.ChainGrading && runErr != nil && kctx.Err() == nil &&
+		!errors.Is(runErr, sandbox.ErrSandboxBusy) && !errors.Is(runErr, errOutputsUnreadable) {
+		if _, err := e.provider.Attach(kctx, item.SessionID); errors.Is(err, sandbox.ErrNotFound) {
+			walk, runErr = false, nil
+		}
+	}
 	if kerr := keeper.Close(); kerr != nil {
 		e.discardStaged(ctx, files)
 		return fmt.Errorf("lease keeper: %w", kerr)
@@ -144,10 +166,8 @@ func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err er
 		return e.queue.RequeueAfter(ctx, e.pool, item, e.cfg.PollInterval)
 	}
 	if errors.Is(runErr, errOutputsUnreadable) {
-		// A sandbox whose outputs no listing can reach settles as one with
-		// none to walk: the previous snapshot stays, a grading cycle chains
-		// its turn, and the item completes, where a fault would reclaim it
-		// to list again, meet the same, and wedge the session (#860).
+		// Keep the previous snapshot and settle this unrecoverable listing
+		// failure (#860). Only current downloads are safe to grade.
 		slog.WarnContext(ctx, "executor: the sandbox image's startup kept the outputs listing from answering; harvest skipped",
 			"session", item.SessionID, "err", runErr)
 		return e.settleHarvest(ctx, item, nil, false)
@@ -187,6 +207,11 @@ func (e *Executor) harvestSandbox(ctx context.Context, item *queue.Item, sess se
 		// own copy, so clearing the field reaches no other lane.
 		sess.packages = nil
 		sb, err := e.provisionSandbox(ctx, item.SessionID, sess, progress)
+		// The settlement reports the loss only if grading is still live.
+		var reset *workspaceReset
+		if errors.As(err, &reset) {
+			return nil, false, nil
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -198,6 +223,16 @@ func (e *Executor) harvestSandbox(ctx context.Context, item *queue.Item, sess se
 		return nil, false, fmt.Errorf("attach session sandbox: %w", err)
 	}
 	progress()
+	if sb != nil {
+		instance, err := e.publishableInstance(ctx, e.pool, item.SessionID, sb)
+		if err != nil {
+			return nil, false, fmt.Errorf("check workspace before harvest: %w", err)
+		}
+		if instance == "" {
+			// Keep the last snapshot until the workspace is identified.
+			return nil, false, nil
+		}
+	}
 	return sb, sb != nil, nil
 }
 
@@ -341,11 +376,25 @@ func (e *Executor) settleHarvest(ctx context.Context, item *queue.Item, files []
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// A successful tool allows collection. A failed collection still cannot
+	// make downloads from the previous workspace safe to grade. An idle
+	// item that found no sandbox can hand its slot back to a grading pass.
+	var blocked bool
 	var evalsJSON []byte
 	if err := tx.QueryRow(ctx,
-		`SELECT outcome_evaluations FROM sessions WHERE id = $1 FOR UPDATE`,
-		item.SessionID.String()).Scan(&evalsJSON); err != nil {
+		`SELECT outcome_evaluations, EXISTS (
+            SELECT 1 FROM session_sandbox_instances i
+             WHERE i.workspace_id=s.workspace_id AND i.session_id=s.id
+               AND (i.reset_pending OR i.output_state='needs_tool' OR ($3 AND i.output_state='needs_harvest'))
+        ) FROM sessions s WHERE s.id=$1 AND s.workspace_id=$2 FOR UPDATE`,
+		item.SessionID.String(), item.WorkspaceID, item.ChainGrading && !replace).Scan(&evalsJSON, &blocked); err != nil {
 		return err
+	}
+	// Notify on commit even when an archive keeps protected downloads.
+	if item.ArchiveHarvest {
+		if err := events.NotifyReapKick(ctx, tx); err != nil {
+			return err
+		}
 	}
 	var evals []domain.OutcomeEvaluation
 	// An archive has already settled outcomes and frozen the session. Its
@@ -379,24 +428,36 @@ func (e *Executor) settleHarvest(ctx context.Context, item *queue.Item, files []
 	active, ok := events.ActiveOutcome(evals)
 	grading := ok && active.Result == domain.OutcomeResultEvaluating
 	switch {
-	case grading && !replace && !item.ChainGrading:
-		// Grading takeover on an idle-tagged item that walked no sandbox
-		// (docs/plan/38 decision 2): the idle item held the one live harvest slot
-		// when a fresh outcome turned evaluating, so the cycle's own enqueue was
-		// swallowed and this stale item is all it has — but an idle attach found
-		// no live sandbox, so replace is false and nothing was freshly collected.
-		// Chaining the grader here would grade a stale or empty snapshot (before
-		// the idle trigger existed a grading harvest always provisioned, so this
-		// never arose). Hand the item back as a grading harvest instead: its next
-		// claim provisions a sandbox, walks a current tree, publishes it, and
-		// chains the grader then. The !ChainGrading guard is load-bearing: a
-		// grading-tagged item reaching here with replace=false is the blob-less
-		// deploy, which must still chain the grader transcript-only (below), not
-		// requeue.
+	case grading && !item.ChainGrading && (!replace || blocked):
+		// This idle item held the only harvest slot. It did not obtain
+		// current files or inspect a pending reset for grading. Hand it
+		// back before acknowledging the loss so the grading claim can
+		// verify identity and send one notice for the latest workspace.
 		if err := e.queue.RequeueAsGrading(ctx, tx, item); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
+	case blocked:
+		// Keep the published snapshot downloadable, but never grade it
+		// as this workspace's output. An interrupt may already have won.
+		var moved *domain.SessionStatus
+		if grading {
+			moved, err = e.log.PauseGradingAfterReset(ctx, tx, item.SessionID, active.OutcomeID)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE session_sandbox_instances SET output_state='needs_tool', reset_pending=false
+                WHERE session_id=$1 AND workspace_id=$2 AND reset_pending`, item.SessionID, item.WorkspaceID); err != nil {
+				return err
+			}
+		}
+		if err = e.queue.Complete(ctx, tx, item); err != nil {
+			return err
+		}
+		if err = tx.Commit(ctx); err == nil && moved != nil {
+			events.RecordSessionStatus(ctx, *moved)
+		}
+		return err
 	case !grading && item.ChainGrading:
 		if err := e.queue.Complete(ctx, tx, item); err != nil {
 			return err
@@ -415,6 +476,10 @@ func (e *Executor) settleHarvest(ctx context.Context, item *queue.Item, files []
 	// the other waits for while waiting for one the other holds.
 	var oldKeys []string
 	if replace {
+		if _, err := tx.Exec(ctx, `UPDATE session_sandbox_instances SET output_state='current'
+            WHERE session_id=$1 AND workspace_id=$2 AND output_state='needs_harvest'`, item.SessionID, item.WorkspaceID); err != nil {
+			return err
+		}
 		rows, qerr := tx.Query(ctx,
 			`DELETE FROM files
 			  WHERE id IN (SELECT id FROM files
@@ -455,11 +520,6 @@ func (e *Executor) settleHarvest(ctx context.Context, item *queue.Item, files []
 	}
 	if err := e.queue.Complete(ctx, tx, item); err != nil {
 		return err
-	}
-	if item.ArchiveHarvest {
-		if err := events.NotifyReapKick(ctx, tx); err != nil {
-			return err
-		}
 	}
 	// The replaced snapshot's bytes go unreferenced the moment these deletes
 	// commit, and the rows are the objects' only names, bar a copy another

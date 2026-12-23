@@ -109,5 +109,7 @@ RUN apt-get update \
 # THIRD_PARTY_LICENSES carries its license texts, and LICENSE is the
 # project's own, which NOTICE refers to.
 COPY --from=build /out/controlplane /out/brain /out/executor /out/worker /out/modelgateway /
+# Older executors cannot track sandbox identities. Helm uses this entry point.
+RUN ln -s /executor /executor-0086
 COPY LICENSE NOTICE THIRD_PARTY_LICENSES /
 # No default command: each service sets one of /controlplane|/brain|/executor|/worker|/modelgateway.

@@ -218,10 +218,31 @@ func TestProvisionRefusesAMismatchedGatedPod(t *testing.T) {
 	}
 }
 
+func TestMissingPodUIDRefusesWorkspaceAccess(t *testing.T) {
+	sid := domain.NewID("sesn")
+	pod := readyPod(sid)
+	pod.UID = ""
+	p := fakeProvider(pod)
+	ctx := t.Context()
+	if _, err := p.Provision(ctx, sandbox.Spec{SessionID: sid, Image: "img"}); err == nil {
+		t.Error("provisioned a Pod without an identity")
+	}
+	if _, err := p.Attach(ctx, sid); err == nil {
+		t.Error("attached a Pod without an identity")
+	}
+	if _, err := p.ExistingInstanceID(ctx, sid); err == nil {
+		t.Error("identified a Pod without a UID")
+	}
+	if _, err := p.Export(ctx, sid, "k8s:", "/workspace"); !errors.Is(err, sandbox.ErrNotFound) {
+		t.Errorf("export without a Pod UID: %v", err)
+	}
+}
+
 func TestGatedPodWithoutIdentityGuardIsRefused(t *testing.T) {
 	sid := domain.NewID("sesn")
 	spec := sandbox.Spec{SessionID: sid, Image: "img", Gate: gateSpecFixture(&mintRecorder{})}
 	pod := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, spec)
+	pod.UID = "legacy"
 	pod.Spec.Containers[0].Command = []string{"/bin/bash", "-c", "sleep 3600"}
 	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName, Ready: true}}
 	p := fakeProvider(pod)
@@ -232,7 +253,7 @@ func TestGatedPodWithoutIdentityGuardIsRefused(t *testing.T) {
 	if _, err := p.Attach(ctx, sid); !errors.Is(err, sandbox.ErrSpecMismatch) {
 		t.Errorf("attach unguarded pod: %v", err)
 	}
-	if _, err := p.Export(ctx, sid, "/workspace"); !errors.Is(err, sandbox.ErrSpecMismatch) {
+	if _, err := p.Export(ctx, sid, "k8s:legacy", "/workspace"); !errors.Is(err, sandbox.ErrSpecMismatch) {
 		t.Errorf("export unguarded pod: %v", err)
 	}
 	if _, err := p.client.cs.CoreV1().Pods("default").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
@@ -293,7 +314,7 @@ func TestAdmissionDoesNotInferIdentityFromAnImageExit(t *testing.T) {
 		Hardening: sandbox.Hardening{RunAsUser: &safe}}
 	resource := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, spec)
 	resource.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 77}}
-	err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true, &refusalHistory{})
+	err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true, resource.UID, &refusalHistory{})
 	if err == nil || !strings.Contains(err.Error(), "possible reserved gate UID") {
 		t.Fatalf("image startup exit 77: %v", err)
 	}
@@ -428,7 +449,7 @@ func TestExecErrReclassifiesVanishedPod(t *testing.T) {
 
 	// No pod exists: a generic exec error becomes ErrNotFound once the existence
 	// check confirms the pod is gone (remotecommand's upgrade error hides this).
-	gone := fakeProvider().attach(podName(sid), "/workspace", false)
+	gone := fakeProvider().attach(podName(sid), "/workspace", false, "")
 	if gone.execErr(ctx, nil) != nil {
 		t.Error("execErr(nil) = non-nil, want nil")
 	}
@@ -442,7 +463,7 @@ func TestExecErrReclassifiesVanishedPod(t *testing.T) {
 
 	// The pod is present: a transient error is surfaced unchanged, not masked as
 	// a vanished sandbox.
-	live := fakeProvider(readyPod(sid)).attach(podName(sid), "/workspace", false)
+	live := fakeProvider(readyPod(sid)).attach(podName(sid), "/workspace", false, "")
 	transient := errors.New("transient stream reset")
 	if err := live.execErr(ctx, transient); err != transient {
 		t.Errorf("execErr(present pod, transient) = %v, want the original error", err)
@@ -2782,7 +2803,7 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 	})
 	spec := sandbox.Spec{SessionID: sid, Image: "img",
 		Networking: domain.Networking{Type: domain.NetLimited}, Gate: gateSpecFixture(m),
-		GateTokenRevoker: m}
+		GateTokenRetirer: m}
 	if _, err := p.Provision(context.Background(), spec); !errors.Is(err, sandbox.ErrGateShapeMismatch) || !errors.Is(err, sandbox.ErrSpecMismatch) {
 		t.Fatalf("provision (ungated→gated) = %v, want ErrGateShapeMismatch/ErrSpecMismatch", err)
 	}
@@ -2793,7 +2814,7 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 	if hasGateSidecar(pod) {
 		t.Error("refused ungated pod was replaced with a gated pod")
 	}
-	if deletes != 0 || m.generated != 0 || len(m.persisted) != 0 || len(m.revoked) != 0 {
+	if deletes != 0 || m.generated != 0 || len(m.persisted) != 0 || len(m.revoked) != 0 || len(m.retired) != 0 {
 		t.Errorf("ungated→gated refusal mutated state: deletes=%d generated=%d persisted=%v revoked=%v",
 			deletes, m.generated, m.persisted, m.revoked)
 	}
@@ -2808,12 +2829,8 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 		gatedDeletes++
 		return false, nil, nil
 	})
-	revokes := 0
-	specUngated := sandbox.Spec{SessionID: sid, Image: "img",
-		GateTokenRevoker: revokerFunc(func(context.Context, domain.ID) error {
-			revokes++
-			return nil
-		})}
+	retirer := &mintRecorder{}
+	specUngated := sandbox.Spec{SessionID: sid, Image: "img", GateTokenRetirer: retirer}
 	if _, err := pg.Provision(context.Background(), specUngated); !errors.Is(err, sandbox.ErrGateShapeMismatch) || !errors.Is(err, sandbox.ErrSpecMismatch) {
 		t.Fatalf("provision (gated→ungated) = %v, want ErrGateShapeMismatch/ErrSpecMismatch", err)
 	}
@@ -2824,8 +2841,8 @@ func TestProvisionGateShapeMismatchRefusesIntact(t *testing.T) {
 	if !hasGateSidecar(pod) {
 		t.Error("existing gated pod was replaced on refusal")
 	}
-	if gatedDeletes != 0 || revokes != 0 {
-		t.Errorf("gated→ungated refusal mutated state: deletes=%d revokes=%d", gatedDeletes, revokes)
+	if gatedDeletes != 0 || len(retirer.retired) != 0 || len(retirer.revoked) != 0 {
+		t.Errorf("gated→ungated refusal mutated state: deletes=%d revokes=%d", gatedDeletes, len(retirer.retired))
 	}
 }
 
@@ -3641,6 +3658,46 @@ func TestKubernetesBackendID(t *testing.T) {
 	for _, p := range []*Provider{fakeProvider(), fakeProvider(missingUID), fakeProvider(terminating), fakeProvider(gone)} {
 		if id, err := p.BackendID(t.Context()); err == nil || id != "" {
 			t.Errorf("admitted unavailable namespace %q", id)
+		}
+	}
+}
+
+func TestPodInstanceSurvivesOnlyAdoption(t *testing.T) {
+	sid := domain.ID("sesn_uid")
+	spec := sandbox.Spec{SessionID: sid, Image: "img"}
+	var name, prior string
+	for _, uid := range []types.UID{"first", "replacement"} {
+		obj := readyPod(sid)
+		obj.UID = uid
+		p := fakeProvider(obj)
+		sb, err := p.Provision(t.Context(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adopted, err := p.Attach(t.Context(), sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sb.InstanceID() == "" || adopted.InstanceID() != sb.InstanceID() || sb.InstanceID() == prior || name != "" && sb.ID() != name {
+			t.Errorf("name=%q instance=%q attached=%q prior=%q", sb.ID(), sb.InstanceID(), adopted.InstanceID(), prior)
+		}
+		if id, err := p.ExistingInstanceID(t.Context(), sid); err != nil || id != sb.InstanceID() {
+			t.Fatalf("existing workspace %q: %v", id, err)
+		}
+		name, prior = sb.ID(), sb.InstanceID()
+		if err := p.waitReady(t.Context(), name, false, "different", &refusalHistory{}); !errors.Is(err, sandbox.ErrNotFound) {
+			t.Errorf("replaced while waiting: %v", err)
+		}
+		if err := adopted.Destroy(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		actions := p.client.cs.(*fake.Clientset).Actions()
+		guard := actions[len(actions)-1].(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+		if guard == nil || guard.UID == nil || *guard.UID != uid {
+			t.Fatal("deletion did not pin the observed UID")
+		}
+		if _, err := p.ExistingInstanceID(t.Context(), sid); !errors.Is(err, sandbox.ErrNotFound) {
+			t.Fatalf("missing workspace: %v", err)
 		}
 	}
 }

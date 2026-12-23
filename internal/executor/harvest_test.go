@@ -207,7 +207,7 @@ func TestHarvestReportsProgressAsItStages(t *testing.T) {
 	}
 
 	var reports int
-	provisioned, err := h.exec.provisionSandbox(ctx, item.SessionID, sess, func() {})
+	provisioned, err := h.exec.provisionSandbox(fixtureWorkspace(ctx), item.SessionID, sess, func() {})
 	if err != nil {
 		t.Fatalf("provisionSandbox: %v", err)
 	}
@@ -1211,6 +1211,65 @@ func TestBusyHarvestRetriesAfterWriterFinishes(t *testing.T) {
 			}
 			if got := h.liveOf(t, queue.ModelTurn); got != wantTurns {
 				t.Fatalf("model turns after retry: %d, want %d", got, wantTurns)
+			}
+		})
+	}
+}
+
+// External removal can race either the writer check or the first read.
+// A failed recheck must leave the original fault available for reclaim.
+func TestIdleHarvestLosesSandbox(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		duringList, gone, unavailable bool
+	}{
+		{name: "idle", gone: true},
+		{name: "listing", duringList: true, gone: true},
+		{name: "still-running"},
+		{name: "inspect-failed", duringList: true, unavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &fakeSandbox{files: map[string]string{outputsDir + "/report": "previous"}}
+			h := newHarness(t, sb)
+			h.prov.markRunning(h.sid)
+			h.enqueueIdleHarvest(t)
+			h.stepOnce(t)
+			prev := h.fileRows(t)
+			if len(prev) != 1 {
+				t.Fatalf("first snapshot: %+v", prev)
+			}
+			var fault error
+			h.exec.onFault = func(_ *queue.Item, err error) { fault = err }
+			original := errors.New("container is not running")
+			if tc.duringList {
+				sb.execErr = original
+			} else {
+				sb.idleErr = original
+			}
+			sb.onIdleCheck = func() {
+				if tc.gone {
+					if err := h.prov.Reap(t.Context(), h.sid); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.unavailable {
+					h.prov.attachErr = errors.New("inspect failed")
+				}
+			}
+			h.enqueueIdleHarvest(t)
+			h.stepOnce(t)
+			if live := h.liveHarvests(t); tc.gone {
+				if live != 0 || fault != nil {
+					t.Fatalf("missing sandbox blocked next batch: live=%d fault=%v", live, fault)
+				}
+			} else if live != 1 || !errors.Is(fault, original) {
+				t.Fatalf("expected original fault for reclaim: live=%d fault=%v", live, fault)
+			}
+			if rows := h.fileRows(t); !slices.Equal(rows, prev) || h.blobBytes(t, prev[0].id) != "previous" {
+				t.Fatalf("snapshot changed: %+v", rows)
+			}
+			if h.prov.provisions != 0 || h.liveOf(t, queue.ModelTurn) != 0 {
+				t.Fatal("idle harvest provisioned or chained a turn")
 			}
 		})
 	}
