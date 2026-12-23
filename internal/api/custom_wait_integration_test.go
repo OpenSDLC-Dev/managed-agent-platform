@@ -471,6 +471,7 @@ func TestCustomWaitThreadsResumeIndependently(t *testing.T) {
 		t.Fatalf("folded blockers=%v", remaining)
 	}
 	replied := sendEvents(t, s, sid, customReply(use))
+	checkChildReplyViews(t, s, sid, child, use, replied)
 	if s.threadOf(t, replied[0]["id"].(string)) != child {
 		t.Fatal("child result routed to primary")
 	}

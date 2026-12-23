@@ -1,7 +1,9 @@
 package api_test
 
 import (
+	"maps"
 	"net/http"
+	"reflect"
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
@@ -104,10 +106,14 @@ func TestCloudSessionViewOmitsChildToolCalls(t *testing.T) {
 	st := s.stream(t, "/v1/sessions/"+sid+"/events/stream")
 	_, use, workerRes, agentRes, mcpUse := childToolCalls(t, s, sid)
 
-	view := eventsByID(t, s, "/v1/sessions/"+sid+"/events")
-	for _, id := range []string{use, workerRes, agentRes, mcpUse} {
-		if ev, ok := view[id]; ok {
-			t.Errorf("a cloud session's view carries the child row %v", ev)
+	base := "/v1/sessions/" + sid
+	primary := domain.PrimaryThreadID(domain.ID(sid)).String()
+	for _, path := range []string{base + "/events", base + "/threads/" + primary + "/events"} {
+		view := eventsByID(t, s, path)
+		for _, id := range []string{use, workerRes, agentRes, mcpUse} {
+			if ev, ok := view[id]; ok {
+				t.Errorf("%s carries the child row %v", path, ev)
+			}
 		}
 	}
 
@@ -117,4 +123,84 @@ func TestCloudSessionViewOmitsChildToolCalls(t *testing.T) {
 	if f := st.next(t); f.data["id"] != marker {
 		t.Errorf("the cloud stream's first frame = %q %v, want the primary's message", f.name, f.data)
 	}
+}
+
+// Session and primary pages agree even for replies to a child's calls.
+// Match the child's reply by its call ID. Its event ID and the timestamps
+// can differ across views in the recordings (2026-09-19-custom-mixed-tools).
+func checkChildReplyViews(t *testing.T, s *tserver, sid, child, callID string, echo []map[string]any) {
+	t.Helper()
+	if len(echo) != 1 || echo[0]["session_thread_id"] != child {
+		t.Fatalf("expected one reply for %s, got %v", child, echo)
+	}
+	thread := func(id string) []map[string]any {
+		t.Helper()
+		code, body := s.do(http.MethodGet, "/v1/sessions/"+sid+"/threads/"+id+"/events?limit=1000", nil)
+		if code != http.StatusOK {
+			t.Fatalf("thread %s: %d %v", id, code, body)
+		}
+		return listData(t, body)
+	}
+	session := eventList(t, s, sid)
+	primary := thread(domain.PrimaryThreadID(domain.ID(sid)).String())
+	if !reflect.DeepEqual(primary, session) {
+		t.Fatalf("primary list %v differs from session %v", primary, session)
+	}
+	link, use := "tool_use_id", "agent.tool_use"
+	if echo[0]["type"] == "user.custom_tool_result" {
+		link, use = "custom_tool_use_id", "agent.custom_tool_use"
+	}
+	pair := func(rows []map[string]any) []map[string]any {
+		t.Helper()
+		var found []map[string]any
+		for _, ev := range rows {
+			if ev["id"] == callID || (ev["type"] == echo[0]["type"] && ev[link] == callID) {
+				if stamp(t, ev["processed_at"]).IsZero() {
+					t.Fatalf("zero processing time for %v", ev)
+				}
+				item := maps.Clone(ev)
+				delete(item, "processed_at")
+				found = append(found, item)
+			}
+		}
+		if len(found) != 2 || found[0]["type"] != use || found[1]["type"] != echo[0]["type"] {
+			t.Fatalf("expected call %s followed by its reply, got %v", callID, found)
+		}
+		id, _ := found[1]["id"].(string)
+		if !domain.WellFormedID(id, domain.PrefixEvent) || id == callID {
+			t.Fatalf("invalid reply ID %q for call %s", id, callID)
+		}
+		return found
+	}
+	shared, own := pair(session), pair(thread(child))
+	// Only processed_at differed between POST and session history.
+	posted := maps.Clone(echo[0])
+	delete(posted, "processed_at")
+	if !reflect.DeepEqual(posted, shared[1]) {
+		t.Fatalf("echo %v does not match listed reply %v", posted, shared[1])
+	}
+	delete(shared[1], "id")
+	delete(own[1], "id")
+	for i, listed := range shared {
+		if listed["session_thread_id"] != child {
+			t.Errorf("expected thread %s on %v", child, listed)
+		}
+		wantNoFields(t, own[i], "session_thread_id")
+		delete(listed, "session_thread_id")
+		if !reflect.DeepEqual(listed, own[i]) {
+			t.Errorf("child payload %v differs from session %v", own[i], listed)
+		}
+	}
+}
+
+func TestChildWorkerReplyViews(t *testing.T) {
+	s := newTestServer(t)
+	sid := selfHostedSession(t, s)
+	child := insertChild(t, s, sid, "idle")
+	call := appendOn(t, s, sid, domain.ID(child), false, domain.EventAgentToolUse, allowBashCall)
+	setThread(t, s, child, "idle", `{"type":"requires_action","event_ids":["`+call+`"]}`)
+	echo := sendEventsAs(t, s, workerAuth(t, s, sid), sid, map[string]any{
+		"type": "user.tool_result", "tool_use_id": call, "content": []any{map[string]any{"type": "text", "text": "done"}},
+	})
+	checkChildReplyViews(t, s, sid, child, call, echo)
 }
