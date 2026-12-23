@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -170,6 +171,104 @@ func TestOutcomeEvaluationsOnListEndpoint(t *testing.T) {
 		return
 	}
 	t.Fatalf("session %s not in list", sid)
+}
+
+// The final agent response, grading call and acknowledgment use the counters
+// at indices 82, 84 and 89 in 2026-09-02/batch2.json (sessT.events.after-outcome).
+// This session starts from zero and counts only these three calls.
+func TestSatisfiedOutcomeSessionUsage(t *testing.T) {
+	s := newTestServer(t)
+	sid := selfHostedSession(t, s)
+	const description = "Prepare a report"
+	echo := sendEvents(t, s, sid, defineOutcome(description, map[string]any{"max_iterations": 1}))
+	if len(echo) != 1 {
+		t.Fatalf("expected one definition, got %v", echo)
+	}
+	id, _ := echo[0]["outcome_id"].(string)
+	if id == "" {
+		t.Fatal("missing outcome ID")
+	}
+	run := func(text string, input, output, read, written int64) {
+		t.Helper()
+		b := newScriptedBrain(t, s.pool, []provider.Chunk{
+			{Kind: provider.KindTextDelta, Text: text},
+			{Kind: provider.KindDone, StopReason: "end_turn", Usage: &domain.ModelUsage{
+				InputTokens: input, OutputTokens: output,
+				CacheReadInputTokens: read, CacheCreationInputTokens: written,
+			}},
+		})
+		if found, err := b.RunOnce(t.Context()); err != nil || !found {
+			t.Fatalf("%s: found=%v err=%v", text, found, err)
+		}
+	}
+	run("Finished the report.", 57, 43, 17147, 107)
+	run("All criteria met.\nVERDICT: satisfied", 22, 432, 9960, 5193)
+
+	graded := createGetSession(t, s, sid)
+	wantModelOnlyUsage(t, "after grading", graded, 79, 475, 27107, 5300)
+	evaluations, _ := graded["outcome_evaluations"].([]any)
+	if graded["status"] != "running" || len(evaluations) != 1 {
+		t.Fatalf("after grading: status %v, evaluations %v", graded["status"], evaluations)
+	}
+	entry, _ := evaluations[0].(map[string]any)
+	want := map[string]any{
+		"type": "outcome_evaluation", "outcome_id": id, "iteration": 0.0, "description": description,
+		"result": "satisfied", "explanation": "All criteria met.", "completed_at": entry["completed_at"],
+	}
+	if !reflect.DeepEqual(entry, want) || stamp(t, entry["completed_at"]).IsZero() {
+		t.Fatalf("wrong evaluation: %v", entry)
+	}
+
+	run("The report is complete.", 10, 140, 17254, 136)
+	idle := createGetSession(t, s, sid)
+	if idle["status"] != "idle" || !reflect.DeepEqual(graded["outcome_evaluations"], idle["outcome_evaluations"]) {
+		t.Fatalf("acknowledgment: status %v, evaluations %v", idle["status"], idle["outcome_evaluations"])
+	}
+	wantModelOnlyUsage(t, "after acknowledgment", idle, 89, 615, 44361, 5436)
+	wantModelOnlyUsage(t, "last snapshot", lastEventOfType(t, s, sid, "session.usage"), 89, 615, 44361, 5436)
+
+	var start, end map[string]any
+	var order []string
+	for _, ev := range eventList(t, s, sid) {
+		typ, _ := ev["type"].(string)
+		switch typ {
+		case "span.outcome_evaluation_start":
+			start = ev
+		case "span.outcome_evaluation_end":
+			end = ev
+		case "span.model_request_start", "span.model_request_end":
+		// Keep the agent turns on either side of grading.
+		default:
+			continue
+		}
+		order = append(order, typ)
+	}
+	if !sameStrings(order, []string{
+		"span.model_request_start", "span.model_request_end",
+		"span.outcome_evaluation_start", "span.outcome_evaluation_end",
+		"span.model_request_start", "span.model_request_end",
+	}) {
+		t.Fatalf("expected a response, one grading cycle and an acknowledgment, got %v", order)
+	}
+
+	wantExactKeys(t, start, "type", "id", "processed_at", "outcome_id", "iteration")
+	wantExactKeys(t, end, "type", "id", "processed_at", "outcome_id", "iteration", "outcome_evaluation_start_id", "explanation", "result", "usage")
+	startID, _ := start["id"].(string)
+	endID, _ := end["id"].(string)
+	if startID == "" || endID == "" || startID == endID || start["outcome_id"] != id || start["iteration"] != 0.0 ||
+		end["outcome_evaluation_start_id"] != startID || stamp(t, start["processed_at"]).IsZero() || stamp(t, end["processed_at"]).IsZero() {
+		t.Fatalf("unlinked evaluation spans: %v / %v", start, end)
+	}
+	for _, key := range []string{"outcome_id", "iteration", "result", "explanation"} {
+		if !reflect.DeepEqual(end[key], entry[key]) {
+			t.Errorf("end %s = %v, want %v", key, end[key], entry[key])
+		}
+	}
+	usage, _ := end["usage"].(map[string]any)
+	if usage["input_tokens"] != 22.0 || usage["output_tokens"] != 432.0 ||
+		usage["cache_read_input_tokens"] != 9960.0 || usage["cache_creation_input_tokens"] != 5193.0 {
+		t.Errorf("expected only the grading call's tokens, got %v", usage)
+	}
 }
 
 func TestInterruptSettlesOutcomeAndAllowsChaining(t *testing.T) {
