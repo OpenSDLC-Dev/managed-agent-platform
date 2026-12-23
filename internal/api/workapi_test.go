@@ -151,11 +151,11 @@ func TestWorkPollReturnsWireShape(t *testing.T) {
 
 	res, raw := s.poll(t, envID, map[string]string{"Authorization": "Bearer " + key})
 	if res.StatusCode != http.StatusOK {
-		t.Fatalf("poll status = %d, want 200 (body %q)", res.StatusCode, raw)
+		t.Fatalf("poll status = %d, want 200", res.StatusCode)
 	}
 	var body map[string]any
 	if err := json.Unmarshal([]byte(raw), &body); err != nil {
-		t.Fatalf("decode work: %v (body %q)", err, raw)
+		t.Fatalf("decode work: %v", err)
 	}
 	wantWorkKeys(t, body)
 
@@ -171,10 +171,10 @@ func TestWorkPollReturnsWireShape(t *testing.T) {
 	if body["state"] != "queued" {
 		t.Errorf("state = %v, want queued (ack transitions it)", body["state"])
 	}
-	// secret is present but always null: the credential payload it carries in the
-	// reference needs vaults, which v1 does not implement (#50).
+	// This session has no memory stores. TestPollMintsASessionsTokenForAStoreSession
+	// covers both poll responses.
 	if body["secret"] != nil {
-		t.Errorf("secret = %v, want null", body["secret"])
+		t.Error("expected a null secret for a session without stores")
 	}
 	// A still-queued item has reached none of the lifecycle timestamps — except
 	// started_at, which the reference stamps at enqueue and renders on a queued
@@ -195,6 +195,7 @@ func TestWorkPollReturnsWireShape(t *testing.T) {
 	if data == nil {
 		t.Fatalf("data missing or not an object: %v", body["data"])
 	}
+	wantExactFields(t, data, "type", "id")
 	if data["id"] != sessionID {
 		t.Errorf("data.id = %v, want the session id %s", data["id"], sessionID)
 	}
