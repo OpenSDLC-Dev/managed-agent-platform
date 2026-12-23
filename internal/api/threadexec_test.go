@@ -121,7 +121,9 @@ func TestConfirmationForAThreadWhileASiblingRuns(t *testing.T) {
 	s := newTestServer(t)
 	sid, a, b, askID := coordinatorFixture(t, s)
 
-	sendEvents(t, s, sid, confirm(askID, "allow", nil))
+	reply := confirm(askID, "allow", nil)
+	replied := sendEvents(t, s, sid, reply)
+	checkChildReplyViews(t, s, sid, a, askBashCall, reply, replied)
 
 	if got := s.sessionStatus(sid); got != "running" {
 		t.Errorf("session status = %q, want running", got)
