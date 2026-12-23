@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -47,65 +48,51 @@ func TestSessionMemoryStoreAttachment(t *testing.T) {
 			memoryElement(bare, nil),
 		},
 	})
-	res := resourcesOf(t, sess)
-	if len(res) != 2 {
-		t.Fatalf("resources = %v, want two", res)
+	// Build the expected snapshot from the requested stores. The store with
+	// default access omits instructions entirely (#666).
+	want := []map[string]any{
+		{
+			"type": "memory_store", "memory_store_id": store, "access": "read_only",
+			"name": "User Preferences", "description": "what the user likes",
+			"instructions": "consult before answering", "mount_path": "/mnt/memory/user-preferences",
+		},
+		{
+			"type": "memory_store", "memory_store_id": bare, "access": "read_write",
+			"name": "Notes", "description": "", "mount_path": "/mnt/memory/notes",
+		},
 	}
-	// The response variant's exact key set — no id, no timestamps, unlike file
-	// and repo elements — with instructions only where the attachment supplied
-	// it: the bare element carries six keys, not a null seventh, as the
-	// reference's does (#666).
-	wantExactFields(t, res[0], "type", "memory_store_id", "access", "description", "instructions", "mount_path", "name")
-	wantExactFields(t, res[1], "type", "memory_store_id", "access", "description", "mount_path", "name")
-	if res[0]["type"] != "memory_store" || res[0]["memory_store_id"] != store {
-		t.Errorf("element = %v, want the memory_store element for %s", res[0], store)
-	}
-	if res[0]["access"] != "read_only" || res[0]["instructions"] != "consult before answering" {
-		t.Errorf("access/instructions = %v/%v, want the request's", res[0]["access"], res[0]["instructions"])
-	}
-	if res[0]["name"] != "User Preferences" || res[0]["description"] != "what the user likes" {
-		t.Errorf("snapshot = %v/%v, want the store's name and description", res[0]["name"], res[0]["description"])
-	}
-	if res[0]["mount_path"] != "/mnt/memory/user-preferences" {
-		t.Errorf("mount_path = %v, want /mnt/memory/user-preferences", res[0]["mount_path"])
-	}
-	// Omitted access is the documented default, echoed as the string; a store
-	// without a description snapshots "".
-	if res[1]["access"] != "read_write" {
-		t.Errorf("default access = %v, want read_write", res[1]["access"])
-	}
-	if res[1]["description"] != "" || res[1]["mount_path"] != "/mnt/memory/notes" {
-		t.Errorf("bare store element = %v", res[1])
+	if got := resourcesOf(t, sess); !reflect.DeepEqual(got, want) {
+		t.Fatalf("created memory resources = %v, want %v", got, want)
 	}
 
-	// The session GET echoes the same elements, and the snapshot survives a
-	// later rename of the store (documented: "Later edits to the store's name
-	// do not propagate").
+	// Read both public views of the same snapshot (2026-09-02 batch2,
+	// session.get.five-stores and session.resources.list).
 	sid := sess["id"].(string)
-	if status, body := s.do(http.MethodPost, "/v1/memory_stores/"+store, map[string]any{"name": "Renamed"}); status != http.StatusOK {
-		t.Fatalf("rename store: %d (%v)", status, body)
+	wantSnapshot := func(stage string) {
+		t.Helper()
+		if got := resourcesOf(t, createGetSession(t, s, sid)); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: session resources = %v, want %v", stage, got, want)
+		}
+		status, list := s.do(http.MethodGet, "/v1/sessions/"+sid+"/resources", nil)
+		if status != http.StatusOK || !reflect.DeepEqual(listData(t, list), want) {
+			t.Errorf("%s: resource list = %d %v, want %v", stage, status, list, want)
+		}
 	}
-	got := resourcesOf(t, createGetSession(t, s, sid))
-	if len(got) != 2 || got[0]["name"] != "User Preferences" || got[0]["mount_path"] != "/mnt/memory/user-preferences" {
-		t.Errorf("session GET after rename = %v, want the attach-time snapshot", got)
+	wantSnapshot("after attach")
+	alt := "session_" + strings.TrimPrefix(sid, "sesn_")
+	if got := createGetSession(t, s, alt); got["id"] != sid || !reflect.DeepEqual(resourcesOf(t, got), want) {
+		t.Errorf("alternate session spelling: id = %v, resources = %v", got["id"], got["resources"])
 	}
 
-	// The resources list serves the element too, and neither get nor delete
-	// can name it: an id-less element has no {rid}, so both answer the
-	// shape-check 404 — for the memory_store_id as much as for a sesrsc_ id.
-	status, list := s.do(http.MethodGet, "/v1/sessions/"+sid+"/resources", nil)
-	if status != http.StatusOK || len(listData(t, list)) != 2 {
-		t.Errorf("resources list: %d %v", status, list)
-	}
-	// Both in the reference's words (2026-09-02 batch2
-	// `session.resources.get.by-memory_store_id` and
-	// `session.resources.delete.by-memory_store_id`, #540).
+	// The reference refused GET and DELETE by store id. It also refused
+	// GET by a fabricated sesrsc_ id. Exercise both verbs on a local id.
 	for _, rid := range []string{store, "sesrsc_" + strings.Repeat("0", 23) + "1"} {
 		for _, method := range []string{http.MethodGet, http.MethodDelete} {
 			status, body := s.do(method, "/v1/sessions/"+sid+"/resources/"+rid, nil)
 			wantErrMsg(t, status, body, http.StatusNotFound, "not_found_error", "Resource not found: "+rid)
 		}
 	}
+	wantSnapshot("after rejected removal")
 	// Attach is create-time only: the add endpoint keeps its files-only rule,
 	// judging the type before the variant, as the reference does (2026-09-02
 	// batch2 `session.resources.post.memory_store`, #540).
@@ -113,14 +100,14 @@ func TestSessionMemoryStoreAttachment(t *testing.T) {
 	wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error",
 		`Failed to parse request: type: "memory_store" is not a valid value`)
 
-	// A deleted store's attachment is tolerated: the element stays as
-	// snapshotted (the files precedent; the prompt-side hedge is slice 4's).
+	if status, body := s.do(http.MethodPost, "/v1/memory_stores/"+store, map[string]any{"name": "Renamed"}); status != http.StatusOK {
+		t.Fatalf("rename store: %d (%v)", status, body)
+	}
+	wantSnapshot("after rename")
 	if status, body := s.do(http.MethodDelete, "/v1/memory_stores/"+bare, nil); status != http.StatusOK {
 		t.Fatalf("delete store: %d (%v)", status, body)
 	}
-	if got := resourcesOf(t, createGetSession(t, s, sid)); len(got) != 2 || got[1]["memory_store_id"] != bare {
-		t.Errorf("session GET after store delete = %v, want the element kept", got)
-	}
+	wantSnapshot("after store deletion")
 
 	// A self_hosted session attaches a store the same way (plan 36 slice 6
 	// lifted slice 3's 400): the BYOC worker mounts it from the sessions

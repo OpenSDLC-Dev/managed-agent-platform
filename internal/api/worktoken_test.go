@@ -73,42 +73,51 @@ func asBearer(token string) map[string]string {
 // it ("" when there is none).
 func pollItem(t *testing.T, s *tserver, envID, key string) (workID string, secret any, token string) {
 	t.Helper()
+	item, token := pollWorkItem(t, s, envID, key)
+	workID, _ = item["id"].(string)
+	return workID, item["secret"], token
+}
+
+func pollWorkItem(t *testing.T, s *tserver, envID, key string) (map[string]any, string) {
+	t.Helper()
 	res, body := s.poll(t, envID, asBearer(key))
 	if res.StatusCode != http.StatusOK {
-		t.Fatalf("poll = %d: %s", res.StatusCode, body)
+		t.Fatalf("poll status = %d, want 200", res.StatusCode)
 	}
 	if cc := res.Header.Get("Cache-Control"); cc != "no-store" {
 		t.Errorf("the poll's Cache-Control = %q, want no-store (its secret is a credential)", cc)
 	}
 	var item map[string]any
 	if err := json.Unmarshal([]byte(body), &item); err != nil || item == nil {
-		t.Fatalf("poll handed out nothing: %s", body)
+		t.Fatal("expected a work item in the poll response")
 	}
-	workID, _ = item["id"].(string)
-	secret = item["secret"]
-	if str, ok := secret.(string); ok {
-		token = sessionsTokenFromSecret(t, str)
+	if item["secret"] == nil {
+		return item, ""
 	}
-	return workID, secret, token
+	secret, ok := item["secret"].(string)
+	if !ok {
+		t.Fatal("expected a string or null secret")
+	}
+	return item, sessionsTokenFromSecret(t, secret)
 }
 
-// sessionsTokenFromSecret decodes the secret the way the reference worker does
-// (checked against anthropic-sdk-go v1.66.0 — worker.go
-// sessionsTokenFromSecret): URL-safe base64 with any padding stripped, of a
-// JSON object with a sessions_token key.
+// The local poll envelope exposes only the sessions token (#78, #165).
 func sessionsTokenFromSecret(t *testing.T, secret string) string {
 	t.Helper()
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(secret, "="))
 	if err != nil {
 		t.Fatalf("secret is not URL-safe base64: %v", err)
 	}
-	var env struct {
-		SessionsToken string `json:"sessions_token"`
-	}
+	var env map[string]any
 	if err := json.Unmarshal(raw, &env); err != nil {
-		t.Fatalf("secret is not a JSON object: %v (%s)", err, raw)
+		t.Fatalf("secret is not a JSON object: %v", err)
 	}
-	return env.SessionsToken
+	wantExactFields(t, env, "sessions_token")
+	token, ok := env["sessions_token"].(string)
+	if !ok || token == "" {
+		t.Fatal("missing or invalid sessions token")
+	}
+	return token
 }
 
 func status(t *testing.T, s *tserver, method, path string, body any, headers map[string]string) int {
@@ -119,10 +128,8 @@ func status(t *testing.T, s *tserver, method, path string, body any, headers map
 	return res.StatusCode
 }
 
-// TestPollMintsASessionsTokenForAStoreSession: `secret` is null for a session
-// without stores (today's path, byte for byte) and, for a session with one, the
-// reference worker's envelope carrying a wtk_ token — on the poll response
-// only, with nothing but its hash at rest.
+// Only a poll for a session with a store carries a token here.
+// The worker receives the token and the database stores its hash.
 func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 	s := newTestServer(t)
 	ctx := context.Background()
@@ -130,7 +137,7 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 	envID, sessionID, key := selfHostedWorker(t, s, "storeless")
 	enqueueOn(t, s, envID, sessionID)
 	if _, secret, _ := pollItem(t, s, envID, key); secret != nil {
-		t.Errorf("a storeless session's item carried secret %v; want null", secret)
+		t.Error("expected a null secret for a session without stores")
 	}
 	var rows int
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM work_session_tokens`).Scan(&rows); err != nil || rows != 0 {
@@ -138,9 +145,14 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 	}
 
 	_, envID, sessionID, _, key = storeWorker(t, s, "stored")
-	workID, secret, token := pollItem(t, s, envID, key)
+	item, token := pollWorkItem(t, s, envID, key)
+	wantWorkSession(t, item["data"], sessionID)
+	workID, _ := item["id"].(string)
+	if !domain.ID(workID).HasPrefix("work") {
+		t.Errorf("work id = %q, want a work_ id", workID)
+	}
 	if !strings.HasPrefix(token, "wtk_") || len(token) < 40 {
-		t.Fatalf("secret %v decoded to %q; want a wtk_ token", secret, token)
+		t.Fatal("expected a wtk_ token")
 	}
 	var hash, rowWork, rowSession string
 	if err := s.pool.QueryRow(ctx, `SELECT token_hash, work_id, session_id FROM work_session_tokens`).Scan(&hash, &rowWork, &rowSession); err != nil {
@@ -166,7 +178,7 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 		raw, _ := io.ReadAll(res.Body)
 		res.Body.Close()
 		if res.StatusCode != http.StatusOK || strings.Contains(string(raw), "sessions_token") || !strings.Contains(string(raw), `"secret":null`) {
-			t.Errorf("GET %s = %d %s; want secret null", tc.path, res.StatusCode, raw)
+			t.Errorf("GET %s = %d, want 200 with a null secret", tc.path, res.StatusCode)
 		}
 	}
 }
