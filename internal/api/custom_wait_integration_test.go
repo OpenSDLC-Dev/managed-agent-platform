@@ -445,7 +445,8 @@ func TestCustomWaitThreadsResumeIndependently(t *testing.T) {
 	s := newTestServer(t)
 	sid, ids := customWaitPair(t, s)
 	child := insertChild(t, s, sid, "running")
-	use := appendOn(t, s, sid, domain.ID(child), true, domain.EventAgentCustomToolUse, `{"name":"decide","input":{}}`)
+	const call = `{"name":"decide","input":{}}`
+	use := appendOn(t, s, sid, domain.ID(child), true, domain.EventAgentCustomToolUse, call)
 	// A running sibling keeps the session running during the primary's partial reply.
 	if _, err := s.pool.Exec(context.Background(), `UPDATE sessions SET status='running' WHERE id=$1`, sid); err != nil {
 		t.Fatal(err)
@@ -470,8 +471,9 @@ func TestCustomWaitThreadsResumeIndependently(t *testing.T) {
 	if !seen[ids[1]] || !seen[use] {
 		t.Fatalf("folded blockers=%v", remaining)
 	}
-	replied := sendEvents(t, s, sid, customReply(use))
-	checkChildReplyViews(t, s, sid, child, use, replied)
+	reply := customReply(use)
+	replied := sendEvents(t, s, sid, reply)
+	checkChildReplyViews(t, s, sid, child, call, reply, replied)
 	if s.threadOf(t, replied[0]["id"].(string)) != child {
 		t.Fatal("child result routed to primary")
 	}
