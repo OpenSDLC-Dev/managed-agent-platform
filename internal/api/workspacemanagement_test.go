@@ -54,10 +54,21 @@ func TestWorkspaceKeyOwnerDirectory(t *testing.T) {
 	if status, _ := s.doCookie("GET", defaultOwners+"?limit=1&page="+cursor, nil); status != http.StatusBadRequest {
 		t.Fatalf("another workspace's cursor returned HTTP %d", status)
 	}
-	status, directory := s.doCookie("GET", "/api/console/organizations/default/service_accounts?limit=1", nil)
+	const orgPath = "/api/console/organizations/default/service_accounts"
+	status, directory := s.doCookie("GET", orgPath+"?limit=1", nil)
 	orgCursor, _ := directory["next_page"].(string)
 	if status != http.StatusOK || orgCursor == "" {
 		t.Fatalf("organization directory returned HTTP %d without a usable page", status)
+	}
+	for name, tc := range map[string]struct{ path, token string }{
+		"organization": {orgPath, orgCursor},
+		"workspace":    {path, cursor},
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkPagePositions(t, tc.token, false, func(v string) (int, map[string]any) {
+				return s.doCookie("GET", tc.path+"?limit=1&page="+v, nil)
+			})
+		})
 	}
 	if status, _ := s.doCookie("GET", defaultOwners+"?limit=1&page="+orgCursor, nil); status != http.StatusBadRequest {
 		t.Fatalf("organization directory cursor in Default returned HTTP %d", status)

@@ -341,6 +341,47 @@ func registeredLists(t *testing.T, file string) map[string]bool {
 	return out
 }
 
+// Vary only the direction or key type on a real continuation. A foreign list
+// or workspace would reject the request before testing either constraint.
+func checkPagePositions(t *testing.T, token string, bidirectional bool, read func(string) (int, map[string]any)) {
+	t.Helper()
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	fields := strings.SplitN(string(raw), "|", 6)
+	if err != nil || len(fields) != 6 || fields[0] != "k3" || fields[3] != "n" {
+		t.Fatalf("expected a forward k3 cursor, got %q", token)
+	}
+	prefix := strings.Join(fields[:3], "|") + "|"
+	send := func(direction, position string) (int, map[string]any) {
+		raw := prefix + direction + "|" + position
+		return read(base64.RawURLEncoding.EncodeToString([]byte(raw)))
+	}
+	t.Run("reverse", func(t *testing.T) {
+		status, body := send("p", fields[4]+"|"+fields[5])
+		if bidirectional {
+			// The first forward page ends at the first row. Nothing precedes it.
+			if status != http.StatusOK || len(listData(t, body)) != 0 {
+				t.Fatalf("before first row: HTTP %d, got %v", status, body)
+			}
+			return
+		}
+		wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
+	})
+	for name, key := range map[string]string{
+		"time":     "t|1|sesn_abc",
+		"version":  "v|1",
+		"sequence": "s|a|1|sthr_abc|sevt_abc",
+		"path":     "m|L2E", // /a
+	} {
+		if strings.HasPrefix(key, fields[4]+"|") {
+			continue
+		}
+		t.Run("wrong_"+name, func(t *testing.T) {
+			status, body := send("n", key)
+			wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
+		})
+	}
+}
+
 // TestListTerminalPageEnvelope pins next_page route by route, because the
 // reference keeps two envelopes (#676): most lists omit the key on their last
 // page and five send an explicit null. Every list holds at least two rows, and
@@ -412,23 +453,19 @@ func TestListTerminalPageEnvelope(t *testing.T) {
 		"/v1/memory_stores/{id}/memory_versions": "/v1/memory_stores/" + storeID + "/memory_versions",
 		"/v1/dreams":                             "/v1/dreams",
 	}
+	read := func(pattern, path string) (int, map[string]any) {
+		switch pattern {
+		case auditKeysPath:
+			return s.decode(s.doRaw(http.MethodGet, path, nil, auditHeaders))
+		case "/v1/environments/{id}/work":
+			return s.decode(s.doRaw(http.MethodGet, path, nil, asBearer(key)))
+		default:
+			return s.do(http.MethodGet, path, nil)
+		}
+	}
 	get := func(t *testing.T, pattern, path string) map[string]any {
 		t.Helper()
-		if pattern == auditKeysPath {
-			status, body := s.decode(s.doRaw(http.MethodGet, path, nil, auditHeaders))
-			if status != http.StatusOK {
-				t.Fatalf("GET %s: HTTP %d", path, status)
-			}
-			return body
-		}
-		if pattern == "/v1/environments/{id}/work" {
-			res, body, raw := s.workReq(t, http.MethodGet, path, key, nil)
-			if res.StatusCode != http.StatusOK {
-				t.Fatalf("GET %s: %d %s", path, res.StatusCode, raw)
-			}
-			return body
-		}
-		status, body := s.do(http.MethodGet, path, nil)
+		status, body := read(pattern, path)
 		if status != http.StatusOK {
 			t.Fatalf("GET %s: %d %v", path, status, body)
 		}
@@ -503,7 +540,13 @@ func TestListTerminalPageEnvelope(t *testing.T) {
 					}
 					query = path + "?limit=1&after_id=" + url.QueryEscape(lastID)
 				} else {
-					query = path + "?limit=1&page=" + url.QueryEscape(wantCursor(t, body))
+					token := wantCursor(t, body)
+					if i == 0 && pattern != "/v1/sessions/{id}/resources" {
+						checkPagePositions(t, token, pattern == "/v1/sessions", func(v string) (int, map[string]any) {
+							return read(pattern, path+"?limit=1&page="+v)
+						})
+					}
+					query = path + "?limit=1&page=" + url.QueryEscape(token)
 				}
 			}
 		})

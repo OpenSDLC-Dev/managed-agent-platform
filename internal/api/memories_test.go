@@ -930,6 +930,11 @@ func TestMemoryListPrefixAndDepth(t *testing.T) {
 		if cursor == "" {
 			break
 		}
+		if page == 0 {
+			checkPagePositions(t, cursor, false, func(v string) (int, map[string]any) {
+				return s.do(http.MethodGet, query+"&page="+v, nil)
+			})
+		}
 		query = "/v1/memory_stores/" + store + "/memories?depth=1&limit=2&page=" + cursor
 	}
 	if !slices.Equal(seen, []string{
