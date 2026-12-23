@@ -377,7 +377,16 @@ func checkPagePositions(t *testing.T, token string, bidirectional bool, read fun
 		}
 		t.Run("wrong_"+name, func(t *testing.T) {
 			status, body := send("n", key)
-			wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
+			// Without the sequence check, a missing thread ID still yields a
+			// 400 but blames the thread instead of the malformed position.
+			switch fields[2] {
+			case "session_events":
+				wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", "page token is not valid for this endpoint")
+			case "thread_events":
+				wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", "invalid page cursor")
+			default:
+				wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
+			}
 		})
 	}
 }
