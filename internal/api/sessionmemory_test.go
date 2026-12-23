@@ -48,35 +48,21 @@ func TestSessionMemoryStoreAttachment(t *testing.T) {
 			memoryElement(bare, nil),
 		},
 	})
-	res := resourcesOf(t, sess)
-	if len(res) != 2 {
-		t.Fatalf("resources = %v, want two", res)
+	// Build the expected snapshot from the requested stores. The store with
+	// default access omits instructions entirely (#666).
+	want := []map[string]any{
+		{
+			"type": "memory_store", "memory_store_id": store, "access": "read_only",
+			"name": "User Preferences", "description": "what the user likes",
+			"instructions": "consult before answering", "mount_path": "/mnt/memory/user-preferences",
+		},
+		{
+			"type": "memory_store", "memory_store_id": bare, "access": "read_write",
+			"name": "Notes", "description": "", "mount_path": "/mnt/memory/notes",
+		},
 	}
-	// The response variant's exact key set — no id, no timestamps, unlike file
-	// and repo elements — with instructions only where the attachment supplied
-	// it: the bare element carries six keys, not a null seventh, as the
-	// reference's does (#666).
-	wantExactFields(t, res[0], "type", "memory_store_id", "access", "description", "instructions", "mount_path", "name")
-	wantExactFields(t, res[1], "type", "memory_store_id", "access", "description", "mount_path", "name")
-	if res[0]["type"] != "memory_store" || res[0]["memory_store_id"] != store {
-		t.Errorf("element = %v, want the memory_store element for %s", res[0], store)
-	}
-	if res[0]["access"] != "read_only" || res[0]["instructions"] != "consult before answering" {
-		t.Errorf("access/instructions = %v/%v, want the request's", res[0]["access"], res[0]["instructions"])
-	}
-	if res[0]["name"] != "User Preferences" || res[0]["description"] != "what the user likes" {
-		t.Errorf("snapshot = %v/%v, want the store's name and description", res[0]["name"], res[0]["description"])
-	}
-	if res[0]["mount_path"] != "/mnt/memory/user-preferences" {
-		t.Errorf("mount_path = %v, want /mnt/memory/user-preferences", res[0]["mount_path"])
-	}
-	// Omitted access is the documented default, echoed as the string; a store
-	// without a description snapshots "".
-	if res[1]["access"] != "read_write" {
-		t.Errorf("default access = %v, want read_write", res[1]["access"])
-	}
-	if res[1]["description"] != "" || res[1]["mount_path"] != "/mnt/memory/notes" {
-		t.Errorf("bare store element = %v", res[1])
+	if got := resourcesOf(t, sess); !reflect.DeepEqual(got, want) {
+		t.Fatalf("created memory resources = %v, want %v", got, want)
 	}
 
 	// Read both public views of the same snapshot (2026-09-02 batch2,
@@ -84,17 +70,17 @@ func TestSessionMemoryStoreAttachment(t *testing.T) {
 	sid := sess["id"].(string)
 	wantSnapshot := func(stage string) {
 		t.Helper()
-		if got := resourcesOf(t, createGetSession(t, s, sid)); !reflect.DeepEqual(got, res) {
-			t.Errorf("%s: session resources = %v, want %v", stage, got, res)
+		if got := resourcesOf(t, createGetSession(t, s, sid)); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: session resources = %v, want %v", stage, got, want)
 		}
 		status, list := s.do(http.MethodGet, "/v1/sessions/"+sid+"/resources", nil)
-		if status != http.StatusOK || !reflect.DeepEqual(listData(t, list), res) {
-			t.Errorf("%s: resource list = %d %v, want %v", stage, status, list, res)
+		if status != http.StatusOK || !reflect.DeepEqual(listData(t, list), want) {
+			t.Errorf("%s: resource list = %d %v, want %v", stage, status, list, want)
 		}
 	}
 	wantSnapshot("after attach")
 	alt := "session_" + strings.TrimPrefix(sid, "sesn_")
-	if got := createGetSession(t, s, alt); got["id"] != sid || !reflect.DeepEqual(resourcesOf(t, got), res) {
+	if got := createGetSession(t, s, alt); got["id"] != sid || !reflect.DeepEqual(resourcesOf(t, got), want) {
 		t.Errorf("alternate session spelling: id = %v, resources = %v", got["id"], got["resources"])
 	}
 

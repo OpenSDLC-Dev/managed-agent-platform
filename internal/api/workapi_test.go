@@ -191,9 +191,14 @@ func TestWorkPollReturnsWireShape(t *testing.T) {
 	} else if c, err := time.Parse(time.RFC3339Nano, created); err != nil || s.Before(c) {
 		t.Errorf("started_at %s precedes created_at %s", started, created)
 	}
-	data, _ := body["data"].(map[string]any)
-	if data == nil {
-		t.Fatalf("data missing or not an object: %v", body["data"])
+	wantWorkSession(t, body["data"], sessionID)
+}
+
+func wantWorkSession(t *testing.T, payload any, sessionID string) {
+	t.Helper()
+	data, ok := payload.(map[string]any)
+	if !ok {
+		t.Fatal("data missing or not an object")
 	}
 	wantExactFields(t, data, "type", "id")
 	if data["id"] != sessionID {

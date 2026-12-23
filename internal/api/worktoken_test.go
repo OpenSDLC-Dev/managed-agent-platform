@@ -73,6 +73,13 @@ func asBearer(token string) map[string]string {
 // it ("" when there is none).
 func pollItem(t *testing.T, s *tserver, envID, key string) (workID string, secret any, token string) {
 	t.Helper()
+	item, token := pollWorkItem(t, s, envID, key)
+	workID, _ = item["id"].(string)
+	return workID, item["secret"], token
+}
+
+func pollWorkItem(t *testing.T, s *tserver, envID, key string) (map[string]any, string) {
+	t.Helper()
 	res, body := s.poll(t, envID, asBearer(key))
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("poll status = %d, want 200", res.StatusCode)
@@ -84,12 +91,14 @@ func pollItem(t *testing.T, s *tserver, envID, key string) (workID string, secre
 	if err := json.Unmarshal([]byte(body), &item); err != nil || item == nil {
 		t.Fatal("expected a work item in the poll response")
 	}
-	workID, _ = item["id"].(string)
-	secret = item["secret"]
-	if str, ok := secret.(string); ok {
-		token = sessionsTokenFromSecret(t, str)
+	if item["secret"] == nil {
+		return item, ""
 	}
-	return workID, secret, token
+	secret, ok := item["secret"].(string)
+	if !ok {
+		t.Fatal("expected a string or null secret")
+	}
+	return item, sessionsTokenFromSecret(t, secret)
 }
 
 // The local poll envelope exposes only the sessions token (#78, #165).
@@ -136,7 +145,12 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 	}
 
 	_, envID, sessionID, _, key = storeWorker(t, s, "stored")
-	workID, _, token := pollItem(t, s, envID, key)
+	item, token := pollWorkItem(t, s, envID, key)
+	wantWorkSession(t, item["data"], sessionID)
+	workID, _ := item["id"].(string)
+	if !domain.ID(workID).HasPrefix("work") {
+		t.Errorf("work id = %q, want a work_ id", workID)
+	}
 	if !strings.HasPrefix(token, "wtk_") || len(token) < 40 {
 		t.Fatal("expected a wtk_ token")
 	}
