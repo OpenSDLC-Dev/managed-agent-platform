@@ -3,7 +3,9 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -341,6 +343,90 @@ func TestResolvedEchoDoesNotReachTheStore(t *testing.T) {
 			t.Errorf("%s holds a resolved entry, so materialization reached the store: %s", q.what, stored)
 		}
 	}
+}
+
+// 2026-11-01-cloud-read-range/setup.json [1,2,8,22,27,37,42,46,47].
+// A session repeatedly adds and removes bash. Its history preserves each
+// resolved list, including the type fields omitted from the requests.
+func TestSessionToolsetConfigHistory(t *testing.T) {
+	s := newTestServer(t)
+	ask := map[string]any{"type": "always_ask"}
+	tools := func(names []string) []any {
+		var configs []any
+		for _, name := range names {
+			configs = append(configs, map[string]any{"name": name, "enabled": true, "permission_policy": ask})
+		}
+		return []any{map[string]any{"type": "agent_toolset_20260401", "configs": configs,
+			"default_config": map[string]any{"enabled": false, "permission_policy": ask}}}
+	}
+	check := func(where string, agent any, names []string) {
+		t.Helper()
+		obj, _ := agent.(map[string]any)
+		sets, _ := obj["tools"].([]any)
+		if len(sets) != 1 {
+			t.Fatalf("%s: tools = %v, want one toolset", where, obj["tools"])
+		}
+		set, _ := sets[0].(map[string]any)
+		if set["type"] != "agent_toolset_20260401" {
+			t.Fatalf("%s: wrong toolset %v", where, set)
+		}
+		wantConfig(t, where+" default", set["default_config"], false, "always_ask")
+		configs, _ := set["configs"].([]any)
+		if len(configs) != len(names) {
+			t.Fatalf("%s: configs = %v, want %v", where, configs, names)
+		}
+		for i, name := range names {
+			c, _ := configs[i].(map[string]any)
+			if c["name"] != name || c["type"] != name {
+				t.Errorf("%s: configs[%d] = %v, want name and type %q", where, i, c, name)
+			}
+			wantConfig(t, where+" "+name, c, true, "always_ask")
+		}
+	}
+	both, read := []string{"bash", "read"}, []string{"read"}
+	a := createAgent(t, s, agentBody(map[string]any{"tools": tools(both)}))
+	check("agent", a, both)
+	env := createEnvironment(t, s, map[string]any{"name": "e"})
+	session := createSession(t, s, map[string]any{"agent": a["id"], "environment_id": env["id"]})
+	sid := session["id"].(string)
+	check("session", session["agent"], both)
+	path := "/v1/sessions/" + sid
+	changes := [][]string{read, both, read, both, read}
+	// The recorded configurations read the same in reverse. Remember the
+	// ID of each new event so even identical snapshots have a known order.
+	var ids []string
+	for i, names := range changes {
+		status, updated := s.do(http.MethodPost, path, map[string]any{"agent": map[string]any{"tools": tools(names)}})
+		if status != http.StatusOK {
+			t.Fatalf("update %d: %d %v", i, status, updated)
+		}
+		check(fmt.Sprintf("update %d", i), updated["agent"], names)
+		id, _ := lastEventOfType(t, s, sid, "session.updated")["id"].(string)
+		if id == "" || slices.Contains(ids, id) {
+			t.Fatalf("update %d: expected a new event ID, got %q after %v", i, id, ids)
+		}
+		ids = append(ids, id)
+	}
+	status, history := s.do(http.MethodGet, path+"/events?order=asc", nil)
+	if status != http.StatusOK {
+		t.Fatalf("events: %d %v", status, history)
+	}
+	var snapshots []map[string]any
+	for _, ev := range listData(t, history) {
+		if ev["type"] == "session.updated" {
+			snapshots = append(snapshots, ev)
+		}
+	}
+	if len(snapshots) != len(changes) {
+		t.Fatalf("got %d session.updated events, want %d", len(snapshots), len(changes))
+	}
+	for i, snapshot := range snapshots {
+		if snapshot["id"] != ids[i] {
+			t.Errorf("session.updated %d: got ID %v, want %s", i, snapshot["id"], ids[i])
+		}
+		check(fmt.Sprintf("session.updated %d", i), snapshot["agent"], changes[i])
+	}
+	check("latest", createGetSession(t, s, sid)["agent"], changes[len(changes)-1])
 }
 
 // TestSessionUpdatedEventCarriesResolvedAgent pins the one surface that ships a

@@ -151,15 +151,9 @@ func MaterializeTools(tools []json.RawMessage) []json.RawMessage {
 // any other type — custom tools, a type this build does not know — pass through
 // byte for byte, as does anything that is not a JSON object.
 //
-// Two readings are ours and recorded in docs/DIVERGENCES.md. First, `configs`
-// echoes the entries the client supplied, each resolved, rather than one entry
-// per tool: an MCP server's tool names are unknowable when the agent is
-// written, so listing every tool is impossible for that kind, and one rule that
-// holds for both beats two that diverge. Second, resolution happens here, at
-// render, rather than at write — so a stored row keeps the client's bytes, a
-// row written before this code echoes resolved all the same, and the default
-// policies stay constants to flip (DefaultAgentToolsetPolicy, #59) instead of
-// values frozen into old rows.
+// Resolve only the supplied configs. Agent and session reads apply the
+// current defaults to sparse stored inputs. A session.updated event keeps
+// the snapshot resolved when the update was published.
 //
 // It fills in what was omitted and validates nothing: a supplied value is
 // echoed as stored, malformed or not. Rejecting malformed input is the API

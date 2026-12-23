@@ -9,6 +9,7 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 )
 
 // The session-thread resource (plan 35 slice 2, decisions 1, 2, 12): every
@@ -177,14 +178,8 @@ func wantEmptyThreadStats(t *testing.T, where string, stats any) {
 	}
 }
 
-// A thread's stats and usage are null until its first status transition, and
-// objects from then on (#674): both keys present on a fresh thread, both null,
-// as the reference renders a never-run primary (2026-09-02 batch2.json,
-// session.threads.list.fresh and session.threads.get.primary). The SDK's spec
-// keeps usage null until the first *idle* transition; every recording shows
-// the two fields null or present together, a running child's usage included,
-// and this follows the recordings (docs/DIVERGENCES.md, the session threads
-// entry). The flag is what keeps them after the primary idles again.
+// The first transition exposes both fields (#674). Interrupting before
+// the first model result must leave them present even with zero usage.
 func TestThreadStatsAndUsageAreNullUntilTheFirstTransition(t *testing.T) {
 	s := newTestServer(t)
 	sid := eventsFixture(t, s)
@@ -229,6 +224,82 @@ func TestThreadStatsAndUsageAreNullUntilTheFirstTransition(t *testing.T) {
 	} else {
 		wantEmptyThreadStats(t, "idle again", th["stats"])
 	}
+}
+
+// The primary already reports counters on its first running read. Its two
+// model calls and one child's usage reconcile to the session totals in
+// 2026-10-18-running-child-archive/setup.json, run.threads.1 through run.threads.2.
+func TestRunningPrimaryAndChildUsage(t *testing.T) {
+	s := newTestServer(t)
+	sid := rosterSession(t, s, "cloud")
+	sendEvents(t, s, sid, userMessage("ask the worker"))
+	check := func(label string, obj map[string]any, input, output, read, written float64) {
+		t.Helper()
+		usage, _ := obj["usage"].(map[string]any)
+		created, _ := usage["cache_creation"].(map[string]any)
+		tools, _ := usage["server_tool_use"].(map[string]any)
+		if usage["input_tokens"] != input || usage["output_tokens"] != output ||
+			usage["cache_read_input_tokens"] != read || created["ephemeral_5m_input_tokens"] != written ||
+			created["ephemeral_1h_input_tokens"] != 0.0 || tools["web_search_requests"] != 0.0 || tools["web_fetch_requests"] != 0.0 {
+			t.Errorf("%s usage = %v, want %v input, %v output, %v cache reads, %v 5m writes and zero tool requests or 1h writes",
+				label, usage, input, output, read, written)
+		}
+	}
+	first := listThreads(t, s, sid)
+	if len(first) != 1 || first[0]["parent_thread_id"] != nil || first[0]["status"] != "running" {
+		t.Fatalf("expected only a running primary, got %v", first)
+	}
+	primary := first[0]["id"].(string)
+	if _, ok := first[0]["stats"].(map[string]any); !ok {
+		t.Errorf("running stats = %v, want an object", first[0]["stats"])
+	}
+	check("primary before usage", first[0], 0, 0, 0, 0)
+
+	// Park on the child to make the worker's turn precede the coordinator's reply.
+	run := func(chunks ...provider.Chunk) {
+		t.Helper()
+		if found, err := newScriptedBrain(t, s.pool, chunks).RunOnce(t.Context()); err != nil || !found {
+			t.Fatalf("model turn: found=%v err=%v", found, err)
+		}
+	}
+	run(
+		provider.Chunk{Kind: provider.KindToolUse, ToolUse: &provider.ToolUse{
+			ID: "toolu_spawn", Name: "create_agent", Input: json.RawMessage(`{"agent_name":"worker","message":"inspect"}`),
+		}},
+		provider.Chunk{Kind: provider.KindToolUse, ToolUse: &provider.ToolUse{
+			ID: "toolu_wait", Name: "wait_for_agents", Input: json.RawMessage(`{}`),
+		}},
+		provider.Chunk{Kind: provider.KindDone, StopReason: "tool_use", Usage: &domain.ModelUsage{
+			InputTokens: 10, OutputTokens: 355, CacheCreationInputTokens: 4097,
+		}},
+	)
+	run(
+		provider.Chunk{Kind: provider.KindTextDelta, Text: "checked"},
+		provider.Chunk{Kind: provider.KindDone, StopReason: "end_turn", Usage: &domain.ModelUsage{
+			InputTokens: 2226, OutputTokens: 249,
+		}},
+	)
+	run(
+		provider.Chunk{Kind: provider.KindTextDelta, Text: "finished"},
+		provider.Chunk{Kind: provider.KindDone, StopReason: "end_turn", Usage: &domain.ModelUsage{
+			InputTokens: 5, OutputTokens: 25, CacheReadInputTokens: 4097, CacheCreationInputTokens: 462,
+		}},
+	)
+	threads := listThreads(t, s, sid)
+	if len(threads) != 2 {
+		t.Fatalf("got %d threads, want two", len(threads))
+	}
+	parent, child := threads[0], threads[1]
+	if child["id"] == primary {
+		parent, child = child, parent
+	}
+	if parent["id"] != primary || child["parent_thread_id"] != primary || parent["status"] != "idle" || child["status"] != "idle" {
+		t.Fatalf("expected the idle primary and its child, got %v", threads)
+	}
+	check("primary", parent, 15, 380, 4097, 4559)
+	check("child", child, 2226, 249, 0, 0)
+	check("session", createGetSession(t, s, sid), 2241, 629, 4097, 4559)
+	check("last snapshot", lastEventOfType(t, s, sid, "session.usage"), 2241, 629, 4097, 4559)
 }
 
 // A thread born running has transitioned at birth: a session created with
