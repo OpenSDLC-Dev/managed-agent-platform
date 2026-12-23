@@ -123,6 +123,9 @@ func (s *server) listMemoryVersions(r *http.Request) (any, error) {
 		return nil, err
 	}
 	page, err := parsePage(workspace.ID(r.Context()), q)
+	if errors.Is(err, errPageDecode) {
+		return nil, errMemoryPage
+	}
 	if err != nil {
 		return nil, err
 	}

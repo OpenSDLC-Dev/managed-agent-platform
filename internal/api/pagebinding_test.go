@@ -68,7 +68,11 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 			}
 			first := listData(t, body)[0]
 			cursor := wantCursor(t, body)
-			status, body = s.do(http.MethodGet, path+"?limit=1&page="+url.QueryEscape(cursor), nil)
+			res := s.doRaw(http.MethodGet, path+"?limit=1&page="+url.QueryEscape(cursor), nil, map[string]string{"x-api-key": s.managementKey()})
+			status, body = s.decode(res)
+			if got := res.Header.Values("X-Should-Retry"); len(got) != 0 {
+				t.Errorf("%s continuation: unexpected x-should-retry = %q", path, got)
+			}
 			if status != http.StatusOK || len(listData(t, body)) != 1 {
 				t.Fatalf("%s continuation: %d %v", path, status, body)
 			}
@@ -82,6 +86,24 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 			}
 			lists[name] = append(lists[name], list{path, cursor, first, listData(t, body)})
 		}
+	}
+
+	checkRefusal := func(t *testing.T, target, query, message string, noRetry bool) {
+		t.Helper()
+		res := s.doRaw(http.MethodGet, lists[target][0].path+"?"+query, nil, map[string]string{"x-api-key": s.managementKey()})
+		status, body := s.decode(res)
+		wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", message)
+		var want []string
+		if noRetry {
+			want = []string{"false"}
+		}
+		if got := res.Header.Values("X-Should-Retry"); !slices.Equal(got, want) {
+			t.Errorf("x-should-retry = %q, want %q", got, want)
+		}
+	}
+	// Only these targets carried the header on malformed and cross-list requests.
+	marksToken := func(target string) bool {
+		return target == "environments" || target == "skills" || target == "skillVersions"
 	}
 
 	// The 30 ordered top-level pairs and both directions of six pairs with
@@ -142,9 +164,50 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 		{"events", "agents", otherEndpoint},
 	} {
 		t.Run(tc.source+"_to_"+tc.target, func(t *testing.T) {
-			src, dst := lists[tc.source][0], lists[tc.target][0]
-			status, body := s.do(http.MethodGet, dst.path+"?limit=1&page="+url.QueryEscape(src.token), nil)
-			wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", tc.message)
+			token := url.QueryEscape(lists[tc.source][0].token)
+			checkRefusal(t, tc.target, "limit=1&page="+token, tc.message, marksToken(tc.target))
+		})
+	}
+
+	// Rows 131–142 in the same recording.
+	for _, tc := range []struct{ target, message string }{
+		{"agents", invalidCursor},
+		{"environments", "Invalid page token: missing prefix 'page_'"},
+		{"sessions", invalidCursor},
+		{"memoryStores", invalidToken},
+		{"vaults", vaultError},
+		{"skills", skillError},
+		{"credentials", vaultError},
+		{"agentVersions", invalidCursor},
+		{"skillVersions", skillError},
+		{"memories", invalidToken},
+		{"memoryVersions", invalidToken},
+		{"events", invalidCursor},
+	} {
+		t.Run("malformed_"+tc.target, func(t *testing.T) {
+			checkRefusal(t, tc.target, "limit=1&page=not-a-page-token", tc.message, marksToken(tc.target))
+		})
+	}
+	t.Run("environment_with_prefix", func(t *testing.T) {
+		checkRefusal(t, "environments", "page=page_bogus", invalidCursor, false)
+	})
+	// The local decoder distinguishes bad syntax from a decoded position
+	// that the workspace or storage layer cannot use.
+	for _, target := range []string{"environments", "vaults", "credentials", "skillVersions", "memoryVersions"} {
+		t.Run("controls_"+target, func(t *testing.T) {
+			if target == "skillVersions" {
+				checkRefusal(t, target, "limit=0&page=not-a-page-token", "limit must be between 1 and 1000", true)
+			} else {
+				checkRefusal(t, target, "limit=0&page=not-a-page-token", "limit must be an integer between 1 and 100", false)
+			}
+			checkRefusal(t, target, "page="+url.QueryEscape(lists["events"][0].token), invalidCursor, false)
+			for _, raw := range []string{
+				"k3|other|agents|n|t|1|agent_other",
+				"k3|default|agents|n|t|1|a\x00b",
+				"k3|default|agents|n|t|1|a\xffb",
+			} {
+				checkRefusal(t, target, "page="+base64.RawURLEncoding.EncodeToString([]byte(raw)), invalidCursor, false)
+			}
 		})
 	}
 

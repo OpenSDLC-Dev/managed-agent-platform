@@ -691,10 +691,8 @@ func TestSkillVersionListLimits(t *testing.T) {
 	wantErrMsg(t, status, body, http.StatusNotFound, "not_found_error",
 		"Skill not found: skill_0000000000000000000000ok")
 
-	// The collection list's page-token sentence was recorded on that list
-	// alone (TestSkillListParams), so this one keeps ours.
 	status, body = s.do("GET", "/v1/skills/"+id+"/versions?page=bogus", nil)
-	wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", "invalid page cursor")
+	wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", "page is not a valid page token.")
 
 	// Cursor pagination over versions.
 	ct, form := skillForm(t, nil, []upFile{{name: "financial-skill/SKILL.md", content: testSkillMD}})

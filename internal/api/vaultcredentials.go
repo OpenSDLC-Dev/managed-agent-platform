@@ -459,6 +459,9 @@ func (s *server) listVaultCredentials(r *http.Request) (any, error) {
 	}
 	q := r.URL.Query()
 	page, err := parsePage(workspace.ID(r.Context()), q)
+	if errors.Is(err, errPageDecode) {
+		return nil, errVaultPage
+	}
 	if err != nil {
 		return nil, err
 	}

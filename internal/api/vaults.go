@@ -206,6 +206,9 @@ func (s *server) listVaults(r *http.Request) (any, error) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	page, err := parsePage(workspace.ID(r.Context()), q)
+	if errors.Is(err, errPageDecode) {
+		return nil, errVaultPage
+	}
 	if err != nil {
 		return nil, err
 	}
