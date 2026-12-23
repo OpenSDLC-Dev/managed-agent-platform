@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -202,37 +203,78 @@ func TestACopyKeepsItsSourcesTenancy(t *testing.T) {
 	}
 }
 
-// A deployment stores and echoes the upload's id (console-141 api-fixtures
-// idx 15; ui-network idx 232 and 305), and each fire mints the fired session
-// copies of its own: a manual run (ui-network idx 266, the session read at
-// idx 268; api-fixtures idx 18) and, ours by the same path, a scheduled fire.
+// The deployment keeps the upload ID and memory settings. Runs get their
+// own copies and memory snapshots (console-141 api-fixtures 15, 18 and
+// ui-network 266, 268). The scheduled run after a store rename is local.
 func TestDeploymentFiresMintCopiesAndTheDeploymentKeepsTheUpload(t *testing.T) {
 	s := newTestServer(t)
-	agentID, envID := fixture(t, s)
+	agentID, envID := readableFixture(t, s)
 	text := "text/plain"
 	upload := s.uploadFile(t, "rec141-input.txt", &text, "the recorded input")
 	uploadID := upload["id"].(string)
 	body := scheduledBody(agentID, envID, "0 9 * * *", "UTC")
-	body["resources"] = []any{map[string]any{"type": "file", "file_id": uploadID, "mount_path": "/uploads/rec141-input.txt"}}
+	storeID := memoryStoreWith(t, s, map[string]any{"name": "Order Notes", "description": "Original"})
+	template := []any{
+		map[string]any{"type": "file", "file_id": uploadID, "mount_path": "/uploads/rec141-input.txt"},
+		memoryElement(storeID, map[string]any{"access": "read_only", "instructions": "Check the orders."}),
+	}
+	body["resources"] = template
 	d := createDeployment(t, s, body)
 	deplID := d["id"].(string)
-	echoedFile := func(where string, d map[string]any) {
+	wantTemplate := func(where string, d map[string]any) {
 		t.Helper()
-		rs, _ := d["resources"].([]any)
-		if len(rs) != 1 || rs[0].(map[string]any)["file_id"] != uploadID {
-			t.Errorf("%s: deployment resources = %v, want the upload %s", where, d["resources"], uploadID)
+		if !reflect.DeepEqual(d["resources"], template) {
+			t.Errorf("%s: deployment resources = %v, want %v", where, d["resources"], template)
 		}
 	}
-	echoedFile("create", d)
+	wantTemplate("create", d)
+
+	wantRun := func(sid, name, description, mount string) ([]map[string]any, string) {
+		t.Helper()
+		rs := resourcesOf(t, createGetSession(t, s, sid))
+		want := map[string]any{
+			"type": "memory_store", "memory_store_id": storeID,
+			"name": name, "description": description, "mount_path": mount,
+			"access": "read_only", "instructions": "Check the orders.",
+		}
+		if len(rs) != 2 || rs[0]["mount_path"] != "/mnt/session/uploads/rec141-input.txt" || !reflect.DeepEqual(rs[1], want) {
+			t.Fatalf("session %s resources = %v, want the input file followed by %v", sid, rs, want)
+		}
+		wantResourceFields(t, rs[0])
+		id, _ := rs[0]["file_id"].(string)
+		wantCopyOf(t, s, id, upload, sid)
+		return rs, id
+	}
 
 	run := runDeployment(t, s, deplID)
 	manual, _ := run["session_id"].(string)
 	if manual == "" {
 		t.Fatalf("the run settled without a session: %v", run)
 	}
-	manualCopy := mountedFileID(t, createGetSession(t, s, manual))
-	wantCopyOf(t, s, manualCopy, upload, manual)
+	initial, first := wantRun(manual, "Order Notes", "Original", "/mnt/memory/order-notes")
 
+	// Use an interrupt to reach idle locally. Mount the same upload again
+	// under a new name, as in console-141 ui-network 288, 292 and 301.
+	sendEvents(t, s, manual, map[string]any{"type": "user.interrupt"})
+	status, extra := s.do(http.MethodPost, "/v1/sessions/"+manual+"/resources", map[string]any{
+		"type": "file", "file_id": uploadID, "mount_path": "/uploads/rec141-extra.txt",
+	})
+	if status != http.StatusOK || extra["mount_path"] != "/mnt/session/uploads/rec141-extra.txt" {
+		t.Fatalf("add copy: %d %v", status, extra)
+	}
+	wantResourceFields(t, extra)
+	second, _ := extra["file_id"].(string)
+	if first == second || initial[0]["id"] == extra["id"] {
+		t.Fatalf("reused file or resource: %v and %v", initial[0], extra)
+	}
+	wantCopyOf(t, s, second, upload, manual)
+
+	status, renamed := s.do(http.MethodPost, "/v1/memory_stores/"+storeID, map[string]any{
+		"name": "Shipping Notes", "description": "Updated",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("rename memory store: %d %v", status, renamed)
+	}
 	setResumedAt(t, s, deplID, time.Date(2026, 3, 12, 0, 0, 0, 0, time.UTC))
 	if err := api.SchedulerTick(t.Context(), s.pool, time.Date(2026, 3, 12, 9, 0, 30, 0, time.UTC)); err != nil {
 		t.Fatalf("tick: %v", err)
@@ -242,14 +284,34 @@ func TestDeploymentFiresMintCopiesAndTheDeploymentKeepsTheUpload(t *testing.T) {
 		t.Fatalf("scheduled runs = %+v, want one with a session", runs)
 	}
 	fired := *runs[0].sessionID
-	firedCopy := mountedFileID(t, createGetSession(t, s, fired))
-	wantCopyOf(t, s, firedCopy, upload, fired)
-	if firedCopy == manualCopy {
-		t.Error("the scheduled fire reused the manual run's copy; each fire mints its own")
+	_, scheduledCopy := wantRun(fired, "Shipping Notes", "Updated", "/mnt/memory/shipping-notes")
+	if fired == manual || scheduledCopy == first || scheduledCopy == second {
+		t.Errorf("the scheduled run reused the manual session or a file copy: %s %s", fired, scheduledCopy)
+	}
+	if got := listFileIDs(t, s, "?scope_id="+manual); !slices.Equal(got, []string{second, first}) {
+		t.Errorf("manual files = %v, want [%s %s]", got, second, first)
+	}
+	if got := listFileIDs(t, s, "?scope_id="+fired); !slices.Equal(got, []string{scheduledCopy}) {
+		t.Errorf("scheduled files = %v, want only %s", got, scheduledCopy)
 	}
 
-	_, got := s.do(http.MethodGet, "/v1/deployments/"+deplID, nil)
-	echoedFile("after the fires", got)
+	want := []map[string]any{initial[0], initial[1], extra}
+	if got := resourcesOf(t, createGetSession(t, s, manual)); !reflect.DeepEqual(got, want) {
+		t.Errorf("manual resources = %v, want %v", got, want)
+	}
+	status, listed := s.do(http.MethodGet, "/v1/sessions/"+manual+"/resources", nil)
+	if status != http.StatusOK || !reflect.DeepEqual(listData(t, listed), want) {
+		t.Errorf("resource list = %d %v, want %v", status, listed, want)
+	}
+	status, archived := s.do(http.MethodPost, "/v1/sessions/"+manual+"/archive", nil)
+	if status != http.StatusOK || !reflect.DeepEqual(resourcesOf(t, archived), want) {
+		t.Errorf("archive: %d resources %v, want %v", status, archived["resources"], want)
+	}
+	status, got := s.do(http.MethodGet, "/v1/deployments/"+deplID, nil)
+	if status != http.StatusOK {
+		t.Fatalf("get deployment: %d %v", status, got)
+	}
+	wantTemplate("after the fires", got)
 }
 
 // The unfiltered list leaves every session-scoped row out — the copies, as
