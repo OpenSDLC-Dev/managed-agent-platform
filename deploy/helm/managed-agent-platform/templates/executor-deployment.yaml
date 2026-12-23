@@ -13,6 +13,7 @@ spec:
   template:
     metadata:
       annotations:
+        platform.opensdlc.dev/sandbox-instances: "0086"
         # Roll the pods when the chart-managed Secret (DSN) changes on upgrade.
         # Inert when existingSecret is set (no Secret is rendered).
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum | quote }}

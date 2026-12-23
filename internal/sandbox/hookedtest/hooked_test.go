@@ -85,7 +85,7 @@ func TestBackendScriptsAnswerThroughAnImageHook(t *testing.T) {
 				t.Errorf("a batch onto a directory = %v; want ErrIsDirectory naming /workspace/hooked/batch/b", err)
 			}
 
-			rc, err := b.Provider.Export(ctx, sid, "/workspace")
+			rc, err := b.Provider.Export(ctx, sid, sb.InstanceID(), "/workspace")
 			if err != nil {
 				t.Fatalf("export: %v", err)
 			}
@@ -105,7 +105,7 @@ func TestBackendScriptsAnswerThroughAnImageHook(t *testing.T) {
 			if !strings.Contains(strings.Join(names, "\n"), "workspace/hooked/blob.bin") {
 				t.Errorf("export holds %v; want the workspace", names)
 			}
-			if _, err := b.Provider.Export(ctx, sid, "/no/such/root"); !errors.Is(err, sandbox.ErrFileNotExist) {
+			if _, err := b.Provider.Export(ctx, sid, sb.InstanceID(), "/no/such/root"); !errors.Is(err, sandbox.ErrFileNotExist) {
 				t.Errorf("export a missing root: %v, want ErrFileNotExist", err)
 			}
 

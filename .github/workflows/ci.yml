@@ -339,6 +339,8 @@ jobs:
         run: python3 -I "$CHART/ci/gate_default_test.py"
       - name: sandbox namespace ownership and executor binding
         run: python3 -I "$CHART/ci/sandbox_namespace_test.py"
+      - name: sandbox executor upgrade and rollback
+        run: python3 -I deploy/helm/check_executor_upgrade_test.py
       - name: sandbox hardening and RuntimeClass are off by default and complete when set
         run: |
           out="$(helm template t "$CHART" -f "$VALUES" --show-only templates/executor-deployment.yaml)"

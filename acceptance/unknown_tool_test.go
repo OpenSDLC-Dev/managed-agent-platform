@@ -153,3 +153,83 @@ func TestSDKUnknownToolWaitsForNewInput(t *testing.T) {
 		t.Fatalf("side effect=%q, lost=%v, err=%v", data, backend.lost.Load(), err)
 	}
 }
+
+func TestSDKWorkspaceResetWaitsForInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	defer cancel()
+	dp, err := docker.New(docker.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stack := newStackWithProvider(t, [][]provider.Chunk{
+		{toolUseChunk("toolu_write_original", "bash", `{"command":"printf old > /tmp/workspace-before"}`), doneChunk("tool_use", 8)},
+		{textChunk(0, "Saved."), doneChunk("end_turn", 3)},
+		{toolUseChunk("toolu_unstarted", "bash", `{"command":"printf bad > /tmp/unstarted"}`), doneChunk("tool_use", 8)},
+		{textChunk(0, "Continuing after reset."), doneChunk("end_turn", 7)},
+	}, dp)
+	c := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(stack.url), option.WithAPIKey(stack.key), option.WithMaxRetries(0))
+	env, err := c.Beta.Environments.New(ctx, anthropic.BetaEnvironmentNewParams{Name: "workspace-reset"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := scenario{t: t, ctx: ctx, client: c, envID: env.ID, scripted: stack.scripted}
+	session := sc.start(sc.toolAgent("workspace-reset"))
+	if got := session.turn(message("Save the file."), "end_turn").answer; got != "Saved." {
+		t.Fatalf("first turn: %q", got)
+	}
+	attach := func() sandbox.Sandbox {
+		sb, err := dp.Attach(ctx, domain.ID(session.id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sb
+	}
+	first := attach()
+	if body, err := first.ReadFile(ctx, "/tmp/workspace-before"); err != nil || string(body) != "old" {
+		t.Fatalf("initial workspace %q, %v", body, err)
+	}
+	if err := first.Destroy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.send(message("Write another file.")); err != nil {
+		t.Fatal(err)
+	}
+	var use string
+	var requests, results, notices int
+	paused := false
+	for !paused && session.stream.Next() {
+		e := session.stream.Current()
+		switch e.Type {
+		case "span.model_request_start":
+			requests++
+		case "agent.tool_use":
+			use = e.ID
+		case "agent.tool_result":
+			results++
+			r := e.AsAgentToolResult()
+			if use == "" || r.ToolUseID != use || !r.IsError || len(r.Content) != 1 || !strings.Contains(r.Content[0].Text, "did not run") {
+				t.Fatalf("tool error: %s", e.RawJSON())
+			}
+		case "session.error":
+			notices++
+			n := e.AsSessionError().Error
+			if n.Type != "unknown_error" || !strings.Contains(n.Message, "workspace was reset") || !strings.Contains(n.Message, "new message") {
+				t.Fatalf("reset notice: %s", e.RawJSON())
+			}
+		case "session.status_idle":
+			paused = true
+			if reason := e.AsSessionStatusIdle().StopReason.Type; reason != "retries_exhausted" {
+				t.Fatalf("stop reason %s", reason)
+			}
+		}
+	}
+	if !paused || requests != 1 || results != 1 || notices != 1 {
+		t.Fatalf("paused=%v requests=%d results=%d notices=%d: %v", paused, requests, results, notices, session.stream.Err())
+	}
+	if got := session.turn(message("Continue with the new workspace."), "end_turn"); got.answer != "Continuing after reset." {
+		t.Fatalf("resume: %q", got.answer)
+	}
+	if _, err := attach().ReadFile(ctx, "/tmp/unstarted"); !errors.Is(err, sandbox.ErrFileNotExist) {
+		t.Fatalf("call executed or replayed: %v", err)
+	}
+}

@@ -233,6 +233,17 @@ func IsWebTool(name string) bool {
 	return false
 }
 
+// SandboxToolNames lists the built-ins that depend on the session workspace.
+func SandboxToolNames() []string {
+	var names []string
+	for _, d := range definitions {
+		if !d.web {
+			names = append(names, d.name)
+		}
+	}
+	return names
+}
+
 type toolDef struct {
 	name        string
 	description string

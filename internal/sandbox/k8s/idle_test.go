@@ -106,15 +106,15 @@ func TestGateRecoveryProtectsAWriter(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Fail the readiness poll after the initial lookup. A second
-			// probe, if needed, belongs to the detached reclaim path.
-			reads := 0
+			// Fail the readiness poll after the first activity probe,
+			// leaving the identity check before each command intact.
+			failedPoll := false
 			p.client.cs.(recoveryClient).PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-				reads++
-				if reads == 2 {
+				if probes.Load() == 1 && !failedPoll {
+					failedPoll = true
 					return true, nil, interrupted
 				}
-				if reads == 4 && tc.changed {
+				if probes.Load() == 2 && tc.changed {
 					updated := pod.DeepCopy()
 					updated.ResourceVersion = "2"
 					return true, updated, nil

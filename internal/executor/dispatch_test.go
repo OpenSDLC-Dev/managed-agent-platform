@@ -372,6 +372,20 @@ func TestDispatchExpiresWhileBlocked(t *testing.T) {
 	}
 }
 
+func (h *harness) childPauseMessage(t *testing.T, child, id domain.ID) string {
+	t.Helper()
+	var count int
+	var message string
+	err := h.pool.QueryRow(t.Context(), `SELECT count(*), COALESCE(max(payload->'content'->0->>'text'),'')
+		FROM events WHERE session_id=$1 AND thread_id IS NULL AND type='agent.thread_message_received'
+			AND payload->>'from_session_thread_id'=$2`, h.sid, child).Scan(&count, &message)
+	if err != nil || count != 1 || !strings.Contains(message, id.String()) ||
+		!strings.Contains(message, "new user message") || !strings.Contains(message, "Do not repeat") {
+		t.Fatalf("notices = %d, text = %q, err = %v", count, message, err)
+	}
+	return message
+}
+
 func TestUnknownToolNotifiesCoordinatorAfterChildPause(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -398,13 +412,8 @@ func TestUnknownToolNotifiesCoordinatorAfterChildPause(t *testing.T) {
 			if tc.sibling && len(turns) != 0 || !tc.sibling && (len(turns) != 1 || turns[0] != "") {
 				t.Fatalf("coordinator turn count = %d, threads = %q", len(turns), turns)
 			}
-			var count int
-			var message string
-			err := h.pool.QueryRow(t.Context(), `SELECT count(*), COALESCE(max(payload->'content'->0->>'text'),'')
-				FROM events WHERE session_id=$1 AND thread_id IS NULL AND type='agent.thread_message_received'
-					AND payload->>'from_session_thread_id'=$2`, h.sid, child).Scan(&count, &message)
-			if err != nil || count != 1 || !strings.Contains(message, "unknown") || !strings.Contains(message, id.String()) || !strings.Contains(message, "user") {
-				t.Fatalf("notices = %d, text = %q, err = %v", count, message, err)
+			if message := h.childPauseMessage(t, child, id); !strings.Contains(message, "unknown") {
+				t.Fatalf("coordinator notice: %q", message)
 			}
 		})
 	}
@@ -433,7 +442,7 @@ func TestEditInterruptedBeforeDispatchLeavesSiblingRunnable(t *testing.T) {
 	if err != nil || item == nil {
 		t.Fatalf("claim: %v %v", item, err)
 	}
-	uses, err := h.exec.runnableToolUses(ctx, h.sid)
+	uses, err := runnableToolUses(ctx, h.pool, h.sid)
 	if err != nil || len(uses) != 2 {
 		t.Fatalf("uses: %v %v", uses, err)
 	}

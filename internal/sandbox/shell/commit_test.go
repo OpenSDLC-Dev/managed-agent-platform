@@ -39,7 +39,8 @@ type fakeSandbox struct {
 	writeErr   error
 }
 
-func (f *fakeSandbox) ID() string { return "fake" }
+func (f *fakeSandbox) ID() string         { return "fake" }
+func (f *fakeSandbox) InstanceID() string { return f.ID() }
 
 func (f *fakeSandbox) Exec(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
 	f.execs = append(f.execs, req.Command)

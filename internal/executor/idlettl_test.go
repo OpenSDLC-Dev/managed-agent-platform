@@ -22,6 +22,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 var errBoom = errors.New("daemon boom")
@@ -299,7 +300,7 @@ func TestIdleReapThenProvisionRestores(t *testing.T) {
 	if err := h.exec.reapPass(context.Background()); err != nil {
 		t.Fatalf("reap pass: %v", err)
 	}
-	if _, err := h.exec.provisionSandbox(context.Background(), h.sid,
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err != nil {
 		t.Fatalf("provision after idle reap: %v", err)
 	}
@@ -403,7 +404,7 @@ func TestIdleReapAbortsWhenTheStoreFails(t *testing.T) {
 func TestCaptureWritesNoMarkerForADeletedSession(t *testing.T) {
 	h := ttlHarness(t, &fakeSandbox{})
 	deleteSessionRow(t, h)
-	err := h.exec.captureCheckpoint(context.Background(), h.sid)
+	err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID())
 	if !errors.Is(err, errCaptureSessionDeleted) {
 		t.Fatalf("capture after delete = %v, want errCaptureSessionDeleted", err)
 	}
@@ -430,7 +431,7 @@ func TestCaptureDeleteRaceWithFailedWithdrawAborts(t *testing.T) {
 	h := ttlHarness(t, &fakeSandbox{})
 	bare := New(h.pool, h.log, h.queue, h.prov, failDeleteStore{h.blobs}, h.cipher, Config{SandboxIdleTTL: time.Hour})
 	deleteSessionRow(t, h)
-	err := bare.captureCheckpoint(context.Background(), h.sid)
+	err := bare.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID())
 	if err == nil || errors.Is(err, errCaptureSessionDeleted) {
 		t.Fatalf("capture with a failed withdraw = %v, want a non-sentinel abort", err)
 	}
@@ -466,9 +467,9 @@ func (r *recordingQuerier) Query(ctx context.Context, sql string, args ...any) (
 func TestClassifyReadsAsksBeforeMainQuery(t *testing.T) {
 	h := ttlHarness(t, &fakeSandbox{})
 	rq := &recordingQuerier{inner: h.pool}
-	tier, err := h.exec.classifyForReap(context.Background(), rq, h.sid)
-	if err != nil || tier != tierIdle {
-		t.Fatalf("classify = %v, %v; want tierIdle", tier, err)
+	tier, wid, err := h.exec.classifyForReap(context.Background(), rq, h.sid)
+	if err != nil || tier != tierIdle || wid != workspace.Default {
+		t.Fatalf("classify = %v, %q, %v, want tierIdle in %q", tier, wid, err, workspace.Default)
 	}
 	ask, main := -1, -1
 	for i, sql := range rq.sqls {

@@ -133,6 +133,15 @@ func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err er
 	if runErr == nil && walk {
 		files, runErr = e.collectOutputs(kctx, item, sb, keeper.Progress)
 	}
+	// The sandbox can stop or disappear between Attach and the last read.
+	// Confirm the miss before releasing the idle claim. Otherwise a stale
+	// harvest fences the next tool batch until lease expiry.
+	if !item.ChainGrading && runErr != nil && kctx.Err() == nil &&
+		!errors.Is(runErr, sandbox.ErrSandboxBusy) && !errors.Is(runErr, errOutputsUnreadable) {
+		if _, err := e.provider.Attach(kctx, item.SessionID); errors.Is(err, sandbox.ErrNotFound) {
+			walk, runErr = false, nil
+		}
+	}
 	if kerr := keeper.Close(); kerr != nil {
 		e.discardStaged(ctx, files)
 		return fmt.Errorf("lease keeper: %w", kerr)
@@ -187,6 +196,11 @@ func (e *Executor) harvestSandbox(ctx context.Context, item *queue.Item, sess se
 		// own copy, so clearing the field reaches no other lane.
 		sess.packages = nil
 		sb, err := e.provisionSandbox(ctx, item.SessionID, sess, progress)
+		// A grading harvest cannot acknowledge a reset for the next tool batch.
+		var reset *workspaceReset
+		if errors.As(err, &reset) {
+			return nil, false, nil
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -198,6 +212,16 @@ func (e *Executor) harvestSandbox(ctx context.Context, item *queue.Item, sess se
 		return nil, false, fmt.Errorf("attach session sandbox: %w", err)
 	}
 	progress()
+	if sb != nil {
+		instance, err := e.publishableInstance(ctx, e.pool, item.SessionID, sb)
+		if err != nil {
+			return nil, false, fmt.Errorf("check workspace before harvest: %w", err)
+		}
+		if instance == "" {
+			// Keep the last snapshot until the workspace is identified.
+			return nil, false, nil
+		}
+	}
 	return sb, sb != nil, nil
 }
 

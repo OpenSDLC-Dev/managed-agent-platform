@@ -374,7 +374,7 @@ func removeWaitingGone(ctx context.Context, api *apiClient, id string) error {
 // a sandbox it is about to destroy (plan 24). The label is verified before
 // the read (`ours`) so a name collision from another deployment never leaks
 // its filesystem into this session's checkpoint.
-func (p *Provider) Export(ctx context.Context, sessionID domain.ID, root string) (io.ReadCloser, error) {
+func (p *Provider) Export(ctx context.Context, sessionID domain.ID, instanceID, root string) (io.ReadCloser, error) {
 	info, err := p.api.inspectContainer(ctx, containerName(sessionID))
 	if statusIs(err, 404) {
 		return nil, sandbox.ErrNotFound
@@ -384,6 +384,9 @@ func (p *Provider) Export(ctx context.Context, sessionID domain.ID, root string)
 	}
 	if err := ours(info, sessionID); err != nil {
 		return nil, err
+	}
+	if info.ID == "" || instanceID != "docker:"+info.ID {
+		return nil, sandbox.ErrNotFound
 	}
 	rc, err := p.api.getArchive(ctx, info.ID, root)
 	if containerGone(err) {
@@ -937,7 +940,8 @@ type container struct {
 	probeLead   time.Duration
 }
 
-func (c *container) ID() string { return c.id }
+func (c *container) ID() string         { return c.id }
+func (c *container) InstanceID() string { return "docker:" + c.id }
 
 // verdict is what the sandbox saw of a command's life from outside the
 // container, at the only two instants that decide a timeout.
@@ -1608,6 +1612,26 @@ func (p *Provider) BackendID(ctx context.Context) (string, error) {
 	}
 	if info.ID == "" || strings.TrimSpace(info.ID) != info.ID {
 		return "", errors.New("missing or invalid Docker engine ID")
+	}
+	return "docker:" + info.ID, nil
+}
+
+func (p *Provider) ExistingInstanceID(ctx context.Context, sid domain.ID) (string, error) {
+	if sid.IsZero() {
+		return "", errors.New("docker: inspect workspace needs a session id")
+	}
+	info, err := p.api.inspectContainer(ctx, containerName(sid))
+	if statusIs(err, 404) {
+		return "", sandbox.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := ours(info, sid); err != nil {
+		return "", err
+	}
+	if info.ID == "" {
+		return "", errors.New("docker: missing workspace container ID")
 	}
 	return "docker:" + info.ID, nil
 }
