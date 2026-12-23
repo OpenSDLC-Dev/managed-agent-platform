@@ -204,7 +204,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "GET /admin/v1/usage/daily":
 		role = identity.RoleNone
-		if hint == "" && (session.Role == identity.RoleAdmin || session.Role == identity.RoleBilling) {
+		if hint == "" && session.Role.CanReadOrganizationUsage() {
 			scope = ""
 			role = identity.RoleDeveloper
 		} else if (hint != "" || session.WorkspaceChoices == 1) && session.WorkspaceRole.CanReadUsageSummary() {

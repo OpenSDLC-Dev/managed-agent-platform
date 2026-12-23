@@ -130,6 +130,9 @@ func (r Role) AtLeast(min Role) bool {
 	return claimPriority[r] >= want
 }
 
+// CanReadOrganizationUsage covers the organization total without a workspace selector.
+func (r Role) CanReadOrganizationUsage() bool { return r == RoleAdmin || r == RoleBilling }
+
 // ParseRole accepts organization roles, plus "viewer" as the old name
 // of RoleUser. The alias keeps an IDENTITY_ROLE_MAP written before plan 69 from
 // failing startup; the person it maps now reads nothing, because user reaches
