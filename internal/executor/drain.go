@@ -39,6 +39,7 @@ func (e *Executor) recoverDispatch(ctx context.Context, item *queue.Item, family
 }
 
 type drainOptions struct {
+	reset     *workspaceReset
 	dispatch  domain.EventType
 	unknown   events.UnknownTool
 	leaveLive bool
@@ -66,6 +67,13 @@ func (e *Executor) settleDrain(ctx context.Context, tx pgx.Tx, item *queue.Item,
 	own := item.Kind
 
 	idled := false
+	if opts.reset != nil {
+		paused, err := e.pauseAfterReset(ctx, tx, item.SessionID, opts.reset)
+		if err != nil {
+			return err
+		}
+		idled = paused
+	}
 	if opts.dispatch != "" {
 		paused, err := e.log.PauseDispatched(ctx, tx, item.SessionID, opts.dispatch, opts.unknown)
 		if paused {
@@ -269,6 +277,30 @@ func (e *Executor) commitRun(ctx context.Context, db runDB, item *queue.Item, ru
 		}
 		if err := run.check.confirm(run.memory, kept); err != nil {
 			return err
+		}
+	}
+	// Only a committed sandbox success permits replacing the old downloads.
+	// Check after interrupt filtering and memory confirmation. A lost lease
+	// rolls this transition back with the result.
+	if item.Kind == queue.ToolExec {
+		for _, r := range kept {
+			if r.Type != domain.EventAgentToolResult {
+				continue
+			}
+			var result struct {
+				IsError *bool `json:"is_error"`
+			}
+			if err := json.Unmarshal(r.Payload, &result); err != nil {
+				return err
+			}
+			if result.IsError == nil || *result.IsError {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `UPDATE session_sandbox_instances SET output_state='needs_harvest'
+                WHERE workspace_id=$1 AND session_id=$2 AND output_state='needs_tool' AND NOT reset_pending`, item.WorkspaceID, sid); err != nil {
+				return err
+			}
+			break
 		}
 	}
 	if _, err := e.log.AppendInTx(ctx, tx, sid, kept, events.AppendOptions{Then: settle}); err != nil {

@@ -89,6 +89,13 @@ func (b *boundBackend) Owned(ctx context.Context) ([]domain.ID, error) {
 	return b.target.Owned(ctx)
 }
 
+func (b *boundBackend) ExistingInstanceID(ctx context.Context, sid domain.ID) (string, error) {
+	if _, err := b.BackendID(ctx); err != nil {
+		return "", err
+	}
+	return b.target.ExistingInstanceID(ctx, sid)
+}
+
 func (b *boundBackend) Attach(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
 	if _, err := b.BackendID(ctx); err != nil {
 		return nil, err
@@ -103,11 +110,11 @@ func (b *boundBackend) Reap(ctx context.Context, sid domain.ID) error {
 	return b.target.Reap(ctx, sid)
 }
 
-func (b *boundBackend) Export(ctx context.Context, sid domain.ID, root string) (io.ReadCloser, error) {
+func (b *boundBackend) Export(ctx context.Context, sid domain.ID, instanceID, root string) (io.ReadCloser, error) {
 	if _, err := b.BackendID(ctx); err != nil {
 		return nil, err
 	}
-	return b.target.Export(ctx, sid, root)
+	return b.target.Export(ctx, sid, instanceID, root)
 }
 
 func (b *boundBackend) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {

@@ -36,6 +36,9 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun/uidguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/httpstream"
 	httpstreamspdy "k8s.io/apimachinery/pkg/util/httpstream/spdy"
 	"k8s.io/client-go/kubernetes"
@@ -121,6 +124,7 @@ const defaultSPDYPingPeriod = 5 * time.Second
 // to one namespace.
 type client struct {
 	guarded      bool // only on clients bound to an admitted gated sandbox
+	podUID       types.UID
 	cs           kubernetes.Interface
 	rest         *rest.Config
 	namespace    string
@@ -133,13 +137,22 @@ type client struct {
 
 // forSandbox shares the connection and clientset. Its exec path also covers
 // liveness probes, file operations and checkpoint exports.
-func (c *client) forSandbox(gated bool) *client {
-	if !gated {
-		return c
-	}
+func (c *client) forSandbox(gated bool, uid types.UID) *client {
 	bound := *c
-	bound.guarded = true
+	bound.guarded = gated
+	bound.podUID = uid
 	return &bound
+}
+
+func (c *client) checkPod(ctx context.Context, name string) error {
+	if c.podUID == "" {
+		return nil
+	}
+	current, err := c.cs.CoreV1().Pods(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || err == nil && current.UID != c.podUID {
+		return fmt.Errorf("k8s: pod %s was removed or replaced: %w", name, sandbox.ErrNotFound)
+	}
+	return err
 }
 
 func newClient(cfg Config) (*client, error) {
@@ -210,7 +223,7 @@ func (c *client) execStream(ctx context.Context, pod, container string, argv []s
 	gctx, guard := sandbox.NewStallGuard(ctx, c.stallTimeout)
 	defer guard.Stop()
 
-	executor, release, err := c.spdyExecutor(ctx, req.URL(), guard, boundStream)
+	executor, release, err := c.spdyExecutor(ctx, req.URL(), pod, guard, boundStream)
 	if err != nil {
 		return streamResult{}, fmt.Errorf("k8s: build executor: %w", err)
 	}
@@ -238,7 +251,7 @@ func (c *client) execStream(ctx context.Context, pod, container string, argv []s
 	return streamResult{}, err
 }
 
-func (c *client) spdyExecutor(parentCtx context.Context, u *url.URL, guard *sandbox.StallGuard, boundStream bool) (remotecommand.Executor, func(), error) {
+func (c *client) spdyExecutor(parentCtx context.Context, u *url.URL, pod string, guard *sandbox.StallGuard, boundStream bool) (remotecommand.Executor, func(), error) {
 	tlsConfig, err := rest.TLSConfigFor(c.rest)
 	if err != nil {
 		return nil, nil, err
@@ -260,6 +273,7 @@ func (c *client) spdyExecutor(parentCtx context.Context, u *url.URL, guard *sand
 		return nil, nil, err
 	}
 	rt := &guardedSPDY{
+		checkPod:    func(ctx context.Context) error { return c.checkPod(ctx, pod) },
 		inner:       inner,
 		tlsConfig:   tlsConfig,
 		proxier:     proxy,
@@ -292,6 +306,7 @@ func (c *client) spdyExecutor(parentCtx context.Context, u *url.URL, guard *sand
 //     stdout/stderr/error bytes reset the StallGuard while SPDY's 5s keepalive
 //     Ping/Pong frames (handled below the stream layer) do not.
 type guardedSPDY struct {
+	checkPod    func(context.Context) error
 	inner       *httpstreamspdy.SpdyRoundTripper
 	tlsConfig   *tls.Config
 	proxier     func(*http.Request) (*url.URL, error)
@@ -532,6 +547,14 @@ func (g *guardedSPDY) NewConnection(resp *http.Response) (httpstream.Connection,
 		return nil, g.guard.Cause(cerr)
 	}
 	g.guard.Progress()
+
+	// The upgrade has selected the container by name. Verify the admitted
+	// Pod still owns it before client-go can open any command streams. A
+	// check before the upgrade would race with same-name replacement.
+	if err := g.checkPod(g.ctx); err != nil {
+		g.releasePending()
+		return nil, g.guard.Cause(err)
+	}
 
 	conn := g.conn
 	rawConn := g.rawConn

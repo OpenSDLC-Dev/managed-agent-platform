@@ -204,8 +204,23 @@ pull Secrets there separately. The gate reaches the control plane through
 the Service in the release namespace.
 `sandboxImagePullSecrets: null` inherits only the names.
 
-**When introducing the binding**, save work, drain sessions and stop every
-old executor before upgrading. Older executors do not check the binding.
+### First upgrade across migration 0086
+
+Save work and drain sessions. Before starting **any** upgraded service,
+stop the old Cloud executors in **every** release sharing the database.
+They can run tools without recording the workspace identity.
+
+1. Using the exact installed chart, images and values, save a Helm revision
+   with `--set executor.replicas=0 --wait`. A direct `kubectl scale` leaves
+   the previous replica count in Helm's automatic rollback target.
+2. Wait for the old Pods to exit. From the new source tree, run
+   `python3 -I deploy/helm/check_executor_upgrade.py RELEASE NAMESPACE`
+   for each release. Staging CD runs this check for its own release.
+3. Upgrade with the matching chart and images. Restore the desired replica
+   count only on compatible versions. On failure keep the old executors
+   at zero, fix the upgrade and retry. Subsequent compatible revisions
+   support rolling updates.
+
 If the database is still unbound and sandboxes share the platform namespace,
 choose a dedicated namespace in the values file. Existing Pods do not move.
 

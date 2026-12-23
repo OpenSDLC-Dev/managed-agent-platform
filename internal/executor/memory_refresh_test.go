@@ -1243,7 +1243,7 @@ func TestGateMigrationRetainsFailedMemoryStore(t *testing.T) {
 			Type: "memory_store", MemoryStoreID: memStoreID, MountPath: memMount, Access: "read_write",
 		}},
 	}
-	if _, err := h.exec.provisionSandbox(ctx, h.sid, sess, func() {}); err == nil || !strings.Contains(err.Error(), "refused by the test") {
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(ctx), h.sid, sess, func() {}); err == nil || !strings.Contains(err.Error(), "refused by the test") {
 		t.Errorf("expected the write failure to stop migration, got %v", err)
 	}
 	if state, _ := markerState(t, h); state != "" || len(h.prov.reapedSnapshot()) != 0 {
@@ -1251,7 +1251,7 @@ func TestGateMigrationRetainsFailedMemoryStore(t *testing.T) {
 	}
 
 	allowVersions()
-	if _, err := h.exec.provisionSandbox(ctx, h.sid, sess, func() {}); err != nil {
+	if _, err := h.exec.provisionSandbox(fixtureWorkspace(ctx), h.sid, sess, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := h.memoryContent(t, memStoreID, "/late.md"); got != "retry" || len(h.prov.reapedSnapshot()) != 1 {

@@ -141,7 +141,7 @@ func (e *Executor) processWeb(ctx context.Context, item *queue.Item) (err error)
 // result — except when the context dies mid-call (lease lost, shutdown),
 // where the outcome is untrustworthy and the rest is left for the reclaim.
 func (e *Executor) runWebTools(ctx context.Context, sid domain.ID, progress func()) ([]events.NewEvent, error, error) {
-	uses, err := e.runnableToolUses(ctx, sid)
+	uses, err := runnableToolUses(ctx, e.pool, sid)
 	if err != nil {
 		return nil, nil, err
 	}

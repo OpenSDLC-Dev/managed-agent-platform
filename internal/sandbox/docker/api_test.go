@@ -563,7 +563,7 @@ func TestExportRefusesAContainerItDoesNotOwn(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}
 	})
-	_, err := p.Export(context.Background(), spec().SessionID, "/workspace")
+	_, err := p.Export(context.Background(), spec().SessionID, "docker:squatter", "/workspace")
 	if err == nil || !strings.Contains(err.Error(), "not this platform's sandbox") {
 		t.Fatalf("err = %v, want the ownership refusal", err)
 	}

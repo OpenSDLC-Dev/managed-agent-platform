@@ -36,8 +36,8 @@ type toolUse struct {
 // tool_use_id — so both count, matching the canonical answered-set the
 // control plane uses; counting only agent.tool_result would re-run a tool a
 // worker already answered.
-func (e *Executor) runnableToolUses(ctx context.Context, sid domain.ID) ([]toolUse, error) {
-	uses, err := events.RunnableToolUses(ctx, e.pool, sid, domain.EventAgentToolUse, toolset.IsWebTool)
+func runnableToolUses(ctx context.Context, q events.Querier, sid domain.ID) ([]toolUse, error) {
+	uses, err := events.RunnableToolUses(ctx, q, sid, domain.EventAgentToolUse, toolset.IsWebTool)
 	if err != nil {
 		return nil, fmt.Errorf("list tool uses: %w", err)
 	}

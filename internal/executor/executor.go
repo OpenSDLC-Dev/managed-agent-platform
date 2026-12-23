@@ -529,7 +529,7 @@ func (e *Executor) process(ctx context.Context, item *queue.Item) (err error) {
 	// Result, memory, skill and thread changes all roll back if the
 	// lease changed hands while we waited for the session lock.
 	if err := e.commitRun(ctx, e.pool, item, &run, func(ctx context.Context, tx pgx.Tx) error {
-		opts := drainOptions{leaveLive: faultErr != nil, unknown: run.unknown}
+		opts := drainOptions{leaveLive: faultErr != nil, unknown: run.unknown, reset: run.reset}
 		if faultErr != nil || run.unknown.ID != "" {
 			opts.dispatch = domain.EventAgentToolUse
 		}
@@ -568,6 +568,7 @@ func consumerSpan(ctx context.Context, item *queue.Item, name string) (context.C
 }
 
 type toolRun struct {
+	reset            *workspaceReset
 	interruptedWrite bool
 	unknown          events.UnknownTool
 	results          []events.NewEvent
@@ -579,8 +580,8 @@ type toolRun struct {
 
 // Setup failures and normal dispatch must both leave web tools to
 // their driver and delegation calls to the coordinator.
-func (e *Executor) runnableSandboxUses(ctx context.Context, sid domain.ID) ([]toolUse, error) {
-	uses, err := e.runnableToolUses(ctx, sid)
+func runnableSandboxUses(ctx context.Context, q events.Querier, sid domain.ID) ([]toolUse, error) {
+	uses, err := runnableToolUses(ctx, q, sid)
 	if err != nil {
 		return nil, err
 	}
@@ -593,8 +594,12 @@ func (e *Executor) runnableSandboxUses(ctx context.Context, sid domain.ID) ([]to
 func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess sessionRun, keeper *queue.LeaseKeeper) (toolRun, error, error) {
 	progress := keeper.Progress
 	sb, err := e.provisionSandbox(ctx, item.SessionID, sess, progress)
+	var reset *workspaceReset
+	if errors.As(err, &reset) {
+		return toolRun{reset: reset}, nil, nil
+	}
 	if errors.Is(err, sandbox.ErrSandboxBusy) {
-		uses, err := e.runnableSandboxUses(ctx, item.SessionID)
+		uses, err := runnableSandboxUses(ctx, e.pool, item.SessionID)
 		if err != nil {
 			return toolRun{}, nil, err
 		}
@@ -666,7 +671,7 @@ func (e *Executor) provisionAndRun(ctx context.Context, item *queue.Item, sess s
 		}
 	}
 	progress()
-	uses, err := e.runnableSandboxUses(ctx, item.SessionID)
+	uses, err := runnableSandboxUses(ctx, e.pool, item.SessionID)
 	if err != nil {
 		return toolRun{}, nil, err
 	}
@@ -804,6 +809,11 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		return nil, errors.New("session has a ready checkpoint but this executor has no object store configured")
 	}
 	restore := marker == "ready"
+	if !restore {
+		if err := e.identifyWorkspace(ctx, conn, sessionID, false); err != nil {
+			return nil, fmt.Errorf("identify previous sandbox: %w", err)
+		}
+	}
 	if restore {
 		if _, err := e.attachIdle(ctx, sessionID); err != nil {
 			return nil, fmt.Errorf("check sandbox before restore: %w", err)
@@ -848,6 +858,9 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 			return nil, fmt.Errorf("restore checkpoint: %w", err)
 		}
 	}
+	if err := observeInstance(ctx, conn, sessionID, sb.InstanceID()); err != nil {
+		return nil, err
+	}
 	// Install after restoration, still holding the session lock. The
 	// lock serializes live holders. WaitIdle above also checks for a
 	// previous command whose holder disappeared.
@@ -884,13 +897,22 @@ func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, ses
 		return nil, "", false, fmt.Errorf("check sandbox before gate-shape migration: %w", err)
 	}
 	progress()
+	// A replacement may also need a different gate. Check it before a
+	// migration could make that replacement look like a valid restore.
+	current, err := e.existingInstance(ctx, sessionID, existing)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("identify sandbox before gate-shape migration: %w", err)
+	}
+	if err := observeInstance(ctx, conn, sessionID, current); err != nil {
+		return nil, "", false, err
+	}
 	if existing != nil && len(sess.memories) > 0 {
 		if err := e.syncMemoryNow(ctx, conn, existing, sessionID, sess.memories, progress); err != nil {
 			return nil, "", false, fmt.Errorf("sync memory before gate-shape migration: %w", err)
 		}
 		progress()
 	}
-	if err := e.captureCheckpoint(ctx, sessionID); err != nil {
+	if err := e.captureCheckpoint(ctx, sessionID, current); err != nil {
 		return nil, "", false, fmt.Errorf("checkpoint sandbox before gate-shape migration: %w", err)
 	}
 	progress()

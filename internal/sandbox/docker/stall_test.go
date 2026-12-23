@@ -241,7 +241,7 @@ func TestDockerStallGuardCoversUnixSocketAndControlRPCs(t *testing.T) {
 			}
 		})
 		t.Cleanup(func() { close(unblock) })
-		rc, err := p.Export(context.Background(), sid, "/workspace")
+		rc, err := p.Export(context.Background(), sid, "docker:abc", "/workspace")
 		if err != nil {
 			t.Fatalf("Export: %v", err)
 		}

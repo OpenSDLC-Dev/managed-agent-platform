@@ -88,7 +88,7 @@ func startFakeKubeletSPDY(t *testing.T, stall, pingPeriod time.Duration, handler
 		pingPeriod:   pingPeriod,
 	}
 	p := &Provider{client: cl, netSetupImage: defaultNetSetupImage}
-	return p, p.attach("pod-stall", "/workspace", false)
+	return p, p.attach("pod-stall", "/workspace", false, "")
 }
 
 // acceptSPDYExec upgrades req to SPDY/3.1, collects the client's streams
@@ -422,13 +422,17 @@ func TestK8sStallGuardExtraPaths(t *testing.T) {
 				list := corev1.PodList{
 					Items: []corev1.Pod{{
 						ObjectMeta: metav1.ObjectMeta{
-							Name:   "pod-export",
+							Name: "pod-export", UID: "export",
 							Labels: map[string]string{sessionLabel: string(sid)},
 						},
 					}},
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(list)
+				if strings.HasSuffix(r.URL.Path, "/pod-export") {
+					_ = json.NewEncoder(w).Encode(list.Items[0])
+				} else {
+					_ = json.NewEncoder(w).Encode(list)
+				}
 				return
 			}
 			acceptSPDYExec(t, w, r, 30*time.Millisecond, func(s *spdyStreams, conn httpstream.Connection) {
@@ -451,7 +455,7 @@ func TestK8sStallGuardExtraPaths(t *testing.T) {
 			})
 		})
 		t.Cleanup(func() { close(unblock) })
-		rc, err := p.Export(context.Background(), sid, "/workspace")
+		rc, err := p.Export(context.Background(), sid, "k8s:export", "/workspace")
 		if err != nil {
 			t.Fatalf("Export: %v", err)
 		}
@@ -857,4 +861,55 @@ func (r *slowChunksReader) Read(p []byte) (int, error) {
 	n := copy(p, r.data[r.offset:end])
 	r.offset += n
 	return n, nil
+}
+
+func TestK8sVerifyPodAfterUpgradeBeforeExecStreams(t *testing.T) {
+	var requested, opened, checked atomic.Bool
+	p, _ := startFakeKubeletSPDY(t, 3*time.Second, 30*time.Millisecond, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "old"}}
+			if requested.Load() {
+				pod.UID = "new"
+				checked.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(pod); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		requested.Store(true)
+		acceptSPDYExec(t, w, r, 30*time.Millisecond, func(s *spdyStreams, _ httpstream.Connection) {
+			opened.Store(true)
+			s.finish(t, 0)
+		})
+	})
+	old := p.attach("example", "/workspace", false, "old")
+	_, err := old.client.exec(t.Context(), old.name, containerName, []string{"true"}, nil, io.Discard, io.Discard)
+	if !errors.Is(err, sandbox.ErrNotFound) || opened.Load() || !checked.Load() {
+		t.Fatalf("rechecked=%v streams opened=%v err=%v", checked.Load(), opened.Load(), err)
+	}
+}
+
+func TestK8sIdentityReadStallsBeforeExec(t *testing.T) {
+	var checked, opened atomic.Bool
+	p, _ := startFakeKubeletSPDY(t, 300*time.Millisecond, 30*time.Millisecond, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			checked.Store(true)
+			<-r.Context().Done()
+			return
+		}
+		acceptSPDYExec(t, w, r, 30*time.Millisecond, func(s *spdyStreams, _ httpstream.Connection) {
+			opened.Store(true)
+			s.finish(t, 0)
+		})
+	})
+	pod := p.attach("example", "/workspace", false, "current")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Even a tool with its own stream timeout must bound the identity check.
+	_, err := pod.client.execStream(ctx, pod.name, containerName, []string{"true"}, nil, io.Discard, io.Discard, false)
+	if !errors.Is(err, sandbox.ErrStalled) || !checked.Load() || opened.Load() {
+		t.Fatalf("identity checked=%v stream opened=%v err=%v", checked.Load(), opened.Load(), err)
+	}
 }

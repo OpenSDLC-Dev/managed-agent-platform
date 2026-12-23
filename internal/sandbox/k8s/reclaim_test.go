@@ -350,10 +350,11 @@ func TestGateRecoveryAfterRefusal(t *testing.T) {
 			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			reads := 0
+			// The UID check happens before the first activity probe.
+			failedPoll := false
 			p.client.cs.(recoveryClient).PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-				reads++
-				if reads == 2 {
+				if probes.Load() == 1 && !failedPoll {
+					failedPoll = true
 					return true, nil, apierrors.NewServiceUnavailable("readiness unavailable")
 				}
 				return false, nil, nil

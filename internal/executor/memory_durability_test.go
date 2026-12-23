@@ -290,25 +290,74 @@ func TestMemoryEditAndShellSurviveSandboxReplacement(t *testing.T) {
 	h.seedMemoryStore(t, memStoreID, "Notes")
 	h.seedMemory(t, memStoreID, "/notes.md", "original")
 	h.refMemory(t, memStoreID, memMount, "read_write")
+	handler := api.NewHandler(h.pool, h.blobs, h.cipher, nil)
+	key := apitest.OwnedKey(t, h.pool)
+	ctx := fixtureWorkspace(t.Context())
+	// Stand in for the model consuming its next turn before posting a call.
+	nextTurn := func() {
+		t.Helper()
+		item, err := h.queue.Claim(ctx, queue.ModelTurn, time.Minute)
+		if err != nil || item == nil {
+			t.Fatalf("missing model turn: %v", err)
+		}
+		if err := h.queue.Complete(ctx, h.pool, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := 0
+	run := func(call string) resultBody {
+		t.Helper()
+		use := h.suspend(t, call)[0]
+		h.stepOnce(t)
+		count++
+		results := h.toolResults(t)
+		if len(results) != count || results[count-1].ToolUseID != use.ID.String() {
+			t.Fatalf("call %d: %+v", count, results)
+		}
+		return results[count-1]
+	}
 	calls := []string{`{"name":"edit","input":{"file_path":"/mnt/memory/notes/notes.md","old_string":"original","new_string":"edited"}}`,
 		bash("printf ' via shell' >> " + memMount + "/notes.md"), readUse(memMount + "/notes.md")}
 	for i, want := range []string{"edited", "edited via shell", "edited via shell"} {
-		use := h.suspend(t, calls[i])[0]
-		h.stepOnce(t)
-		got := h.toolResults(t)
-		if len(got) != i+1 || got[i].ToolUseID != use.ID.String() || got[i].IsError {
-			t.Fatalf("step %d: %+v", i, got)
+		if i > 0 {
+			if err := p.Reap(ctx, h.sid); err != nil {
+				t.Fatal(err)
+			}
+			nextTurn()
+			skipped := run(writeUse(memMount+"/blocked.md", "never"))
+			if !skipped.IsError || !strings.Contains(resultText(skipped), "workspace was reset") {
+				t.Fatalf("step %d: lost workspace was not reported: %+v", i, skipped)
+			}
+			if len(h.sessionErrors(t)) != i || h.liveOf(t, queue.ToolExec) != 0 || h.liveOf(t, queue.ModelTurn) != 0 {
+				t.Fatal("missing notice or automatic replay after workspace loss")
+			}
+			if h.liveOf(t, queue.IdleOutputsHarvest) != 0 {
+				h.stepOnce(t)
+			}
+			body := `{"events":[{"type":"user.message","content":[{"type":"text","text":"Continue with the saved memory."}]}]}`
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/sessions/"+h.sid.String()+"/events", strings.NewReader(body))
+			req.Header.Set("x-api-key", key)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("new message: %d %s", rec.Code, rec.Body.String())
+			}
+			nextTurn()
+		}
+		got := run(calls[i])
+		if got.IsError {
+			t.Fatalf("step %d: %s", i, resultText(got))
 		}
 		if v, _ := h.memoryContent(t, memStoreID, "/notes.md"); v != want {
 			t.Errorf("step %d: store contains %q, want %q", i, v, want)
 		}
-		if i == 2 {
-			if !strings.Contains(resultText(got[i]), want) {
-				t.Errorf("read after replacement: %q", resultText(got[i]))
-			}
-		} else if err := p.Reap(t.Context(), h.sid); err != nil {
-			t.Fatal(err)
+		if i == 2 && !strings.Contains(resultText(got), want) {
+			t.Errorf("read after replacement: %q", resultText(got))
 		}
+	}
+	if _, ok := h.memoryContent(t, memStoreID, "/blocked.md"); ok {
+		t.Error("a refused write was replayed")
 	}
 	if v := h.versionsOf(t, memStoreID, "/notes.md"); !slices.Equal(v, []string{"created/none", "modified/session_actor", "modified/session_actor"}) {
 		t.Errorf("versions = %v", v)

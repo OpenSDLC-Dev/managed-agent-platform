@@ -139,7 +139,6 @@ internal/events/usage.go.writeSessionClock	acb74d4f3cc3f6ac	Internal event-log o
 internal/executor/checkpoint.go.captureCheckpoint	19a0e8064e462ffd	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/drain.go.settleDrain	c33104a1158159c6	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/executor.go.sessionForRun	15429254c2597fdc b1fc66d84793ef49 bbe4455f6d75de33	The executor claim fixes the session and environment for its output, events and resource credentials.
-internal/executor/harvest.go.settleHarvest	23c47036b52e7936	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.announcedServers	908c86618eb77c2f	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.readyEndpoints	4d1e7bbeec979650	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.settleMCP	370b6b39630f2448	The executor claim fixes the session and environment for its output, events and resource credentials.
@@ -151,7 +150,7 @@ internal/executor/memory.go.syncMemoryStandalone	854b4bf7476e46ba	The reaper rec
 internal/executor/nestedskills.go.recordNestedSkills	cc93097dd8dac118	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/nestedskills.go.toldNestedSkills	28e391ae1f50e202	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/packages.go.emitPackageInstallError	5c732f0166ae1573	The executor claim fixes the session and environment for its output, events and resource credentials.
-internal/executor/reaper.go.classifyForReap	79efadefbe7f6157	Host-wide sandbox reaper identifies its session and terminal state.
+internal/executor/reaper.go.classifyForReap	e07d762dd6df21e3	Host-wide reaper resolves the session workspace and tier under the sandbox lock before checking publication.
 internal/executor/repos.go.emitRepoCloneError	1392141367b30198	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/repos.go.repoToken	d0f1b985d1c50341	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/reposkills.go.recordRepoSkills	21193ac8c3037a0e	The executor claim fixes the session and environment for its output, events and resource credentials.

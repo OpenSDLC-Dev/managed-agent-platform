@@ -161,6 +161,38 @@ func RubricSnapshotKey(outcomeID domain.ID) string {
 	return "outcomes/" + outcomeID.String() + "/rubric"
 }
 
+// PauseGradingAfterReset leaves the outcome open without a verdict, as
+// for a failed grading call. Only a new message can wake the primary.
+// The caller holds the session lock and settles the harvest in this tx.
+func (l *Log) PauseGradingAfterReset(ctx context.Context, tx pgx.Tx, sid, outcomeID domain.ID) (*domain.SessionStatus, error) {
+	status, moved, err := TransitionThread(ctx, tx, sid, ThreadTransition{
+		Status: domain.SessionIdle, Stop: &domain.StopReason{Type: domain.StopRetriesExhausted},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := setToolPause(ctx, tx, sid, "", true); err != nil {
+		return nil, err
+	}
+	notice := NewEvent{Type: domain.EventSessionError, Payload: mustJSON(map[string]any{"error": map[string]any{
+		"type": "unknown_error", "retry_status": map[string]string{"type": "exhausted"},
+		"message": "The sandbox workspace was reset. Grading is paused until a fresh output snapshot is available. Earlier downloads may be out of date. Send a new message to continue.",
+	}})}
+	_, err = l.AppendInTx(ctx, tx, sid, append([]NewEvent{notice}, status...), AppendOptions{
+		SetStatus: moved,
+		MutateOutcomes: func(evals []domain.OutcomeEvaluation) ([]domain.OutcomeEvaluation, error) {
+			for i := range evals {
+				if evals[i].OutcomeID == outcomeID && evals[i].Result == domain.OutcomeResultEvaluating {
+					evals[i].Result = domain.OutcomeResultRunning
+					return evals, nil
+				}
+			}
+			return nil, errors.New("grading state changed during workspace reset")
+		},
+	})
+	return moved, err
+}
+
 // InterruptedExplanation is the verdict text an interrupt writes into the
 // outcome entry and its terminal end event (ours, INFERRED — the reference
 // documents the interrupted result, not its explanation).

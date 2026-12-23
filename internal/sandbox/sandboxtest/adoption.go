@@ -42,12 +42,11 @@ while :; do
   for proc in /proc/[0-9]*; do
     if idle_probe "$proc" 2>/dev/null; then probes+=("$proc"); fi
   done
-  (( ${#probes[@]} == 2 )) && break
+  if (( ${#probes[@]} == 2 )); then
+    sleep 0.1
+    if idle_probe "${probes[0]}" 2>/dev/null && idle_probe "${probes[1]}" 2>/dev/null; then break; fi
+  fi
   sleep 0.02
-done
-sleep 0.1
-for proc in "${probes[@]}"; do
-  idle_probe "$proc" || exit 1
 done
 printf done > /workspace/state`, Timeout: 20 * time.Second})
 		if err == nil && (res.ExitCode != 0 || res.TimedOut) {
@@ -80,7 +79,17 @@ printf done > /workspace/state`, Timeout: 20 * time.Second})
 	// Both observers must see the command finish while they wait.
 	observed := make(chan error, 2)
 	for _, observer := range []sandbox.Sandbox{sb, peer} {
-		go func() { observed <- observer.WaitIdle(ctx) }()
+		go func() {
+			// One probe can expire before the other observer starts.
+			// Keep both looking for the overlap, bounded by the test context.
+			for {
+				err := observer.WaitIdle(ctx)
+				if !errors.Is(err, sandbox.ErrSandboxBusy) || ctx.Err() != nil {
+					observed <- err
+					return
+				}
+			}
+		}()
 	}
 	for range 2 {
 		if err := <-observed; err != nil {

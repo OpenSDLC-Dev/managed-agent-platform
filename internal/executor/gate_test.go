@@ -215,7 +215,7 @@ func TestProvisionMigratesExistingUngatedSandboxWithCheckpoint(t *testing.T) {
 	}
 
 	sess := sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}
-	got, err := h.exec.provisionSandbox(context.Background(), h.sid, sess, func() {})
+	got, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid, sess, func() {})
 	if err != nil {
 		t.Fatalf("provisionSandbox: %v", err)
 	}
@@ -284,7 +284,7 @@ func TestProvisionRefusesGateShapeMigrationWithoutBlobStore(t *testing.T) {
 		GateImage: "gate:1", ControlplaneURL: "http://cp",
 	})
 
-	_, err := bare.provisionSandbox(context.Background(), h.sid,
+	_, err := bare.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {})
 	if !errors.Is(err, sandbox.ErrGateShapeMismatch) {
 		t.Fatalf("err = %v, want ErrGateShapeMismatch", err)
@@ -346,7 +346,7 @@ func TestProvisionRefusesGateShapeMigrationWhenCaptureFails(t *testing.T) {
 			h.prov.owned = []domain.ID{h.sid}
 			tc.setup(t, h)
 
-			_, err := h.exec.provisionSandbox(context.Background(), h.sid,
+			_, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
 				sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {})
 			if err == nil {
 				t.Fatal("provisionSandbox succeeded despite capture failure")
