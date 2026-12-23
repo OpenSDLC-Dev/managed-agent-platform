@@ -342,11 +342,8 @@ type GateSpec struct {
 // call after the first) never calls either method, so it never revokes the token
 // the running gate is already authenticating with — and a create that loses the
 // race (409) discards its generated token unpersisted, leaving the winner's
-// intact. It lives on GateSpec rather than on the provider because minting is a
-// per-provision concern both backends share, with Persist needing the executor's
-// DB pool; the executor supplies an implementation backed by
-// internal/gatetoken (a random token from Generate, its hash written by Ensure in
-// Persist, over its pool).
+// intact. The executor binds Persist to the session lock connection
+// for the lifetime of this Provision call.
 type GateTokenMinter interface {
 	// Generate returns a fresh gate token in memory, with no durable effect.
 	Generate() string

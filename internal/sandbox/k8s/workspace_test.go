@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -183,6 +184,53 @@ func TestFinishedPodCleanupRequiresIdentity(t *testing.T) {
 			}
 			if len(m.retired) != wantRetired || len(m.revoked) != 0 || m.generated != 0 {
 				t.Fatalf("unexpected token changes retired=%d revoked=%d generated=%d", len(m.retired), len(m.revoked), m.generated)
+			}
+		})
+	}
+}
+
+func TestDestroyConfirmsUIDConflict(t *testing.T) {
+	for _, after := range []string{"replaced", "gone", "same", "no uid", "get error"} {
+		t.Run(after, func(t *testing.T) {
+			ctx := t.Context()
+			obj := readyPod(domain.NewID("sesn"))
+			obj.UID = "original"
+			p := fakeProvider(obj)
+			sb := &pod{client: p.client, name: obj.Name, uid: obj.UID}
+			cs := p.client.cs.(*fake.Clientset)
+			conflict := apierrors.NewConflict(corev1.Resource("pods"), obj.Name, errors.New("conflict"))
+			readErr := errors.New("failed to check identity")
+			deletes, reads := 0, 0
+			cs.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				guard := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+				if guard == nil || guard.UID == nil || *guard.UID != "original" {
+					t.Fatal("delete did not pin original UID")
+				}
+				return true, nil, conflict
+			})
+			cs.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if a.(k8stesting.GetAction).GetName() != obj.Name {
+					t.Fatal("read a different name")
+				}
+				current := obj.DeepCopy()
+				switch after {
+				case "replaced":
+					current.UID = "successor"
+				case "gone":
+					return true, nil, apierrors.NewNotFound(corev1.Resource("pods"), obj.Name)
+				case "get error":
+					return true, nil, readErr
+				case "no uid":
+					current.UID = ""
+				}
+				return true, current, nil
+			})
+			err := sb.Destroy(ctx)
+			gone := after == "replaced" || after == "gone"
+			if (err == nil) != gone || reads != 1 || deletes != 1 || !gone && !errors.Is(err, conflict) || after == "get error" && !errors.Is(err, readErr) {
+				t.Errorf("delete=%d confirm=%d: %v", deletes, reads, err)
 			}
 		})
 	}

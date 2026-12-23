@@ -79,8 +79,8 @@ func (e *Executor) identifyWorkspace(ctx context.Context, conn *pgxpool.Conn, si
 	var pending bool
 	err := conn.QueryRow(ctx, `SELECT COALESCE(instance_id,''), reset_pending FROM session_sandbox_instances
         WHERE workspace_id=$1 AND session_id=$2 AND (
-          (output_state='current' AND NOT reset_pending AND (instance_id IS NULL OR $3))
-          OR (reset_pending AND $3))`, workspace.ID(ctx), sid.String(), checkKnown).Scan(&previous, &pending)
+          (output_state='current' AND NOT reset_pending AND instance_id IS NULL)
+          OR ($3 AND (reset_pending OR instance_id IS NOT NULL OR output_state='needs_harvest')))`, workspace.ID(ctx), sid.String(), checkKnown).Scan(&previous, &pending)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -109,9 +109,9 @@ func (e *Executor) identifyWorkspace(ctx context.Context, conn *pgxpool.Conn, si
 	return nil
 }
 
-// Without a blob store we cannot take a snapshot. Inspect without creating
-// anything so a lost layer is still reported before grading the old files.
-func (e *Executor) checkUnstoredWorkspace(ctx context.Context, sid domain.ID) error {
+// A grading pass that skips provisioning must still identify the current
+// layer before reporting a loss. It may have changed since the last notice.
+func (e *Executor) checkWorkspaceBeforeGrading(ctx context.Context, sid domain.ID) error {
 	conn, err := e.lockSandbox(ctx, sid)
 	if err != nil {
 		return err

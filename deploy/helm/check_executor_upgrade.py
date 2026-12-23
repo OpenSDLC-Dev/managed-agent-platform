@@ -7,6 +7,7 @@ import sys
 
 MARKER = "platform.opensdlc.dev/sandbox-instances"
 COMPATIBLE = "0086"
+ENTRYPOINT = f"/executor-{COMPATIBLE}"
 STOP = (
     "Before migration 0086, use the installed chart and images to save a Helm "
     "revision with executor.replicas=0. Wait for every old executor to stop. "
@@ -23,7 +24,9 @@ def check_rollback(manifest):
     if len(executors) != 1:
         raise SystemExit("Cannot identify the previous Helm executor Deployment.")
     previous = executors[0]
-    if f'\n        {MARKER}: "{COMPATIBLE}"\n' in previous:
+    marker = f'\n        {MARKER}: "{COMPATIBLE}"\n'
+    executor = f'\n      containers:\n        - name: executor\n          command: ["{ENTRYPOINT}"]\n'
+    if marker in previous and executor in previous:
         return
     if "\nspec:\n  replicas: 0\n" not in previous:
         raise SystemExit(STOP)
@@ -32,14 +35,17 @@ def check_rollback(manifest):
 def check_live(objects):
     for obj in objects:
         if obj["kind"] == "Pod":
-            metadata = obj["metadata"]
+            template = obj
         elif obj["kind"] in ("Deployment", "ReplicaSet"):
             if obj["spec"]["replicas"] == 0 and obj.get("status", {}).get("replicas", 0) == 0:
                 continue
-            metadata = obj["spec"]["template"]["metadata"]
+            template = obj["spec"]["template"]
         else:
             raise SystemExit("Unexpected executor resource.")
-        if metadata.get("annotations", {}).get(MARKER) != COMPATIBLE:
+        annotations = template.get("metadata", {}).get("annotations", {})
+        containers = template.get("spec", {}).get("containers", [])
+        commands = [c.get("command") for c in containers if c.get("name") == "executor"]
+        if annotations.get(MARKER) != COMPATIBLE or commands != [[ENTRYPOINT]]:
             raise SystemExit(STOP)
 
 

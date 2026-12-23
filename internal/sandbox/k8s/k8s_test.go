@@ -762,6 +762,11 @@ func TestK8sReplacedPodRejectsOldHandle(t *testing.T) {
 	if _, err := old.Exec(ctx, sandbox.ExecRequest{Command: "echo stale-exec > /workspace/current"}); !errors.Is(err, sandbox.ErrNotFound) {
 		t.Errorf("stale exec: %v", err)
 	}
+	for range 2 {
+		if err := old.Destroy(ctx); err != nil {
+			t.Errorf("destroy prior instance: %v", err)
+		}
+	}
 	if got, err := fresh.ReadFile(ctx, path); err != nil || string(got) != "current" {
 		t.Errorf("replacement data: %q, %v", got, err)
 	}

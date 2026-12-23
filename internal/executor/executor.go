@@ -831,8 +831,8 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		Networking:       sess.networking,
 		Env:              env,
 		Hardening:        e.cfg.Hardening,
-		Gate:             e.gateSpec(sess),
-		GateTokenRetirer: gateTokenMinter{pool: e.pool},
+		Gate:             e.gateSpec(sess, conn),
+		GateTokenRetirer: gateTokenRevoker{pool: e.pool},
 	}
 	sb, err := e.provider.Provision(ctx, spec)
 	if errors.Is(err, sandbox.ErrGateShapeMismatch) && !restore {
@@ -972,40 +972,42 @@ func (e *Executor) sandboxEnv(ctx context.Context, sessionID domain.ID, vaultIDs
 
 // gateSpec is independent of the session's policy and vaults. Only in-process
 // fixtures can omit gate configuration. The deployed executor checks it at startup.
-func (e *Executor) gateSpec(_ sessionRun) *sandbox.GateSpec {
+func (e *Executor) gateSpec(_ sessionRun, locked *pgxpool.Conn) *sandbox.GateSpec {
 	if e.cfg.GateImage == "" || e.cfg.ControlplaneURL == "" {
 		return nil
 	}
 	return &sandbox.GateSpec{
 		Image:           e.cfg.GateImage,
 		ControlplaneURL: e.cfg.ControlplaneURL,
-		TokenMinter:     gateTokenMinter{pool: e.pool},
+		TokenMinter:     gateTokenMinter{gateTokenRevoker: gateTokenRevoker{pool: e.pool}, locked: locked},
 		OTelEndpoint:    e.cfg.OTelEndpoint,
 		OTelInsecure:    e.cfg.OTelInsecure,
 	}
 }
 
-// gateTokenMinter implements sandbox.GateTokenMinter and sandbox.GateTokenRevoker
-// over the executor's pool. Generate returns a fresh in-memory token; Persist
-// records it as the session's live gate token, and the provider calls Persist
-// only after it has won the create race for the gate container — so a
-// re-provision that adopts a running gate never revokes the token that gate is
-// authenticating with. Revoke is the no-successor teardown: the provider calls
-// it when it dismantles a session's gate without replacing it (gated→ungated),
-// the one path where Ensure's revoke-on-re-mint never runs.
-type gateTokenMinter struct{ pool *pgxpool.Pool }
+// Mint on the connection holding this session's sandbox lock. If it
+// closes after creation, Persist must fail before it can revoke a
+// successor's credential. Cleanup can still retire the old hash by pool.
+type gateTokenMinter struct {
+	gateTokenRevoker
+	locked *pgxpool.Conn
+}
+type gateTokenRevoker struct{ pool *pgxpool.Pool }
 
 func (m gateTokenMinter) Generate() string { return gatetoken.Mint() }
 
 func (m gateTokenMinter) Persist(ctx context.Context, sessionID domain.ID, token string) error {
-	return gatetoken.Ensure(ctx, m.pool, sessionID.String(), token)
+	if m.locked == nil {
+		return errors.New("missing sandbox lock connection")
+	}
+	return gatetoken.Ensure(ctx, m.locked, sessionID.String(), token)
 }
 
-func (m gateTokenMinter) RevokeIfCurrent(ctx context.Context, sessionID domain.ID, token string) error {
+func (m gateTokenRevoker) RevokeIfCurrent(ctx context.Context, sessionID domain.ID, token string) error {
 	return gatetoken.RevokeIfCurrent(ctx, m.pool, sessionID.String(), token)
 }
 
-func (m gateTokenMinter) Revoke(ctx context.Context, sessionID domain.ID) error {
+func (m gateTokenRevoker) Revoke(ctx context.Context, sessionID domain.ID) error {
 	return gatetoken.Revoke(ctx, m.pool, sessionID.String())
 }
 
@@ -1015,7 +1017,7 @@ func (m gateTokenMinter) Revoke(ctx context.Context, sessionID domain.ID) error 
 // revoker so Reap can revoke a session's gate token before removing its
 // containers (plan 24).
 func GateTokenRevoker(pool *pgxpool.Pool) sandbox.GateTokenRevoker {
-	return gateTokenMinter{pool: pool}
+	return gateTokenRevoker{pool: pool}
 }
 
 // runTools runs each runnable tool use in order, returning the result events

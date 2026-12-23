@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gatetoken"
@@ -54,7 +55,7 @@ func TestGateSpecGatesAllSessions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gate := e.gateSpec(tc.sess)
+			gate := e.gateSpec(tc.sess, nil)
 			if gate == nil || gate.Image != "gate:1" || gate.ControlplaneURL != "http://cp" {
 				t.Fatalf("%s gate = %+v, want image gate:1 / cp http://cp", tc.name, gate)
 			}
@@ -78,7 +79,7 @@ func TestGateSpecWithoutConfigReturnsNoGate(t *testing.T) {
 	} {
 		e := &Executor{cfg: cfg}
 		for _, netType := range []domain.NetworkingType{domain.NetLimited, domain.NetUnrestricted} {
-			if gate := e.gateSpec(sessionRun{networking: domain.Networking{Type: netType}}); gate != nil {
+			if gate := e.gateSpec(sessionRun{networking: domain.Networking{Type: netType}}, nil); gate != nil {
 				t.Errorf("cfg %+v (%s): gateSpec returned a gate the executor cannot serve: %+v", cfg, netType, gate)
 			}
 		}
@@ -361,5 +362,58 @@ func TestProvisionRefusesGateShapeMigrationWhenCaptureFails(t *testing.T) {
 				t.Errorf("checkpoint marker = %q after failed capture, want empty", state)
 			}
 		})
+	}
+}
+
+// Both providers create a gate before persisting its token. Losing the
+// advisory lock in that interval lets a successor provision a new gate.
+func TestLateGatePersistCannotReplaceSuccessor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(fixtureWorkspace(t.Context()), 15*time.Second)
+	defer cancel()
+	sb := &fakeSandbox{}
+	p := &fakeProvider{sb: sb}
+	h := newHarnessWith(t, p, Config{GateImage: "gate:1", ControlplaneURL: "http://cp"})
+	sess := sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}
+	var old, fresh string
+	var late error
+	provision := func() error {
+		_, err := h.exec.provisionSandbox(ctx, h.sid, sess, func() {})
+		return err
+	}
+	p.provisionHook = func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+		mint := spec.Gate.TokenMinter
+		if old != "" {
+			fresh = mint.Generate()
+			return sb, mint.Persist(ctx, h.sid, fresh)
+		}
+		old = mint.Generate()
+		// Drop only this test session's advisory-lock connection. A bigint
+		// advisory key occupies the two OID columns of pg_locks.
+		key := uint64(sessionLockKey(h.sid))
+		var dropped bool
+		if err := h.pool.QueryRow(ctx, `SELECT pg_terminate_backend(pid)
+      FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+        AND locktype='advisory' AND granted AND objsubid=1 AND classid=$1 AND objid=$2`, uint32(key>>32), uint32(key)).Scan(&dropped); err != nil || !dropped {
+			t.Fatalf("end test lock connection: %v %v", dropped, err)
+		}
+		if err := provision(); err != nil {
+			t.Fatalf("successor failed: %v", err)
+		}
+		late = mint.Persist(ctx, h.sid, old)
+		if late != nil {
+			if err := mint.RevokeIfCurrent(ctx, h.sid, old); err != nil {
+				t.Fatalf("retire prior credential: %v", err)
+			}
+			return nil, late
+		}
+		return sb, nil
+	}
+	if err := provision(); err == nil || late == nil || fresh == "" {
+		t.Errorf("late persistence accepted after lock loss: attempt=%v persist=%v", err, late)
+	}
+	for _, tc := range []struct{ token, want string }{{old, ""}, {fresh, h.sid.String()}} {
+		if got, err := gatetoken.Authenticate(ctx, h.pool, tc.token); err != nil || got != tc.want {
+			t.Errorf("gate session = %q, want %q: %v", got, tc.want, err)
+		}
 	}
 }

@@ -61,6 +61,10 @@ func HashToken(token string) string {
 const revokeSQL = `UPDATE session_gate_tokens SET revoked_at = now()
 	 WHERE session_id = $1 AND revoked_at IS NULL`
 
+type transactionStarter interface {
+	Begin(context.Context) (pgx.Tx, error)
+}
+
 // Ensure makes token the one live gate token for sessionID: in one transaction
 // it revokes every prior unrevoked token for the session and inserts the new
 // hash. Re-minting on a replacement gate therefore invalidates the predecessor
@@ -68,8 +72,8 @@ const revokeSQL = `UPDATE session_gate_tokens SET revoked_at = now()
 // per session. Only the hash is stored. It takes the session row before either
 // of those, the order a session delete takes and load-bearing against it (#313)
 // — the body says why.
-func Ensure(ctx context.Context, pool *pgxpool.Pool, sessionID, token string) error {
-	tx, err := pool.Begin(ctx)
+func Ensure(ctx context.Context, db transactionStarter, sessionID, token string) error {
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}

@@ -46,10 +46,9 @@ compute, outside the platform cluster, and reaches the control plane only over t
   defaults resolve to them with the tag following `appVersion`. For a chart
   predating the first published release, or to run your own build, push images a
   cluster can pull and point `image.registry` / `image.repository` / `image.tag`
-  at them. A checkout of `main` between releases is your own build: its
-  `appVersion` names the last release, whose images can lack what its templates
-  expect — a `modelgateway` image, until a release carries one. Each process is expected at `{registry}/{repository}/{component}:{tag}`
-  and started with `command: ["/<component>"]`.
+  at them. Between releases, set `image.tag` to a build from the same
+  checkout as the chart. The default `appVersion` still names the last release.
+  Each image must be available at `{registry}/{repository}/{component}:{tag}`.
 - A vendor account for the model gateway's catalogue, configured after install
   through its admin API — or, with `modelgateway.enabled=false`, a model endpoint
   the brain reaches itself (an Anthropic-protocol endpoint or an OpenAI-compatible
@@ -208,7 +207,10 @@ the Service in the release namespace.
 
 Save work and drain sessions. Before starting **any** upgraded service,
 stop the old Cloud executors in **every** release sharing the database.
-They can run tools without recording the workspace identity.
+They can run tools without recording the workspace identity. The chart
+starts the executor through `/executor-0086`. Older images lack this entry
+point and cannot start under the new chart. The upgrade check verifies
+the command and annotation in the rollback revision and live workloads.
 
 1. Using the exact installed chart, images and values, save a Helm revision
    with `--set executor.replicas=0 --wait`. A direct `kubectl scale` leaves

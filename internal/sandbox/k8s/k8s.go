@@ -1413,26 +1413,24 @@ func (pd *pod) InstanceID() string {
 	return "k8s:" + string(pd.uid)
 }
 
-// Destroy deletes the pod. A NotFound is success: removal has one way to miss,
-// and the pod's absence is the outcome asked for. It deletes with a zero grace
-// period so the pod object is gone at once rather than lingering in Terminating
-// for the default grace window. The finality is at the API-object level: the pod
-// is gone from the API and its derived name is free to reuse the moment Destroy
-// returns. On a healthy node the kubelet tears the container down promptly; a
-// force delete does not block on the kubelet's confirmation, so a partitioned
-// node could in principle keep the old processes a while longer — they are
-// unreachable through this handle either way, and reaped when the node recovers.
+// Destroy removes only this Pod. A same-named successor may already be
+// using the name when a caller retries a successful delete. A zero grace
+// period removes the API object without waiting for kubelet confirmation.
 func (pd *pod) Destroy(ctx context.Context) error {
 	zero := int64(0)
-	err := pd.client.cs.CoreV1().Pods(pd.client.namespace).Delete(ctx, pd.name,
-		metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pd.uid}})
-	if apierrors.IsNotFound(err) {
+	pods := pd.client.cs.CoreV1().Pods(pd.client.namespace)
+	err := pods.Delete(ctx, pd.name, metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pd.uid}})
+	if err == nil || apierrors.IsNotFound(err) {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("k8s: delete pod %s: %w", pd.name, err)
+	if apierrors.IsConflict(err) {
+		current, checkErr := pods.Get(ctx, pd.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(checkErr) || (checkErr == nil && pd.uid != "" && current.UID != "" && current.UID != pd.uid) {
+			return nil
+		}
+		err = errors.Join(err, checkErr)
 	}
-	return nil
+	return fmt.Errorf("k8s: delete pod %s: %w", pd.name, err)
 }
 
 // gone maps a vanished pod to the contract's sentinel.

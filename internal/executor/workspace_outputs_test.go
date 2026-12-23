@@ -288,6 +288,88 @@ func checkOutputState(t *testing.T, h *harness, want string) {
 	}
 }
 
+// The idle item and a later grading request share one slot. A previous
+// holder may have lost its lease before delivering a reset notice, or
+// the new workspace may have vanished before its first successful harvest.
+func TestGradingRefreshesWorkspaceBeforeNotice(t *testing.T) {
+	for _, tc := range []struct {
+		state   string
+		pending bool
+	}{
+		{"current", true},
+		{"needs_tool", true},
+		{"needs_tool", false},
+		{"needs_harvest", false},
+	} {
+		exercise := func(t *testing.T, via, storage, loss string) {
+			t.Helper()
+			ctx := fixtureWorkspace(t.Context())
+			h, sb, check := lostReport(t)
+			if _, err := h.pool.Exec(ctx, "UPDATE session_sandbox_instances SET reset_pending=$2, output_state=$3 WHERE session_id=$1", h.sid, tc.pending, tc.state); err != nil {
+				t.Fatal(err)
+			}
+			if loss == "missing" {
+				h.prov.mu.Lock()
+				h.prov.running = nil
+				h.prov.owned = nil
+				h.prov.mu.Unlock()
+			}
+			original := h.exec.blobs
+			if storage == "absent" {
+				h.exec.blobs = nil
+			}
+			if via == "takeover" {
+				h.enqueueIdleHarvest(t)
+				pgtest.SetSessionStatus(t, h.pool, h.sid, "running")
+			}
+			h.seedOutcome(t, domain.OutcomeResultEvaluating)
+			h.enqueueHarvest(t)
+			if h.liveHarvests(t) != 1 {
+				t.Fatal("expected a single harvest slot")
+			}
+			h.stepOnce(t)
+			if h.liveHarvests(t) != 0 {
+				if via != "takeover" || !h.chainGradingOf(t) || len(h.sessionErrors(t)) != 0 || h.liveOf(t, queue.ModelTurn) != 0 {
+					t.Fatal("expected a handoff before grading or notifying")
+				}
+				check()
+				h.stepOnce(t)
+			}
+			check()
+			if n := len(h.sessionErrors(t)); n != 1 || h.liveOf(t, queue.ModelTurn) != 0 || h.liveHarvests(t) != 0 || sb.writes != 0 {
+				t.Fatalf("expected a single pause before grading, notices=%d", n)
+			}
+			if storage == "absent" && h.prov.provisions != 0 {
+				t.Fatal("created a workspace without storage")
+			}
+			checkOutputState(t, h, "needs_tool")
+			h.exec.blobs = original
+			h.sendLookupEvent(t, `{"type":"user.message","content":[{"type":"text","text":"Create replacement"}]}`)
+			finishReportTurn(t, h)
+			h.suspend(t, writeUse("fresh", "ok"))
+			h.stepOnce(t)
+			if n := len(h.sessionErrors(t)); n != 1 || sb.writes != 1 {
+				t.Fatalf("first new message: notices=%d writes=%d", n, sb.writes)
+			}
+			checkOutputState(t, h, "needs_harvest")
+			check()
+		}
+		name := tc.state
+		if tc.pending {
+			name += "-pending"
+		}
+		for _, via := range []string{"direct", "takeover"} {
+			for _, storage := range []string{"configured", "absent"} {
+				for _, loss := range []string{"missing", "replacement"} {
+					t.Run(name+"/"+via+"/"+storage+"/"+loss, func(t *testing.T) {
+						exercise(t, via, storage, loss)
+					})
+				}
+			}
+		}
+	}
+}
+
 func TestGradeChecksWorkspaceEvenWithoutStorage(t *testing.T) {
 	for _, mode := range []string{"replaced", "missing", "legacy missing", "pending missing", "pending replacement", "pending unassigned", "same", "stopped", "ready"} {
 		t.Run(mode, func(t *testing.T) {

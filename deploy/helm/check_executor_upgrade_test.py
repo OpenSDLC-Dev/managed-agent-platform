@@ -21,9 +21,14 @@ def render(replicas):
     ], text=True)
 
 
-def controller(kind, count, actual=None, compatible=False):
+def executor_pod(compatible=True, command="/executor-0086"):
     annotations = {MARKER: "0086"} if compatible else {}
-    return {"kind": kind, "spec": {"replicas": count, "template": {"metadata": {"annotations": annotations}}},
+    return {"metadata": {"annotations": annotations},
+            "spec": {"containers": [{"name": "executor", "command": [command]}]}}
+
+
+def controller(kind, count, actual=None, compatible=False):
+    return {"kind": kind, "spec": {"replicas": count, "template": executor_pod(compatible)},
             "status": {"replicas": count if actual is None else actual}}
 
 
@@ -67,9 +72,30 @@ class Upgrade(unittest.TestCase):
     def test_new_installs_and_subsequent_rollouts(self):
         self.verify(None, releases=[])
         self.verify(self.current, controller("Deployment", 2, compatible=True),
-                    controller("ReplicaSet", 0), {"kind": "Pod", "metadata": {"annotations": {MARKER: "0086"}}})
+                    controller("ReplicaSet", 0), {"kind": "Pod", **executor_pod()})
         with self.assertRaises(SystemExit):
             self.verify(None, controller("Deployment", 1), releases=[])
+
+    def test_executor_command_requires_a_compatible_image(self):
+        server = (HERE.parents[1] / "Dockerfile").read_text().split(" AS server\n")[-1]
+        self.assertIn('command: ["/executor-0086"]', self.current)
+        self.assertIn("RUN ln -s /executor /executor-0086\n", server)
+
+    def test_chart_marker_alone_cannot_authorize_rollback(self):
+        stale = self.current.replace('command: ["/executor-0086"]', 'command: ["/executor"]')
+        with self.assertRaisesRegex(SystemExit, "executor.replicas=0"):
+            self.verify(stale, controller("Deployment", 0))
+
+    def test_live_command_must_belong_to_executor(self):
+        for kind in ("Deployment", "ReplicaSet", "Pod"):
+            template = executor_pod(command="/executor")
+            template["spec"]["containers"].append({"name": "other", "command": ["/executor-0086"]})
+            obj = {"kind": kind, **template}
+            if kind != "Pod":
+                obj = controller(kind, 1)
+                obj["spec"]["template"] = template
+            with self.subTest(kind=kind), self.assertRaisesRegex(SystemExit, "executor.replicas=0"):
+                self.verify(self.stopped, obj)
 
     def test_unknown_previous_state_stops_the_upgrade(self):
         for manifest in ("", self.current + self.current):
