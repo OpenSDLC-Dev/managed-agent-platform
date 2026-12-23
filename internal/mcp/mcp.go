@@ -325,13 +325,8 @@ const http2HeaderListOverhead = 320
 // negotiation, where the spec makes the GET optional and a tools/list answer
 // comes back on the POST regardless.
 //
-// That older negotiation is what the contract suite actually runs against, which
-// is easy to get backwards. go-sdk serves 2026-07-28 only from a stateless
-// handler, so a default sdk.NewStreamableHTTPHandler does not answer
-// server/discover at all and every fixture here falls back to the legacy
-// initialize and negotiates 2025-11-25 — precisely the era where this line is
-// load-bearing. It is asserted rather than assumed:
-// TestConnectOpensNoStandaloneStream counts the GETs.
+// TestConnectOpensNoStandaloneStream checks the negotiated version and
+// session ID on a stateful server and reports any standalone GET.
 func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	if cfg.URL == "" {
 		return nil, fmt.Errorf("mcp: server URL is required")

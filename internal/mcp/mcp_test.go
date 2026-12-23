@@ -459,6 +459,40 @@ func TestListToolsRefusesACursorThatNeverAdvances(t *testing.T) {
 	}
 }
 
+// The reference accepted a marker on page 100 after 99 empty pages
+// and stopped on an explicit empty cursor (2026-10-31-mcp-listing).
+func TestListToolsAcceptsRecordedTerminalPages(t *testing.T) {
+	t.Parallel()
+	for _, last := range []int32{1, 100} {
+		t.Run(fmt.Sprintf("page-%d", last), func(t *testing.T) {
+			var page atomic.Int32
+			url, calls := serveToolsList(t, func(cursor string) map[string]any {
+				n := page.Add(1)
+				if n == 1 && cursor != "" || n > 1 && cursor != fmt.Sprint(n) {
+					t.Errorf("page %d: unexpected cursor %q", n, cursor)
+				}
+				if n < last {
+					return map[string]any{"tools": []any{}, "nextCursor": fmt.Sprint(n + 1)}
+				}
+				result := map[string]any{"tools": []*sdk.Tool{tool("marker", "marker")}}
+				if last == 1 {
+					result["nextCursor"] = ""
+				}
+				return result
+			})
+			conn, err := mcp.Connect(t.Context(), mcp.Config{URL: url, HTTPClient: loopbackClient()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			tools, err := conn.ListTools(t.Context())
+			if err != nil || calls.Load() != last || len(tools) != 1 || tools[0].Name != "marker" {
+				t.Fatalf("got %d pages and %v, want marker on page %d: %v", calls.Load(), tools, last, err)
+			}
+		})
+	}
+}
+
 func TestListToolsStopsOnAServerThatPaginatesForever(t *testing.T) {
 	t.Parallel()
 	// The cursor advances every time, so nothing about any single response is
@@ -490,8 +524,8 @@ func TestListToolsStopsOnAServerThatPaginatesForever(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("ListTools did not return — the page bound is not bounding")
 	}
-	if got := calls.Load(); got < 2 {
-		t.Errorf("server saw %d listing requests, want the loop to have actually run", got)
+	if got := calls.Load(); got != 100 {
+		t.Errorf("server saw %d listing requests, want the recorded limit of 100", got)
 	}
 }
 

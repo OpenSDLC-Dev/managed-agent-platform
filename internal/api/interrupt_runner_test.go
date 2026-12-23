@@ -138,14 +138,31 @@ func wantClosedOnReconnect(t *testing.T, s *tserver, sid, id, name string) {
 }
 
 func TestSelfHostedChildClosesBuiltinsOnBothViews(t *testing.T) {
-	for _, end := range []string{"archive", "interrupt"} {
-		t.Run(end, func(t *testing.T) {
+	for _, tc := range []struct{ name, call string }{
+		{"archive", allowBashCall},
+		{"interrupt", allowBashCall},
+		{"interrupt after approval", askBashCall},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			s := newTestServer(t)
 			sid := selfHostedSession(t, s)
 			tid := insertChild(t, s, sid, "idle")
-			id := appendOn(t, s, sid, domain.ID(tid), true, domain.EventAgentToolUse, allowBashCall)
-			if end == "interrupt" {
+			id := appendOn(t, s, sid, domain.ID(tid), true, domain.EventAgentToolUse, tc.call)
+			if tc.call == askBashCall {
+				setThread(t, s, tid, "idle", `{"type":"requires_action","event_ids":["`+id+`"]}`)
+				sendEvents(t, s, sid, confirm(id, "allow", nil))
+				if ev := lastEventOfType(t, s, sid, "user.tool_confirmation"); ev["tool_use_id"] != id || ev["result"] != "allow" || ev["session_thread_id"] != tid {
+					t.Fatalf("missing approval on session: %v", ev)
+				}
+			}
+			if tc.name != "archive" {
 				sendEvents(t, s, sid, map[string]any{"type": "user.interrupt", "session_thread_id": tid})
+				// Late results omit the thread ID in 2026-10-31-selfhost-sdk-v2-comparison, worker-wire 32 and 35.
+				sendIsANoOp(t, s, workerAuth(t, s, sid), sid, map[string]any{"type": "user.tool_result", "tool_use_id": id, "is_error": true,
+					"content": []any{map[string]any{"type": "text", "text": `tool "bash" timed out after 5s`}}})
+				if got := s.threadStatus(t, tid); got != "idle" {
+					t.Fatalf("interrupted child = %q, want idle", got)
+				}
 			} else if status, body := s.do(http.MethodPost, "/v1/sessions/"+sid+"/threads/"+tid+"/archive", nil); status != http.StatusOK {
 				t.Fatalf("archive: %d %v", status, body)
 			}
