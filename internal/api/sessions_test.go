@@ -538,6 +538,9 @@ func TestSessionCreateWithAgentString(t *testing.T) {
 	wantFields(t, usage, "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation", "active_seconds")
 	cc, _ := usage["cache_creation"].(map[string]any)
 	wantFields(t, cc, "ephemeral_1h_input_tokens", "ephemeral_5m_input_tokens")
+	if cc["ephemeral_5m_input_tokens"] != float64(0) || cc["ephemeral_1h_input_tokens"] != float64(0) {
+		t.Errorf("new session cache writes = %v, want zero in both buckets", cc)
+	}
 	if usage["input_tokens"] != float64(0) || usage["active_seconds"] != float64(0) {
 		t.Errorf("usage.input_tokens/active_seconds = %v/%v, want 0/0", usage["input_tokens"], usage["active_seconds"])
 	}
