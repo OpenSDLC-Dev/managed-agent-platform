@@ -755,6 +755,9 @@ func TestWorkHeartbeatClaimsLeaseAndExtends(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("claim heartbeat status = %d, want 200 (body %q)", res.StatusCode, raw)
 	}
+	if got := res.Header.Values("X-Should-Retry"); len(got) != 0 {
+		t.Errorf("a successful claim returned X-Should-Retry: %q", got)
+	}
 	wantFields(t, body, "last_heartbeat", "lease_extended", "state", "ttl_seconds", "type")
 	if body["state"] != "active" || body["lease_extended"] != true || body["type"] != "work_heartbeat" {
 		t.Errorf("claim heartbeat = %v, want active/extended/work_heartbeat", body)
@@ -789,6 +792,9 @@ func TestWorkHeartbeatClaimsLeaseAndExtends(t *testing.T) {
 	// A missing precondition is a 400; the superseded value is now a 412.
 	res, body, _ = s.workReq(t, http.MethodPost, base, key, nil)
 	wantErr(t, res.StatusCode, body, http.StatusBadRequest, "invalid_request_error")
+	if got := res.Header.Values("X-Should-Retry"); len(got) != 0 {
+		t.Errorf("missing precondition returned X-Should-Retry: %q", got)
+	}
 	res, body, _ = s.workReq(t, http.MethodPost, base+"?expected_last_heartbeat="+url.QueryEscape(prev), key, nil)
 	wantErr(t, res.StatusCode, body, http.StatusPreconditionFailed, "invalid_request_error")
 }
@@ -820,6 +826,9 @@ func TestWorkHeartbeatRefusalReportsTheItem(t *testing.T) {
 		t.Helper()
 		res, body, _ := s.workReq(t, http.MethodPost, item+"/heartbeat?"+query, key, nil)
 		wantErrMsg(t, res.StatusCode, body, http.StatusPreconditionFailed, "invalid_request_error", msg)
+		if got := res.Header.Values("X-Should-Retry"); len(got) != 1 || got[0] != "false" {
+			t.Errorf("refused heartbeat X-Should-Retry = %q, want false", got)
+		}
 		wantDetails(t, body, map[string]any{
 			"current_state":    want,
 			"error_visibility": "user_facing",
