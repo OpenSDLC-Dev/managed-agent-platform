@@ -583,13 +583,15 @@ func mapWorkErr(err error) error {
 			}
 			actual = lh.UTC().Format(layout)
 		}
-		return withDetails(&apiError{http.StatusPreconditionFailed, errTypeInvalidRequest,
+		// A second claim on active work carried x-should-retry: false
+		// (2026-10-31-selfhost-midwork-reconnect/worker-wire/0019.json).
+		return noRetry(withDetails(&apiError{http.StatusPreconditionFailed, errTypeInvalidRequest,
 			fmt.Sprintf("Heartbeat precondition failed: expected %s, actual was %s", mismatch.Expected, actual)},
 			errorDetails{
 				CurrentState:    refusedBeatState(mismatch),
 				ErrorVisibility: visibilityUserFacing,
 				ErrorCode:       "heartbeat_precondition_failed",
-			})
+			}))
 	case errors.Is(err, queue.ErrHeartbeatMismatch):
 		// The sentinel without the item the queue's refusals carry: still the
 		// 412, with nothing to report as current_state.

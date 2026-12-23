@@ -18,13 +18,19 @@ import (
 var clientSource string
 
 func TestClientCompatibility(t *testing.T) {
-	for _, pair := range []struct{ sdk, cli string }{
-		{"v1.70.1", "v1.30.0"},
-		{"v1.84.0", "v1.44.0"},
-		{"v2.24.0", "v2.21.0"},
+	for _, pair := range []struct {
+		sdk, cli        string
+		supportsHandoff bool
+	}{
+		{"v1.70.1", "v1.30.0", false},
+		{"v1.84.0", "v1.44.0", true},
+		{"v2.24.0", "v2.21.0", true},
 	} {
 		t.Run("sdk-"+pair.sdk+"/ant-"+pair.cli, func(t *testing.T) {
 			dir := buildClients(t, pair.sdk, pair.cli)
+			t.Run("worker", func(t *testing.T) {
+				checkWorkerLease(t, filepath.Join(dir, "ant"), pair.supportsHandoff)
+			})
 			s := clientStack(t)
 			cmd := exec.CommandContext(t.Context(), filepath.Join(dir, "client"))
 			cmd.Dir = dir
