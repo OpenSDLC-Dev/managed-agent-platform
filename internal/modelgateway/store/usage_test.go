@@ -404,3 +404,98 @@ func awaitALockWait(t *testing.T, pool *pgxpool.Pool) {
 		}
 	}
 }
+
+// The deployment can disappear and an old ledger row can outlive every
+// deployment. Only a complete denominated rate belongs in the monthly sum.
+func TestMonthlySpendLedgerSettlement(t *testing.T) {
+	s, pool := newStore(t)
+	ctx := t.Context()
+	p := mkProvider(t, s, both())
+	dep, err := s.CreateDeployment(ctx, store.Deployment{ProviderID: p.ID, UpstreamModel: "m", Kind: store.KindChat, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	charge := func(currency string, cache *string, n int64, endpoint string, wantUnit string) {
+		t.Helper()
+		_, err := pool.Exec(ctx, `UPDATE modelgateway.deployments SET price_currency=$2,price_input=0.00000000000000012345,
+     price_cache_read=$3::text::numeric,price_cache_write=0,price_output=0 WHERE id=$1`, dep.ID, currency, cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := usage("meter", "meter", dep.ID, &store.Tokens{Input: n})
+		u.Endpoint = endpoint
+		if n == 0 {
+			u.Tokens = nil
+		}
+		if _, err := s.RecordUsage(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		rows, _, err := s.ListUsage(ctx, store.UsageFilter{}, 0, 1)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("usage row %v %v", rows, err)
+		}
+		if unit := rows[0].CostCurrency; (wantUnit == "" && unit != nil) || (wantUnit != "" && (unit == nil || *unit != wantUnit)) {
+			t.Fatalf("cost currency = %v, want %q", unit, wantUnit)
+		}
+	}
+	zero := "0"
+	charge("CNY", &zero, 1, "messages", "CNY")
+	charge("USD", &zero, 1, "messages", "USD")
+	charge("", &zero, 1, "messages", "")
+	charge("CNY", nil, 1, "messages", "")
+	charge("CNY", &zero, 0, "messages", "")
+	charge("CNY", &zero, 10, "count_tokens", "CNY")
+	v, err := s.SpendLimit(ctx, "default")
+	if err != nil || v.SettledCNY != "0.00000000000000000000012345" {
+		t.Fatalf("settled %+v: %v", v, err)
+	}
+
+	// A failed rollup leaves neither a request row nor a daily increment.
+	if _, err := pool.Exec(ctx, `ALTER TABLE modelgateway.monthly_spend ADD CONSTRAINT reject_settlement CHECK(false) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordUsage(ctx, usage("other", "meter", dep.ID, &store.Tokens{Input: 1})); err == nil {
+		t.Fatal("failed settlement reported success")
+	}
+	var leaked bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM modelgateway.usage WHERE api_key_id='other')
+     OR EXISTS(SELECT FROM modelgateway.usage_daily WHERE api_key_id='other')`).Scan(&leaked); err != nil || leaked {
+		t.Fatalf("partial settlement %v: %v", leaked, err)
+	}
+}
+
+// A deletion after dispatch must not orphan the charge. A quote for a
+// different deployment must never be used to settle this request.
+func TestMonthlySpendAfterDeploymentDeletion(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := t.Context()
+	p := mkProvider(t, s, both())
+	dep, err := s.CreateDeployment(ctx, store.Deployment{ProviderID: p.ID, UpstreamModel: "m", Kind: store.KindChat, Enabled: true, PriceCurrency: "CNY",
+		Prices: store.Prices{Input: price(1), Output: price(2), CacheWrite: price(3), CacheRead: price(4)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote, err := s.QuoteDeployment(ctx, dep.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteDeployment(ctx, dep.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.QuoteDeployment(ctx, dep.ID, true); err != store.ErrUnpriced {
+		t.Fatalf("missing deployment: %v", err)
+	}
+	u := usage("key", "chat", "other", &store.Tokens{Input: 1, Output: 2, CacheWrite: 3, CacheRead: 4})
+	u.Quote = quote
+	if _, err := s.RecordUsage(ctx, u); err == nil {
+		t.Fatal("used a quote from a different deployment")
+	}
+	u.DeploymentID = dep.ID
+	if _, err := s.RecordUsage(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.SpendLimit(ctx, "default")
+	if err != nil || v.SettledCNY != "0.00003" {
+		t.Fatalf("settlement: %+v, %v", v, err)
+	}
+}

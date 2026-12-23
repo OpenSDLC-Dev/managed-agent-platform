@@ -87,9 +87,9 @@ func TestForeignQuoteCannotBecomeYuanAtSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	thread := sessioncost.Thread(sid, "")
-	ok, err := sessioncost.Quote(ctx, tx, "default", sid, thread, "foreign", "req", "serving")
-	if !ok || err != nil {
-		t.Fatalf("uncapped quote: %v %v", ok, err)
+	rates, err := sessioncost.Quote(ctx, tx, "default", sid, thread, "foreign", "req", "serving")
+	if rates == nil || err != nil {
+		t.Fatalf("uncapped quote: %v %v", rates, err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE modelgateway.deployments SET price_currency='CNY' WHERE id='serving'`); err != nil {
 		t.Fatal(err)
@@ -144,9 +144,9 @@ func TestBudgetLifecycleAndExactAdmission(t *testing.T) {
 		}
 		defer tx.Rollback(t.Context())
 		thread := sessioncost.Thread(sid, "")
-		ok, err := sessioncost.Quote(t.Context(), tx, "default", sid, thread, key, key, "serving")
-		if err != nil || !ok {
-			t.Fatalf("quote %v %v", ok, err)
+		rates, err := sessioncost.Quote(t.Context(), tx, "default", sid, thread, key, key, "serving")
+		if err != nil || rates == nil {
+			t.Fatalf("quote %v %v", rates, err)
 		}
 		u := &domain.ModelUsage{InputTokens: tokens}
 		for range 2 {
@@ -250,9 +250,9 @@ func TestSettledPricesAndRuntimeTariffBoundaries(t *testing.T) {
 	if _, err := tx.Exec(ctx, `UPDATE modelgateway.deployments SET price_input=1,price_output=2,price_cache_read=0.25,price_cache_write=5`); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := sessioncost.Quote(ctx, tx, "default", sid, child, "frozen", "request", "serving")
-	if !ok || err != nil {
-		t.Fatal(ok, err)
+	rates, err := sessioncost.Quote(ctx, tx, "default", sid, child, "frozen", "request", "serving")
+	if rates == nil || err != nil {
+		t.Fatal(rates, err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE modelgateway.deployments SET price_input=900,price_currency='USD'`); err != nil {
 		t.Fatal(err)
@@ -332,9 +332,9 @@ func TestBudgetUsesActualFallbackAndDetectsLostObservation(t *testing.T) {
 	defer tx.Rollback(ctx)
 	quote := func(request, deployment string, want bool) {
 		t.Helper()
-		ok, err := sessioncost.Quote(ctx, tx, "default", sid, thread, "orphan/1", request, deployment)
-		if err != nil || ok != want {
-			t.Fatalf("%s %s = %t %v, want %t", request, deployment, ok, err, want)
+		rates, err := sessioncost.Quote(ctx, tx, "default", sid, thread, "orphan/1", request, deployment)
+		if err != nil || (rates != nil) != want {
+			t.Fatalf("%s %s = %t %v, want %t", request, deployment, rates != nil, err, want)
 		}
 	}
 	quote("original", "serving", true)
@@ -393,9 +393,9 @@ func TestAuthoritativeReceiptWinsBothCompletionOrders(t *testing.T) {
 	defer tx.Rollback(ctx)
 	thread := sessioncost.Thread(sid, "")
 	for _, first := range []string{"brain", "gateway"} {
-		ok, err := sessioncost.Quote(ctx, tx, "default", sid, thread, first, first, "serving")
-		if err != nil || !ok {
-			t.Fatal(ok, err)
+		rates, err := sessioncost.Quote(ctx, tx, "default", sid, thread, first, first, "serving")
+		if err != nil || rates == nil {
+			t.Fatal(rates, err)
 		}
 		brain := func() {
 			t.Helper()

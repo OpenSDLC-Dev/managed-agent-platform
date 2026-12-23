@@ -1449,6 +1449,42 @@ Removing an owner archives every owned key; restoring the owner restores no key.
 Removing a human issuer does not archive keys owned by a service account.
 Compose and Helm pin the published native-only Console image.
 
+#### Organization spending limit
+
+An organization admin can read `GET /admin/v1/spend-limit` with a native browser
+session. Send `PUT /admin/v1/spend-limit` with the same cookie, Origin, CSRF and
+`{"limit_minor":10000}` for a monthly cap of 100 yuan. Use `0` to pause model
+calls until an admin changes the limit, even across monthly resets. Use `null`
+to disable the cap. Disabling the cap preserves settled usage.
+
+The response shows `currency` (CNY), `limit_minor` (whole fen), `settled_cny`
+(exact yuan as a decimal string), `reached` and `resets_at` (the next UTC month).
+The gateway checks the total across all workspaces at admission. At the cap,
+generation and token counting return HTTP 400. Model lists stay available.
+Calls already admitted can finish above the cap.
+
+Set all four per-million token prices in CNY on each deployment before enabling
+the cap. Zero rates are valid. With a cap, the gateway skips incomplete and
+foreign quotes and refuses the call if none qualify. A session with a CNY
+budget follows the same rule. If the first target or a fallback loses its
+quote before dispatch, the gateway tries the next eligible target. Losing a
+quote alone leaves the session budget available for later calls.
+
+Each attempt locks its own rates before dispatch. Settlement uses the model
+usage reported at completion, including session calls and paid deployment
+tests. Token counts, sandbox time and web searches do not add charges to this
+total.
+
+Drain old gateway replicas before relying on the cap. Migration 0086 leaves
+earlier usage unclassified. Only calls with complete CNY quotes recorded by
+updated replicas enter the monthly total, including while the cap is disabled.
+Deleting expired request rows does not lower that total.
+
+In `GET /admin/v1/usage/requests`, `cost_currency` identifies the currency
+recorded at settlement. It is `null` for historical rows, missing usage or
+incomplete prices. Daily sums can combine currencies. Use the spend limit
+endpoint for the monthly CNY total.
+
 #### Gateway model budgets and usage
 
 Organization budgets apply to each public model alias across keys and protocols.
