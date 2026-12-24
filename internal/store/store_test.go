@@ -1901,23 +1901,34 @@ func TestLegacyWorkspaceMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if err := store.MigrateThrough(ctx, pool, "0085_executor_backend.sql"); err != nil {
+	if err := store.MigrateThrough(ctx, pool, "0079_claim_generation.sql"); err != nil {
 		t.Fatal(err)
 	}
 	seedSessionChain(t, pool)
+	// Before 0080 even a nonzero exit with plausible shell output cannot
+	// establish dispatch. Never infer it from the result text.
+	if _, err := pool.Exec(ctx, `INSERT INTO events(id,session_id,seq,type,payload) VALUES
+		('legacy-call','sesn_1',1,'agent.tool_use','{"name":"bash"}'),
+		('legacy-result','sesn_1',2,'agent.tool_result',
+		 '{"tool_use_id":"legacy-call","is_error":true,"content":[{"type":"text","text":"exit code: 1"}]}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateThrough(ctx, pool, "0085_executor_backend.sql"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, `
  INSERT INTO environments(id,name,kind,config) VALUES ('local','local','self_hosted','{"type":"self_hosted"}');
  INSERT INTO sessions(id,agent_id,agent_version,resolved_agent,environment_id)
  SELECT id,'agent_1',1,'{}',CASE WHEN id='worker' THEN 'local' ELSE 'env_1' END
- FROM unnest(ARRAY['read','started','web','worker','pending','denied','saved']) id;
+ FROM unnest(ARRAY['read','started','failed','web','worker','pending','denied','saved']) id;
  INSERT INTO events(id,session_id,seq,type,payload,tool_dispatched)
  SELECT 'call-'||id,id,1,'agent.tool_use',jsonb_build_object('name',
-        CASE id WHEN 'read' THEN 'read' WHEN 'web' THEN 'web_fetch' ELSE 'write' END),
-        id IN ('worker','started')
+        CASE id WHEN 'read' THEN 'read' WHEN 'web' THEN 'web_fetch' WHEN 'failed' THEN 'bash' ELSE 'write' END),
+        id IN ('worker','started','failed')
  FROM sessions WHERE id NOT IN ('sesn_1','saved');
  INSERT INTO events(id,session_id,seq,type,payload)
- SELECT 'result-'||id,id,2,'agent.tool_result',jsonb_build_object('tool_use_id','call-'||id,'is_error',id='denied')
- FROM sessions WHERE id IN ('read','web','denied');
+ SELECT 'result-'||id,id,2,'agent.tool_result',jsonb_build_object('tool_use_id','call-'||id,'is_error',id IN ('denied','failed'))
+ FROM sessions WHERE id IN ('read','web','denied','failed');
  INSERT INTO session_checkpoints(session_id,blob_key,state) VALUES('saved','workspace','ready')`); err != nil {
 		t.Fatal(err)
 	}
@@ -1930,7 +1941,7 @@ func TestLegacyWorkspaceMigration(t *testing.T) {
  bool_and(instance_id IS NULL AND NOT reset_pending AND output_state='current') FROM session_sandbox_instances`).Scan(&ids, &unknown); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(ids, []string{"read", "saved", "started"}) || !unknown {
+	if !slices.Equal(ids, []string{"failed", "read", "saved", "started"}) || !unknown {
 		t.Fatalf("workspaces %v unknown %v", ids, unknown)
 	}
 }

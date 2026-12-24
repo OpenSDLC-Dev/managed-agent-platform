@@ -89,7 +89,9 @@ tests and the reference design commits to.
   false` — the agent's commands cannot inherit any RBAC, because the pod holds no
   ServiceAccount token; the provider drives the cluster with its own credentials,
   not the pod's (`internal/sandbox/k8s/k8s.go`). The pod uses `restartPolicy:
-  Never`. The [executor Role](../deploy/helm/managed-agent-platform/templates/executor-rbac.yaml)
+  Never`. Preserve this policy in admission controllers. A restarted sandbox
+  container can lose its writable layer while keeping the same Pod UID.
+  The [executor Role](../deploy/helm/managed-agent-platform/templates/executor-rbac.yaml)
   allows `create`, `get`, `list` and `delete` on sandbox Pods and `create` on
   `pods/exec`. The reaper lists owned Pods by label (plan 24). To check the
   namespace UID at startup, the executor can also `get` that namespace by name.
@@ -1468,10 +1470,11 @@ the cap. Zero rates are valid. The gateway skips incomplete and foreign
 quotes, including prices that change between routing and dispatch. With both
 limits active, each model in the session roster needs at least one eligible
 target. Runtime and search prices still apply to the session budget.
-If you turn off the organization cap, each session with a CNY budget needs
-complete prices on every eligible target again. A missing model price
-pauses the affected thread and preserves its budget. Restore the prices or
-re-enable the cap, then send a new message to that thread.
+If you turn off the organization cap, the next turn of a session with a CNY
+budget needs complete prices on every eligible target again. A missing price
+pauses the affected thread and preserves its budget. Restore all missing
+prices, or re-enable the cap if every required model still has at least one
+eligible target with a complete CNY price. Then send a new message to that thread.
 
 If the organization has no remaining allowance or no eligible price exists,
 a session gets a `session.error`. The affected thread pauses with
@@ -1489,8 +1492,10 @@ total.
 The gateway saves priced CNY usage in `modelgateway.pending_usage` before
 posting the ledger and rollups. Recovery preserves the price and completion
 time. If the receipt insert fails before commit, the gateway tries the
-ledger directly. A lost commit reply rules out that fallback to avoid double
-billing. An outage before either write succeeds can leave usage unrecorded.
+ledger directly only while the recording context remains active. The gateway
+skips this fallback on cancellation or timeout. It also skips it after a lost
+commit reply to avoid double billing. An outage before either write succeeds
+can leave usage unrecorded.
 Never retry a model call to repair the ledger.
 
 The gateway retries pending receipts at startup and hourly. With an active

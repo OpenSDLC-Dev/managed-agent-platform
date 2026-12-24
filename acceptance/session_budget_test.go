@@ -321,11 +321,43 @@ func testBudgetedGateway(t *testing.T, scenario budgetScenario) {
 		t.Fatalf("resumed %s, calls %d, cost %+v", reason, len(up.recordedCalls()), final.Usage.ListCost)
 	}
 	if scenario == budgetLoseFallback {
+		// The terminal frame can precede the deferred ledger commit. Drain
+		// both handlers before reading the final organization total.
+		f.gw.Close()
 		var ok bool
 		if err := pool.QueryRow(ctx, `SELECT NOT s.budget_price_unknown AND m.cost_cny=0.045
 			FROM sessions s JOIN workspaces w ON w.id=s.workspace_id
 			JOIN modelgateway.monthly_spend m ON m.org_id=w.org_id WHERE s.id=$1`, id).Scan(&ok); err != nil || !ok {
 			t.Fatalf("session and organization did not settle both calls: %v %v", ok, err)
+		}
+	}
+}
+
+// The streaming terminal can arrive before the gateway posts its charge.
+// The next turn tests a settled balance or an interrupted report, so wait
+// for that specific state before changing prices or the limit.
+func (f budgetPlatform) waitForCharge(t *testing.T, id string, pending bool) {
+	t.Helper()
+	query := `SELECT EXISTS (SELECT FROM modelgateway.usage WHERE session_id=$1 AND cost_currency='CNY' AND cost>0)`
+	if pending {
+		query = `SELECT EXISTS (SELECT FROM modelgateway.pending_usage WHERE session_id=$1)`
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var saved bool
+		if err := f.pool.QueryRow(ctx, query, id).Scan(&saved); err != nil {
+			t.Fatal(err)
+		}
+		if saved {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("missing model charge, pending=%v", pending)
+		case <-tick.C:
 		}
 	}
 }
@@ -344,10 +376,11 @@ func TestOrganizationSpendPause(t *testing.T) {
 	const restore = "ALTER TABLE modelgateway.usage DROP CONSTRAINT no_usage"
 	for _, tc := range []struct {
 		name                         string
-		grade, budget                bool
+		grade, budget, queued        bool
 		before, stop, repair, reason string
 	}{
 		{name: "zero", stop: "UPDATE modelgateway.spend_limits SET limit_minor=0", repair: enable, reason: "zero spending limit"},
+		{name: "queued while grading", grade: true, queued: true, stop: "UPDATE modelgateway.spend_limits SET limit_minor=0", repair: enable, reason: "zero spending limit"},
 		{name: "record error", stop: "ALTER TABLE work_items ADD CONSTRAINT no_refusal CHECK (NOT (metadata ? 'spend_refusal_generation')); UPDATE modelgateway.spend_limits SET limit_minor=0", repair: enable, reason: "zero spending limit"},
 		{name: "settled", grade: true, budget: true, stop: "UPDATE modelgateway.spend_limits SET limit_minor=1", repair: enable, reason: "usage limits"},
 		{name: "no price", budget: true, stop: "UPDATE modelgateway.deployments SET price_input=NULL", repair: reprice, reason: "complete CNY price"},
@@ -400,26 +433,9 @@ func TestOrganizationSpendPause(t *testing.T) {
 				send(budgetMessage("begin"))
 			}
 			step(true)
-			if tc.before == outage {
-				// The streaming terminal can arrive before the reporting transaction.
-				wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				tick := time.NewTicker(25 * time.Millisecond)
-				defer tick.Stop()
-				for {
-					var saved bool
-					if err := f.pool.QueryRow(wait, `SELECT EXISTS (SELECT FROM modelgateway.pending_usage WHERE session_id=$1)`, id).Scan(&saved); err != nil {
-						t.Fatal(err)
-					}
-					if saved {
-						break
-					}
-					select {
-					case <-wait.Done():
-						t.Fatal("the completed call left no receipt")
-					case <-tick.C:
-					}
-				}
+			f.waitForCharge(t, id, tc.before == outage)
+			if tc.queued {
+				send(budgetMessage("add a chart"))
 			}
 			if tc.stop != "" {
 				exec(tc.stop)
@@ -446,6 +462,9 @@ func TestOrganizationSpendPause(t *testing.T) {
 					notice := ev.AsSessionError().Error
 					if notice.Type != "model_request_failed_error" || notice.RetryStatus.Type != "exhausted" || !strings.Contains(notice.Message, tc.reason) {
 						t.Fatalf("wrong refusal: %s", ev.RawJSON())
+					}
+					if tc.grade && strings.Contains(notice.Message, "will process it with your next message") != tc.queued {
+						t.Fatalf("queued=%v, notice=%s", tc.queued, notice.Message)
 					}
 					notices++
 				case "span.outcome_evaluation_start":
@@ -475,7 +494,7 @@ func TestOrganizationSpendPause(t *testing.T) {
 				f.call("POST", path, map[string]any{"budget": sessionLimit("60")}, 200)
 			}
 			step(false)
-			send(budgetMessage("continue"))
+			send(budgetMessage("continue the report"))
 			step(true)
 			want := 2
 			if tc.grade {
@@ -512,8 +531,16 @@ func TestOrganizationSpendPause(t *testing.T) {
 					t.Fatalf("session budget after recovery: %v %v", intact, err)
 				}
 			}
-			if len(f.up.recordedCalls()) != want {
-				t.Fatalf("calls after recovery=%d, want %d", len(f.up.recordedCalls()), want)
+			calls := f.up.recordedCalls()
+			if len(calls) != want {
+				t.Fatalf("calls after recovery=%d, want %d", len(calls), want)
+			}
+			if tc.queued {
+				body := calls[1].Body
+				if strings.Count(body, "add a chart") != 1 || strings.Count(body, "continue the report") != 1 ||
+					strings.Index(body, "add a chart") > strings.Index(body, "continue the report") {
+					t.Fatal("expected both messages once, in order, on the resumed turn")
+				}
 			}
 		})
 	}

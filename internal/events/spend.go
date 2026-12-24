@@ -17,12 +17,13 @@ func (l *Log) PauseForSpend(ctx context.Context, tx pgx.Tx, sid, tid domain.ID, 
 	if err != nil {
 		return nil, err
 	}
-	if err := setToolPause(ctx, tx, sid, tid, true); err != nil {
-		return nil, err
-	}
 	instruction := "Send a new message to this thread to continue."
 	if tid != "" {
 		instruction = "Send a new message with session_thread_id " + tid.String() + " to continue."
+	}
+	instruction, err = pauseForMessage(ctx, tx, sid, tid, instruction)
+	if err != nil {
+		return nil, err
 	}
 	notice := NewEvent{Type: domain.EventSessionError, ThreadID: tid, CrossPosted: tid != "", Payload: mustJSON(map[string]any{"error": map[string]any{
 		"type": "model_request_failed_error", "retry_status": map[string]string{"type": "exhausted"},
