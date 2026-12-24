@@ -31,6 +31,7 @@ func organizationPermissions(s login.Session) []accountPermission {
 		permission("workspaces:archive", admin),
 		permission("gateway:view", s.Role.AtLeast(identity.RoleDeveloper)),
 		permission("gateway:manage", admin),
+		permission("spend_limit:manage", admin),
 		permission("organization_usage:view", s.Role.CanReadOrganizationUsage()),
 	}
 }

@@ -266,7 +266,8 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	case proto == profile.OpenAI:
 		bad = chatStreamOptions(top)
 	}
-	if bad != nil && path != "/v1/messages/count_tokens" {
+	count := path == "/v1/messages/count_tokens"
+	if bad != nil && !count {
 		writeError(w, r, bad)
 		return
 	}
@@ -295,6 +296,12 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		writeError(w, r, &apiError{http.StatusServiceUnavailable, "api_error", msg})
 		return
 	}
+	delegated := c.delegated && rt.kind == store.KindChat && !count
+	requireCNY, spendErr := h.withinSpend(r, c.workspaceID)
+	if spendErr != nil {
+		writeError(w, r, h.spendRefusal(w, r, c, delegated, spendErr))
+		return
+	}
 	// An attempt on another protocol converts the request (convert): a
 	// count has no Chat Completions or Gemini counterpart, so it is the
 	// passthrough attempts' to make, and a request a conversion cannot carry
@@ -304,7 +311,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	var asChat, asMessages map[string]json.RawMessage
 	switch passing := passingThrough(attempts, proto); {
 	case len(passing) == len(attempts):
-	case path == "/v1/messages/count_tokens":
+	case count:
 		if len(passing) == 0 {
 			writeError(w, r, notFound("model %s has no upstream that counts tokens", model))
 			return
@@ -349,13 +356,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		}
 		attempts = kept
 	}
-	// A deployment whose vendor would ignore what the request asks for is
-	// skipped; a count is made all the same where every one would, since
-	// what a vendor ignores leaves the count unchanged. The profiles' hooks
-	// read chat requests: what an embeddings or rerank upstream ignores
-	// shows in its answer — a vector's length, a result's count.
+	// For generation, only a deployment honoring the request can
+	// supply a usable price. The profiles' hooks read chat requests.
 	kept, ignored := attempts, []string(nil)
-	if rt.kind == store.KindChat {
+	if rt.kind == store.KindChat && !count {
 		kept, ignored = honoring(attempts, top, asChat, asMessages)
 	}
 	switch {
@@ -365,7 +369,6 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 				"alias", a.Name, "fields", strings.Join(ignored, ","), "attempts", len(attempts)-len(kept))
 		}
 		attempts = kept
-	case path == "/v1/messages/count_tokens":
 	case len(ignored) == 1:
 		writeError(w, r, invalid("%s: every upstream of model %s ignores it", named(ignored[0]), model))
 		return
@@ -375,6 +378,21 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		}
 		writeError(w, r, invalid("every upstream of model %s ignores one of %s", model, strings.Join(ignored, ", ")))
 		return
+	}
+	if requireCNY {
+		attempts, spendErr = h.pricedAttempts(r, attempts)
+		if spendErr != nil {
+			writeError(w, r, h.spendRefusal(w, r, c, delegated, spendErr))
+			return
+		}
+	}
+	// For counting, generation options are only a preference. Apply
+	// it among the eligible native targets so an unpriced route cannot
+	// hide one that can count the same input.
+	if count {
+		if preferred, _ := honoring(attempts, top, nil, nil); len(preferred) > 0 {
+			attempts = preferred
+		}
 	}
 	// A session id the ledger cannot hold — longer than its index takes, or
 	// not UTF-8, which net/http admits in a header and Postgres refuses in
@@ -408,7 +426,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		asMessages:        asMessages,
 		alias:             model,
 		path:              path,
-		stream:            path != "/v1/messages/count_tokens" && streams,
+		stream:            !count && streams,
 		resp:              resp,
 		start:             start,
 		out:               out,
@@ -449,19 +467,37 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		if n > 0 && !h.backoff(r.Context(), n) {
 			break
 		}
-		n++
-		if c.delegated && rt.kind == store.KindChat && path != "/v1/messages/count_tokens" {
-			allowed, err := h.cfg.Store.AdmitSessionAttempt(r.Context(), c.sessionCall(), requestID(r), at.Deployment.ID)
-			if err != nil {
-				out.reject(w, r, internal(r, "session budget admission failed", err))
-				return
-			}
-			if !allowed {
-				out.reject(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
-				return
-			}
-			out.sessionQuoted = true
+		// Quote after backoff. Each retry or fallback can serve a different
+		// price from the one seen when the routing plan was filtered.
+		var quote *store.PriceQuote
+		var err error
+		if delegated {
+			quote, err = h.cfg.Store.AdmitSessionAttempt(r.Context(), c.sessionCall(), requestID(r), at.Deployment.ID, requireCNY)
+		} else {
+			quote, err = h.quoteDeployment(r, at.Deployment.ID, requireCNY)
 		}
+		if errors.Is(err, store.ErrUnpriced) {
+			if requireCNY {
+				continue
+			}
+			// A session budget alone requires every target to be priced.
+			refusal := invalid("The session budget requires a complete CNY price for every eligible deployment.")
+			if last == nil {
+				refusal = h.spendRefusal(w, r, c, delegated, refusal)
+			}
+			out.reject(w, r, refusal)
+			return
+		}
+		if err != nil {
+			out.reject(w, r, internal(r, "model price admission failed", err))
+			return
+		}
+		if quote == nil {
+			out.reject(w, r, invalid("Session budget reached or the serving deployment has no eligible price"))
+			return
+		}
+		out.quote, out.sessionQuoted = quote, delegated
+		n++
 		f, retry := h.tracedAttempt(w, r, call, at, strip)
 		if f == nil {
 			return
@@ -480,6 +516,10 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		}
 		slog.InfoContext(r.Context(), "modelgateway: attempt failed", "alias", a.Name,
 			"deployment", at.Deployment.ID, "credential", at.Credential.ID, "status", f.status, "error", f.err)
+	}
+	if last == nil {
+		out.reject(w, r, h.spendRefusal(w, r, c, delegated, invalid(missingSpendPrice)))
+		return
 	}
 	call.fail(w, r, last)
 }

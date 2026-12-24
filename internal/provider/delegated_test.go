@@ -1,10 +1,15 @@
 package provider_test
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/openai"
 )
 
 func TestDelegatedRouteUsesOnlyTheCurrentClaim(t *testing.T) {
@@ -64,5 +69,34 @@ func TestDelegatedRouteRefusesStaticCredentials(t *testing.T) {
 		if _, err := provider.NewRegistry([]provider.Route{{Model: "*", Config: cfg}}, factories); err == nil {
 			t.Error("accepted a delegated route with static auth")
 		}
+	}
+}
+
+func TestSpendRefusalRequiresDelegatedGateway(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Should-Retry", "false")
+		w.Header().Set(provider.SpendRefusalHeader, "work/7")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"limit for private-token"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	for protocol, newProvider := range map[string]provider.Factory{"anthropic": anthropic.New, "openai": openai.New} {
+		t.Run(protocol, func(t *testing.T) {
+			for _, delegated := range []bool{false, true} {
+				p, err := newProvider(provider.Config{Protocol: protocol, Model: "meter", APIKey: "private-token", BaseURL: srv.URL, DelegatedInference: delegated})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = p.Generate(t.Context(), provider.Request{Messages: []provider.Message{{Role: "user", Content: []byte(`"hello"`)}}})
+				var refusal *provider.SpendRefusal
+				if err == nil || errors.As(err, &refusal) != delegated || strings.Contains(err.Error(), "private-token") {
+					t.Fatalf("delegated=%v unexpected response: %v", delegated, err)
+				}
+				if delegated && (refusal.CallID != "work/7" || !strings.HasPrefix(refusal.Message, "limit for ")) {
+					t.Fatalf("unexpected refusal %+v", refusal)
+				}
+			}
+		})
 	}
 }

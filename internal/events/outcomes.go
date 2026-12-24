@@ -161,6 +161,25 @@ func RubricSnapshotKey(outcomeID domain.ID) string {
 	return "outcomes/" + outcomeID.String() + "/rubric"
 }
 
+// The session lock separates messages already accepted from the new message
+// that can wake the thread. Leave consumption to the next model request.
+func pauseForMessage(ctx context.Context, tx pgx.Tx, sid, tid domain.ID, instruction string) (string, error) {
+	if err := setToolPause(ctx, tx, sid, tid, true); err != nil {
+		return "", err
+	}
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM events
+		WHERE workspace_id=$1 AND session_id=$2 AND thread_id IS NOT DISTINCT FROM $3
+		  AND type='user.message' AND processed_at IS NULL)`,
+		workspace.ID(ctx), sid, nullableID(tid)).Scan(&pending); err != nil {
+		return "", err
+	}
+	if pending {
+		instruction = "We received your input and will process it with your next message. " + instruction
+	}
+	return instruction, nil
+}
+
 // PauseGradingAfterReset leaves the outcome open without a verdict, as
 // for a failed grading call. Only a new message can wake the primary.
 // The caller holds the session lock and settles the harvest in this tx.
@@ -171,12 +190,13 @@ func (l *Log) PauseGradingAfterReset(ctx context.Context, tx pgx.Tx, sid, outcom
 	if err != nil {
 		return nil, err
 	}
-	if err := setToolPause(ctx, tx, sid, "", true); err != nil {
+	instruction, err := pauseForMessage(ctx, tx, sid, "", "Send a new message to continue.")
+	if err != nil {
 		return nil, err
 	}
 	notice := NewEvent{Type: domain.EventSessionError, Payload: mustJSON(map[string]any{"error": map[string]any{
 		"type": "unknown_error", "retry_status": map[string]string{"type": "exhausted"},
-		"message": "The sandbox workspace was reset. Grading is paused until a fresh output snapshot is available. Earlier downloads may be out of date. Send a new message to continue.",
+		"message": "The sandbox workspace was reset. Grading is paused until a fresh output snapshot is available. Earlier downloads may be out of date. " + instruction,
 	}})}
 	_, err = l.AppendInTx(ctx, tx, sid, append([]NewEvent{notice}, status...), AppendOptions{
 		SetStatus: moved,

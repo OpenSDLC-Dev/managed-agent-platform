@@ -96,6 +96,7 @@ func (d Defaults) New(cfg provider.Config) (provider.Provider, error) {
 	}
 	client := sdk.NewClient(opts...)
 	return &anthropicProvider{
+		delegated:            cfg.DelegatedInference,
 		defaults:             d,
 		client:               client,
 		model:                cfg.Model,
@@ -107,9 +108,10 @@ func (d Defaults) New(cfg provider.Config) (provider.Provider, error) {
 }
 
 type anthropicProvider struct {
-	defaults Defaults
-	client   sdk.Client
-	model    string
+	delegated bool
+	defaults  Defaults
+	client    sdk.Client
+	model     string
 	// stall is how long this endpoint may say nothing before the turn is
 	// abandoned; zero takes provider.DefaultStallTimeout.
 	stall time.Duration
@@ -258,8 +260,14 @@ func (p *anthropicProvider) requestError(err error) error {
 	var body struct {
 		Error struct{ Message string } `json:"error"`
 	}
-	if errors.As(err, &apiErr) && json.Unmarshal([]byte(apiErr.RawJSON()), &body) == nil && body.Error.Message != "" {
-		return responseError{safe, p.redact.String(body.Error.Message)}
+	if errors.As(err, &apiErr) {
+		raw := []byte(apiErr.RawJSON())
+		if refusal := provider.ReadSpendRefusal(p.delegated, apiErr.Response, raw, p.redact); refusal != nil {
+			return refusal
+		}
+		if json.Unmarshal(raw, &body) == nil && body.Error.Message != "" {
+			return responseError{safe, p.redact.String(body.Error.Message)}
+		}
 	}
 	return safe
 }

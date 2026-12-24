@@ -40,6 +40,8 @@
 //	DELETE /admin/v1/aliases/{name...}                  delete
 //	GET    /admin/v1/rate_limits                       list organization limits
 //	POST   /admin/v1/rate_limits/{model...}           replace organization limits
+//	GET    /admin/v1/spend-limit                       organization monthly spend and cap
+//	PUT    /admin/v1/spend-limit                       replace or disable the cap
 //	GET    /admin/v1/usage/daily                        rollups per UTC day, principal, alias and deployment
 //	GET    /admin/v1/usage/requests                     the ledger, a page at a time
 //
@@ -111,6 +113,7 @@ func New(cfg Config) (http.Handler, error) {
 
 func (h *handler) routes() {
 	read, write := identity.RoleDeveloper, identity.RoleAdmin
+	h.route("/admin/v1/spend-limit", ep("GET", write, h.getSpendLimit), ep("PUT", write, h.setSpendLimit))
 	h.route("/admin/v1/session-tariff", ep("GET", read, h.getSessionTariff), ep("PUT", write, h.setSessionTariff))
 	h.route("/admin/v1/profiles", ep("GET", read, h.listProfiles))
 	h.route("/admin/v1/profiles/{name}", ep("GET", read, h.getProfile))

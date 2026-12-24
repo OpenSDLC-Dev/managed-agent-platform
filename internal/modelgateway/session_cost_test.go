@@ -30,8 +30,8 @@ func TestLeaseExpiresWhileWaitingForSessionBillingLock(t *testing.T) {
 	}
 	finished := make(chan result, 1)
 	go func() {
-		ok, err := e.s.AdmitSessionAttempt(ctx, store.SessionCall{Workspace: "default", Session: item.SessionID.String(), Work: item.ID.String(), Generation: item.InferenceGeneration}, "waiting", dep.ID)
-		finished <- result{ok, err}
+		quote, err := e.s.AdmitSessionAttempt(ctx, store.SessionCall{Workspace: "default", Session: item.SessionID.String(), Work: item.ID.String(), Generation: item.InferenceGeneration}, "waiting", dep.ID, false)
+		finished <- result{quote != nil, err}
 	}()
 	poll := time.NewTicker(5 * time.Millisecond)
 	defer poll.Stop()
@@ -211,21 +211,41 @@ func TestTwoAdmittedThreadsFinishAcrossTheSharedBudget(t *testing.T) {
 
 func TestSessionBudgetRefusalSettlesOnlyAdmittedAttempts(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		attempts int
+		name         string
+		attempts     int
+		storageFault bool
 	}{
-		{"before_first_attempt", 0},
-		{"after_overload", 1},
+		{"before_first_attempt", 0, false},
+		{"after_overload", 1, false},
+		{"after_two_overloads", 2, false},
+		{"failed_first_quote", 0, true},
+		{"failed_fallback_quote", 1, true},
+		{"failed_third_quote", 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
-			const withdraw = `UPDATE modelgateway.deployments SET price_input=NULL WHERE upstream_model=$1`
-			up := newFake(t, func(w http.ResponseWriter, r *http.Request, c fakeCall) {
-				if c.Model != "primary" {
-					t.Errorf("unexpected deployment %s", c.Model)
+			models := []string{"primary", "secondary", "last"}
+			lastAdmitted := ""
+			if tc.attempts > 0 {
+				lastAdmitted = models[tc.attempts-1]
+			}
+			refuse := func(ctx context.Context, model string) {
+				if tc.storageFault {
+					// Fail the next quote without invalidating a previous quote.
+					// Settlement can still mark that existing entry as settled.
+					if _, err := e.pool.Exec(ctx, `ALTER TABLE session_cost_entries
+            ADD CONSTRAINT fail_quote CHECK (kind <> 'model' OR settled) NOT VALID`); err != nil {
+						t.Errorf("install quote failure: %v", err)
+					}
+					return
 				}
-				if tag, err := e.pool.Exec(r.Context(), withdraw, "backup"); err != nil || tag.RowsAffected() != 1 {
-					t.Errorf("withdraw backup price: %v %v", tag, err)
+				if tag, err := e.pool.Exec(ctx, `UPDATE modelgateway.deployments SET price_input=NULL WHERE upstream_model=$1`, model); err != nil || tag.RowsAffected() != 1 {
+					t.Errorf("withdraw %s price: %v %v", model, tag, err)
+				}
+			}
+			up := newFake(t, func(w http.ResponseWriter, r *http.Request, c fakeCall) {
+				if c.Model == lastAdmitted {
+					refuse(r.Context(), models[tc.attempts])
 				}
 				writeBody(w, 529, `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`)
 			})
@@ -235,18 +255,33 @@ func TestSessionBudgetRefusalSettlesOnlyAdmittedAttempts(t *testing.T) {
 				d.PriceCurrency = "CNY"
 				d.Prices = store.Prices{Input: priced(1), Output: priced(1), CacheRead: priced(0), CacheWrite: priced(0)}
 			}
-			e.alias("meter", target(e.deployment(p, "primary", price), 0), target(e.deployment(p, "backup", price), 1))
+			var targets []store.Target
+			for i, model := range models {
+				targets = append(targets, target(e.deployment(p, model, price), i))
+			}
+			e.alias("meter", targets...)
 			q, it := e.delegated("principal_pgtest")
 			_, err := e.pool.Exec(e.ctx, `UPDATE sessions SET budget_minor='100' WHERE id=$1`, it.SessionID)
 			e.must(err)
+			status, errType := http.StatusBadRequest, "invalid_request_error"
+			if tc.storageFault {
+				limit := int64(100)
+				_, err := e.s.SetSpendLimit(e.ctx, &limit, nil)
+				e.must(err)
+				status, errType = http.StatusInternalServerError, "api_error"
+			}
 			e.start()
 			if tc.attempts == 0 {
-				_, err := e.pool.Exec(e.ctx, withdraw, "primary")
-				e.must(err)
+				refuse(e.ctx, models[0])
 			}
 			res, raw := e.do("POST", "/v1/messages", `{"model":"meter","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`, map[string]string{"x-api-key": it.InferenceToken})
-			if res.StatusCode != http.StatusBadRequest || len(up.recorded()) != tc.attempts {
+			if res.StatusCode != status || len(up.recorded()) != tc.attempts || strings.Contains(string(raw), "fail_quote") {
 				t.Fatalf("status %d, attempts %d, response %s", res.StatusCode, len(up.recorded()), raw)
+			}
+			for i, call := range up.recorded() {
+				if call.Model != models[i] {
+					t.Errorf("attempt %d used %q, want %q", i+1, call.Model, models[i])
+				}
 			}
 			rows := e.ledger()
 			if len(rows) != 1 {
@@ -254,7 +289,7 @@ func TestSessionBudgetRefusalSettlesOnlyAdmittedAttempts(t *testing.T) {
 			}
 			u := rows[0]
 			if u.RequestID != res.Header.Get("request-id") || u.SessionID != it.SessionID.String() ||
-				u.Status != res.StatusCode || u.ErrorType != "invalid_request_error" || u.Tokens != nil || u.Cost != nil {
+				u.Status != res.StatusCode || u.ErrorType != errType || u.Tokens != nil || u.Cost != nil {
 				t.Errorf("gateway recorded the wrong refusal: %+v", u)
 			}
 			days, _, err := e.s.ListDailyUsage(e.ctx, store.UsageFilter{PrincipalID: "principal_pgtest"}, u.CreatedAt, u.CreatedAt, 10)
@@ -264,16 +299,21 @@ func TestSessionBudgetRefusalSettlesOnlyAdmittedAttempts(t *testing.T) {
 			}
 			e.must(q.Complete(e.ctx, e.pool, it))
 
-			// The 529 had no usage. Only that call can contribute an unknown cost.
+			// Each 529 omitted usage. The request has at most one receipt,
+			// priced at the last deployment that actually received it.
 			var entries, settled, unknown int
 			var orphan, unpriced bool
 			e.must(e.pool.QueryRow(e.ctx, `SELECT count(*), count(*) FILTER (
-        WHERE settled AND rates->>'model'='primary' AND quantities IS NULL AND units IS NULL)
-        FROM session_cost_entries WHERE session_id=$1 AND kind='model'`, it.SessionID).Scan(&entries, &settled))
+        WHERE settled AND rates->>'model'=$2 AND quantities IS NULL AND units IS NULL)
+        FROM session_cost_entries WHERE session_id=$1 AND kind='model'`, it.SessionID, lastAdmitted).Scan(&entries, &settled))
 			e.must(e.pool.QueryRow(e.ctx, `SELECT budget_price_unknown, session_cost_has_orphan(id,''),
         COALESCE((SELECT unknown_count FROM session_cost_totals WHERE session_id=$1 AND scope_thread=''),0)
         FROM sessions WHERE id=$1`, it.SessionID).Scan(&unpriced, &orphan, &unknown))
-			if entries != tc.attempts || settled != tc.attempts || unknown != tc.attempts || orphan || !unpriced {
+			// A missing price before any attempt pauses the thread without
+			// making its budget permanently unpriceable.
+			wantUnpriced := !tc.storageFault && tc.attempts > 0
+			want := min(tc.attempts, 1)
+			if entries != want || settled != want || unknown != want || orphan || unpriced != wantUnpriced {
 				t.Errorf("attempts=%d entries=%d settled=%d unknown=%d orphan=%t unpriced=%t", tc.attempts, entries, settled, unknown, orphan, unpriced)
 			}
 		})

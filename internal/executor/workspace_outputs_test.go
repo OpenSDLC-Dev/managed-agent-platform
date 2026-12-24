@@ -128,6 +128,43 @@ func TestWorkspaceResetHoldsDownloads(t *testing.T) {
 	}
 }
 
+func TestWorkspaceResetAcknowledgesQueuedInput(t *testing.T) {
+	ctx := fixtureWorkspace(t.Context())
+	for _, queued := range []bool{false, true} {
+		h, _, checkReport := lostReport(t)
+		h.seedOutcome(t, domain.OutcomeResultEvaluating)
+		h.enqueueHarvest(t)
+		want := 0
+		if queued {
+			h.sendLookupEvent(t, `{"type":"user.message","content":[{"type":"text","text":"also add a chart"}]}`)
+			want++
+		}
+		h.stepOnce(t)
+		checkReport()
+		notices := h.sessionErrors(t)
+		if len(notices) != 1 || strings.Contains(string(notices[0].Body), "will process it with your next message") != queued {
+			t.Fatalf("queued=%v, notices=%v", queued, notices)
+		}
+		check := func(paused bool, turns int) {
+			t.Helper()
+			var waiting bool
+			var pending int
+			err := h.pool.QueryRow(ctx, `SELECT t.awaiting_tool_message,
+				(SELECT count(*) FROM events WHERE session_id=s.id AND type='user.message' AND processed_at IS NULL)
+				FROM sessions s JOIN session_threads t ON t.session_id=s.id
+				WHERE s.id=$1 AND s.outcome_evaluations->0->>'result'='running'`, h.sid).Scan(&waiting, &pending)
+			if err != nil || waiting != paused || pending != want || h.liveOf(t, queue.ModelTurn) != turns {
+				t.Fatalf("pending=%d want=%d paused=%v turns=%d err=%v", pending, want, waiting, h.liveOf(t, queue.ModelTurn), err)
+			}
+		}
+		check(true, 0)
+		h.sendLookupEvent(t, `{"type":"user.message","content":[{"type":"text","text":"rebuild the report"}]}`)
+		want++
+		check(false, 1)
+		checkReport()
+	}
+}
+
 func TestWorkspaceGradingLeaseTransfer(t *testing.T) {
 	ctx := fixtureWorkspace(t.Context())
 	h, sb, checkReport := lostReport(t)

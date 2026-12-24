@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -14,11 +15,15 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/catalog"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/profile"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sessioncost"
+	"github.com/jackc/pgx/v5"
 )
 
 // outcome is what one admitted request reports to the ledger, filled in as
 // it is served.
 type outcome struct {
+	quote         *store.PriceQuote
 	sessionQuoted bool
 	finishReceipt func(*store.Tokens, bool) error
 	completeUsage bool
@@ -53,7 +58,7 @@ const recordTimeout = 10 * time.Second
 // its caller's leaving does not end, so a request whose caller left is
 // recorded all the same. The write follows the answer's last byte but comes
 // before net/http ends the response, so a caller waits on it the time one
-// insert takes; in return a replica shutting down records every request that
+// settlement takes. A replica shutting down records every request that
 // ends within its shutdown's grace (cmd/modelgateway) — one still running
 // when the grace runs out is cut off unrecorded. The write bound is lifted while the ledger is
 // written — nothing goes to the caller then, and an HTTP/2 stream whose
@@ -67,18 +72,18 @@ func (h *handler) record(w http.ResponseWriter, r *http.Request, c caller, alias
 	_ = rc.SetWriteDeadline(time.Time{})
 	defer func() { _ = rc.SetWriteDeadline(time.Now().Add(time.Duration(writeStall.Load()))) }()
 	u := store.Usage{
-		WorkspaceID: c.workspaceID, RequestID: requestID(r), APIKeyID: c.keyID, PrincipalID: c.principalID, Model: ledgerText(model), Alias: alias,
+		Quote: out.quote, WorkspaceID: c.workspaceID, RequestID: requestID(r), APIKeyID: c.keyID, PrincipalID: c.principalID, Model: ledgerText(model), Alias: alias,
 		SessionID: r.Header.Get(SessionHeader), Protocol: string(proto), Endpoint: routes[path].endpoint,
 		Status: out.status, ErrorType: ledgerText(out.errType), Tokens: out.tokens, Latency: time.Since(start), TTFT: out.ttft,
 	}
 	if out.at != nil {
 		u.DeploymentID, u.CredentialID = out.at.Deployment.ID, out.at.Credential.ID
 	}
+	if err := out.settleSession(false); err != nil {
+		slog.ErrorContext(r.Context(), "modelgateway: session settlement failed", "request_id", u.RequestID, "error", err)
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
 	defer cancel()
-	if err := out.settleSession(false); err != nil {
-		slog.ErrorContext(ctx, "modelgateway: session settlement failed", "request_id", u.RequestID, "error", err)
-	}
 	cost, err := h.cfg.Store.RecordUsage(ctx, u)
 	if err != nil {
 		slog.ErrorContext(ctx, "modelgateway: usage could not be recorded", "request_id", u.RequestID,
@@ -267,4 +272,97 @@ func errorTypeOf(b []byte, status int) string {
 		}
 	}
 	return "api_error"
+}
+
+const missingSpendPrice = "The organization spending limit requires a complete CNY price for the serving deployment."
+
+// Apply the organization's settled spend before the upstream protocol and
+// capability filters. In-flight calls can finish above the cap.
+func (h *handler) withinSpend(r *http.Request, space string) (bool, *apiError) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+	defer cancel()
+	v, err := h.cfg.Store.SpendLimit(ctx, space)
+	if err != nil {
+		return false, internal(r, "monthly spend check failed", err)
+	}
+	if v.LimitMinor != nil && !v.Reached {
+		// Reconcile completed calls before admitting another one. Only a
+		// capped organization depends on this write path for admission.
+		// Leave time to recheck the limit even if recovery times out. An
+		// administrator may have disabled it while the ledger was blocked.
+		recovery, stop := context.WithTimeout(ctx, recordTimeout/2)
+		settlementErr := h.cfg.Store.SettlePendingUsage(recovery, space)
+		stop()
+		v, err = h.cfg.Store.SpendLimit(ctx, space)
+		if err != nil {
+			return false, internal(r, "monthly spend check failed", err)
+		}
+		if settlementErr != nil && v.LimitMinor != nil {
+			slog.ErrorContext(ctx, "modelgateway: monthly spend settlement pending", "error", settlementErr)
+			return false, invalid("The organization spending limit cannot be checked while model usage is pending settlement. Try again after settlement succeeds.")
+		}
+	}
+	if v.Reached {
+		if v.LimitMinor != nil && *v.LimitMinor == 0 {
+			return false, invalid("Your organization has paused model requests with a zero spending limit. Ask an organization administrator to change the limit. Monthly usage resets on %s at 00:00 UTC.", v.ResetsAt.Format(time.DateOnly))
+		}
+		return false, invalid("You have reached your specified organization API usage limits. You will regain access on %s at 00:00 UTC.", v.ResetsAt.Format(time.DateOnly))
+	}
+	return v.LimitMinor != nil, nil
+}
+
+// Only a deployment that can carry this request can supply a usable price.
+// Dispatch checks the selected quote again after backoff and lock waits.
+func (h *handler) pricedAttempts(r *http.Request, attempts []catalog.Attempt) ([]catalog.Attempt, *apiError) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+	defer cancel()
+	ids := make([]string, 0, len(attempts))
+	for _, at := range attempts {
+		ids = append(ids, at.Deployment.ID)
+	}
+	prices, err := h.cfg.Store.PricedDeployments(ctx, ids)
+	if err != nil {
+		return nil, internal(r, "model pricing check failed", err)
+	}
+	kept := attempts[:0]
+	for _, at := range attempts {
+		if prices[at.Deployment.ID] {
+			kept = append(kept, at)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, invalid(missingSpendPrice)
+	}
+	return kept, nil
+}
+
+// Only a local refusal before the first attempt can certify zero usage.
+// A provider can return the same error text after a billable call.
+func (h *handler) spendRefusal(w http.ResponseWriter, r *http.Request, c caller, delegated bool, refusal *apiError) *apiError {
+	if refusal.status != http.StatusBadRequest {
+		return refusal
+	}
+	if delegated {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+		defer cancel()
+		if err := h.cfg.Store.RecordSpendRefusal(ctx, c.sessionCall(), refusal.msg); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return internal(r, "spending limit refusal lost its claim", err)
+			}
+			// Preserve the original refusal over this authenticated hop. The
+			// brain rechecks the claim and any reservation before trusting it.
+			slog.ErrorContext(ctx, "modelgateway: recording spending limit refusal failed", "error", err)
+			w.Header().Set(provider.SpendRefusalHeader, sessioncost.CallID(c.workID, c.generation))
+		}
+	}
+	w.Header().Set("x-should-retry", "false")
+	return refusal
+}
+
+// A public request can outlive a disconnected client. Bound this read
+// independently just like the ledger write.
+func (h *handler) quoteDeployment(r *http.Request, dep string, requireCNY bool) (*store.PriceQuote, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), recordTimeout)
+	defer cancel()
+	return h.cfg.Store.QuoteDeployment(ctx, dep, requireCNY)
 }
