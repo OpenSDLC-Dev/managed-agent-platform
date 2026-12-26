@@ -1230,41 +1230,62 @@ func TestProvisionRefusesUngatedReshapeIntact(t *testing.T) {
 	}
 }
 
-// TestProvisionFailsClosedOnMispairedRaceWinner: losing the sandbox create race
-// (409) to a winner that is NOT networked through this session's gate must fail
-// closed — the winner is never adopted with the wrong egress path. (The next
-// provision's adoption removes and rebuilds the stale winner.)
+// A delayed race winner must receive the same admission checks as a
+// container visible on the first inspect. Only the caller can migrate it.
 func TestProvisionFailsClosedOnMispairedRaceWinner(t *testing.T) {
-	m := &fakeMinter{token: "gtk_test"}
-	s := gatedSpec(m)
-	gateName, sbName := "map-gate-"+string(s.SessionID), "map-"+string(s.SessionID)
-
-	sbInspects := 0
-	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/json"):
-			switch inspectRef(r.URL.Path) {
-			case gateName:
-				io.WriteString(w, healthJSON("gate1", "healthy", s, true))
-			case sbName:
-				sbInspects++
-				if sbInspects == 1 {
-					http.Error(w, `{"message":"No such container: x"}`, http.StatusNotFound)
-					return
-				}
-				io.WriteString(w, sandboxJSON("sbWinner", s, "bridge")) // wrong egress path
-			default:
-				t.Errorf("unexpected inspect %q", inspectRef(r.URL.Path))
+	for _, tc := range []struct {
+		name, mode      string
+		legacy, ungated bool
+	}{
+		{name: "bridge", mode: "bridge"},
+		{name: "stale gate", mode: "container:old"},
+		{name: "legacy gate", mode: "container:old", legacy: true},
+		{name: "gate no longer requested", mode: "container:old", ungated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &fakeMinter{token: "gtk_test"}
+			s := gatedSpec(m)
+			if tc.ungated {
+				s.Gate = nil
 			}
-		case r.URL.Path == "/containers/create":
-			http.Error(w, `{"message":"Conflict"}`, http.StatusConflict)
-		default:
-			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		}
-	})
-
-	if _, err := p.Provision(context.Background(), s); err == nil {
-		t.Fatal("provision adopted a race winner that is not paired with the gate")
+			s.GateTokenRetirer = m
+			winner := sandboxJSON("sbWinner", s, tc.mode)
+			if tc.legacy {
+				winner = strings.Replace(winner, uidguard.Path, "/bin/sh", 1)
+			}
+			gateName, sbName := "map-gate-"+string(s.SessionID), "map-"+string(s.SessionID)
+			inspects, creates := 0, 0
+			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+					switch inspectRef(r.URL.Path) {
+					case gateName:
+						io.WriteString(w, healthJSON("gate1", "healthy", s, true))
+					case sbName:
+						inspects++
+						if inspects <= 2 {
+							http.Error(w, `{"message":"No such container"}`, http.StatusNotFound)
+							return
+						}
+						io.WriteString(w, winner)
+					default:
+						t.Errorf("unexpected inspect %q", inspectRef(r.URL.Path))
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+					creates++
+					http.Error(w, `{"message":"Conflict"}`, http.StatusConflict)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+			})
+			sb, err := p.Provision(context.Background(), s)
+			if sb != nil || !errors.Is(err, sandbox.ErrSpecMismatch) || errors.Is(err, sandbox.ErrGateShapeMismatch) != !tc.legacy {
+				t.Errorf("provision = (%v, %v), want intact refusal with migration allowed = %t", sb, err, !tc.legacy)
+			}
+			if inspects != 3 || creates != 1 || m.generated != 0 || len(m.persisted)+len(m.revoked)+len(m.scopedRevokes) != 0 {
+				t.Errorf("inspects = %d, creates = %d, minter = %+v", inspects, creates, m)
+			}
+		})
 	}
 }
 

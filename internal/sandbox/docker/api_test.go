@@ -520,8 +520,8 @@ func TestProvisionAdoptsAMatchingLimitedContainer(t *testing.T) {
 	}
 }
 
-// The create race has its own adoption path, and the winner is only presumed to
-// be a peer executor. Check the label there too.
+// A create conflict alone does not establish ownership. Check the label even
+// when the winner appears after a delay.
 func TestProvisionRefusesToAdoptAnUnownedRaceWinner(t *testing.T) {
 	var inspects int
 	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
