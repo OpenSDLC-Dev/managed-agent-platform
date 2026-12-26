@@ -264,6 +264,20 @@ func TestAnMCPServerURLWithAUnicodeHostIsRefused(t *testing.T) {
 	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error",
 		"session.agent.config.mcp_servers.0.url: must be a valid URI")
 
+	// The captures only put the URL first. Check the inferred index and
+	// refusal policy when a valid server precedes it.
+	pair := map[string]any{
+		"mcp_servers": []any{mcpServer("first"), servers[0]},
+		"tools":       []any{mcpToolset("first"), tools[0]},
+	}
+	const second = "mcp_servers.1.url: must be a valid URI"
+	checkPostRefusal(t, s, "/v1/agents", agentBody(pair), second, "no-store")
+	checkPostRefusal(t, s, "/v1/agents/"+id, pair, "agent."+second, "no-store")
+	checkPostRefusal(t, s, "/v1/sessions/"+sid, map[string]any{"agent": pair}, "session.agent.config."+second, "no-store")
+	override := map[string]any{"type": "agent_with_overrides", "id": agentID, "mcp_servers": pair["mcp_servers"], "tools": pair["tools"]}
+	checkPostRefusal(t, s, "/v1/sessions", map[string]any{"environment_id": envID, "agent": override},
+		"agent.agent_with_overrides.config."+second, "no-store")
+
 	// The check is on the whole url, not the host alone: an inference past the
 	// recorded case, pinned so that narrowing it is a decision, not an accident.
 	status, res = s.do(http.MethodPost, "/v1/agents", agentBody(map[string]any{
