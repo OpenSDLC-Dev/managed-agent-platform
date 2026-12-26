@@ -1747,6 +1747,9 @@ func (s *server) listEvents(r *http.Request, id string, query events.ListQuery, 
 
 	page, err := parsePageMax(workspace.ID(r.Context()), q, maxEventLimit)
 	if err != nil {
+		if filters {
+			return nil, pageParseError(err)
+		}
 		return nil, err
 	}
 	query.Limit = page.limit + 1
@@ -1762,7 +1765,7 @@ func (s *server) listEvents(r *http.Request, id string, query events.ListQuery, 
 		// cross-list error was recorded, unlike the thread endpoint's.
 		if page.cur.list != list || !page.cur.seqKeyed || (!filters && page.cur.seqDesc) {
 			if filters {
-				return nil, errInvalid(pageTokenOtherEndpoint)
+				return nil, foreignCursorError(list, page.cur, pageTokenOtherEndpoint)
 			}
 			return nil, errInvalid("invalid page cursor")
 		}
@@ -1772,8 +1775,12 @@ func (s *server) listEvents(r *http.Request, id string, query events.ListQuery, 
 			return nil, errPageCursor
 		}
 		if page.cur.threadID != threadID {
-			return nil, errInvalid("sessionstore GetEvents for thread %s: invalid_argument: cursor event %s does not belong to this thread",
+			err := errInvalid("sessionstore GetEvents for thread %s: invalid_argument: cursor event %s does not belong to this thread",
 				threadID, page.cur.eventID)
+			if filters {
+				return nil, uncachedPage(err)
+			}
+			return nil, err
 		}
 		// The cursor binds the direction it was minted under, so a
 		// follow-up that omits ?order= keeps walking the same way — and

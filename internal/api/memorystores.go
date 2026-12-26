@@ -340,11 +340,8 @@ func (s *server) listMemoryStores(r *http.Request) (any, error) {
 		return nil, err
 	}
 	page, err := parsePage(workspace.ID(r.Context()), q)
-	if errors.Is(err, errPageCursor) {
-		return nil, errInvalid(pageTokenInvalid)
-	}
 	if err != nil {
-		return nil, err
+		return nil, memoryPageParseError(err)
 	}
 	includeArchived, err := parseBoolParam(q, "include_archived")
 	if err != nil {

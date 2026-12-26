@@ -12,6 +12,40 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 )
 
+type pageHeaders struct {
+	retry, cache string
+}
+
+func checkPageHeaders(t *testing.T, res *http.Response, want pageHeaders) {
+	t.Helper()
+	check := func(name, value string) {
+		t.Helper()
+		var expected []string
+		if value != "" {
+			expected = []string{value}
+		}
+		if got := res.Header.Values(name); !slices.Equal(got, expected) {
+			t.Errorf("%s = %q, want %q", name, got, expected)
+		}
+	}
+	check("X-Should-Retry", want.retry)
+	check("Cache-Control", want.cache)
+}
+
+func checkPageRefusal(t *testing.T, s *tserver, path, message string, want pageHeaders) {
+	t.Helper()
+	check := func(res *http.Response, headers pageHeaders) {
+		t.Helper()
+		status, body := s.decode(res)
+		wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", message)
+		checkPageHeaders(t, res, headers)
+	}
+	check(s.doRaw(http.MethodGet, path, nil, map[string]string{"x-api-key": s.managementKey()}), want)
+	// The private proxy overrides Cache-Control for every cookie response.
+	want.cache = "no-store, private"
+	check(s.doRaw(http.MethodGet, "/api/organizations/default/proxy"+path, nil, s.cookieHeaders()), want)
+}
+
 func TestPageTokensBindToTheirList(t *testing.T) {
 	s := newTestServer(t)
 	paths := map[string][]string{
@@ -70,9 +104,7 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 			cursor := wantCursor(t, body)
 			res := s.doRaw(http.MethodGet, path+"?limit=1&page="+url.QueryEscape(cursor), nil, map[string]string{"x-api-key": s.managementKey()})
 			status, body = s.decode(res)
-			if got := res.Header.Values("X-Should-Retry"); len(got) != 0 {
-				t.Errorf("%s continuation: unexpected x-should-retry = %q", path, got)
-			}
+			checkPageHeaders(t, res, pageHeaders{})
 			if status != http.StatusOK || len(listData(t, body)) != 1 {
 				t.Fatalf("%s continuation: %d %v", path, status, body)
 			}
@@ -88,22 +120,19 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 		}
 	}
 
-	checkRefusal := func(t *testing.T, target, query, message string, noRetry bool) {
+	checkRefusal := func(t *testing.T, target, query, message string, want pageHeaders) {
 		t.Helper()
-		res := s.doRaw(http.MethodGet, lists[target][0].path+"?"+query, nil, map[string]string{"x-api-key": s.managementKey()})
-		status, body := s.decode(res)
-		wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", message)
-		var want []string
-		if noRetry {
-			want = []string{"false"}
-		}
-		if got := res.Header.Values("X-Should-Retry"); !slices.Equal(got, want) {
-			t.Errorf("x-should-retry = %q, want %q", got, want)
-		}
+		checkPageRefusal(t, s, lists[target][0].path+"?"+query, message, want)
 	}
-	// Only these targets carried the header on malformed and cross-list requests.
-	marksToken := func(target string) bool {
-		return target == "environments" || target == "skills" || target == "skillVersions"
+	// The October 31 matrix retained both headers. The target determines
+	// which one appears on the recorded cross-list and malformed requests.
+	recorded := func(target string) pageHeaders {
+		switch target {
+		case "environments", "skills", "skillVersions":
+			return pageHeaders{retry: "false"}
+		default:
+			return pageHeaders{cache: "no-store"}
+		}
 	}
 
 	// The 30 ordered top-level pairs and both directions of six pairs with
@@ -165,7 +194,7 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 	} {
 		t.Run(tc.source+"_to_"+tc.target, func(t *testing.T) {
 			token := url.QueryEscape(lists[tc.source][0].token)
-			checkRefusal(t, tc.target, "limit=1&page="+token, tc.message, marksToken(tc.target))
+			checkRefusal(t, tc.target, "limit=1&page="+token, tc.message, recorded(tc.target))
 		})
 	}
 
@@ -185,31 +214,46 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 		{"events", invalidCursor},
 	} {
 		t.Run("malformed_"+tc.target, func(t *testing.T) {
-			checkRefusal(t, tc.target, "limit=1&page=not-a-page-token", tc.message, marksToken(tc.target))
+			checkRefusal(t, tc.target, "limit=1&page=not-a-page-token", tc.message, recorded(tc.target))
 		})
 	}
 	t.Run("environment_with_prefix", func(t *testing.T) {
-		checkRefusal(t, "environments", "page=page_bogus", invalidCursor, false)
+		checkRefusal(t, "environments", "page=page_bogus", invalidCursor, pageHeaders{})
 	})
 	// The local decoder distinguishes bad syntax from a decoded position
 	// that the workspace or storage layer cannot use.
 	for _, target := range []string{"environments", "vaults", "credentials", "skillVersions", "memoryVersions"} {
 		t.Run("controls_"+target, func(t *testing.T) {
 			if target == "skillVersions" {
-				checkRefusal(t, target, "limit=0&page=not-a-page-token", "limit must be between 1 and 1000", true)
+				checkRefusal(t, target, "limit=0&page=not-a-page-token", "limit must be between 1 and 1000", pageHeaders{retry: "false"})
 			} else {
-				checkRefusal(t, target, "limit=0&page=not-a-page-token", "limit must be an integer between 1 and 100", false)
+				checkRefusal(t, target, "limit=0&page=not-a-page-token", "limit must be an integer between 1 and 100", pageHeaders{})
 			}
-			checkRefusal(t, target, "page="+url.QueryEscape(lists["events"][0].token), invalidCursor, false)
+			checkRefusal(t, target, "page="+url.QueryEscape(lists["events"][0].token), invalidCursor, pageHeaders{})
 			for _, raw := range []string{
 				"k3|other|agents|n|t|1|agent_other",
 				"k3|default|agents|n|t|1|a\x00b",
 				"k3|default|agents|n|t|1|a\xffb",
 			} {
-				checkRefusal(t, target, "page="+base64.RawURLEncoding.EncodeToString([]byte(raw)), invalidCursor, false)
+				checkRefusal(t, target, "page="+base64.RawURLEncoding.EncodeToString([]byte(raw)), invalidCursor, pageHeaders{})
 			}
 		})
 	}
+
+	t.Run("unrecorded_positions", func(t *testing.T) {
+		query := func(raw string) string {
+			return "page=" + base64.RawURLEncoding.EncodeToString([]byte(raw))
+		}
+		for _, target := range []string{"agents", "sessions", "events", "agentVersions"} {
+			checkRefusal(t, target, query("k3|other|agents|n|t|1|agent_other"), invalidCursor, pageHeaders{})
+		}
+		for _, target := range []string{"memories", "memoryStores"} {
+			checkRefusal(t, target, query("k3|other|agents|n|t|1|agent_other"), invalidToken, pageHeaders{})
+		}
+		checkRefusal(t, "memories", query("k3|default|memories|n|v|1"), mismatch, pageHeaders{})
+		checkRefusal(t, "memories", query("k3|default|memories|p|t|1|memory_x"), mismatch, pageHeaders{})
+		checkRefusal(t, "sessions", "page="+url.QueryEscape(lists["events"][0].token), otherEndpoint, pageHeaders{})
+	})
 
 	// Position-based nested lists can use a token from another parent,
 	// provided that the rows still belong to the addressed parent. Demand
@@ -238,11 +282,10 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 	t.Run("different_event_thread", func(t *testing.T) {
 		for i, src := range lists["events"] {
 			dst := lists["events"][1-i]
-			status, body := s.do(http.MethodGet, dst.path+"?limit=1&page="+url.QueryEscape(src.token), nil)
 			threadID := domain.PrimaryThreadID(domain.ID(sessionIDs[1-i]))
-			wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error",
+			checkPageRefusal(t, s, dst.path+"?limit=1&page="+url.QueryEscape(src.token),
 				fmt.Sprintf("sessionstore GetEvents for thread %s: invalid_argument: cursor event %s does not belong to this thread",
-					threadID, src.first["id"]))
+					threadID, src.first["id"]), pageHeaders{cache: "no-store"})
 		}
 	})
 	t.Run("session_and_thread_events_lists", func(t *testing.T) {
