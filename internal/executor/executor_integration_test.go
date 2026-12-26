@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
@@ -411,20 +412,37 @@ echo "$*" >> /tmp/apt-get.argv
 exit 0
 `
 
+// These Docker fixtures have no Gate or guard volume. Destroy their
+// exact instance to avoid a daemon-wide volume listing under CI load.
+// Reap incomplete setups, failed tests and Kubernetes fixtures by session.
+func cleanupExecutorFixture(t *testing.T, p sandbox.Provider, id domain.ID, sb sandbox.Sandbox, timeout time.Duration) {
+	t.Helper()
+	if _, ok := p.(*docker.Provider); ok && sb != nil && !t.Failed() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		err := sb.Destroy(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		t.Errorf("destroy fixture: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := p.Reap(ctx, id); err != nil {
+		t.Errorf("reap fixture: %v", err)
+	}
+}
+
 // Pre-provision with the executor's image and hardening so it adopts this
 // sandbox. Bind cleanup to this exact instance even when the harness changes sessions.
 func provisionWithStubApt(t *testing.T, provider *docker.Provider, id domain.ID) {
 	t.Helper()
 	ctx := t.Context()
 	sb, err := provider.Provision(ctx, sandbox.Spec{SessionID: id, Image: testImage, Hardening: defaultHardening()})
+	t.Cleanup(func() { cleanupExecutorFixture(t, provider, id, sb, 20*time.Second) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := sb.Destroy(context.Background()); err != nil {
-			t.Errorf("remove package fixture: %v", err)
-		}
-	})
 	if err := sb.WriteFiles(ctx, []sandbox.FileWrite{{Path: aptStubPath, Data: []byte(aptStub), Mode: 0o755}}); err != nil {
 		t.Fatalf("plant the apt-get stub: %v", err)
 	}
@@ -447,9 +465,14 @@ func TestPackageInstallIsolation(t *testing.T) {
 	check := func(session domain.ID, installs ...string) {
 		t.Helper()
 		h.sid = session
-		h.suspend(t, `{"name":"bash","input":{"command":"cat /tmp/apt-get.argv"}}`)
+		before := len(h.toolResults(t))
+		uses := h.suspend(t, `{"name":"bash","input":{"command":"cat /tmp/apt-get.argv"}}`)
 		h.stepOnce(t)
-		log := strings.TrimSpace(lastResultText(t, h))
+		results := h.toolResults(t)
+		if len(uses) != 1 || len(results) != before+1 || results[before].ToolUseID != uses[0].ID.String() || results[before].IsError {
+			t.Fatalf("expected one new, matching successful tool result in %s", session)
+		}
+		log := strings.TrimSpace(resultText(results[before]))
 		lines := strings.Split(log, "\n")
 		if len(lines) != 2*len(installs) {
 			t.Fatalf("apt in %s: got %q, want %d update/install pairs", session, log, len(installs))
@@ -472,13 +495,8 @@ func TestPackageInstallIsolation(t *testing.T) {
 // TestPackagesRealSandboxWithAStubbedApt drives plan 40's install pass end to
 // end through a real Docker container: a real provision, a real Exec of the
 // real command string, a real sentinel written by the real WriteFile — with
-// only apt-get itself replaced, so the row needs no network at all. That
-// matters twice over: `make test` must not gain a dependency on a public
-// package mirror, and no other test under internal/ covers this seam whole.
-//
-// It also pins the skip, which is the half a unit test on a fake sandbox
-// cannot claim about a real one: the second item's provision finds the
-// sentinel this one left and runs nothing.
+// only apt-get itself replaced. Check the on-disk sentinel and the actual
+// invocations without depending on a public package mirror.
 func TestPackagesRealSandboxWithAStubbedApt(t *testing.T) {
 	provider, err := docker.New(docker.Config{})
 	if err != nil {
