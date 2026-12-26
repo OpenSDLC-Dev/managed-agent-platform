@@ -43,6 +43,7 @@ func checkListError(t *testing.T, s *tserver, path string, code int, kind, messa
 		t.Helper()
 		status, body := s.decode(res)
 		wantErrMsg(t, status, body, code, kind, message)
+		wantOnlyFields(t, body["error"].(map[string]any), "type", "message")
 		checkPageHeaders(t, res, headers)
 	}
 	check(s.doRaw(http.MethodGet, path, nil, map[string]string{"x-api-key": s.managementKey()}), want)
