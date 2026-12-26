@@ -29,6 +29,8 @@ func (c caller) sessionCall() store.SessionCall {
 	return store.SessionCall{Workspace: c.workspaceID, Session: c.sessionID, Thread: c.threadID, Work: c.workID, Generation: c.generation}
 }
 
+var errInvalidAPIKey = unauthenticated("invalid x-api-key")
+
 // authenticate checks a delegated claim, CLI grant or owned key.
 // x-api-key precedes Bearer; repeated fields are ambiguous and refused.
 func (h *handler) authenticate(r *http.Request, path string, openAI bool) (caller, *apiError) {
@@ -81,7 +83,7 @@ func (h *handler) credential(r *http.Request, path string, openAI bool) (caller,
 		  AND p.org_id='default' AND p.kind IN ('user','service_account') AND p.status='active'`,
 		apikey.Hash(key)).Scan(&c.keyID, &c.principalID, &c.workspaceID, &c.workspacePublicID, &role)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return caller{}, unauthenticated("invalid x-api-key")
+		return caller{}, errInvalidAPIKey
 	}
 	if err != nil {
 		return caller{}, internal(r, "api key lookup failed", err)

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/apikey"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -14,7 +15,7 @@ import (
 // `sk-map-env01-` for worker credentials. It is public by construction: it is the
 // same for every key, so showing it identifies the *kind* of credential without
 // revealing anything about a particular one.
-const IssuedKeyPrefix = "sk-map-api01-"
+const IssuedKeyPrefix = apikey.IssuedPrefix
 
 // partialKeyHint is the masked form a listing shows. It is computed from the
 // plaintext because it cannot be recovered from the hash, and it is the only part

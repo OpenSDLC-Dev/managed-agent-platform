@@ -11,6 +11,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// IssuedPrefix identifies the kind of credential without consulting storage.
+const IssuedPrefix = "sk-map-api01-"
+
 // Hash derives the stored form of an API key. Only this hash ever touches the
 // database.
 func Hash(key string) string {
