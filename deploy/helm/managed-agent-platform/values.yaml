@@ -269,7 +269,7 @@ modelgateway:
 
 # -- RuntimeClass for every sandbox pod, including the required gate
 # sidecar. The runtime must support its owner-match iptables rules.
-# GKE Sandbox cannot install these rules.
+# Helm rejects gvisor on detected GKE versions. See docs/deploy-gcp.md#gvisor.
 sandboxRuntimeClass:
   # -- RuntimeClass name set on every sandbox pod. Empty uses the cluster's
   # default runtime. A name no RuntimeClass defines makes the kubelet refuse the

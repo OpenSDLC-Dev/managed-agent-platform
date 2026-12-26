@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Verify Helm chart defaults enable executor.gateImage with a real release ref."""
+"""Check the required sandbox gate image, network settings and runtime compatibility."""
+import json
+import os
 import re
 import subprocess
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
 
 CHART = Path(__file__).resolve().parents[1]
 
@@ -24,6 +29,26 @@ def extract_yaml_scalar(block: str, key: str, indent: int = 2) -> str:
         if group is not None:
             return group
     return ""
+
+
+class Discovery(BaseHTTPRequestHandler):
+    """Return the version field Helm reads from cluster discovery."""
+
+    def do_GET(self):
+        major, minor, _ = self.server.version.lstrip("v").split(".", 2)
+        payload = {
+            "/version": {"major": major, "minor": minor, "gitVersion": self.server.version},
+            "/api": {"versions": ["v1"]},
+            "/apis": {"groups": []},
+            "/api/v1": {"groupVersion": "v1", "resources": []},
+        }.get(self.path.partition("?")[0])
+        self.send_response(200 if payload else 404)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
+
+    def log_message(self, *_):
+        pass
 
 
 class GateDefaultTest(unittest.TestCase):
@@ -49,11 +74,11 @@ class GateDefaultTest(unittest.TestCase):
             f"executor.gateImage ({gate_image!r}) must match the chart's published gate image ({expected!r})",
         )
 
-    def render(self, *args, values=None):
+    def render(self, *args, values=None, env=None):
         return subprocess.run(
             ["helm", "template", "t", str(CHART), "-f", str(CHART / "ci/example-values.yaml"),
              "--show-only", "templates/executor-deployment.yaml", *args],
-            input=values, capture_output=True, text=True,
+            input=values, capture_output=True, text=True, env=env, timeout=30,
         )
 
     def test_gate_is_wired_for_default_and_custom_images(self):
@@ -92,6 +117,51 @@ class GateDefaultTest(unittest.TestCase):
                          "--set", "executor.extraEnv[0].value=example.com")
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("- name: WEBTOOL_ALLOWED_DOMAINS", ok.stdout)
+
+    def test_gke_rejects_gvisor_before_scheduling_sandboxes(self):
+        # Helm 3.20 strips provider suffixes from --kube-version. Exercise
+        # server discovery instead, with no access to a real kubeconfig.
+        with TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Discovery) as server:
+            env = {"HOME": home, "PATH": os.environ["PATH"], "KUBECONFIG": os.devnull}
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for version in ("v1.34.3-gke.200", "v1.35.6-gke.1638000", "v1.36.0-gke.1+preview"):
+                    server.version = version
+                    for values in [
+                        "sandboxRuntimeClass: {name: gvisor}",
+                        "sandboxRuntimeClass: {name: gvisor, create: true}",
+                        "executor:\n  extraEnv:\n    - {name: SANDBOX_K8S_RUNTIME_CLASS, value: gvisor}",
+                    ]:
+                        with self.subTest(version=version, values=values):
+                            result = self.render(
+                                "--kube-apiserver", endpoint, "--validate", "--disable-openapi-validation",
+                                "-f", "-", env=env, values=values,
+                            )
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("GKE Sandbox (gvisor) cannot install the required gate", result.stderr)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_runtime_class_name_alone_does_not_identify_gke_sandbox(self):
+        for version, name in [
+            ("1.34.3-gke.200", ""),
+            ("1.34.3-gke.200", "kata"),
+            ("1.34.3", "gvisor"),
+            ("1.34.3-other-gke.200", "gvisor"),
+            ("1.34.3+gke.200", "gvisor"),
+        ]:
+            with self.subTest(version=version, name=name):
+                values = f'sandboxRuntimeClass:\n  name: "{name}"\n'
+                result = self.render("--kube-version", version, "-f", "-", values=values)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("- name: EXECUTOR_GATE_IMAGE", result.stdout)
+                if name:
+                    self.assertRegex(result.stdout, rf'SANDBOX_K8S_RUNTIME_CLASS\n\s+value: "{name}"')
+                else:
+                    self.assertNotIn("SANDBOX_K8S_RUNTIME_CLASS", result.stdout)
 
     def test_chart_requires_native_sidecars(self):
         for version in ["1.26", "1.28.15"]:
