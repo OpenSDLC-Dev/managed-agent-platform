@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,6 +309,53 @@ func TestGateConnectTunnelsAdmittedHTTPS(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != "secure-ok" {
 		t.Errorf("tunneled response = %q, want secure-ok", body)
+	}
+}
+
+// CONNECT keeps the client and origin on the same TLS connection. A
+// placeholder that qualifies for both substitutions over HTTP stays literal.
+func TestGateHTTPSPreservesPlaceholder(t *testing.T) {
+	const marker = "vltph_local_demo"
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.TLS == nil || string(body) != marker || r.Header.Get("Authorization") != "Bearer "+marker {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer origin.Close()
+	host := hostOf(t, origin.URL)
+	g := gate.New(gate.Config{
+		Networking:  domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed:   allowLoopback,
+		Credentials: []egress.Credential{cred(marker, "local-only", []string{host})},
+	})
+	var connected atomic.Bool
+	gsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect && r.Host == origin.Listener.Addr().String() {
+			connected.Store(true)
+		}
+		g.ServeHTTP(w, r)
+	}))
+	defer gsrv.Close()
+	client := proxyClient(t, gsrv.URL, origin)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin.URL, strings.NewReader(marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+marker)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if !connected.Load() || resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 || !resp.TLS.PeerCertificates[0].Equal(origin.Certificate()) {
+		t.Fatal("expected a CONNECT tunnel to the original TLS peer")
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("origin rejected the tunneled header or body, status %d", resp.StatusCode)
 	}
 }
 

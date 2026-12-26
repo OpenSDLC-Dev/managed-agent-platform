@@ -165,21 +165,86 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 	if rowWork != workID || rowSession != sessionID {
 		t.Errorf("token row names (%s, %s); want (%s, %s)", rowWork, rowSession, workID, sessionID)
 	}
-	// Every other retrieval path keeps null.
+	wantWorkReadsWithoutSecret(t, s, envID, key, workID, sessionID)
+}
+
+func wantWorkReadsWithoutSecret(t *testing.T, s *tserver, envID, key, workID, sessionID string) {
+	t.Helper()
 	work := "/v1/environments/" + envID + "/work"
-	for _, tc := range []struct {
-		path    string
-		headers map[string]string
-	}{
-		{work + "/" + workID, map[string]string{"x-api-key": s.managementKey()}},
-		{work, asBearer(key)},
-	} {
-		res := s.doRaw(http.MethodGet, tc.path, nil, tc.headers)
-		raw, _ := io.ReadAll(res.Body)
-		res.Body.Close()
-		if res.StatusCode != http.StatusOK || strings.Contains(string(raw), "sessions_token") || !strings.Contains(string(raw), `"secret":null`) {
-			t.Errorf("GET %s = %d, want 200 with a null secret", tc.path, res.StatusCode)
+	st, single := readJSON(t, s.doRaw(http.MethodGet, work+"/"+workID, nil, map[string]string{"x-api-key": s.managementKey()}))
+	if st != http.StatusOK {
+		t.Fatalf("work read returned %d", st)
+	}
+	st, list := readJSON(t, s.doRaw(http.MethodGet, work, nil, asBearer(key)))
+	items, ok := list["data"].([]any)
+	if st != http.StatusOK || !ok || len(items) != 1 {
+		t.Fatalf("work list returned %d with %d entries, want one", st, len(items))
+	}
+	listed, _ := items[0].(map[string]any)
+	for _, item := range []map[string]any{single, listed} {
+		wantWorkerPayload(t, item, sessionID)
+		if item["id"] != workID || item["secret"] != nil {
+			t.Error("expected the polled item with a null secret")
 		}
+	}
+}
+
+func wantWorkerPayload(t *testing.T, item map[string]any, sessionID string) {
+	t.Helper()
+	wantExactFields(t, item, workKeys...)
+	wantWorkSession(t, item["data"], sessionID)
+	if m, ok := item["metadata"].(map[string]any); !ok || len(m) != 0 || item["actor"] != nil {
+		t.Error("expected empty metadata and a null actor")
+	}
+}
+
+// A vault attachment grants no delivery rights to a self-hosted worker.
+// The only supported poll secret is the token for a memory attachment.
+func TestPollKeepsVaultCredentialsOutOfWork(t *testing.T) {
+	s := newTestServer(t)
+	agentID := createAgent(t, s, map[string]any{"name": "vault-worker", "model": "claude-opus-4-8"})["id"]
+	vault := createVault(t, s, "attached")
+	createCredential(t, s, vault, envVarAuth("EXAMPLE_TOKEN"))
+	createCredential(t, s, vault, map[string]any{
+		"type": "static_bearer", "mcp_server_url": "https://tools.example.com/sse", "token": "example-bearer",
+	})
+	createCredential(t, s, vault, map[string]any{
+		"type": "mcp_oauth", "mcp_server_url": "https://other.example.com/sse", "access_token": "example-access",
+	})
+
+	for _, tc := range []struct {
+		name  string
+		store bool
+	}{{"vault-only", false}, {"vault-and-store", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			envID := createEnvironment(t, s, map[string]any{"name": tc.name, "config": map[string]any{"type": "self_hosted"}})["id"].(string)
+			params := map[string]any{"agent": agentID, "environment_id": envID, "vault_ids": []any{vault}}
+			if tc.store {
+				params["resources"] = []any{memoryElement(createMemoryStore(t, s, "Notes"), nil)}
+			}
+			session := createSession(t, s, params)
+			if ids, ok := session["vault_ids"].([]any); !ok || len(ids) != 1 || ids[0] != vault {
+				t.Fatal("expected the vault to be attached")
+			}
+			id := session["id"].(string)
+			enqueueOn(t, s, envID, id)
+			key := issueKey(t, s.pool, envID, tc.name)
+			item, token := pollWorkItem(t, s, envID, key)
+			wantWorkerPayload(t, item, id)
+			wantWorkReadsWithoutSecret(t, s, envID, key, item["id"].(string), id)
+			// pollWorkItem checks the exact keys of every non-null envelope.
+			if (token != "") != tc.store {
+				t.Fatal("expected a sessions token only with a memory store")
+			}
+			for _, bearer := range []string{key, token} {
+				if bearer == "" {
+					continue
+				}
+				if st := status(t, s, http.MethodGet, "/v1/vaults/"+vault+"/credentials", nil, asBearer(bearer)); st != http.StatusUnauthorized {
+					t.Errorf("credential list with a worker credential returned %d, want 401", st)
+				}
+			}
+		})
 	}
 }
 
