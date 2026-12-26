@@ -30,7 +30,12 @@ func (c caller) sessionCall() store.SessionCall {
 	return store.SessionCall{Workspace: c.workspaceID, Session: c.sessionID, Thread: c.threadID, Work: c.workID, Generation: c.generation}
 }
 
-var errInvalidAPIKey = unauthenticated("invalid x-api-key")
+var (
+	errInvalidAPIKey    = unauthenticated("invalid x-api-key")
+	errCLIMessagesScope = forbidden("OAuth token does not meet scope requirement any_of(org:service_key_inference, user:ccr_inference, user:developer, user:inference, user:voice, workspace:developer, workspace:inference, workspace:messages_create)")
+	errCLICountScope    = forbidden("OAuth token does not meet scope requirement; one of [user:inference, user:developer, user:ccr_inference, org:service_key_inference, workspace:inference, workspace:messages_create, workspace:developer] is required")
+	errCLIModelsScope   = forbidden("OAuth token does not meet scope requirement any_of(user:ccr_inference, user:developer, user:inference, workspace:developer, workspace:inference)")
+)
 
 // authenticate checks a delegated claim, CLI grant or owned key.
 // x-api-key precedes Bearer; repeated fields are ambiguous and refused.
@@ -120,21 +125,21 @@ func (h *handler) authenticateCLI(r *http.Request, token, path string, openAI bo
 	if err != nil {
 		return caller{}, internal(r, "OAuth token lookup failed", err)
 	}
-	var refusal string
+	var refusal *apiError
 	switch {
 	case openAI:
 		return caller{}, forbidden("this OAuth token permits Anthropic inference only")
 	case path == "/v1/messages":
-		refusal = "OAuth token does not meet scope requirement any_of(org:service_key_inference, user:ccr_inference, user:developer, user:inference, user:voice, workspace:developer, workspace:inference, workspace:messages_create)"
+		refusal = errCLIMessagesScope
 	case path == "/v1/messages/count_tokens":
-		refusal = "OAuth token does not meet scope requirement; one of [user:inference, user:developer, user:ccr_inference, org:service_key_inference, workspace:inference, workspace:messages_create, workspace:developer] is required"
+		refusal = errCLICountScope
 	case path == "/v1/models" || strings.HasPrefix(path, "/v1/models/"):
-		refusal = "OAuth token does not meet scope requirement any_of(user:ccr_inference, user:developer, user:inference, workspace:developer, workspace:inference)"
+		refusal = errCLIModelsScope
 	default:
 		return caller{}, forbidden("this OAuth token permits Anthropic inference only")
 	}
 	if !a.Has(clioauth.Inference) && !a.Has(clioauth.Developer) {
-		return caller{}, forbidden("%s", refusal)
+		return caller{}, refusal
 	}
 	if !a.WorkspaceRole.CanUseResources() {
 		return caller{}, forbidden("calling models requires the developer role")

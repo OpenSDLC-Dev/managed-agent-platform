@@ -25,6 +25,11 @@ func (s *server) cliWorkspaces(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The v1 SDK and CLI add ?beta=true on this route. Accept just that
+	// marker and keep rejecting unknown filters and duplicate flags.
+	if len(q["beta"]) == 1 && q.Get("beta") == "true" {
+		delete(q, "beta")
+	}
 	for key := range q {
 		if key != "ids" && key != "ids[]" && !slices.Contains(singletons, key) {
 			return nil, errInvalid("unsupported workspace query parameter %q", key)

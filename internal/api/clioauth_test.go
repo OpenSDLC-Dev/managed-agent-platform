@@ -205,7 +205,11 @@ func TestCLIOAuthUsesCurrentRoleAndRevokesOnRemoval(t *testing.T) {
 	issued := issueCLITokens(t, s, "user:developer")
 	token := issued["access_token"].(string)
 	list := func() int {
-		status, _ := s.decode(s.doRaw(http.MethodGet, "/v1/agents", nil, map[string]string{"Authorization": "Bearer " + token}))
+		res := s.doRaw(http.MethodGet, "/v1/agents", nil, map[string]string{"Authorization": "Bearer " + token})
+		// A role change or revoked grant is distinct from a missing scope.
+		checkResponseHeader(t, res, "Cache-Control", "")
+		checkResponseHeader(t, res, "X-Should-Retry", "")
+		status, _ := s.decode(res)
 		return status
 	}
 	var owner string
@@ -262,6 +266,24 @@ func TestCLIOAuthRefreshRotation(t *testing.T) {
 	}
 }
 
+// 2026-10-31-cli-oauth-scopes/matrix.json covers four grants and nine routes.
+// A missing scope can yield either 401 with no-store or 403 with a retry hint.
+func checkCLIScopeHeaders(t *testing.T, res *http.Response, status int) {
+	t.Helper()
+	var cache, retry string
+	if res.Request.URL.Path == "/v1/organizations/workspaces" {
+		cache = "private, no-store"
+	} else if status == http.StatusUnauthorized {
+		cache = "no-store"
+	}
+	if status == http.StatusForbidden {
+		retry = "false"
+	}
+	checkResponseHeader(t, res, "Cache-Control", cache)
+	checkResponseHeader(t, res, "X-Should-Retry", retry)
+	checkResponseHeader(t, res, "Pragma", "")
+}
+
 func TestCLIOAuthScopeMatrix(t *testing.T) {
 	s := newTestServer(t)
 	gateway := cliGatewayFixture(t, s)
@@ -291,7 +313,11 @@ func TestCLIOAuthScopeMatrix(t *testing.T) {
 				{"GET", "/v1/organizations/workspaces", "Authentication method not allowed for this endpoint.", tc.workspaces, nil},
 				{"GET", "/api/auth/session", "a browser session cookie is required", http.StatusUnauthorized, nil},
 			} {
-				status, body := s.decode(s.doRaw(probe.method, probe.path, probe.body, headers))
+				res := s.doRaw(probe.method, probe.path, probe.body, headers)
+				if strings.HasPrefix(probe.path, "/v1/") {
+					checkCLIScopeHeaders(t, res, probe.want)
+				}
+				status, body := s.decode(res)
 				if status != probe.want || status >= 400 && errMessage(body) != probe.message {
 					t.Errorf("%s %s: HTTP %d %v, want %d", probe.method, probe.path, status, body, probe.want)
 				}
@@ -305,20 +331,49 @@ func TestCLIOAuthScopeMatrix(t *testing.T) {
 					}
 				}
 			}
+			// A mismatched workspace hint still takes precedence over scope.
+			wrong := asBearer(token)
+			wrong["anthropic-workspace-id"] = "another-workspace"
+			res := s.doRaw("GET", "/v1/organizations/workspaces?beta=true", nil, wrong)
+			checkResponseHeader(t, res, "Cache-Control", "")
+			checkResponseHeader(t, res, "X-Should-Retry", "")
+			if code, body := s.decode(res); code != http.StatusForbidden || errMessage(body) != "workspace is not served by this platform" {
+				t.Errorf("workspace mismatch: HTTP %d %v", code, body)
+			}
 			for _, probe := range []struct{ method, path, body, message string }{
 				{"GET", "/v1/models", "", "OAuth token does not meet scope requirement any_of(user:ccr_inference, user:developer, user:inference, workspace:developer, workspace:inference)"},
 				{"POST", "/v1/messages", `{"model":"cli-model","max_tokens":1,"messages":[{"role":"user","content":"test"}]}`, "OAuth token does not meet scope requirement any_of(org:service_key_inference, user:ccr_inference, user:developer, user:inference, user:voice, workspace:developer, workspace:inference, workspace:messages_create)"},
 				{"POST", "/v1/messages/count_tokens", `{"model":"cli-model","messages":[{"role":"user","content":"test"}]}`, "OAuth token does not meet scope requirement; one of [user:inference, user:developer, user:ccr_inference, org:service_key_inference, workspace:inference, workspace:messages_create, workspace:developer] is required"},
 			} {
-				status, body := cliGatewayCall(t, gateway, probe.method, probe.path, probe.body, token)
+				res := cliGatewayResponse(t, gateway, probe.method, probe.path, probe.body, token)
+				checkCLIScopeHeaders(t, res, tc.inference)
+				status, body := decodeCLIGateway(t, res)
 				if status != tc.inference || status >= 400 && errMessage(body) != probe.message {
 					t.Errorf("%s: HTTP %d %v, want %d", probe.path, status, body, tc.inference)
+				}
+			}
+			if tc.inference == http.StatusForbidden {
+				// Model detail and unsupported methods share the lookup, but
+				// only the recorded list and POSTs gained a retry hint.
+				for _, probe := range []struct{ method, path string }{
+					{"GET", "/v1/models/cli-model"},
+					{"POST", "/v1/models"},
+					{"GET", "/v1/messages"},
+					{"GET", "/v1/messages/count_tokens"},
+				} {
+					res := cliGatewayResponse(t, gateway, probe.method, probe.path, "", token)
+					checkResponseHeader(t, res, "X-Should-Retry", "")
+					if code, _ := decodeCLIGateway(t, res); code != http.StatusForbidden {
+						t.Errorf("%s %s: HTTP %d, want scope denial", probe.method, probe.path, code)
+					}
 				}
 			}
 			// Counting through Messages must not grant an Anthropic CLI token
 			// access to an OpenAI route, even when it uses a Messages counter.
 			for _, path := range []string{"/v1/responses/input_tokens", "/openai/v1/responses/input_tokens"} {
-				status, data := cliGatewayCall(t, gateway, "POST", path, `{"model":"cli-model","input":"test"}`, token)
+				res := cliGatewayResponse(t, gateway, "POST", path, `{"model":"cli-model","input":"test"}`, token)
+				checkResponseHeader(t, res, "X-Should-Retry", "")
+				status, data := decodeCLIGateway(t, res)
 				if status != http.StatusForbidden || errMessage(data) != "this OAuth token permits Anthropic inference only" {
 					t.Errorf("%s: HTTP %d, want Anthropic-only refusal", path, status)
 				}
@@ -332,6 +387,11 @@ func TestCLIOAuthScopeMatrix(t *testing.T) {
 
 func cliGatewayCall(t *testing.T, base, method, path, body, token string) (int, map[string]any) {
 	t.Helper()
+	return decodeCLIGateway(t, cliGatewayResponse(t, base, method, path, body, token))
+}
+
+func cliGatewayResponse(t *testing.T, base, method, path, body, token string) *http.Response {
+	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, base+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -344,6 +404,11 @@ func cliGatewayCall(t *testing.T, base, method, path, body, token string) (int, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return res
+}
+
+func decodeCLIGateway(t *testing.T, res *http.Response) (int, map[string]any) {
+	t.Helper()
 	defer res.Body.Close()
 	var result map[string]any
 	if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
