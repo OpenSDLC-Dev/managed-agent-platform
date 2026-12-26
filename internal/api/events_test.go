@@ -908,9 +908,7 @@ func (s *tserver) stream(t *testing.T, path string) *sseStream {
 		cancel()
 		t.Fatalf("content-type = %q", ct)
 	}
-	if got := res.Header.Get("Cache-Control"); got != "no-cache, no-transform" {
-		t.Errorf("stream Cache-Control = %q, want no-cache, no-transform", got)
-	}
+	checkResponseHeader(t, res, "Cache-Control", "no-cache, no-transform")
 
 	st := &sseStream{cancel: cancel, frames: make(chan sseFrame, 64)}
 	t.Cleanup(st.close)

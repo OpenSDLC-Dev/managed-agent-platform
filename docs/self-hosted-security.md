@@ -1308,7 +1308,8 @@ The proxy enforces this after downstream headers, including binary downloads.
 Session and thread event streams add `no-transform` on both paths.
 The public API sends `no-cache, no-transform` and the Console proxy sends
 `no-store, private, no-transform`.
-This forbids shared-cache storage; the shipped Caddy edge does not itself cache responses.
+The Console policy forbids storage. The public API requires revalidation before reuse.
+The shipped Caddy edge does not cache responses.
 The CP resource proxy serves no worker, gate, internal or inference route.
 The edge routes the two exact Playground paths to the gateway.
 Streams recheck the session every 5 seconds, with a 5-second lookup timeout.
