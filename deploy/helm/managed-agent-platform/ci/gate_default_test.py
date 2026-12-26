@@ -93,6 +93,36 @@ class GateDefaultTest(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("- name: WEBTOOL_ALLOWED_DOMAINS", ok.stdout)
 
+    def test_gke_rejects_gvisor_before_scheduling_sandboxes(self):
+        for version in ("1.34.3-gke.200", "v1.35.6-gke.1638000", "1.36.0-gke.1+preview"):
+            for values in [
+                "sandboxRuntimeClass: {name: gvisor}",
+                "sandboxRuntimeClass: {name: gvisor, create: true}",
+                "executor:\n  extraEnv:\n    - {name: SANDBOX_K8S_RUNTIME_CLASS, value: gvisor}",
+            ]:
+                with self.subTest(version=version, values=values):
+                    result = self.render("--kube-version", version, "-f", "-", values=values)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("GKE Sandbox (gvisor) cannot install the required gate", result.stderr)
+
+    def test_runtime_class_name_alone_does_not_identify_gke_sandbox(self):
+        for version, name in [
+            ("1.34.3-gke.200", ""),
+            ("1.34.3-gke.200", "kata"),
+            ("1.34.3", "gvisor"),
+            ("1.34.3-other-gke.200", "gvisor"),
+            ("1.34.3+gke.200", "gvisor"),
+        ]:
+            with self.subTest(version=version, name=name):
+                values = f'sandboxRuntimeClass:\n  name: "{name}"\n'
+                result = self.render("--kube-version", version, "-f", "-", values=values)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("- name: EXECUTOR_GATE_IMAGE", result.stdout)
+                if name:
+                    self.assertRegex(result.stdout, rf'SANDBOX_K8S_RUNTIME_CLASS\n\s+value: "{name}"')
+                else:
+                    self.assertNotIn("SANDBOX_K8S_RUNTIME_CLASS", result.stdout)
+
     def test_chart_requires_native_sidecars(self):
         for version in ["1.26", "1.28.15"]:
             with self.subTest(version=version):

@@ -1,3 +1,15 @@
+{{- /* GKE reports X.Y.Z-gke.N. RuntimeClass names on other clusters are local. */ -}}
+{{- if regexMatch `^v?[0-9]+\.[0-9]+\.[0-9]+-gke\.[0-9]+(\+.+)?$` .Capabilities.KubeVersion.Version }}
+{{- $gvisor := eq (toString .Values.sandboxRuntimeClass.name) "gvisor" }}
+{{- range .Values.executor.extraEnv }}
+{{- if and (eq .name "SANDBOX_K8S_RUNTIME_CLASS") (eq (toString .value) "gvisor") }}
+{{- $gvisor = true }}
+{{- end }}
+{{- end }}
+{{- if $gvisor }}
+{{- fail "GKE Sandbox (gvisor) cannot install the required gate iptables rules. Remove gvisor from sandboxRuntimeClass.name and executor.extraEnv or select a compatible runtime." }}
+{{- end }}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
