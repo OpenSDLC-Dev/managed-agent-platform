@@ -1,10 +1,12 @@
 package dialguard
 
 import (
+	"context"
 	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -27,9 +29,9 @@ func (t *PublicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.RoundTripChecked(req, nil)
 }
 
-// RoundTripChecked runs check after DNS and TLS, just before the first
-// request byte. A failed check closes the connection without sending.
-func (t *PublicTransport) RoundTripChecked(req *http.Request, check func() error) (*http.Response, error) {
+// RoundTripChecked calls begin after TLS, at the first application write.
+// Its release runs as soon as that write returns, before waiting for a reply.
+func (t *PublicTransport) RoundTripChecked(req *http.Request, begin func() (release func(), err error)) (*http.Response, error) {
 	if u := req.URL; u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Port() != "" && u.Port() != "443") || t.Proxy != nil {
 		if req.Body != nil {
 			req.Body.Close()
@@ -38,21 +40,19 @@ func (t *PublicTransport) RoundTripChecked(req *http.Request, check func() error
 	}
 	// Transport.RoundTrip detaches the dial from request cancellation so
 	// another request can reuse the connection. There is no reuse here.
-	conn, err := t.NewClientConn(req.Context(), "https", net.JoinHostPort(req.URL.Hostname(), "443"))
+	tr := t.Transport
+	if begin != nil {
+		tr = t.Transport.Clone()
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return t.dialChecked(ctx, network, addr, req.URL.Hostname(), begin)
+		}
+	}
+	conn, err := tr.NewClientConn(req.Context(), "https", net.JoinHostPort(req.URL.Hostname(), "443"))
 	if err != nil {
 		if req.Body != nil {
 			req.Body.Close()
 		}
 		return nil, err
-	}
-	if check != nil {
-		if err := check(); err != nil {
-			conn.Close()
-			if req.Body != nil {
-				req.Body.Close()
-			}
-			return nil, err
-		}
 	}
 	res, err := conn.RoundTrip(req)
 	if err != nil {
@@ -71,4 +71,59 @@ type connectionBody struct {
 func (b *connectionBody) Close() error {
 	defer b.conn.Close()
 	return b.ReadCloser.Close()
+}
+
+// Wrap the established TLS connection, so only HTTP request bytes can
+// release the guard. httptrace.WroteRequest can run before a buffered flush.
+func (t *PublicTransport) dialChecked(ctx context.Context, network, addr, host string, begin func() (func(), error)) (net.Conn, error) {
+	raw, err := t.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	config := &tls.Config{}
+	if t.TLSClientConfig != nil {
+		config = t.TLSClientConfig.Clone()
+	}
+	config.ServerName = host
+	config.NextProtos = []string{"http/1.1"}
+	conn := tls.Client(raw, config)
+	handshake, cancel := context.WithTimeout(ctx, t.TLSHandshakeTimeout)
+	defer cancel()
+	if err := conn.HandshakeContext(handshake); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	return &checkedConn{Conn: conn, begin: begin}, nil
+}
+
+type checkedConn struct {
+	net.Conn
+	once  sync.Once
+	begin func() (func(), error)
+	err   error
+}
+
+func (c *checkedConn) Write(b []byte) (n int, err error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	first := false
+	c.once.Do(func() {
+		first = true
+		release, err := c.begin()
+		if err != nil {
+			c.err = err
+			return
+		}
+		defer release()
+		// This socket serves just one small POST. Bound how long a slow
+		// peer can hold the dispatch lock even during the first write.
+		if c.err = c.SetWriteDeadline(time.Now().Add(2 * time.Second)); c.err == nil {
+			n, c.err = c.Conn.Write(b)
+		}
+	})
+	if first || c.err != nil {
+		return n, c.err
+	}
+	return c.Conn.Write(b)
 }

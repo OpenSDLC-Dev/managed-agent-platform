@@ -14,15 +14,19 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dialguard"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type roundTrip func(*http.Request) (*http.Response, error)
 
-func (fn roundTrip) RoundTripChecked(r *http.Request, check func() error) (*http.Response, error) {
+func (fn roundTrip) RoundTripChecked(r *http.Request, begin func() (func(), error)) (*http.Response, error) {
 	defer r.Body.Close()
-	if err := check(); err != nil {
+	release, err := begin()
+	if err != nil {
 		return nil, err
 	}
+	release()
 	return fn(r)
 }
 
@@ -405,4 +409,64 @@ func TestWebhookExpiredBeforeReservation(t *testing.T) {
 	f.reply(http.StatusNoContent)
 	f.step(true)
 	f.count(0)
+}
+
+// net/http can prefer a request timeout over the first Write's error.
+type maskedTimeout struct{ t *testing.T }
+
+func (rt maskedTimeout) RoundTripChecked(req *http.Request, begin func() (func(), error)) (*http.Response, error) {
+	defer req.Body.Close()
+	release, err := begin()
+	if err == nil {
+		release()
+		rt.t.Fatal("sent while the workspace was locked for archive")
+	}
+	return nil, context.DeadlineExceeded
+}
+
+func TestWebhookLocalLockTimeoutPreservesThirdAttempt(t *testing.T) {
+	ctx := t.Context()
+	f := setup(t)
+	f.subscribe("one", "default")
+	f.emit("interrupted")
+	f.exec(`UPDATE webhook_endpoints SET failing_since=clock_timestamp()-interval '25 hours'`)
+	f.exec(`UPDATE webhook_deliveries SET attempts=2`)
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT id FROM workspaces WHERE id='default' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.pool.Config()
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "150ms"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	r := f.runner
+	r.pool = pool
+	r.transport = maskedTimeout{t}
+	_, err = r.step(ctx)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+		t.Fatalf("lost local lock error: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.checkEndpoint("enabled", "", true)
+	f.count(1)
+	var attempts int
+	if err := f.pool.QueryRow(ctx, `SELECT attempts FROM webhook_deliveries`).Scan(&attempts); err != nil || attempts != 2 {
+		t.Fatalf("attempts=%d: %v", attempts, err)
+	}
+	f.exec(`UPDATE webhook_endpoints SET lease_until=NULL`)
+	f.ready()
+	f.reply(204)
+	f.step(true)
+	f.count(0)
+	f.checkEndpoint("enabled", "", false)
 }

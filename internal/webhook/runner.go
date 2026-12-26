@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/egress"
@@ -16,7 +17,7 @@ import (
 )
 
 type checkedTransport interface {
-	RoundTripChecked(*http.Request, func() error) (*http.Response, error)
+	RoundTripChecked(*http.Request, func() (func(), error)) (*http.Response, error)
 }
 
 type runner struct {
@@ -135,27 +136,54 @@ func (r *runner) deliver(parent context.Context, j job) (result, error) {
 		req.Body.Close()
 		return result{unreserved: true}, err
 	}
-	// The workspace can be archived while DNS or TLS is in progress.
-	// Recheck the reservation at dispatch without holding a database
-	// connection or row lock across network I/O.
-	var checkErr error
-	resp, err := r.transport.RoundTripChecked(req, func() error {
-		checkErr = r.pool.QueryRow(ctx, `SELECT 1
-            FROM webhook_endpoints e JOIN webhook_deliveries d ON d.endpoint_id=e.id
-            JOIN workspaces w ON w.id=e.workspace_id
-            WHERE e.id=$1 AND e.lease_until=$2 AND e.workspace_id=$3 AND e.state='enabled'
-              AND w.archived_at IS NULL AND d.event_id=$4 AND d.attempts=$5
-              AND d.ready_at=e.lease_until AND e.lease_until>clock_timestamp()`,
-			j.endpoint, j.lease, j.workspace, j.event, j.previous+1).Scan(nil)
-		return checkErr
+	// net/http may return the request deadline in place of a concurrent
+	// Write error. Keep local authorization failures separate from a receiver
+	// that failed to respond after we sent the request.
+	var refused atomic.Pointer[error]
+	resp, err := r.transport.RoundTripChecked(req, func() (func(), error) {
+		release, checkErr := r.beginDispatch(ctx, j)
+		if checkErr != nil {
+			refused.Store(&checkErr)
+		}
+		return release, checkErr
 	})
-	if errors.Is(checkErr, pgx.ErrNoRows) {
-		return result{unreserved: true}, nil
-	}
-	if checkErr != nil {
-		return result{}, checkErr
+	if failure := refused.Load(); failure != nil {
+		if errors.Is(*failure, pgx.ErrNoRows) {
+			return result{unreserved: true}, nil
+		}
+		// The socket guard refused the first byte. Restore only our own
+		// attempt and leave its backoff in place. A lost lease is final.
+		_, restoreErr := r.pool.Exec(parent, `UPDATE webhook_deliveries d SET attempts=$4
+            FROM webhook_endpoints e WHERE d.endpoint_id=e.id AND e.id=$1 AND e.workspace_id=$5
+              AND e.lease_until=$2 AND d.ready_at=$2 AND d.event_id=$3 AND d.attempts=$4+1`,
+			j.endpoint, j.lease, j.event, j.previous, j.workspace)
+		return result{}, errors.Join(*failure, restoreErr)
 	}
 	return deliveryResult(resp, err), nil
+}
+
+// Archive takes the workspace for update before retiring subscriptions.
+// Lock in that order across the first socket write only. DNS, TLS and
+// waiting for the response never hold these locks.
+func (r *runner) beginDispatch(ctx context.Context, j job) (func(), error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	release := func() { _ = tx.Rollback(ctx) }
+	err = tx.QueryRow(ctx, `SELECT 1
+            FROM workspaces w JOIN webhook_endpoints e ON w.id=e.workspace_id
+            JOIN webhook_deliveries d ON d.endpoint_id=e.id
+            WHERE e.id=$1 AND e.lease_until=$2 AND e.workspace_id=$3 AND e.state='enabled'
+              AND w.archived_at IS NULL AND d.event_id=$4 AND d.attempts=$5
+              AND d.ready_at=e.lease_until AND e.lease_until>clock_timestamp()
+            FOR SHARE OF w,e`,
+		j.endpoint, j.lease, j.workspace, j.event, j.previous+1).Scan(nil)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // Jitter the first retry between 5s and 60s and the next between 10s and 120s.

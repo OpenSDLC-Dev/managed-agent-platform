@@ -3,9 +3,11 @@ package dialguard
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -119,5 +121,57 @@ func TestPublicTransportRefusesOtherRoutes(t *testing.T) {
 		if _, err = tr.RoundTrip(req); !errors.Is(err, ErrRefused) {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestPublicCheckedWrite(t *testing.T) {
+	for _, mode := range []string{"denied", "blocked", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, peer := net.Pipe()
+				defer client.Close()
+				defer peer.Close()
+				var starts, ends int
+				conn := &checkedConn{Conn: client, begin: func() (func(), error) {
+					starts++
+					if mode == "denied" {
+						return nil, ErrRefused
+					}
+					return func() { ends++ }, nil
+				}}
+				if n, err := conn.Write(nil); n != 0 || err != nil || starts != 0 {
+					t.Fatal("empty write acquired guard")
+				}
+				if mode == "success" {
+					go func() {
+						var buf [2]byte
+						if _, err := io.ReadFull(peer, buf[:]); err != nil || string(buf[:]) != "ab" {
+							t.Errorf("wire data %q: %v", buf, err)
+						}
+					}()
+				}
+				start := time.Now()
+				for _, b := range []byte("ab") {
+					n, err := conn.Write([]byte{b})
+					switch mode {
+					case "success":
+						if err != nil || n != 1 || ends != 1 {
+							t.Fatalf("sent %d releases %d: %v", n, ends, err)
+						}
+					case "denied":
+						if !errors.Is(err, ErrRefused) || n != 0 || ends != 0 {
+							t.Fatalf("denial: %v", err)
+						}
+					case "blocked":
+						if !errors.Is(err, os.ErrDeadlineExceeded) || n != 0 || ends != 1 || time.Since(start) != 2*time.Second {
+							t.Fatalf("timeout after %s, releases %d: %v", time.Since(start), ends, err)
+						}
+					}
+				}
+				if starts != 1 {
+					t.Fatalf("acquired guard %d times", starts)
+				}
+			})
+		})
 	}
 }
