@@ -331,26 +331,13 @@ func run(ctx context.Context) error {
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
-	// Memory-version retention (#476), expired-file retention (#655), the
-	// deployment scheduler (plan 37), the object-delete drain (plan 50) and the
-	// dream runner (plan 41): the five background sweeps this binary runs. All
-	// are hosted here because this process already holds the pool and serves the
-	// routes they belong to, and because a deployment whose environments are all
-	// self_hosted runs no executor to put them in. All are replica-safe: the
-	// memory statement is idempotent, the file sweep's DELETE is itself the
-	// claim, the scheduler's occurrence claim is a unique-index insert, and the
-	// runner and the drain each claim FOR UPDATE SKIP LOCKED — so a second
-	// replica costs a duplicate query, a briefly-blocked loser or a skipped row,
-	// never a wrong answer. After committing object deletions, handlers and
-	// schedulers wake the local sweeper. Its periodic pass picks up work
-	// from other replicas and the executor.
+	// Self-hosted installations may have no executor. Run retention, scheduled
+	// deployments, object deletion, dreams and webhook delivery here. Replicas
+	// coordinate through idempotent writes, unique claims or locked rows.
+	// Webhook retries reuse the event ID so receivers can deduplicate them.
 	//
-	// Joined, for the reason the meter deregistration above is ordered: this
-	// defer is registered after `defer pool.Close()`, so LIFO drains the sweep
-	// before the pool it borrows from closes. It cancels rather than only
-	// waiting, because one exit leaves ctx live — a ListenAndServe failure —
-	// and waiting on a loop nothing has told to stop would hang the shutdown
-	// this is here to make orderly.
+	// Cancel and join every loop before closing the pool. A ListenAndServe
+	// failure can return while the parent context is still live.
 	sweepCtx, stopSweeps := context.WithCancel(ctx)
 	webhooksDone := make(chan struct{})
 	go func() {

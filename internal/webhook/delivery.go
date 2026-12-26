@@ -85,8 +85,7 @@ func (j *job) request(ctx context.Context, secret []byte, now time.Time) (*http.
 
 // RoundTrip makes one POST, without following or even parsing Location.
 // No URL, response body or transport error goes into the endpoint status.
-func post(rt http.RoundTripper, req *http.Request) result {
-	resp, err := rt.RoundTrip(req)
+func deliveryResult(resp *http.Response, err error) result {
 	if err != nil {
 		if errors.Is(err, dialguard.ErrRefused) {
 			return result{disable: addressReason}

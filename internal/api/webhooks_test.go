@@ -164,6 +164,38 @@ func TestWebhookInterruptedOutcome(t *testing.T) {
 	}
 }
 
+func TestWorkspaceArchiveCancelsWebhooks(t *testing.T) {
+	s := newTestServer(t)
+	research := secondWorkspace(t, s)
+	headers := s.cookieHeaders()
+	const id = "wrkspc_00000000000000000000000002"
+	headers["X-Workspace-Id"] = id
+	if status, _ := s.decode(s.doRaw("POST", hooksPath, createHook, headers)); status != 200 {
+		t.Fatalf("subscribe: %d", status)
+	}
+	sid := eventsFixture(t, research)
+	key := map[string]string{"x-api-key": research.managementKey()}
+	sendEventsAs(t, research, key, sid, defineOutcome("first", nil))
+	sendEventsAs(t, research, key, sid, map[string]any{"type": "user.interrupt"}, defineOutcome("next", nil))
+	check := func(ends, queued int, state string) {
+		t.Helper()
+		var n, q int
+		var got string
+		if err := s.pool.QueryRow(t.Context(), `SELECT
+			(SELECT count(*) FROM events WHERE session_id=$1 AND type='span.outcome_evaluation_end'),
+			(SELECT count(*) FROM webhook_deliveries WHERE session_id=$1),state
+			FROM webhook_endpoints WHERE workspace_id='research'`, sid).Scan(&n, &q, &got); err != nil || n != ends || q != queued || got != state {
+			t.Fatalf("evaluations=%d queued=%d state=%s: %v", n, q, got, err)
+		}
+	}
+	check(1, 1, "enabled")
+	if status, _ := s.doCookie("POST", "/api/console/organizations/default/workspaces/"+id+"/archive", nil); status != 200 {
+		t.Fatalf("archive: %d", status)
+	}
+	// Workspace archive retires the pending notification and preserves the event.
+	check(1, 0, "disabled")
+}
+
 func TestWebhookListCursorAndQuota(t *testing.T) {
 	s := newTestServer(t)
 	n := &nativeServer{tserver: s}

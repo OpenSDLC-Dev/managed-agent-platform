@@ -1287,6 +1287,8 @@ Other failures allow up to three attempts per event. A failure after 24 hours
 without a successful delivery disables the endpoint. To resume, `POST`
 `{"state":"enabled"}` to `/{id}`. Disabling or deleting cancels pending
 deliveries. New and re-enabled endpoints receive only new events.
+Archiving a workspace disables its endpoints and cancels queued notifications
+in the same transaction. Requests already sent can finish without a retry.
 
 #### Playground
 

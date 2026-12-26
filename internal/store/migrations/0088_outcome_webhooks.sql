@@ -35,10 +35,10 @@ DECLARE
     notification_id text := 'whe_' || replace(gen_random_uuid()::text, '-', '');
 BEGIN
     INSERT INTO webhook_deliveries(endpoint_id, event_id, session_id, created_at)
-        SELECT id, notification_id, NEW.session_id, NEW.created_at
-          FROM webhook_endpoints
-         WHERE workspace_id = NEW.workspace_id AND state = 'enabled'
-         ORDER BY id FOR SHARE;
+        SELECT e.id, notification_id, NEW.session_id, NEW.created_at
+          FROM webhook_endpoints e JOIN workspaces w ON w.id = e.workspace_id
+         WHERE e.workspace_id = NEW.workspace_id AND e.state = 'enabled' AND w.archived_at IS NULL
+         ORDER BY e.id FOR SHARE OF e;
     RETURN NEW;
 END $$;
 CREATE TRIGGER queue_outcome_webhook AFTER INSERT ON events
@@ -55,3 +55,16 @@ END $$;
 CREATE TRIGGER cancel_webhook_deliveries AFTER UPDATE OF state ON webhook_endpoints
     FOR EACH ROW WHEN (NEW.state = 'disabled')
     EXECUTE FUNCTION cancel_webhook_deliveries();
+
+-- Retire subscriptions in the workspace transaction. The state trigger
+-- also drops any notifications queued earlier in that same transaction.
+CREATE FUNCTION retire_workspace_webhooks() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE webhook_endpoints SET state = 'disabled', disabled_reason = 'workspace archived',
+           lease_until = NULL, updated_at = NEW.archived_at
+     WHERE workspace_id = NEW.id AND state = 'enabled';
+    RETURN NULL;
+END $$;
+CREATE TRIGGER retire_workspace_webhooks AFTER UPDATE OF archived_at ON workspaces
+    FOR EACH ROW WHEN (OLD.archived_at IS NULL AND NEW.archived_at IS NOT NULL)
+    EXECUTE FUNCTION retire_workspace_webhooks();

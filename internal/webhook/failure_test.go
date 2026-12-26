@@ -18,8 +18,11 @@ import (
 
 type roundTrip func(*http.Request) (*http.Response, error)
 
-func (fn roundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
+func (fn roundTrip) RoundTripChecked(r *http.Request, check func() error) (*http.Response, error) {
 	defer r.Body.Close()
+	if err := check(); err != nil {
+		return nil, err
+	}
 	return fn(r)
 }
 

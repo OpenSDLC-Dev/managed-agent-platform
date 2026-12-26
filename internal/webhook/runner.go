@@ -15,10 +15,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type checkedTransport interface {
+	RoundTripChecked(*http.Request, func() error) (*http.Response, error)
+}
+
 type runner struct {
 	pool      *pgxpool.Pool
 	cipher    secrets.Cipher
-	transport http.RoundTripper
+	transport checkedTransport
 	now       func() time.Time
 }
 
@@ -68,7 +72,7 @@ func (r *runner) claim(ctx context.Context) (job, error) {
         SELECT e.id,d.event_id,d.attempts,w.public_id
           FROM webhook_deliveries d JOIN webhook_endpoints e ON e.id=d.endpoint_id
           JOIN workspaces w ON w.id=e.workspace_id
-         WHERE d.ready_at<=statement_timestamp() AND e.state='enabled'
+         WHERE d.ready_at<=statement_timestamp() AND e.state='enabled' AND w.archived_at IS NULL
            AND (e.lease_until IS NULL OR e.lease_until<=statement_timestamp())
          ORDER BY d.ready_at,d.endpoint_id,d.event_id LIMIT 1 FOR UPDATE OF e,d SKIP LOCKED
     ), claimed AS (
@@ -131,7 +135,27 @@ func (r *runner) deliver(parent context.Context, j job) (result, error) {
 		req.Body.Close()
 		return result{unreserved: true}, err
 	}
-	return post(r.transport, req), nil
+	// The workspace can be archived while DNS or TLS is in progress.
+	// Recheck the reservation at dispatch without holding a database
+	// connection or row lock across network I/O.
+	var checkErr error
+	resp, err := r.transport.RoundTripChecked(req, func() error {
+		checkErr = r.pool.QueryRow(ctx, `SELECT 1
+            FROM webhook_endpoints e JOIN webhook_deliveries d ON d.endpoint_id=e.id
+            JOIN workspaces w ON w.id=e.workspace_id
+            WHERE e.id=$1 AND e.lease_until=$2 AND e.workspace_id=$3 AND e.state='enabled'
+              AND w.archived_at IS NULL AND d.event_id=$4 AND d.attempts=$5
+              AND d.ready_at=e.lease_until AND e.lease_until>clock_timestamp()`,
+			j.endpoint, j.lease, j.workspace, j.event, j.previous+1).Scan(nil)
+		return checkErr
+	})
+	if errors.Is(checkErr, pgx.ErrNoRows) {
+		return result{unreserved: true}, nil
+	}
+	if checkErr != nil {
+		return result{}, checkErr
+	}
+	return deliveryResult(resp, err), nil
 }
 
 // Jitter the first retry between 5s and 60s and the next between 10s and 120s.

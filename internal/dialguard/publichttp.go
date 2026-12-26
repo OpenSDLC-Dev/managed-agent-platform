@@ -24,6 +24,12 @@ func NewPublicTransport(config *tls.Config) *PublicTransport {
 }
 
 func (t *PublicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.RoundTripChecked(req, nil)
+}
+
+// RoundTripChecked runs check after DNS and TLS, just before the first
+// request byte. A failed check closes the connection without sending.
+func (t *PublicTransport) RoundTripChecked(req *http.Request, check func() error) (*http.Response, error) {
 	if u := req.URL; u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Port() != "" && u.Port() != "443") || t.Proxy != nil {
 		if req.Body != nil {
 			req.Body.Close()
@@ -38,6 +44,15 @@ func (t *PublicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			req.Body.Close()
 		}
 		return nil, err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			conn.Close()
+			if req.Body != nil {
+				req.Body.Close()
+			}
+			return nil, err
+		}
 	}
 	res, err := conn.RoundTrip(req)
 	if err != nil {
