@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -171,14 +172,30 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 func wantWorkReadsWithoutSecret(t *testing.T, s *tserver, envID, key, workID, sessionID string) {
 	t.Helper()
 	work := "/v1/environments/" + envID + "/work"
-	st, single := readJSON(t, s.doRaw(http.MethodGet, work+"/"+workID, nil, map[string]string{"x-api-key": s.managementKey()}))
-	if st != http.StatusOK {
-		t.Fatalf("work read returned %d", st)
+	read := func(path string, headers map[string]string) map[string]any {
+		t.Helper()
+		res := s.doRaw(http.MethodGet, path, nil, headers)
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("work read returned %d, read error %v", res.StatusCode, err)
+		}
+		// Inspect the whole response, including the page and fields outside secret.
+		if bytes.Contains(raw, []byte("sessions_token")) || bytes.Contains(raw, []byte("wtk_")) {
+			t.Fatal("work read exposed a sessions token")
+		}
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil || obj == nil {
+			t.Fatal("expected a work response object")
+		}
+		return obj
 	}
-	st, list := readJSON(t, s.doRaw(http.MethodGet, work, nil, asBearer(key)))
+	single := read(work+"/"+workID, map[string]string{"x-api-key": s.managementKey()})
+	list := read(work, asBearer(key))
+	wantExactFields(t, list, "data", "next_page")
 	items, ok := list["data"].([]any)
-	if st != http.StatusOK || !ok || len(items) != 1 {
-		t.Fatalf("work list returned %d with %d entries, want one", st, len(items))
+	if !ok || len(items) != 1 || list["next_page"] != nil {
+		t.Fatal("expected one work item on a final page")
 	}
 	listed, _ := items[0].(map[string]any)
 	for _, item := range []map[string]any{single, listed} {
