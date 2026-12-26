@@ -209,9 +209,9 @@ func propagate(ctx context.Context, p store.Provider, h http.Header) {
 
 // errorClass is the error type a metric is labeled with: one errorStatus
 // names, and "_OTHER" for any other an upstream does, which could otherwise
-// grow the metric without bound; spans and the ledger keep the type as
-// given. (An upstream's account refusals reach no ledger row by name:
-// refusedCredential answers them as an api_error.)
+// grow the metric without bound. Responses input counts also use this
+// class on spans and in the ledger because a vendor may echo the input.
+// refusedCredential maps upstream account refusals to api_error.
 func errorClass(typ string) string {
 	if _, known := errorStatus[typ]; known {
 		return typ

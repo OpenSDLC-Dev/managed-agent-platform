@@ -33,7 +33,7 @@ func TestGatewayCookieNeverAuthenticatesInference(t *testing.T) {
 	for _, prefix := range []string{"", "/anthropic", "/openai"} {
 		for _, route := range []struct{ method, path string }{
 			{"POST", "/v1/messages"}, {"POST", "/v1/messages/count_tokens"}, {"POST", "/v1/chat/completions"},
-			{"POST", "/v1/embeddings"}, {"POST", "/v1/rerank"}, {"POST", "/v1/responses"},
+			{"POST", "/v1/embeddings"}, {"POST", "/v1/rerank"}, {"POST", "/v1/responses"}, {"POST", "/v1/responses/input_tokens"},
 			{"GET", "/v1/responses/response_fixture"}, {"DELETE", "/v1/responses/response_fixture"},
 			{"GET", "/v1/models"}, {"GET", "/v1/models/fixture"},
 		} {

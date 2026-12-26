@@ -81,7 +81,10 @@ func TestServiceWorkloadBoundaries(t *testing.T) {
 			for _, p := range []string{"/v1/models", "/anthropic/v1/models", "/openai/v1/models"} {
 				request(e.handler, "GET", p, tokens[s], hdr, code(federation.Inference, 200))
 			}
-			for _, p := range []string{"/v1/messages", "/anthropic/v1/messages/count_tokens", "/v1/chat/completions", "/openai/v1/responses", "/v1/embeddings", "/v1/rerank"} {
+			for _, p := range []string{
+				"/v1/messages", "/anthropic/v1/messages/count_tokens", "/v1/chat/completions", "/openai/v1/responses",
+				"/v1/responses/input_tokens", "/openai/v1/responses/input_tokens", "/v1/embeddings", "/v1/rerank",
+			} {
 				request(e.handler, "POST", p, tokens[s], hdr, code(federation.Inference, 400))
 			}
 			for _, p := range []string{"/v1/agents", "/v1/environments", "/v1/sessions"} {
@@ -95,6 +98,8 @@ func TestServiceWorkloadBoundaries(t *testing.T) {
 	}
 	for _, pair := range []struct{ path, body string }{
 		{"/anthropic/v1/messages", `{"model":"fast","max_tokens":4,"messages":[]}`},
+		{"/v1/responses/input_tokens", `{"model":"fast","input":"hello"}`},
+		{"/openai/v1/responses/input_tokens", `{"model":"fast","input":"hello"}`},
 		{"/openai/v1/embeddings", clientText},
 		{"/v1/rerank", clientRerank},
 	} {
@@ -109,6 +114,9 @@ func TestServiceWorkloadBoundaries(t *testing.T) {
 			}
 			if res.StatusCode == 200 {
 				row := e.row(res.Header.Get("request-id"))
+				if strings.HasSuffix(pair.path, "/input_tokens") && (row.Endpoint != "count_tokens" || row.Cost != nil || row.Tokens != nil) {
+					t.Errorf("unexpected charge or endpoint for %s", pair.path)
+				}
 				if row.PrincipalID != "principal_synthetic" || row.APIKeyID != "" || row.WorkspaceID != workspace.Default || row.Status != 200 {
 					t.Errorf("incorrect ledger binding for %s", pair.path)
 				}
@@ -116,8 +124,8 @@ func TestServiceWorkloadBoundaries(t *testing.T) {
 			checks++
 		}
 	}
-	if calls.Load() != 3 {
-		t.Errorf("wanted 3 actual upstream requests, got %d", calls.Load())
+	if calls.Load() != 5 {
+		t.Errorf("wanted 5 actual upstream requests, got %d", calls.Load())
 	}
 
 	exec(`UPDATE federation_tokens SET expires_at=clock_timestamp() WHERE rule_id='workspace:inference'`)

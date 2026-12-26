@@ -90,6 +90,7 @@ func TestUnusableOwnedKeysAreRefused(t *testing.T) {
 				{"POST", "/v1/messages/count_tokens", []string{"", "/anthropic"}},
 				{"POST", "/v1/chat/completions", []string{"", "/openai"}},
 				{"POST", "/v1/responses", []string{"", "/openai"}},
+				{"POST", "/v1/responses/input_tokens", []string{"", "/openai"}},
 				{"GET", "/v1/responses/response_fixture", []string{"", "/openai"}},
 				{"DELETE", "/v1/responses/response_fixture", []string{"", "/openai"}},
 				{"POST", "/v1/embeddings", []string{"", "/openai"}},

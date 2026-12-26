@@ -315,6 +315,14 @@ func TestCLIOAuthScopeMatrix(t *testing.T) {
 					t.Errorf("%s: HTTP %d %v, want %d", probe.path, status, body, tc.inference)
 				}
 			}
+			// Counting through Messages must not grant an Anthropic CLI token
+			// access to an OpenAI route, even when it uses a Messages counter.
+			for _, path := range []string{"/v1/responses/input_tokens", "/openai/v1/responses/input_tokens"} {
+				status, data := cliGatewayCall(t, gateway, "POST", path, `{"model":"cli-model","input":"test"}`, token)
+				if status != http.StatusForbidden || errMessage(data) != "this OAuth token permits Anthropic inference only" {
+					t.Errorf("%s: HTTP %d, want Anthropic-only refusal", path, status)
+				}
+			}
 			if status, _ := cliGatewayCall(t, gateway, "GET", "/admin/v1/providers", "", token); status != http.StatusUnauthorized {
 				t.Errorf("gateway admin accepted CLI bearer: HTTP %d", status)
 			}

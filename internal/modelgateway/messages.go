@@ -191,6 +191,7 @@ var routes = map[string]route{
 	"/v1/messages/count_tokens": {profile.Anthropic, store.KindChat, "", "count_tokens", "count_tokens"},
 	"/v1/chat/completions":      {profile.OpenAI, store.KindChat, "/chat/completions", "chat_completions", "chat"},
 	"/v1/responses":             {profile.OpenAI, store.KindChat, "", "responses", "chat"}, // served as /v1/messages (responses.go)
+	responseCountPath:           {profile.OpenAI, store.KindChat, "", "count_tokens", "count_tokens"},
 	"/v1/embeddings":            {profile.OpenAI, store.KindEmbedding, "/embeddings", "embeddings", "embeddings"},
 	"/v1/rerank":                {profile.OpenAI, store.KindRerank, "/rerank", "rerank", "rerank"},
 }
@@ -281,7 +282,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		writeError(w, r, invalid("model: %s serves %s, not %s", model, a.Kind, rt.kind))
 		return
 	}
-	if resp != nil {
+	if resp != nil && !count {
 		resp.Model = model
 		if _, ok := top["max_tokens"]; !ok {
 			top["max_tokens"] = encodeJSON(defaultMaxTokens(snap, a))
@@ -290,7 +291,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	attempts := snap.Plan(a, proto, r.Header.Get(SessionHeader), h.draw)
 	if len(attempts) == 0 {
 		msg := fmt.Sprintf("model %s has no enabled upstream on the %s protocol", model, protocolNames[proto])
-		if resp != nil || path == "/v1/chat/completions" { // more than one eligible protocol
+		if (resp != nil && !count) || path == "/v1/chat/completions" { // more than one eligible protocol
 			msg = fmt.Sprintf("model %s has no enabled upstream", model)
 		}
 		writeError(w, r, &apiError{http.StatusServiceUnavailable, "api_error", msg})
@@ -514,8 +515,12 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 			call.fail(w, r, f)
 			return
 		}
+		var diagnostic any = f.err
+		if call.countsResponseInput() {
+			diagnostic = f.errorType()
+		}
 		slog.InfoContext(r.Context(), "modelgateway: attempt failed", "alias", a.Name,
-			"deployment", at.Deployment.ID, "credential", at.Credential.ID, "status", f.status, "error", f.err)
+			"deployment", at.Deployment.ID, "credential", at.Credential.ID, "status", f.status, "error", diagnostic)
 	}
 	if last == nil {
 		out.reject(w, r, h.spendRefusal(w, r, c, delegated, invalid(missingSpendPrice)))
@@ -567,6 +572,10 @@ type call struct {
 	cancelWithRequest bool                  // the Playground's Stop and authority watcher stop upstream work
 }
 
+func (c call) countsResponseInput() bool {
+	return c.resp != nil && c.path == "/v1/messages/count_tokens"
+}
+
 // fail answers the caller with f: an upstream's error body, which is in
 // Anthropic's envelope on the Messages path, in OpenAI's for a Responses
 // request (openAIError).
@@ -612,7 +621,7 @@ type failure struct {
 	status int
 	header http.Header // an upstream's retry-after and content type
 	body   []byte      // an upstream's body, its credential removed
-	typ    string      // for a failure with no upstream body
+	typ    string      // local error type or a bounded class for telemetry and the ledger
 	err    error
 	detail []byte // the vendor's own error, its credential removed, where a caller is given another: a refusal of the credential (refusedCredential), or a converted attempt's error answer; a deployment test reports it (probes.go)
 }
@@ -623,9 +632,9 @@ func (f *failure) refusesThinking() bool {
 	return f.status == http.StatusBadRequest && thinkingRefusal(f.body)
 }
 
-// errorType is the error the failure gives the caller.
+// errorType is the type recorded for an attempt and the request.
 func (f *failure) errorType() string {
-	if f.body != nil {
+	if f.body != nil && f.typ == "" {
 		return errorTypeOf(f.body, f.status)
 	}
 	return f.typ
@@ -833,6 +842,10 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 			// neither the log nor a test quotes it.
 			detail = nil
 		}
+		// A counter's diagnostic can quote the input, even after key redaction.
+		if c.countsResponseInput() {
+			detail = nil
+		}
 		return refusedCredential(ctx, at, fmt.Sprintf("HTTP %d", s), detail, red)
 	case s >= 400:
 		// Whether another attempt may cure it is the status's to say, whatever
@@ -845,6 +858,12 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 		case len(b) > maxResponseBody:
 			return &failure{status: s, typ: "api_error",
 				err: fmt.Errorf("upstream answered %d with an error body over the gateway's bound of %d bytes", s, maxResponseBody)}, retryable(s, resp.Header)
+		}
+		if c.countsResponseInput() {
+			// Relay the redacted error to this caller. Keep free-form request
+			// IDs out of logs and error types out of spans and usage records.
+			return &failure{status: s, header: resp.Header, body: redactJSON(red, b),
+				typ: errorClass(errorTypeOf(b, s))}, retryable(s, resp.Header)
 		}
 		if up == profile.Gemini && geminiKeyRefused(b) {
 			return refusedCredential(ctx, at, "API_KEY_INVALID", b, red)
@@ -957,6 +976,11 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 	}
 	var answer []byte
 	switch {
+	case c.countsResponseInput():
+		answer, err = responseCountAnswer(b)
+		if err != nil {
+			return &failure{status: http.StatusBadGateway, typ: "api_error", err: err}, false
+		}
 	case up == profile.Gemini:
 		c.out.tokens = geminiUsageOf(member(b, "usageMetadata"))
 		if answer, err = convert.GeminiAnswer(b, c.alias, requestID(r), callerUsage(c.out.tokens), wrap.wrap, geminiToolNames(c.top)); err != nil {
@@ -988,7 +1012,7 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 			c.out.tokens = usageOf(nil, usage)
 		}
 	}
-	if c.resp != nil {
+	if c.resp != nil && c.path == "/v1/messages" {
 		if answer, err = convert.ResponsesAnswer(answer, *c.resp); err != nil {
 			return &failure{status: http.StatusBadGateway, typ: "api_error",
 				err: fmt.Errorf("upstream answer could not be converted: %w", red.Error(err))}, false
