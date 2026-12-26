@@ -687,14 +687,7 @@ func TestChildThreadViewAndCrossPosts(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("child events: %d %v", status, cres)
 	}
-	// All five recorded child histories requested ascending order explicitly.
-	history := "/v1/sessions/" + sid + "/threads/" + child + "/events?beta=true&limit=1000&order=asc"
-	if status, got := s.do(http.MethodGet, history, nil); status != http.StatusOK || !reflect.DeepEqual(got, cres) {
-		t.Errorf("explicit child order changed the API view: %d %v", status, got)
-	}
-	if status, got := s.doCookie(http.MethodGet, "/api/organizations/default/proxy"+history, nil); status != http.StatusOK || !reflect.DeepEqual(got, cres) {
-		t.Errorf("explicit child order changed the Console view: %d %v", status, got)
-	}
+	wantExplicitChildHistory(t, s, "/v1/sessions/"+sid+"/threads/"+child+"/events", cres)
 	own := listData(t, cres)
 	if len(own) != 3 {
 		t.Fatalf("child view = %v, want its three rows only", own)
@@ -764,6 +757,31 @@ func TestArchiveThreadAfterTargetedInterrupt(t *testing.T) {
 	wantOneAnswer(t, s, sid, call, "agent.tool_result")
 }
 
+// The five explicit-order Console requests include one after child archival.
+func wantExplicitChildHistory(t *testing.T, s *tserver, path string, want map[string]any) {
+	t.Helper()
+	history := path + "?beta=true&limit=1000&order=asc"
+	if status, got := s.do(http.MethodGet, history, nil); status != http.StatusOK || !reflect.DeepEqual(got, want) {
+		t.Errorf("explicit child order changed the API view: %d %v", status, got)
+	}
+	if status, got := s.doCookie(http.MethodGet, "/api/organizations/default/proxy"+history, nil); status != http.StatusOK || !reflect.DeepEqual(got, want) {
+		t.Errorf("explicit child order changed the Console view: %d %v", status, got)
+	}
+
+	rows := listData(t, want)
+	if len(rows) < 2 {
+		t.Fatal("child history must span pages")
+	}
+	status, first := s.do(http.MethodGet, path+"?limit=1&order=asc", nil)
+	if status != http.StatusOK || !reflect.DeepEqual(listData(t, first), rows[:1]) {
+		t.Fatalf("first child page: %d %v", status, first)
+	}
+	status, rest := s.do(http.MethodGet, path+"?order=asc&page="+wantCursor(t, first), nil)
+	if status != http.StatusOK || !reflect.DeepEqual(listData(t, rest), rows[1:]) || nextPage(t, rest) != "" {
+		t.Errorf("child continuation: %d %v", status, rest)
+	}
+}
+
 // Refuse a primary archive, archive an idle child once, then archive
 // the session with its remaining child and leave the primary alone.
 func TestThreadArchive(t *testing.T) {
@@ -822,6 +840,7 @@ func TestThreadArchive(t *testing.T) {
 			"closing result and the terminated event", types)
 	}
 	_, cres := s.do(http.MethodGet, path+idle+"/events", nil)
+	wantExplicitChildHistory(t, s, path+idle+"/events", cres)
 	own := listData(t, cres)
 	ownTypes := make([]string, 0, len(own))
 	for _, ev := range own {
