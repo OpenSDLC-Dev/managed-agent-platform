@@ -274,7 +274,7 @@ func TestKubernetesExecutorReplicas(t *testing.T) {
 
 // Hold the session lock until both replicas are queued for the first
 // provision. Release it before joining the two calls, even on test failure.
-func provisionTogether(t *testing.T, h *harness, peer *Executor, network domain.Networking) {
+func provisionTogether(t *testing.T, h *harness, peer *Executor, network domain.Networking) sandbox.Sandbox {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(workspace.WithID(t.Context(), workspace.Default), time.Minute)
 	defer cancel()
@@ -316,6 +316,7 @@ func provisionTogether(t *testing.T, h *harness, peer *Executor, network domain.
 	if b, err := workspaces[1].ReadFile(ctx, "/workspace/shared"); err != nil || string(b) != "same" {
 		t.Fatalf("peer read %q: %v", b, err)
 	}
+	return workspaces[0]
 }
 
 func testExecutorReplicas(t *testing.T, a, b sandbox.Provider) {
@@ -324,20 +325,15 @@ func testExecutorReplicas(t *testing.T, a, b sandbox.Provider) {
 	h := newHarnessWith(t, a, cfg)
 	network := domain.Networking{Type: domain.NetUnrestricted}
 	h.setNetworking(t, network)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		if err := a.Reap(ctx, h.sid); err != nil {
-			t.Error(err)
-		}
-	})
+	var shared sandbox.Sandbox
+	t.Cleanup(func() { cleanupExecutorFixture(t, a, h.sid, shared, 25*time.Second) })
 	peer := New(h.pool, h.log, h.queue, b, h.blobs, h.cipher, cfg)
 	for _, e := range []*Executor{h.exec, peer} {
 		if _, err := e.bindBackend(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	provisionTogether(t, h, peer, network)
+	shared = provisionTogether(t, h, peer, network)
 	h.suspend(t, writeUse("placement", "same-layer"))
 	h.stepOnce(t)
 	h.exec = peer

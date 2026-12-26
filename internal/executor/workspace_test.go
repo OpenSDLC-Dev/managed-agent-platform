@@ -27,13 +27,8 @@ func TestWorkspaceReplacementAndRestart(t *testing.T) {
 	net := domain.Networking{Type: domain.NetUnrestricted}
 	h := newHarnessWith(t, provider, Config{Image: testImage, Workdir: "/workspace"})
 	h.setNetworking(t, net)
-	t.Cleanup(func() {
-		cl, stop := context.WithTimeout(context.Background(), 20*time.Second)
-		defer stop()
-		if err := provider.Reap(cl, h.sid); err != nil {
-			t.Error(err)
-		}
-	})
+	var replacement sandbox.Sandbox
+	t.Cleanup(func() { cleanupExecutorFixture(t, provider, h.sid, replacement, 20*time.Second) })
 	open := func() sandbox.Sandbox {
 		sb, err := h.exec.provisionSandbox(ctx, h.sid, sessionRun{networking: net}, func() {})
 		if err != nil {
@@ -77,14 +72,14 @@ func TestWorkspaceReplacementAndRestart(t *testing.T) {
 			t.Fatalf("result %d: %+v", i, res)
 		}
 	}
-	after, err := provider.Attach(ctx, h.sid)
+	replacement, err = provider.Attach(ctx, h.sid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.InstanceID() == sb.InstanceID() {
+	if replacement.InstanceID() == sb.InstanceID() {
 		t.Fatal("stale layer")
 	}
-	if _, err := after.ReadFile(ctx, "/workspace/blocked"); !errors.Is(err, sandbox.ErrFileNotExist) {
+	if _, err := replacement.ReadFile(ctx, "/workspace/blocked"); !errors.Is(err, sandbox.ErrFileNotExist) {
 		t.Fatalf("unexpected write: %v", err)
 	}
 	if h.liveOf(t, queue.ToolExec) != 0 || h.liveOf(t, queue.ModelTurn) != 0 {
