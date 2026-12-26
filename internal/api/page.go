@@ -17,8 +17,8 @@ import (
 // "prev_page"; a last page omits next_page or sends it null, by route — see
 // pageJSON), and clients pass the cursor back as ?page=…. Cursors are
 // keyset positions bound to the list that issued them. Resource lists use
-// (created_at, id), agent versions use a version number, event lists use
-// sequence, and memories at depth=1 use a path.
+// (created_at, id), agent versions use a version or its timestamp, event
+// lists use sequence, and memories at depth=1 use a path.
 
 const (
 	defaultLimit = 20
@@ -110,7 +110,7 @@ type cursor struct {
 	space string
 	list  cursorList
 	dir   string
-	// time-keyed position (agents, environments, sessions)
+	// Time-keyed position, also present on newer agent version cursors.
 	t  time.Time
 	id string
 	// version-keyed position (agent versions); used when versioned is true
@@ -171,13 +171,8 @@ func parsePageWith(space string, q url.Values, def, max int) (pageParams, error)
 		if err != nil {
 			return p, err
 		}
-		// A time cursor embeds a resource id; a crafted one carrying an unstorable
-		// byte would otherwise bind into the keyset comparison as a 500. A
-		// server-issued cursor's id is always valid, and the seq/version cursors
-		// carry no id (c.id == ""). See #135. The storableText fallback exists for
-		// the skills list: the imported anthropic catalog's ids are short names
-		// ("xlsx"), not prefixed ids, and #135's actual invariant is that no
-		// unstorable byte reaches a bind parameter.
+		// Reject unstorable ids before binding them to a keyset query (#135).
+		// Catalog skills can use short names such as "xlsx".
 		if c.space != space || (c.id != "" && !domain.ID(c.id).Valid() && !storableText(c.id)) {
 			return p, errPageCursor
 		}
@@ -191,8 +186,8 @@ func encodeTimeCursor(space string, list cursorList, dir string, t time.Time, id
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
-func encodeVersionCursor(space string, version int64) string {
-	raw := fmt.Sprintf("k3|%s|%s|%s|v|%d", space, cursorAgentVersions, dirNext, version)
+func encodeVersionCursor(space, id string, version int64, at time.Time) string {
+	raw := fmt.Sprintf("k3|%s|%s|%s|v|%d|%d|%s", space, cursorAgentVersions, dirNext, version, at.UnixNano(), id)
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
@@ -241,10 +236,18 @@ func decodeCursor(s string) (*cursor, error) {
 		}
 		c.t, c.id = time.Unix(0, nanos).UTC(), key[1]
 	case "v":
-		if len(key) != 1 {
+		switch len(key) {
+		case 1: // Older cursors carry only the version number.
+		case 3:
+			nanos, err := strconv.ParseInt(key[1], 10, 64)
+			if err != nil || list != cursorAgentVersions || !domain.WellFormedID(key[2], domain.PrefixAgent) {
+				return nil, errPageDecode
+			}
+			c.t, c.id = time.Unix(0, nanos).UTC(), key[2]
+		default:
 			return nil, errPageDecode
 		}
-		version, err := strconv.ParseInt(key[0], 10, 64)
+		version, err := strconv.ParseInt(key[0], 10, 32) // agent_versions.version is an integer
 		if err != nil || version < 1 {
 			return nil, errPageDecode
 		}

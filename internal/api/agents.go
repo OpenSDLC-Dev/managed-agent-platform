@@ -640,12 +640,18 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 	query := `SELECT version, name, spec, created_at FROM agent_versions WHERE agent_id = $1`
 	args := []any{id}
 	if page.cur != nil {
-		// Version lists paginate on the version number itself.
 		if page.cur.list != cursorAgentVersions || !page.cur.versioned || page.cur.dir != dirNext {
 			return nil, foreignCursorError(cursorAgentVersions, page.cur, "invalid page cursor")
 		}
-		args = append(args, page.cur.version)
-		query += fmt.Sprintf(` AND version < $%d`, len(args))
+		// Versions are local to an agent. Across agents only the snapshot
+		// time transfers. Never use the cursor's source to fetch rows.
+		if page.cur.id != "" && page.cur.id != id {
+			args = append(args, page.cur.t)
+			query += ` AND created_at < $2`
+		} else {
+			args = append(args, page.cur.version)
+			query += ` AND version < $2`
+		}
 	}
 	args = append(args, page.limit+1)
 	query += fmt.Sprintf(` ORDER BY version DESC LIMIT $%d`, len(args))
@@ -658,6 +664,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 
 	var data []any
 	var lastVersion int64
+	var lastTime time.Time
 	fetched := 0
 	for rows.Next() {
 		fetched++
@@ -678,7 +685,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 			return nil, err
 		}
 		data = append(data, renderAgent(id, name, version, spec, metadata, createdAt, vAt, archivedAt))
-		lastVersion = version
+		lastVersion, lastTime = version, vAt
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -688,7 +695,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 		out.Data = []any{}
 	}
 	if fetched > page.limit {
-		c := encodeVersionCursor(page.space, lastVersion)
+		c := encodeVersionCursor(page.space, id, lastVersion, lastTime)
 		out.NextPage = &c
 	}
 	return out, nil

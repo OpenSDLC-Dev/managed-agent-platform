@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -834,6 +835,85 @@ func TestAgentUpdatePatchSemantics(t *testing.T) {
 	}
 	if tools, _ := updated["tools"].([]any); len(tools) != 0 {
 		t.Errorf("tools = %v, want []", updated["tools"])
+	}
+}
+
+// The two first pages in the October 31 cursor recording both end at
+// version 3. Each Agent was created before either received an update.
+func TestAgentVersionCursorPositions(t *testing.T) {
+	s := newTestServer(t)
+	ctx := t.Context()
+	key := issueAPIKey(t, s, map[string]any{"name": "version-reader"})["raw_key"].(string)
+	client := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithBaseURL(s.url), option.WithAPIKey(key), option.WithMaxRetries(0))
+	makeAgent := func(name string) string {
+		t.Helper()
+		return createAgent(t, s, map[string]any{"name": name, "model": "m1"})["id"].(string)
+	}
+	a, b := makeAgent("first"), makeAgent("second")
+	for _, id := range []string{a, b} {
+		for v := 1; v <= 2; v++ {
+			if st, _ := s.do(http.MethodPost, "/v1/agents/"+id, map[string]any{"version": v, "name": fmt.Sprintf("version-%d", v+1)}); st != http.StatusOK {
+				t.Fatalf("update %d returned %d", v, st)
+			}
+		}
+	}
+
+	// Control microsecond ordering independently of request scheduling.
+	// The first six write times are A1, B1, A2, A3, B2, B3.
+	setTimes := func(id string, offsets [3]int) {
+		t.Helper()
+		tag, err := s.pool.Exec(ctx, `UPDATE agent_versions
+			SET created_at = '2026-10-31 14:26:00+00'::timestamptz + ($2::int[])[version] * interval '1 microsecond'
+			WHERE agent_id=$1`, id, offsets[:])
+		if err != nil || tag.RowsAffected() != 3 {
+			t.Fatalf("set version times: %d rows, %v", tag.RowsAffected(), err)
+		}
+	}
+	setTimes(a, [3]int{1, 3, 4})
+	setTimes(b, [3]int{2, 5, 6})
+	page := func(id, cursor string, limit int64, more bool, want ...int64) string {
+		t.Helper()
+		params := anthropic.BetaAgentVersionListParams{Limit: anthropic.Int(limit)}
+		if cursor != "" {
+			params.Page = anthropic.String(cursor)
+		}
+		p, err := client.Beta.Agents.Versions.List(ctx, id, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []int64
+		for _, row := range p.Data {
+			if row.ID != id {
+				t.Fatal("version came from a different agent")
+			}
+			got = append(got, row.Version)
+		}
+		if !reflect.DeepEqual(got, want) || (p.NextPage != "") != more {
+			t.Errorf("got versions %v (more=%t), want %v (more=%t)", got, p.NextPage != "", want, more)
+		}
+		return p.NextPage
+	}
+	pa, pb := page(a, "", 1, true, 3), page(b, "", 1, true, 3)
+	page(a, pa, 1, true, 2)
+	page(b, pb, 1, true, 2)
+	page(a, pa, 2, false, 2, 1)
+	page(b, pa, 1, false, 1)
+	next := page(a, pb, 1, true, 3)
+	page(a, next, 2, false, 2, 1)
+
+	legacy := base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|3"))
+	page(b, legacy, 2, false, 2, 1)
+	// Equal times do not hide an earlier version on the same Agent.
+	setTimes(a, [3]int{1, 4, 4})
+	setTimes(b, [3]int{2, 4, 6})
+	page(a, pa, 2, false, 2, 1)
+	page(b, pa, 2, false, 1)
+	page(a, page(b, "", 2, true, 3, 2), 3, false, 1)
+
+	other := secondWorkspace(t, s)
+	target := createAgent(t, other, map[string]any{"name": "other", "model": "m1"})["id"].(string)
+	if st, _ := other.do(http.MethodGet, "/v1/agents/"+target+"/versions?page="+pa, nil); st != http.StatusBadRequest {
+		t.Errorf("other workspace accepted the cursor, HTTP %d", st)
 	}
 }
 

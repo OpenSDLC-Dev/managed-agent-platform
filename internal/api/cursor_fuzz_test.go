@@ -21,7 +21,7 @@ func FuzzDecodeCursorNoPanic(f *testing.F) {
 	f.Add("")
 	f.Add("not-base64!!!")
 	f.Add(encodeTimeCursor("default", cursorAgents, dirNext, now, string(domain.NewID(domain.PrefixAgent))))
-	f.Add(encodeVersionCursor("default", 7))
+	f.Add(encodeVersionCursor("default", string(domain.NewID(domain.PrefixAgent)), 7, now))
 	f.Add(encodePathCursor("default", "/notes/a|b/file.md"))
 	f.Add(encodeSeqCursor("default", cursorSessionEvents, domain.NewID(domain.PrefixSessionThread), true, domain.Event{
 		ID:  domain.NewID(domain.PrefixEvent),
