@@ -24,9 +24,9 @@ The executor [tracks sandbox instances](../internal/executor/workspace.go) by co
 
 Each executor needs four pool connections and two dedicated PostgreSQL sessions for the backend lock and reaper notifications. To replace the bound Docker engine or Kubernetes namespace, including a namespace recreated under the same name, use the [executor maintenance command](../cmd/executor/backend.go).
 
-1. Drain work and stop **all** Cloud executors sharing this database. Old binaries lack the switch lock. Keep the target dedicated and empty of Platform sandboxes, gates and guard volumes through restart.
-2. Set the executor's `DATABASE_URL`, Helm ownership settings if applicable, and **target** sandbox configuration. Run `executor backend status` and independently verify both IDs.
-3. Run `executor backend switch --from CURRENT_ID --to TARGET_ID` with the two printed values. If the response is lost, check status before retrying. Start the replicas against the confirmed target.
+1. Drain work and stop **all** Cloud executors sharing this database. Use an image that supports `/executor backend`. Older executors ignore these arguments and start processing work without a switch lock. Keep the target dedicated and empty of Platform sandboxes, gates and guard volumes through restart.
+2. Set the executor's `DATABASE_URL`, Helm ownership settings if applicable, and **target** sandbox configuration. Run `/executor backend status` and independently verify both IDs.
+3. Run `/executor backend switch --from CURRENT_ID --to TARGET_ID` with the two printed values. If the response is lost, check status before retrying. Start the replicas against the confirmed target.
 
 The [transaction](../internal/executor/backend_switch.go) revokes old Cloud Gate tokens and keeps ready checkpoints and published downloads. It leaves the old containers and Pods in place. Workspaces without a ready checkpoint follow the reset flow above. A switch back requires an empty target too.
 

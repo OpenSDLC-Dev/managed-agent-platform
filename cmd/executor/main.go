@@ -190,7 +190,13 @@ func main() {
 		Insecure:    os.Getenv("OTEL_EXPORTER_OTLP_INSECURE") == "true",
 	}, func(ctx context.Context) error {
 		if len(os.Args) > 1 {
-			return backendCommand(ctx, os.Args[1:], os.Stdout)
+			err := backendCommand(ctx, os.Args[1:], os.Stdout)
+			// telemetry.Run treats cancellation as normal daemon shutdown.
+			// A signal during COMMIT can leave the command's outcome unknown.
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return errors.New("backend command interrupted, check executor backend status before retrying")
+			}
+			return err
 		}
 		return run(ctx)
 	}) {
