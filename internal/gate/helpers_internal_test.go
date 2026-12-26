@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,49 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/egress"
 )
+
+// An absolute HTTPS URI in a proxy request leaves the request readable by
+// the gate. TLS on the outbound hop starts after substitution.
+func TestGateAbsoluteHTTPSSubstitutesBeforeOriginTLS(t *testing.T) {
+	const marker, value = "vltph_absolute_demo", "fixture-only"
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.TLS == nil || string(body) != value || r.Header.Get("Authorization") != "Bearer "+value {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer origin.Close()
+	host, _, err := net.SplitHostPort(origin.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(Config{
+		Networking: domain.Networking{Type: domain.NetLimited, AllowedHosts: []string{host}},
+		IPAllowed: func(ip net.IP) error {
+			if ip.IsLoopback() {
+				return nil
+			}
+			return errors.New("expected a local test origin")
+		},
+		Credentials: []egress.Credential{{
+			Placeholder: marker, Secret: value, Hosts: egress.NewHostSet([]string{host}), Header: true, Body: true,
+		}},
+	})
+	// Trust the fixture's certificate only on this gate's transport.
+	tr := g.transport.(*http.Transport)
+	tr.TLSClientConfig = origin.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	defer tr.CloseIdleConnections()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, origin.URL+"/", strings.NewReader(marker))
+	r.TLS = nil // The client-to-gate hop carries plain HTTP.
+	r.Header.Set("Authorization", "Bearer "+marker)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("expected substitution on an absolute-form proxy request, got %d", w.Code)
+	}
+}
 
 func TestDefaultTransportConfig(t *testing.T) {
 	g := New(Config{})

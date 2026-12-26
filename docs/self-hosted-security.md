@@ -56,7 +56,9 @@ tests and the reference design commits to.
   is a trusted boundary and is never redacted — it is the content the session
   exists to record. Cloud sandboxes receive opaque `vltph_` placeholders
   for vault environment variables. The per-session gate substitutes values
-  only on admitted plain HTTP requests. See the
+  in admitted HTTP requests it can read, including absolute-form `https://`
+  requests sent without CONNECT. It cannot substitute inside a CONNECT
+  tunnel. See the
   [HTTPS and self-hosted worker limits](#reserved-seams-and-tracked-gaps).
 
 - **Auth is scoped and hashed at rest.** Public management calls take owned keys
@@ -1913,9 +1915,12 @@ with tracking issues, not silent omissions:
   profiles are still the runtime's defaults.
 - **HTTPS from Cloud sandboxes** ([#166](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/166)).
   On Docker and Kubernetes, the gate checks the CONNECT destination and
-  preserves end-to-end TLS. A CLI that sends a vault placeholder in an HTTPS
-  header or body sends that literal value to the service. Expect authentication
-  to fail. Keep HTTPS enabled. Switching to HTTP would expose the credential
+  preserves end-to-end TLS inside the tunnel. A CLI using CONNECT sends
+  placeholders in headers and bodies literally to the service. Expect
+  authentication to fail. An absolute-form `https://` request sent to the
+  proxy without CONNECT is different. The gate can read the request and
+  substitute matching credentials before it opens TLS to the destination.
+  Keep end-to-end TLS enabled. Switching to HTTP would expose the credential
   between the gate and the destination.
 - **Self-hosted workers** ([#165](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/165)).
   Attaching a vault does not deliver its credentials to a worker. A poll can

@@ -79,7 +79,16 @@ func pollItem(t *testing.T, s *tserver, envID, key string) (workID string, secre
 	return workID, item["secret"], token
 }
 
-func pollWorkItem(t *testing.T, s *tserver, envID, key string) (map[string]any, string) {
+func wantNoVaultValues(t *testing.T, raw []byte, values []string) {
+	t.Helper()
+	for _, value := range values {
+		if bytes.Contains(raw, []byte(value)) {
+			t.Fatal("work response exposed a vault credential")
+		}
+	}
+}
+
+func pollWorkItem(t *testing.T, s *tserver, envID, key string, vaultValues ...string) (map[string]any, string) {
 	t.Helper()
 	res, body := s.poll(t, envID, asBearer(key))
 	if res.StatusCode != http.StatusOK {
@@ -88,8 +97,10 @@ func pollWorkItem(t *testing.T, s *tserver, envID, key string) (map[string]any, 
 	if cc := res.Header.Get("Cache-Control"); cc != "no-store" {
 		t.Errorf("the poll's Cache-Control = %q, want no-store (its secret is a credential)", cc)
 	}
+	raw := []byte(body)
+	wantNoVaultValues(t, raw, vaultValues)
 	var item map[string]any
-	if err := json.Unmarshal([]byte(body), &item); err != nil || item == nil {
+	if err := json.Unmarshal(raw, &item); err != nil || item == nil {
 		t.Fatal("expected a work item in the poll response")
 	}
 	if item["secret"] == nil {
@@ -99,16 +110,17 @@ func pollWorkItem(t *testing.T, s *tserver, envID, key string) (map[string]any, 
 	if !ok {
 		t.Fatal("expected a string or null secret")
 	}
-	return item, sessionsTokenFromSecret(t, secret)
+	return item, sessionsTokenFromSecret(t, secret, vaultValues)
 }
 
 // The local poll envelope exposes only the sessions token (#78, #165).
-func sessionsTokenFromSecret(t *testing.T, secret string) string {
+func sessionsTokenFromSecret(t *testing.T, secret string, vaultValues []string) string {
 	t.Helper()
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(secret, "="))
 	if err != nil {
 		t.Fatalf("secret is not URL-safe base64: %v", err)
 	}
+	wantNoVaultValues(t, raw, vaultValues)
 	var env map[string]any
 	if err := json.Unmarshal(raw, &env); err != nil {
 		t.Fatalf("secret is not a JSON object: %v", err)
@@ -169,7 +181,7 @@ func TestPollMintsASessionsTokenForAStoreSession(t *testing.T) {
 	wantWorkReadsWithoutSecret(t, s, envID, key, workID, sessionID)
 }
 
-func wantWorkReadsWithoutSecret(t *testing.T, s *tserver, envID, key, workID, sessionID string) {
+func wantWorkReadsWithoutSecret(t *testing.T, s *tserver, envID, key, workID, sessionID string, vaultValues ...string) {
 	t.Helper()
 	work := "/v1/environments/" + envID + "/work"
 	read := func(path string, headers map[string]string) map[string]any {
@@ -181,6 +193,7 @@ func wantWorkReadsWithoutSecret(t *testing.T, s *tserver, envID, key, workID, se
 			t.Fatalf("work read returned %d, read error %v", res.StatusCode, err)
 		}
 		// Inspect the whole response, including the page and fields outside secret.
+		wantNoVaultValues(t, raw, vaultValues)
 		if bytes.Contains(raw, []byte("sessions_token")) || bytes.Contains(raw, []byte("wtk_")) {
 			t.Fatal("work read exposed a sessions token")
 		}
@@ -221,12 +234,15 @@ func TestPollKeepsVaultCredentialsOutOfWork(t *testing.T) {
 	s := newTestServer(t)
 	agentID := createAgent(t, s, map[string]any{"name": "vault-worker", "model": "claude-opus-4-8"})["id"]
 	vault := createVault(t, s, "attached")
-	createCredential(t, s, vault, envVarAuth("EXAMPLE_TOKEN"))
+	env := envVarAuth("EXAMPLE_TOKEN")
+	const bearerValue, accessValue = "example-bearer", "example-access"
+	vaultValues := []string{env["secret_value"].(string), bearerValue, accessValue}
+	createCredential(t, s, vault, env)
 	createCredential(t, s, vault, map[string]any{
-		"type": "static_bearer", "mcp_server_url": "https://tools.example.com/sse", "token": "example-bearer",
+		"type": "static_bearer", "mcp_server_url": "https://tools.example.com/sse", "token": bearerValue,
 	})
 	createCredential(t, s, vault, map[string]any{
-		"type": "mcp_oauth", "mcp_server_url": "https://other.example.com/sse", "access_token": "example-access",
+		"type": "mcp_oauth", "mcp_server_url": "https://other.example.com/sse", "access_token": accessValue,
 	})
 
 	for _, tc := range []struct {
@@ -246,9 +262,9 @@ func TestPollKeepsVaultCredentialsOutOfWork(t *testing.T) {
 			id := session["id"].(string)
 			enqueueOn(t, s, envID, id)
 			key := issueKey(t, s.pool, envID, tc.name)
-			item, token := pollWorkItem(t, s, envID, key)
+			item, token := pollWorkItem(t, s, envID, key, vaultValues...)
 			wantWorkerPayload(t, item, id)
-			wantWorkReadsWithoutSecret(t, s, envID, key, item["id"].(string), id)
+			wantWorkReadsWithoutSecret(t, s, envID, key, item["id"].(string), id, vaultValues...)
 			// pollWorkItem checks the exact keys of every non-null envelope.
 			if (token != "") != tc.store {
 				t.Fatal("expected a sessions token only with a memory store")
