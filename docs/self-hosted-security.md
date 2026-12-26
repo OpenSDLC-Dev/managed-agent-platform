@@ -1304,7 +1304,10 @@ API-key and Authorization headers are refused, even beside a valid cookie.
 An incidental signed edge assertion cannot replace the cookie or replay a sign-in.
 The proxy retains each resource's role floor, audit actor and trace context.
 Private resource responses and native gateway administration use `Cache-Control: no-store, private`.
-The proxy enforces this after downstream headers, including binary downloads and SSE.
+The proxy enforces this after downstream headers, including binary downloads.
+Session and thread event streams add `no-transform` on both paths.
+The public API sends `no-cache, no-transform` and the Console proxy sends
+`no-store, private, no-transform`.
 This forbids shared-cache storage; the shipped Caddy edge does not itself cache responses.
 The CP resource proxy serves no worker, gate, internal or inference route.
 The edge routes the two exact Playground paths to the gateway.
