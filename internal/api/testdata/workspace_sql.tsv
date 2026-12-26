@@ -1,9 +1,7 @@
 # Site, normalized SQL fingerprints, and authorization boundary. A changed or new statement requires review.
 internal/api/adminapikeys.go.getAdminAPIKey	41edf399fd7957bf	Organization audit endpoint; its shared key predicate constrains visibility and cursor resolution.
 internal/api/adminapikeys.go.listAdminAPIKeys	1186b9a444461f77 95827534154b5bf8	Organization audit checks consent and applies its shared organization and workspace predicates to both query and cursor.
-internal/api/agents.go.insertAgentInTx	bc807887eb22ac7b	Agent version belongs to the agent already inserted or loaded in this workspace.
 internal/api/agents.go.listAgentVersions	c9daf9a1e313d0c0	Agent version belongs to the agent already inserted or loaded in this workspace.
-internal/api/agents.go.updateAgent	64322649237a3ec6	Agent version belongs to the agent already inserted or loaded in this workspace.
 internal/api/deploymentparse.go.resolveDeploymentAgent	853b1568260fc75b	Scoped deployment or agent resolution supplies the parent for this version, run or scheduling update.
 internal/api/deploymentruns.go.runDeployment	9e799ed15bdef035 bad381678af9f64b f406acd17c62a052	Scoped deployment or agent resolution supplies the parent for this version, run or scheduling update.
 internal/api/deployments.go.fillScheduleTimestamps	8c00533d6a8e6da9	Scoped deployment or agent resolution supplies the parent for this version, run or scheduling update.

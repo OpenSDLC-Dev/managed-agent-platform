@@ -917,6 +917,83 @@ func TestAgentVersionCursorPositions(t *testing.T) {
 	}
 }
 
+// A version cannot precede a cursor issued while its write is still
+// waiting for an Agent or roster lock. Observe the wait in PostgreSQL
+// so the two snapshots are ordered without relying on client timing.
+func TestAgentVersionCursorAfterLockWait(t *testing.T) {
+	for _, kind := range []string{"update", "create"} {
+		t.Run(kind, func(t *testing.T) {
+			s := newTestServer(t)
+			ctx := t.Context()
+			makeAgent := func(name string) string {
+				t.Helper()
+				return createAgent(t, s, map[string]any{"name": name, "model": "m1"})["id"].(string)
+			}
+			source, held := makeAgent("source"), makeAgent("held")
+			path, body := "/v1/agents/"+held, map[string]any{"name": "later"}
+			want := 1
+			if kind == "create" {
+				path = "/v1/agents"
+				body = map[string]any{
+					"name": "coordinator", "model": "m1",
+					"multiagent": map[string]any{"type": "coordinator", "agents": []any{held}},
+				}
+				want = 0
+			}
+			tx, err := s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			var pid int
+			if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM agents WHERE id=$1 FOR UPDATE`, held).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			done := s.sendAsync(http.MethodPost, path, body, map[string]string{"x-api-key": s.managementKey()})
+			waitUntilBlockedOnALock(t, s.pool, pid, done)
+			status, _ := s.do(http.MethodPost, "/v1/agents/"+source, map[string]any{"name": "earlier"})
+			if status != http.StatusOK {
+				t.Fatalf("update source: %d", status)
+			}
+			status, page := s.do(http.MethodGet, "/v1/agents/"+source+"/versions?limit=1", nil)
+			if status != http.StatusOK {
+				t.Fatalf("source versions: %d", status)
+			}
+			cursor := wantCursor(t, page)
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			reply := awaitReply(t, done)
+			if reply.err != nil || reply.code != http.StatusOK {
+				t.Fatalf("waiting write: %d %v", reply.code, reply.err)
+			}
+			var written struct {
+				ID        string    `json:"id"`
+				UpdatedAt time.Time `json:"updated_at"`
+			}
+			if err := json.Unmarshal([]byte(reply.body), &written); err != nil {
+				t.Fatal(err)
+			}
+			var sameStamp bool
+			err = s.pool.QueryRow(ctx, `SELECT a.updated_at = v.created_at AND v.created_at = $2
+				AND (v.version <> 1 OR a.created_at = v.created_at)
+				FROM agents a JOIN agent_versions v ON v.agent_id = a.id AND v.version = a.version
+				WHERE a.id = $1`, written.ID, written.UpdatedAt).Scan(&sameStamp)
+			if err != nil || !sameStamp {
+				t.Fatalf("snapshot timestamp match = %v, err = %v", sameStamp, err)
+			}
+			status, page = s.do(http.MethodGet, "/v1/agents/"+written.ID+"/versions?page="+cursor, nil)
+			if status != http.StatusOK {
+				t.Fatalf("destination versions: %d", status)
+			}
+			rows := listData(t, page)
+			if len(rows) != want || (want == 1 && rows[0]["version"] != float64(1)) {
+				t.Fatalf("got versions %v, want only the %d written before the source snapshot", rows, want)
+			}
+		})
+	}
+}
+
 func TestAgentVersionsSnapshotHistory(t *testing.T) {
 	s := newTestServer(t)
 	created := createAgent(t, s, map[string]any{"name": "h1", "model": "m1"})
