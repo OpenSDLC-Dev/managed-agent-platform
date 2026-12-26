@@ -485,5 +485,6 @@ func checkPostRefusal(t *testing.T, s *tserver, path string, body any, message, 
 			wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", message)
 		}
 		checkRefusalHeaders(t, resp, "", via.cache)
+		checkResponseHeader(t, resp, "Pragma", "")
 	}
 }
