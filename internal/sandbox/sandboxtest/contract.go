@@ -305,6 +305,67 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
+	// Use the installed fixture image for one role and an unreachable
+	// loopback registry for the other. Verify the observed image through
+	// all three handles and read back the workspace after adoption.
+	for _, name := range []string{"PackageImage", "PackageImageMiss"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			spec := sandbox.Spec{
+				SessionID: domain.NewID("sesn"), Workdir: workdir, Networking: unrestricted,
+				Image: "127.0.0.1:1/map-test-missing@sha256:" + strings.Repeat("f", 64), PackageImage: h.Image,
+			}
+			if name == "PackageImageMiss" {
+				spec.Image, spec.PackageImage = spec.PackageImage, spec.Image
+			}
+			// A lost create reply leaves no handle. Only failures need
+			// discovery by the test's unique session ID.
+			var fresh sandbox.Sandbox
+			t.Cleanup(func() {
+				cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+				defer stop()
+				if fresh != nil && !t.Failed() {
+					if err := fresh.Destroy(cleanup); err == nil {
+						return
+					} else {
+						t.Errorf("destroy: %v", err)
+					}
+				}
+				if err := h.Provider.Reap(cleanup, spec.SessionID); err != nil {
+					t.Errorf("reap: %v", err)
+				}
+			})
+			var err error
+			fresh, err = h.Provider.Provision(ctx, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fresh.Image() != h.Image || fresh.InstanceID() == "" {
+				t.Fatalf("provisioned %q, instance %q", fresh.Image(), fresh.InstanceID())
+			}
+			const file = workdir + "/still here"
+			if err := fresh.WriteFiles(ctx, []sandbox.FileWrite{{Path: file, Data: []byte("original")}}); err != nil {
+				t.Fatal(err)
+			}
+			adopted, err := h.Provider.Provision(ctx, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attached, err := h.Provider.Attach(ctx, spec.SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, sb := range []sandbox.Sandbox{adopted, attached} {
+				data, err := sb.ReadFile(ctx, file)
+				if err != nil || string(data) != "original" || sb.InstanceID() != fresh.InstanceID() || sb.Image() != h.Image {
+					t.Fatalf("lost original workspace: image %q, instance %q, file %q, error %v", sb.Image(), sb.InstanceID(), data, err)
+				}
+			}
+		})
+	}
+
 	// The rest of a spec that is fixed at create — the image among it — is not
 	// silently kept the way Env is: re-provisioning the same session under a
 	// changed image is refused with ErrSpecMismatch, and the refusal deletes
@@ -333,6 +394,9 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		sb2, err := h.Provider.Provision(ctx, spec)
 		if err != nil {
 			t.Fatalf("re-provision under the original spec after the refusal: %v", err)
+		}
+		if sb1.Image() != h.Image || sb2.Image() != h.Image {
+			t.Errorf("created image %q, adopted %q, want %q", sb1.Image(), sb2.Image(), h.Image)
 		}
 		if sb2.ID() != sb1.ID() {
 			t.Errorf("the refusal broke adoption: id %q, want %q", sb2.ID(), sb1.ID())
@@ -1855,6 +1919,9 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		got, err := h.Provider.Attach(ctx, sid)
 		if err != nil {
 			t.Fatalf("attach: %v", err)
+		}
+		if got.Image() != h.Image || got.InstanceID() != sb.InstanceID() {
+			t.Fatalf("attached image or instance changed: %q, %q", got.Image(), got.InstanceID())
 		}
 		// The same sandbox, not merely one: a handle that reached a fresh
 		// container would read nothing here, which is the failure the caller

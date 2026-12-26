@@ -147,6 +147,7 @@ type fakeSandbox struct {
 }
 
 func (f *fakeSandbox) ID() string         { return "fake" }
+func (f *fakeSandbox) Image() string      { return "" }
 func (f *fakeSandbox) InstanceID() string { return f.ID() }
 
 // Exec answers a framed platform script (sandbox.ExecFramed) as its script —

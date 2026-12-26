@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -575,6 +576,91 @@ func TestExportRefusesAContainerItDoesNotOwn(t *testing.T) {
 }
 
 // A create that 404s means the image is not on this host: pull, then retry.
+func TestPackageImageCreation(t *testing.T) {
+	const candidate = "mirror.internal/packages@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	for _, tc := range []struct {
+		name      string
+		first     int
+		pullFails bool
+		want      []string
+		result    string
+	}{
+		{"local", 200, false, []string{candidate}, candidate},
+		{"pulled", 404, false, []string{candidate, "pull", candidate}, candidate},
+		{"registry unavailable", 404, true, []string{candidate, "pull", "img:1"}, "img:1"},
+		{"unknown create result", 500, false, []string{candidate}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var steps []string
+			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/json"):
+					w.WriteHeader(http.StatusNotFound)
+				case r.URL.Path == "/containers/create":
+					var cfg containerConfig
+					if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+						t.Error(err)
+					}
+					steps = append(steps, cfg.Image)
+					if len(steps) == 1 && tc.first != 200 {
+						w.WriteHeader(tc.first)
+						return
+					}
+					io.WriteString(w, `{"Id":"sandbox"}`)
+				case r.URL.Path == "/images/create":
+					if q := r.URL.Query(); q.Get("fromImage") != candidate || q.Has("tag") {
+						t.Errorf("unexpected pull: %v", q)
+					}
+					steps = append(steps, "pull")
+					if tc.pullFails {
+						io.WriteString(w, `{"error":"not available"}`)
+					}
+				case strings.HasSuffix(r.URL.Path, "/start"):
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+			})
+			s := spec()
+			s.PackageImage = candidate
+			sb, err := p.Provision(t.Context(), s)
+			if !slices.Equal(steps, tc.want) {
+				t.Fatalf("calls %v, want %v", steps, tc.want)
+			}
+			if tc.result == "" {
+				if err == nil || sb != nil {
+					t.Fatal("created a fallback after an ambiguous error")
+				}
+				return
+			}
+			if err != nil || sb.Image() != tc.result {
+				t.Fatalf("provision did not report %q: %v", tc.result, err)
+			}
+		})
+	}
+}
+
+func TestPullConflictIsNotACreateRace(t *testing.T) {
+	calls := 0
+	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/json"):
+			calls++
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/containers/create":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/images/create":
+			w.WriteHeader(http.StatusConflict)
+			io.WriteString(w, `{"message":"pull blocked"}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+	})
+	if _, err := p.Provision(t.Context(), spec()); !statusIs(err, 409) || calls != 1 {
+		t.Fatalf("pull conflict: %v, inspections %d", err, calls)
+	}
+}
+
 func TestProvisionPullsMissingImage(t *testing.T) {
 	var creates, pulls int
 	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1756,5 +1842,56 @@ func TestDockerBackendID(t *testing.T) {
 		if id != tc.want || (err != nil) != (tc.want == "") {
 			t.Errorf("engine %q: got %q, %v", tc.body, id, err)
 		}
+	}
+}
+
+func TestPackageImageFallbackRace(t *testing.T) {
+	for _, winner := range []string{"img:1", "prepared", "other"} {
+		t.Run(winner, func(t *testing.T) {
+			s := spec()
+			s.PackageImage = "prepared"
+			other := s
+			other.Image = winner
+			var steps []string
+			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/json"):
+					if len(steps) == 0 {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					io.WriteString(w, inspectJSON("winner", other, true))
+				case r.URL.Path == "/containers/create":
+					var cfg containerConfig
+					if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+						t.Error(err)
+					}
+					steps = append(steps, cfg.Image)
+					if len(steps) == 1 {
+						w.WriteHeader(404)
+						return
+					}
+					w.WriteHeader(409)
+				case r.URL.Path == "/images/create":
+					steps = append(steps, "pull")
+					w.WriteHeader(409)
+				case strings.HasSuffix(r.URL.Path, "/start"):
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+			})
+			sb, err := p.Provision(t.Context(), s)
+			if !slices.Equal(steps, []string{"prepared", "pull", "img:1"}) {
+				t.Fatalf("calls %v, err %v", steps, err)
+			}
+			if winner == "other" {
+				if sb != nil || !errors.Is(err, sandbox.ErrSpecMismatch) {
+					t.Fatalf("adopted unrelated container: %v", err)
+				}
+			} else if err != nil || sb.Image() != winner || sb.InstanceID() != "docker:winner" {
+				t.Fatalf("wrong race winner: %v", err)
+			}
+		})
 	}
 }
