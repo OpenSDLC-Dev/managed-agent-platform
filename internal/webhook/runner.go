@@ -129,7 +129,7 @@ func (r *runner) deliver(parent context.Context, j job) (result, error) {
        AND d.ready_at=e.lease_until AND e.lease_until>clock_timestamp()`, j.endpoint, j.lease, j.event, j.previous, j.workspace)
 	if err != nil || tag.RowsAffected() == 0 {
 		req.Body.Close()
-		return result{}, err
+		return result{unreserved: true}, err
 	}
 	return post(r.transport, req), nil
 }
@@ -140,6 +140,11 @@ func retryDelay(previous int) time.Duration {
 }
 
 func (r *runner) settle(ctx context.Context, j job, outcome result) error {
+	// No reservation means no HTTP failure to record, even when the old
+	// lease has expired and nobody has replaced it yet.
+	if outcome.unreserved {
+		return nil
+	}
 	return pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		var expired bool
 		err := tx.QueryRow(ctx, `SELECT coalesce(clock_timestamp()-failing_since>=interval '24 hours',false)

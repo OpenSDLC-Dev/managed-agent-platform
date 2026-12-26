@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -316,5 +317,89 @@ func TestWebhookLeaseIsBoundToWorkspace(t *testing.T) {
 	if err := f.settle(t.Context(), j, outcome); err != nil {
 		t.Fatal(err)
 	}
+	f.count(0)
+}
+
+func TestWebhookCancelsPendingDial(t *testing.T) {
+	f := setup(t)
+	f.subscribe("one", "default")
+	f.emit("interrupted")
+	tr := transport()
+	started, exited, cleanup := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(cleanup)
+	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		defer close(exited)
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("dial lost the delivery deadline")
+		}
+		close(started)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-cleanup:
+			return nil, context.Canceled
+		}
+	}
+	f.transport = tr
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = f.runner.step(ctx) }()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("did not attempt delivery")
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not enter dial")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled during shutdown")
+	}
+	select {
+	case <-exited:
+	default:
+		t.Fatal("delivery finished while dialing was still active")
+	}
+}
+
+func TestWebhookExpiredBeforeReservation(t *testing.T) {
+	f := setup(t)
+	f.subscribe("one", "default")
+	f.emit("interrupted")
+	ctx := t.Context()
+	f.transport = roundTrip(func(*http.Request) (*http.Response, error) { t.Fatal("sent without a reservation"); return nil, nil })
+	for _, attempts := range []int{0, 2} {
+		j, err := f.claim(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate a caller resuming after its lease elapsed. Nobody else has
+		// claimed the endpoint yet, so both copies still carry this lease.
+		err = f.pool.QueryRow(ctx, `UPDATE webhook_endpoints SET lease_until=clock_timestamp()-interval '1 second'
+            WHERE id=$1 RETURNING lease_until`, j.endpoint).Scan(&j.lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.previous = attempts
+		f.exec("UPDATE webhook_deliveries SET ready_at=$1,attempts=$2", j.lease, attempts)
+		outcome, err := f.deliver(ctx, j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.settle(ctx, j, outcome); err != nil {
+			t.Fatal(err)
+		}
+		f.count(1)
+		f.checkEndpoint("enabled", "", false)
+		var ready bool
+		if err = f.pool.QueryRow(ctx, "SELECT ready_at<=clock_timestamp() AND attempts=$1 FROM webhook_deliveries", attempts).Scan(&ready); err != nil || !ready {
+			t.Fatalf("expired lease consumed or delayed an attempt: %v", err)
+		}
+	}
+	f.reply(http.StatusNoContent)
+	f.step(true)
 	f.count(0)
 }

@@ -40,18 +40,13 @@ type outcome struct {
 }
 
 type result struct {
-	success bool
-	disable string
+	unreserved bool
+	success    bool
+	disable    string
 }
 
-func transport() *http.Transport {
-	return &http.Transport{
-		DialContext:            dialguard.PublicDialContext,
-		DisableKeepAlives:      true,
-		DisableCompression:     true,
-		MaxResponseHeaderBytes: 64 << 10,
-		TLSHandshakeTimeout:    5 * time.Second,
-	}
+func transport() *dialguard.PublicTransport {
+	return dialguard.NewPublicTransport(nil)
 }
 
 func (j *job) request(ctx context.Context, secret []byte, now time.Time) (*http.Request, error) {

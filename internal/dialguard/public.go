@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // PublicDialContext is for destinations that must be on the public Internet.
@@ -17,6 +18,7 @@ func PublicDialContext(ctx context.Context, network, address string) (net.Conn, 
 
 func publicDialer(resolve func(context.Context, string) ([]net.IPAddr, error)) *Dialer {
 	return &Dialer{
+		Timeout: 10 * time.Second,
 		Lookup: func(ctx context.Context, host string) ([]net.IPAddr, error) {
 			ips, err := resolve(ctx, strings.TrimSuffix(host, ".")+".")
 			if err != nil {

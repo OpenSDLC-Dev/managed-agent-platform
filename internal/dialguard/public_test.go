@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/url"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestPublicDestinations(t *testing.T) {
@@ -57,5 +61,63 @@ func TestPublicDialUsesOnlyCheckedAnswers(t *testing.T) {
 	}
 	if called != 4 || dialed != 1 {
 		t.Fatalf("lookups=%d dials=%d", called, dialed)
+	}
+}
+
+func TestPublicDialFallsBackWithinBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct{ budget, share time.Duration }{
+			{15 * time.Second, 5 * time.Second}, {5 * time.Second, 2500 * time.Millisecond},
+		} {
+			started := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
+			d := publicDialer(func(ctx context.Context, name string) ([]net.IPAddr, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Fatal("unbounded lookup")
+				}
+				return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}, {IP: net.ParseIP("1.1.1.1")}}, nil
+			})
+			d.dialOne = func(ctx context.Context, _, addr string) (net.Conn, error) {
+				if addr == "8.8.8.8:443" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				if addr != "1.1.1.1:443" || ctx.Err() != nil {
+					t.Fatal("unexpected fallback")
+				}
+				conn, peer := net.Pipe()
+				peer.Close()
+				return conn, nil
+			}
+			c, err := d.DialContext(ctx, "tcp", "hooks.example.org:443")
+			cancel()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Close()
+			if elapsed := time.Since(started); elapsed != tc.share {
+				t.Errorf("fallback after %v, want %v", elapsed, tc.share)
+			}
+		}
+	})
+}
+
+func TestPublicTransportRefusesOtherRoutes(t *testing.T) {
+	tr := NewPublicTransport(nil)
+	tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("dialed an invalid target")
+		return nil, ErrRefused
+	}
+	for _, address := range []string{"http://example.com", "https://example.com:444", "https://user@example.com", "https:///path", "https://example.com"} {
+		if address == "https://example.com" {
+			tr.Proxy = http.ProxyURL(&url.URL{Host: "proxy.example.com"})
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, address, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tr.RoundTrip(req); !errors.Is(err, ErrRefused) {
+			t.Fatal(err)
+		}
 	}
 }

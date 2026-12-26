@@ -142,7 +142,7 @@ test-race:
 		./internal/mcp ./internal/modelgateway/convert ./internal/modelgateway/profile \
 		./internal/modelgateway/upstream ./internal/provider ./internal/cron ./internal/domain \
 		./internal/identity ./internal/oauthrefresh ./internal/skills ./internal/transcript \
-		./internal/webtool/... ./internal/events ./internal/queue ./internal/brain
+		./internal/webtool/... ./internal/webhook ./internal/events ./internal/queue ./internal/brain
 
 # Short fuzzing pass over every Fuzz* target in the repository (plan 75 slice 3).
 # Outside `verify` on purpose: `make test` replays every seed corpus, while
