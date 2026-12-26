@@ -30,7 +30,7 @@ deliberate divergences from the reference are in
 | **Sandbox egress** | The gate checks destination addresses for every cloud session. `limited` also enforces `allowed_hosts` and its two widening flags (§5). | Firewalling or `NetworkPolicy` for sensitive destinations, including private services |
 | **Runtime isolation** | Sets `runtimeClassName` on sandbox pods (`SANDBOX_K8S_RUNTIME_CLASS`; the chart's `sandboxRuntimeClass`) | Selecting a runtime that supports the gate firewall; on Docker, a daemon-level runtime or userns-remap |
 | **Sandbox placement** | On **Kubernetes**, puts your `nodeSelector` and `tolerations` on every sandbox pod (`SANDBOX_K8S_NODE_SELECTOR` / `SANDBOX_K8S_TOLERATIONS`; the chart's `sandboxPlacement`), and refuses a malformed one at startup | Building the node pool, labelling and tainting it, and keeping the platform's own workloads off it |
-| **Environment-key lifecycle** | Server-generated secrets, hash-only storage, one key per host with a one-year expiry, individual revocation, per-environment scope | Provisioning keys, rotation cadence, transport secrecy |
+| **Environment-key lifecycle** | Server-generated secrets, hash-only storage, one year for manual keys, workload token expiry for fleet keys, individual revocation, per-environment scope | Provisioning keys, rotation cadence, transport secrecy |
 | **Management-key lifecycle** | Server-generated secrets, hash-only storage, a masked hint as the only surviving trace; a reversible `inactive` and a permanent `archived`; an expiry the caller sets and the database's clock enforces, derived and never stored; current-owner authorization on every request | Choosing an expiry at all (absent means never), one key per consumer, rotation cadence, and configuring SSO if "which human issued this" must have an answer |
 | **Model / tool credentials** | Never enter the sandbox; redacted from error events | Securing the brain's provider config and any egress-time secrets |
 | **Auth transport** | Hashes `x-api-key` and environment keys at rest; scopes each | Terminating TLS; keeping keys off logs and out of images |
@@ -893,8 +893,8 @@ What you own:
     -H "x-api-key: $MANAGEMENT_KEY"
   ```
 
-  Any environment can be issued a key, a `cloud` or an archived one included, as
-  the reference issues them. A `cloud` environment's key has nothing to do: the
+  An administrator can manually issue a key even for a `cloud` or archived
+  environment. A `cloud` environment's key has nothing to do: the
   platform's own executor runs that environment's work in-process, so the work
   API refuses the key's poll (400) and work listing (404) and answers its stats
   with zeros, and that environment's sessions, their events and event stream,
@@ -910,19 +910,14 @@ What you own:
     -H "x-api-key: $MANAGEMENT_KEY"
   ```
 
-  An archived `self_hosted` environment's key keeps polling and keeps its
-  session, file and skill reads, so a worker can drain what the archive left
-  queued. **This
-  is a management-credential surface, not a separate permission tier** — anyone holding
-  the management `x-api-key` can mint worker keys, so guard that key
-  accordingly, and let the console's BFF hold it server-side rather than
-  shipping it to a browser.
-- **Rotation cadence.** The one-year expiry is a backstop, not a policy: rotate
-  on your own schedule, and immediately on suspected worker compromise, by
-  issuing a fresh key for that host, rolling it out to the worker's
-  `ANTHROPIC_ENVIRONMENT_KEY`, and revoking the old one. Because keys are
-  per-host, that is a rolling operation — the fleet's other workers keep running
-  throughout, which the previous rotate-on-mint model could not offer.
+  A manually issued key for an archived `self_hosted` environment retains
+  polling and access to sessions, files and skills. This lets the worker
+  drain queued work. Archiving revokes fleet keys for that environment.
+  Keep the administrator's management key on the server.
+- **Manual rotation.** Rotate each host's key before the one-year expiry
+  and immediately on suspected compromise. Issue a replacement, restart
+  the worker with its new `ANTHROPIC_ENVIRONMENT_KEY` and revoke the old
+  key. Other workers can keep running.
 - **Transport secrecy.** The key travels as a Bearer token — terminate TLS in
   front of the control plane, and keep the value out of images, logs, and shell
   history. (The management `x-api-key` is hashed at rest the same way, and has a
@@ -989,7 +984,8 @@ exchange a fresh assertion for a new workload token, use that token to issue
 a replacement key and restart the Worker with the replacement. The workload
 token itself cannot run Worker operations.
 Editing the issuer or rule, or losing the required role, permanently
-invalidates the affected tokens and fleet keys. After restoring a grant,
+invalidates the affected tokens and fleet keys. Archiving an environment
+revokes its fleet keys. After restoring a grant,
 exchange a fresh assertion and replace those keys. Manually issued keys
 keep their usual lifecycle.
 
@@ -1773,11 +1769,9 @@ What you own:
   operator's laptop) rather than sharing one, for the same reason environment
   keys are per-host: the blast radius of a leak is then one consumer, and
   archiving is a rolling operation.
-- **Expiry as policy, not backstop.** Unlike environment keys, which carry a
-  fixed one-year expiry, a management key expires only if you say so. Set one on
-  every key you issue to a machine — the credential that outlives the job it was
-  minted for is the one that leaks quietly — and leave it absent only where you
-  have a rotation process that does not depend on it.
+- **Management key expiry.** A management key expires only if you set an
+  expiration date. Set one on each key you issue to a machine unless you
+  already rotate it independently of its expiry.
 - **Transport secrecy.** Terminate TLS in front of the control plane, and keep
   the value out of images, logs, and shell history. `raw_key` appears in exactly
   one response body and nowhere else, which makes the issuing call the one to

@@ -382,10 +382,8 @@ func TestMemoryVersionList(t *testing.T) {
 	if actor, _ := rows[0]["created_by"].(map[string]any); actor["type"] != "session_actor" {
 		t.Errorf("the planted actor renders as %v", rows[0]["created_by"])
 	}
-	// service_account_id reaches the same object. This platform writes no
-	// service_account_actor, which is what the filter has to answer with an
-	// empty page: ignoring it would serve the whole history to a client that
-	// asked for one service account's writes.
+	// This store has no versions from a workload grant. The account
+	// filter must still apply and exclude all these unrelated writes.
 	status, filtered := s.do(http.MethodGet,
 		"/v1/memory_stores/"+store+"/memory_versions?service_account_id=svac_x", nil)
 	if status != http.StatusOK {

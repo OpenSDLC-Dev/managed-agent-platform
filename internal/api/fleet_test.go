@@ -12,8 +12,6 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/apikey"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/clioauth"
-	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/identity/identitytest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/login"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 )
@@ -26,16 +24,6 @@ func TestFleetCredentialLifecycle(t *testing.T) {
 	_, other := pgtest.NewSession(t, s.pool, "self_hosted")
 	_, cloud := pgtest.NewSession(t, s.pool, "cloud")
 	manual := issueKey(t, s.pool, string(env), "manual")
-	idp := identitytest.NewIdP(t)
-	res, err := idp.Client().Get(idp.JWKSURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var keys struct{ Keys json.RawMessage }
-	defer res.Body.Close()
-	if err := json.NewDecoder(res.Body).Decode(&keys); err != nil {
-		t.Fatal(err)
-	}
 	// Never print assertion or credential response bodies, including on failure.
 	call := func(method, path, body string, headers http.Header, want int) map[string]any {
 		t.Helper()
@@ -58,8 +46,8 @@ func TestFleetCredentialLifecycle(t *testing.T) {
 	as := func(token string) http.Header {
 		return http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + token}}
 	}
-	const issuerURL = "https://issuer.example/ci"
-	issuer := call("POST", issuerPath, fmt.Sprintf(`{"name":"idp","issuer_url":%q,"jwks":{"type":"inline","keys":%s}}`, issuerURL, keys.Keys), h, 200)["id"].(string)
+	issuer, grant := workloadIssuer(t, s, h)
+	exchange := func(id string) http.Header { return grant(id, "org:admin") }
 	create := func(ids string, want int) string {
 		t.Helper()
 		resp := call("POST", rulePath, fmt.Sprintf(`{"name":"automation","issuer_id":%q,"target":{"type":"service_account","service_account_id":%q},"match":{"audience":"fleet","subject_prefix":"runner"},"workspace_id":"default","oauth_scope":"org:admin","environment_ids":%s,"token_lifetime_seconds":600}`, issuer, account, ids), h, want)
@@ -77,19 +65,6 @@ func TestFleetCredentialLifecycle(t *testing.T) {
 	create(fmt.Sprintf(`[%q,%q]`, env, env), 400)
 	create(`["env_missing"]`, 400)
 	rule := create(targets, 200)
-	serial := 0
-	exchange := func(id string) http.Header {
-		t.Helper()
-		serial++
-		now := time.Now()
-		claims := map[string]any{"iss": issuerURL, "aud": "fleet", "sub": "runner", "iat": now.Unix() - 10, "exp": now.Unix() + 300, "jti": fmt.Sprint(serial)}
-		body, _ := json.Marshal(map[string]string{"organization_id": clioauth.OrganizationID, "federation_rule_id": id, "assertion": idp.Mint(t, claims), "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer"})
-		res := call("POST", "/v1/oauth/token", string(body), http.Header{"Content-Type": {"application/json"}}, 200)
-		if res["scope"] != "org:admin" || res["expires_in"] != float64(600) {
-			t.Fatal("token scope or lifetime")
-		}
-		return as(res["access_token"].(string))
-	}
 	path := func(id string) string { return "/v1/organizations/environments/" + id + "/tokens" }
 	endpoint := path(string(env))
 	work := "/v1/environments/" + string(env) + "/work"

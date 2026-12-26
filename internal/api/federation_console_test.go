@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/login"
 )
 
@@ -110,5 +111,27 @@ func TestConsoleFederation(t *testing.T) {
 	}
 	if read("GET", issuerPath+"/"+id, "")["name"] != "ci" {
 		t.Fatal("unexpected issuer")
+	}
+}
+
+func TestMissingFederationConfig(t *testing.T) {
+	s := newNativeServer(t, login.ModePassword)
+	h, _ := federationAccount(t, s)
+	for _, p := range []struct{ path, prefix string }{{issuerPath, "fdis"}, {rulePath, "fdrl"}} {
+		for _, suffix := range []string{domain.NewID(p.prefix).String(), "bad", "%00", "%FF"} {
+			for _, m := range []string{"GET", "POST"} {
+				body := ""
+				if m == "POST" {
+					body = `{"enabled":false}`
+				}
+				resp, raw := s.request(m, p.path+"/"+suffix, body, h)
+				var v struct {
+					Error struct{ Type, Message string }
+				}
+				if json.Unmarshal(raw, &v) != nil || resp.StatusCode != http.StatusNotFound || v.Error.Type != "not_found_error" || v.Error.Message != "Not found" || resp.Header.Get("X-Should-Retry") != "false" {
+					t.Errorf("%s %s (%s): HTTP %d type=%q retry=%q", m, p.prefix, suffix, resp.StatusCode, v.Error.Type, resp.Header.Get("X-Should-Retry"))
+				}
+			}
+		}
 	}
 }

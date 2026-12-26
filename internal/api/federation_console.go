@@ -29,6 +29,9 @@ func scanIssuer(row pgx.Row) (issuerConfig, error) {
 	var i issuerConfig
 	i.Type = "federation_issuer"
 	err := row.Scan(&i.ID, &i.Name, &i.Enabled, &i.CreatedAt, &i.UpdatedAt, &i.URL, &i.Source, &i.MaxLifetime, &i.CheckJTI)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return issuerConfig{}, errNotFound("Not found")
+	}
 	return i, err
 }
 
@@ -37,6 +40,9 @@ func scanRule(row pgx.Row) (ruleConfig, error) {
 	c.Type = "federation_rule"
 	var account string
 	err := row.Scan(&c.ID, &c.Name, &c.Enabled, &c.CreatedAt, &c.UpdatedAt, &c.IssuerID, &account, &c.WorkspaceID, &c.Scope, &c.Match, &c.Environments, &c.Lifetime)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ruleConfig{}, errNotFound("Not found")
+	}
 	c.Target = serviceTarget{"service_account", principal.PublicID(account, "service_account")}
 	return c, err
 }
@@ -52,6 +58,9 @@ func (s *server) getFederationIssuer(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if id := r.PathValue("issuer_id"); id != "" {
+		if !domain.WellFormedID(id, "fdis") {
+			return nil, errNotFound("Not found")
+		}
 		return scanIssuer(s.pool.QueryRow(r.Context(), selectIssuer+` WHERE c.id=$1`, id))
 	}
 	return s.listFederation(r, cursorFederationIssuers)
@@ -62,6 +71,9 @@ func (s *server) getFederationRule(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if id := r.PathValue("rule_id"); id != "" {
+		if !domain.WellFormedID(id, "fdrl") {
+			return nil, errNotFound("Not found")
+		}
 		return scanRule(s.pool.QueryRow(r.Context(), selectRule+` WHERE c.id=$1`, id))
 	}
 	return s.listFederation(r, cursorFederationRules)
@@ -142,6 +154,9 @@ func (s *server) saveFederationIssuer(r *http.Request) (any, error) {
 	var i issuerConfig
 	id := r.PathValue("issuer_id")
 	if id != "" {
+		if !domain.WellFormedID(id, "fdis") {
+			return nil, errNotFound("Not found")
+		}
 		i, err = scanIssuer(tx.QueryRow(ctx, selectIssuer+` WHERE c.id=$1 FOR UPDATE`, id))
 		if err != nil {
 			return nil, err
@@ -188,6 +203,9 @@ func (s *server) saveFederationRule(r *http.Request) (any, error) {
 	var c ruleConfig
 	id := r.PathValue("rule_id")
 	if id != "" {
+		if !domain.WellFormedID(id, "fdrl") {
+			return nil, errNotFound("Not found")
+		}
 		c, err = scanRule(tx.QueryRow(ctx, selectRule+` WHERE c.id=$1`, id))
 		if err != nil {
 			return nil, err

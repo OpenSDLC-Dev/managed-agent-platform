@@ -66,6 +66,9 @@ CREATE TRIGGER advance_rule_revision BEFORE UPDATE ON federation_rules
 -- Retire only grants that ceased to be effective. This includes an inherited
 -- workspace grant lost on organization demotion. Serialize the two kinds of
 -- edits on the affected rules, then read current permissions after any wait.
+-- One account edit can replace inherited membership with an explicit grant.
+-- Check the final roles at commit so the gap between statements does not
+-- retire credentials whose permissions were continuous.
 CREATE FUNCTION retire_federation_grants() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     account text;
@@ -95,11 +98,13 @@ BEGIN
        );
     RETURN NULL;
 END $$;
-CREATE TRIGGER retire_principal_federation_grants AFTER UPDATE OF role,status,kind ON principals
+CREATE CONSTRAINT TRIGGER retire_principal_federation_grants AFTER UPDATE OF role,status,kind ON principals
+    DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW WHEN (OLD.kind='service_account' AND
         (OLD.role,OLD.status,OLD.kind) IS DISTINCT FROM (NEW.role,NEW.status,NEW.kind))
     EXECUTE FUNCTION retire_federation_grants();
-CREATE TRIGGER retire_workspace_federation_grants AFTER DELETE OR UPDATE OF role ON workspace_memberships
+CREATE CONSTRAINT TRIGGER retire_workspace_federation_grants AFTER DELETE OR UPDATE OF role ON workspace_memberships
+    DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION retire_federation_grants();
 
 -- Keep the worker protocol and credential lookup identical for old readers.
