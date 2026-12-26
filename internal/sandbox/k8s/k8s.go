@@ -199,10 +199,8 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 					// crash-loop — its startup probe never passes, so without this
 					// reclaim every retry would re-adopt the same dead pod forever.
 					// (The Docker twin rebuilds a stopped gate instead; a native
-					// sidecar never presents as stopped.) reclaimUnready's guards —
-					// re-Get, ready re-check, UID precondition — keep a merely
-					// slow pod another executor just created safe: deleting it
-					// only costs that executor one retried provision.
+					// sidecar never presents as stopped.) Reclaim checks readiness
+					// again and deletes only the unready version it observed.
 					return nil, errors.Join(err, p.reclaimUnready(existing, spec, history))
 				}
 				return nil, err
@@ -286,7 +284,7 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reclaimTimeout)
 			defer cancel()
 			return nil, errors.Join(fmt.Errorf("k8s: persist gate token for %s: %w", name, perr),
-				p.discardFailedGate(cleanupCtx, name, created.UID, spec, gateToken))
+				p.discardFailedGate(cleanupCtx, name, created.UID, nil, spec, gateToken))
 		}
 	}
 	ready, err := p.waitReady(ctx, name, gated, created.UID, &history, packageImage)
@@ -658,14 +656,14 @@ func (p *Provider) removeFinished(ctx context.Context, initial *corev1.Pod, spec
 		return err
 	}
 	if hasGateSidecar(pod) {
-		return p.discardPodGate(ctx, pod, spec)
+		return p.discardPodGate(ctx, pod, spec, nil)
 	}
 	return p.deleteAndWaitGone(ctx, pod.Name, pod.UID)
 }
 
 // discardFailedGate retires only the credential of this pod. If the store
 // cannot confirm that, keep the pod visible to a retry and the session reaper.
-func (p *Provider) discardFailedGate(ctx context.Context, name string, uid types.UID, spec sandbox.Spec, token string) error {
+func (p *Provider) discardFailedGate(ctx context.Context, name string, uid types.UID, version *string, spec sandbox.Spec, token string) error {
 	if uid == "" || token == "" {
 		return fmt.Errorf("k8s: cannot identify the failed gate in pod %s", name)
 	}
@@ -679,7 +677,7 @@ func (p *Provider) discardFailedGate(ctx context.Context, name string, uid types
 	if err := retirer.RevokeIfCurrent(ctx, spec.SessionID, token); err != nil {
 		return fmt.Errorf("k8s: revoke failed gate for pod %s: %w", name, err)
 	}
-	return p.deleteAndWaitGone(ctx, name, uid)
+	return p.deletePodVersion(ctx, name, uid, version)
 }
 
 // Use the same admission checks as Attach. A pod that never started
@@ -707,8 +705,8 @@ func (p *Provider) checkLocalActivity(ctx context.Context, existing *corev1.Pod)
 //     cleanup rather than stranding the wedged pod;
 //   - a re-Get that skips a name now holding a different pod (UID mismatch) or
 //     one that has since become ready (another executor may be using it);
-//   - a UID precondition on the delete, so an ABA between the Get and the Delete
-//     still cannot remove a replacement.
+//   - UID and resource version preconditions on DELETE. Even the same pod
+//     can become ready after the final check, including during token retirement.
 func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, history refusalHistory) error {
 	name, uid := initial.Name, initial.UID
 	if uid == "" {
@@ -718,7 +716,7 @@ func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, histor
 	defer cancel()
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
 	pod, err := pods.Get(ctx, name, metav1.GetOptions{})
-	if err != nil || pod.UID != uid || podReady(pod, spec.Gate != nil) {
+	if err != nil || pod.UID != uid || pod.ResourceVersion == "" || podReady(pod, spec.Gate != nil) {
 		return nil
 	}
 	if spec.Gate != nil {
@@ -737,7 +735,7 @@ func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, histor
 			// A probe can take two seconds. Never use its observation
 			// after a change of version, identity or readiness.
 			current, err := pods.Get(ctx, name, metav1.GetOptions{})
-			if err != nil || ctx.Err() != nil || current.UID != uid || podReady(current, true) {
+			if err != nil || ctx.Err() != nil || current.UID != uid || current.ResourceVersion == "" || podReady(current, true) {
 				return nil
 			}
 			if current.ResourceVersion == pod.ResourceVersion {
@@ -751,24 +749,19 @@ func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, histor
 			}
 			pod = current
 		}
-		return p.discardPodGate(ctx, pod, spec)
+		return p.discardPodGate(ctx, pod, spec, &pod.ResourceVersion)
 	}
-	zero := int64(0)
-	_ = pods.Delete(ctx, name, metav1.DeleteOptions{
-		GracePeriodSeconds: &zero,
-		Preconditions:      &metav1.Preconditions{UID: &uid},
-	})
-	return nil
+	return p.deletePodVersion(ctx, name, uid, &pod.ResourceVersion)
 }
 
-func (p *Provider) discardPodGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec) error {
+func (p *Provider) discardPodGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec, version *string) error {
 	for _, c := range pod.Spec.InitContainers {
 		if c.Name != gateContainerName {
 			continue
 		}
 		for _, e := range c.Env {
 			if e.Name == "GATE_TOKEN" {
-				return p.discardFailedGate(ctx, pod.Name, pod.UID, spec, e.Value)
+				return p.discardFailedGate(ctx, pod.Name, pod.UID, version, spec, e.Value)
 			}
 		}
 	}

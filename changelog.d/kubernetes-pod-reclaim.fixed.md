@@ -1,0 +1,1 @@
+- Kubernetes sandbox cleanup now preserves a Pod that becomes ready after the last readiness check and reports the conflict. (#595)

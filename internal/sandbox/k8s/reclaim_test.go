@@ -374,3 +374,114 @@ func TestGateRecoveryAfterRefusal(t *testing.T) {
 		})
 	}
 }
+
+// A pending package pull can succeed between the last activity check and
+// DELETE. The pod then has the same UID but a different resource version.
+func TestReclaimPreservesAPodThatBecomesReadyAtDelete(t *testing.T) {
+	for _, mode := range []string{"gated", "ungated"} {
+		t.Run(mode, func(t *testing.T) {
+			spec := sandbox.Spec{SessionID: domain.NewID(domain.PrefixSession), Image: "base", PackageImage: "prepared"}
+			m := &mintRecorder{}
+			if mode == "gated" {
+				spec.Gate = gateSpecFixture(m)
+			}
+			p := fakeProvider()
+			cs := p.client.cs.(*fake.Clientset)
+			var pod *corev1.Pod
+			cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				created := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
+				created.UID, created.ResourceVersion = "same-pod", "1"
+				pod = created.DeepCopy()
+				return false, nil, nil
+			})
+			// The readiness read fails while the image is still being pulled.
+			// Reclaim must check the latest version, not the create response.
+			lost := errors.New("lost readiness read")
+			cs.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if pod == nil || pod.ResourceVersion != "1" {
+					return false, nil, nil
+				}
+				pod.ResourceVersion = "2"
+				pod.Status.Phase = corev1.PodPending
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  containerName,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
+				}}
+				if err := cs.Tracker().Update(a.GetResource(), pod, a.GetNamespace()); err != nil {
+					t.Fatal(err)
+				}
+				return true, nil, lost
+			})
+			deletes := 0
+			cs.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				if spec.Gate != nil && (len(m.persisted) != 1 || !slices.Equal(m.retired, m.persisted)) {
+					t.Fatal("delete before retiring the pod's gate token")
+				}
+				ready := pod.DeepCopy()
+				ready.ResourceVersion = "3"
+				ready.Status.Phase = corev1.PodRunning
+				ready.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: containerName, Ready: true}}
+				if spec.Gate != nil {
+					ready.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName, Ready: true}}
+				}
+				if err := cs.Tracker().Update(a.GetResource(), ready, a.GetNamespace()); err != nil {
+					t.Fatal(err)
+				}
+				// The fake client does not enforce delete preconditions.
+				guard := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+				if guard == nil || guard.UID == nil || *guard.UID != pod.UID {
+					t.Fatal("delete must name the observed pod")
+				}
+				if guard.ResourceVersion == nil {
+					return false, nil, nil
+				}
+				if *guard.ResourceVersion != pod.ResourceVersion {
+					t.Fatalf("expected last observed version %q, got %q", pod.ResourceVersion, *guard.ResourceVersion)
+				}
+				return true, nil, apierrors.NewConflict(corev1.Resource("pods"), pod.Name, errors.New("version changed"))
+			})
+			sb, err := p.Provision(t.Context(), spec)
+			if sb != nil || deletes != 1 || !errors.Is(err, lost) || !apierrors.IsConflict(err) {
+				t.Fatalf("deletes=%d, want one attempt and both failures, got %v", deletes, err)
+			}
+			got, err := cs.CoreV1().Pods("default").Get(t.Context(), pod.Name, metav1.GetOptions{})
+			if err != nil || got.UID != pod.UID || !podReady(got, spec.Gate != nil) {
+				t.Fatalf("lost the recovered pod: %v", err)
+			}
+		})
+	}
+}
+
+// A missing version cannot authorize deletion or retiring a gate token.
+func TestReclaimRequiresAnObservedVersion(t *testing.T) {
+	for _, missingAt := range []int{1, 2} {
+		t.Run("read-"+strconv.Itoa(missingAt), func(t *testing.T) {
+			p, m, spec, pod := refusedPodFixture(t)
+			cs := p.client.cs.(*fake.Clientset)
+			reads := 0
+			cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				current := pod.DeepCopy()
+				if reads > missingAt {
+					t.Fatal("kept polling after an unversioned read")
+				}
+				if reads == missingAt {
+					current.ResourceVersion = ""
+				}
+				return true, current, nil
+			})
+			if err := p.reclaimUnready(pod, spec, refusalHistory{}); err != nil {
+				t.Fatal(err)
+			}
+			if reads != missingAt || len(m.retired) != 0 {
+				t.Fatalf("reads=%d retired=%d", reads, len(m.retired))
+			}
+			for _, action := range cs.Actions() {
+				if action.GetVerb() != "get" {
+					t.Fatalf("unexpected action %q", action.GetVerb())
+				}
+			}
+		})
+	}
+}

@@ -95,7 +95,7 @@ func TestGateRecoveryProtectsAWriter(t *testing.T) {
 			sid := domain.NewID("sesn")
 			spec := sandbox.Spec{SessionID: sid, Image: "img", Networking: domain.Networking{Type: domain.NetLimited}, Gate: gateSpecFixture(m)}
 			pod := p.podSpec(podName(sid), sandbox.DefaultWorkdir, spec, "gtk_existing")
-			pod.UID = "original"
+			pod.UID, pod.ResourceVersion = "original", "1"
 			pod.Status = corev1.PodStatus{
 				Phase:                 corev1.PodRunning,
 				ContainerStatuses:     []corev1.ContainerStatus{{Name: containerName, Ready: true}},
