@@ -131,9 +131,13 @@ func (w *consoleProxyWriter) WriteHeader(status int) {
 		return
 	}
 	w.wrote = true
-	// Resource handlers can copy blob metadata or set SSE's no-cache. Enforce
-	// the browser boundary last, without changing the public /v1 handlers.
-	w.Header().Set("Cache-Control", "no-store, private")
+	// Always override downstream storage policies, including blob metadata.
+	// Keep the event stream's instruction to leave the frames intact.
+	cache := "no-store, private"
+	if status == http.StatusOK && w.Header().Get("Cache-Control") == eventStreamCacheControl {
+		cache += ", no-transform"
+	}
+	w.Header().Set("Cache-Control", cache)
 	if status >= 300 && status < 400 {
 		u, err := url.Parse(w.Header().Get("Location"))
 		if err == nil && u.User == nil && u.Opaque == "" && consoleResourcePath(u.EscapedPath(), false) &&

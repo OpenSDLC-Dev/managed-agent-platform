@@ -1863,6 +1863,8 @@ func (s *server) streamSessionEvents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const eventStreamCacheControl = "no-cache, no-transform"
+
 // streamEvents tails one surface of a session's log: scope selects the rows
 // and, through the broker, the preview frames (a thread's frames reach only
 // that thread's subscribers). resolve settles the 404 and the view — after
@@ -1903,7 +1905,7 @@ func (s *server) streamEvents(w http.ResponseWriter, r *http.Request, id string,
 
 	h := w.Header()
 	h.Set("content-type", "text/event-stream; charset=utf-8")
-	h.Set("cache-control", "no-cache")
+	h.Set("cache-control", eventStreamCacheControl)
 	h.Del("content-length")
 	w.WriteHeader(http.StatusOK)
 	flusher, ok := w.(http.Flusher)
