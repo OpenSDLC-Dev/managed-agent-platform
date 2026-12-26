@@ -33,7 +33,7 @@ import (
 const revokedKeyMessage = "OAuth access token has been revoked."
 
 // deadKeyMessage is the one 401 an expired key and an unknown key share on
-// the environment-key lanes. No recording holds a sentence the reference
+// the environment-key lanes except heartbeat. No recording holds a sentence the reference
 // gives either of them alone, so it is this platform's.
 const deadKeyMessage = "invalid environment key"
 

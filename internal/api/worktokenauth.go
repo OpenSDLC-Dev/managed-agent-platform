@@ -115,7 +115,7 @@ func memoryRouteForWorker(method, rest string) bool {
 // worker can neither reach them nor learn they exist. The request continues
 // with the environment in context (workScope's check) and the session for the
 // memory handlers' attribution.
-func requireWorkToken(pool *pgxpool.Pool, next http.Handler) http.Handler {
+func requireWorkToken(pool *pgxpool.Pool, next *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, _ := bearerToken(r)
 		principal, err := worktoken.Authenticate(r.Context(), pool, token)
@@ -124,7 +124,7 @@ func requireWorkToken(pool *pgxpool.Pool, next http.Handler) http.Handler {
 			return
 		}
 		if principal.WorkID == "" {
-			writeError(w, r, errAuth("invalid sessions token"))
+			writeError(w, r, invalidWorkerBearer(w, r, next, "invalid sessions token"))
 			return
 		}
 		if !workspace.Matches(r.Header.Values("anthropic-workspace-id"), principal.WorkspacePublicID) {
