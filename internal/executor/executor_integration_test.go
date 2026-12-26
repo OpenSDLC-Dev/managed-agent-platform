@@ -13,6 +13,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockertest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/docker"
@@ -410,6 +411,64 @@ echo "$*" >> /tmp/apt-get.argv
 exit 0
 `
 
+// Pre-provision with the executor's image and hardening so it adopts this
+// sandbox. Bind cleanup to this exact instance even when the harness changes sessions.
+func provisionWithStubApt(t *testing.T, provider *docker.Provider, id domain.ID) {
+	t.Helper()
+	ctx := t.Context()
+	sb, err := provider.Provision(ctx, sandbox.Spec{SessionID: id, Image: testImage, Hardening: defaultHardening()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sb.Destroy(context.Background()); err != nil {
+			t.Errorf("remove package fixture: %v", err)
+		}
+	})
+	if err := sb.WriteFiles(ctx, []sandbox.FileWrite{{Path: aptStubPath, Data: []byte(aptStub), Mode: 0o755}}); err != nil {
+		t.Fatalf("plant the apt-get stub: %v", err)
+	}
+}
+
+// A shared environment can serve sessions with different network grants.
+// A success in one sandbox must never settle an install in another (#595).
+func TestPackageInstallIsolation(t *testing.T) {
+	provider, err := docker.New(docker.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarnessWith(t, provider, Config{Image: testImage, Hardening: defaultHardening()})
+	first := h.sid
+	second := pgtest.NewSessionInEnv(t, h.pool, h.envID)
+	pgtest.SetSessionStatus(t, h.pool, second, "running")
+	provisionWithStubApt(t, provider, first)
+	provisionWithStubApt(t, provider, second)
+	h.setPackages(t, map[string][]string{"apt": {"jq"}})
+	check := func(session domain.ID, installs ...string) {
+		t.Helper()
+		h.sid = session
+		h.suspend(t, `{"name":"bash","input":{"command":"cat /tmp/apt-get.argv"}}`)
+		h.stepOnce(t)
+		log := strings.TrimSpace(lastResultText(t, h))
+		lines := strings.Split(log, "\n")
+		if len(lines) != 2*len(installs) {
+			t.Fatalf("apt in %s: got %q, want %d update/install pairs", session, log, len(installs))
+		}
+		for i, pkgs := range installs {
+			if !strings.HasSuffix(lines[2*i], "update -q") || !strings.HasSuffix(lines[2*i+1], "install -y -q "+pkgs) {
+				t.Fatalf("apt in %s: got %q, want install %d to select %q", session, log, i+1, pkgs)
+			}
+		}
+	}
+	check(first, "jq")
+	check(second, "jq")
+	check(first, "jq")
+	h.setPackages(t, map[string][]string{"apt": {"jq", "curl"}})
+	check(second, "jq", "jq curl")
+	check(first, "jq", "jq curl")
+	check(second, "jq", "jq curl")
+}
+
 // TestPackagesRealSandboxWithAStubbedApt drives plan 40's install pass end to
 // end through a real Docker container: a real provision, a real Exec of the
 // real command string, a real sentinel written by the real WriteFile — with
@@ -426,28 +485,7 @@ func TestPackagesRealSandboxWithAStubbedApt(t *testing.T) {
 		t.Fatalf("integration test requires Docker: %v", err)
 	}
 	h := newHarnessWith(t, provider, Config{Image: testImage, Hardening: defaultHardening()})
-	t.Cleanup(func() {
-		sb, err := provider.Provision(context.Background(), sandbox.Spec{SessionID: h.sid, Image: testImage})
-		if err == nil {
-			_ = sb.Destroy(context.Background())
-		}
-	})
-
-	// Pre-provision through the same provider and a matching spec, so the
-	// executor's own provision adopts this container and finds the stub.
-	// Hardening is bound here, at create, and never re-applied by the
-	// adoption — so it is the platform's default one, the same as the live
-	// row below runs under.
-	ctx := context.Background()
-	sb, err := provider.Provision(ctx, sandbox.Spec{SessionID: h.sid, Image: testImage, Hardening: defaultHardening()})
-	if err != nil {
-		t.Fatalf("pre-provision the sandbox: %v", err)
-	}
-	if err := sb.WriteFiles(ctx, []sandbox.FileWrite{
-		{Path: aptStubPath, Data: []byte(aptStub), Mode: 0o755},
-	}); err != nil {
-		t.Fatalf("plant the apt-get stub: %v", err)
-	}
+	provisionWithStubApt(t, provider, h.sid)
 
 	h.setPackages(t, map[string][]string{"apt": {"jq", "curl"}})
 	bash, _ := json.Marshal(map[string]any{

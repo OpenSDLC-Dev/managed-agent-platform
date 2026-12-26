@@ -308,6 +308,12 @@ a manager the image does not carry is a `session.error` with reason
 `manager_missing` rather than an install. The `debian:stable-slim` default
 carries `apt-get` and none of the other five.
 
+Budget installation time and registry access for each new sandbox, including
+restores. Sessions in one environment can have different network policies.
+Each sandbox tracks its own installs and retries. A successful install is
+reused while that sandbox and the manager's package list stay unchanged.
+Changing a registry credential makes the executor try the new list again.
+
 A package entry may embed a credential — a private registry URL such as
 `pip: ["git+https://user:token@host/repo"]`, or the same nested in pip's
 `name @ url` or npm's `name@url` syntax — and it is **not** put on the install's
