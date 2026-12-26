@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/egress"
@@ -139,25 +138,47 @@ func (r *runner) deliver(parent context.Context, j job) (result, error) {
 	// net/http may return the request deadline in place of a concurrent
 	// Write error. Keep local authorization failures separate from a receiver
 	// that failed to respond after we sent the request.
-	var refused atomic.Pointer[error]
+	var mu sync.Mutex
+	var finished, authorized bool
+	var refusal error
 	resp, err := r.transport.RoundTripChecked(req, func() (func(), error) {
-		release, checkErr := r.beginDispatch(ctx, j)
-		if checkErr != nil {
-			refused.Store(&checkErr)
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return nil, context.Canceled
 		}
-		return release, checkErr
+		var release func()
+		release, refusal = r.beginDispatch(ctx, j)
+		authorized = refusal == nil
+		return release, refusal
 	})
-	if failure := refused.Load(); failure != nil {
-		if errors.Is(*failure, pgx.ErrNoRows) {
+	// Synchronize with the HTTP writer. Once returned, a late first write
+	// must never be admitted after we give back the reservation.
+	mu.Lock()
+	finished = true
+	failure := refusal
+	if !authorized && failure == nil && err != nil {
+		failure = parent.Err()
+	}
+	mu.Unlock()
+	if failure != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if errors.Is(failure, pgx.ErrNoRows) {
 			return result{unreserved: true}, nil
 		}
 		// The socket guard refused the first byte. Restore only our own
 		// attempt and leave its backoff in place. A lost lease is final.
-		_, restoreErr := r.pool.Exec(parent, `UPDATE webhook_deliveries d SET attempts=$4
+		// Allow the database cleanup to outlive a graceful shutdown signal,
+		// without extending the network request or blocking exit indefinitely.
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+		defer stop()
+		_, restoreErr := r.pool.Exec(cleanup, `UPDATE webhook_deliveries d SET attempts=$4
             FROM webhook_endpoints e WHERE d.endpoint_id=e.id AND e.id=$1 AND e.workspace_id=$5
               AND e.lease_until=$2 AND d.ready_at=$2 AND d.event_id=$3 AND d.attempts=$4+1`,
 			j.endpoint, j.lease, j.event, j.previous, j.workspace)
-		return result{}, errors.Join(*failure, restoreErr)
+		return result{}, errors.Join(failure, restoreErr)
 	}
 	return deliveryResult(resp, err), nil
 }

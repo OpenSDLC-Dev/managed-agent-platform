@@ -370,6 +370,89 @@ func TestWebhookCancelsPendingDial(t *testing.T) {
 	default:
 		t.Fatal("delivery finished while dialing was still active")
 	}
+	checkAttempts(t, f, 0)
+}
+
+func checkAttempts(t *testing.T, f *fixture, want int) {
+	t.Helper()
+	var n int
+	if err := f.pool.QueryRow(t.Context(), `SELECT attempts FROM webhook_deliveries`).Scan(&n); err != nil || n != want {
+		t.Fatalf("attempts=%d, want %d: %v", n, want, err)
+	}
+}
+
+// Exercise a late net/http writer after the caller observed cancellation.
+type lateWriter struct {
+	cancel context.CancelFunc
+	begin  func() (func(), error)
+}
+
+func (tr *lateWriter) RoundTripChecked(req *http.Request, begin func() (func(), error)) (*http.Response, error) {
+	defer req.Body.Close()
+	tr.begin = begin
+	tr.cancel()
+	return nil, req.Context().Err()
+}
+
+func TestWebhookCanceledBeforeWrite(t *testing.T) {
+	f := setup(t)
+	f.subscribe("one", "default")
+	f.emit("interrupted")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tr := &lateWriter{cancel: cancel}
+	f.transport = tr
+	if _, err := f.runner.step(ctx); !errors.Is(err, context.Canceled) || tr.begin == nil {
+		t.Fatalf("step: %v", err)
+	}
+	if release, err := tr.begin(); release != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("late write admitted or failed to retire: %v", err)
+	}
+	checkAttempts(t, f, 0)
+}
+
+type shutdownTransport struct {
+	cancel context.CancelFunc
+	before bool
+}
+
+func (tr shutdownTransport) RoundTripChecked(req *http.Request, begin func() (func(), error)) (*http.Response, error) {
+	defer req.Body.Close()
+	if tr.before {
+		tr.cancel()
+	}
+	release, err := begin()
+	if err == nil {
+		release()
+	}
+	tr.cancel()
+	return nil, req.Context().Err()
+}
+
+func TestWebhookShutdownAtDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		before   bool
+		attempts int
+	}{
+		{"before", true, 2},
+		{"after", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			f.subscribe("one", "default")
+			f.emit("interrupted")
+			f.exec(`UPDATE webhook_deliveries SET attempts=2`)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f.transport = shutdownTransport{cancel, tc.before}
+			if _, err := f.runner.step(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("step: %v", err)
+			}
+			checkAttempts(t, f, tc.attempts)
+			f.checkEndpoint("enabled", "", false)
+		})
+	}
 }
 
 func TestWebhookExpiredBeforeReservation(t *testing.T) {
@@ -459,10 +542,7 @@ func TestWebhookLocalLockTimeoutPreservesThirdAttempt(t *testing.T) {
 	}
 	f.checkEndpoint("enabled", "", true)
 	f.count(1)
-	var attempts int
-	if err := f.pool.QueryRow(ctx, `SELECT attempts FROM webhook_deliveries`).Scan(&attempts); err != nil || attempts != 2 {
-		t.Fatalf("attempts=%d: %v", attempts, err)
-	}
+	checkAttempts(t, f, 2)
 	f.exec(`UPDATE webhook_endpoints SET lease_until=NULL`)
 	f.ready()
 	f.reply(204)
