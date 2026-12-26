@@ -99,7 +99,11 @@ func TestResponsesCountRefusals(t *testing.T) {
 			t.Errorf("%s %s: %d %s", tc.method, tc.path, res.StatusCode, b)
 		}
 	}
-	for _, bad := range []string{`"stream":true`, `"store":true`, `"temperature":0`, `"max_output_tokens":16`, `"conversation":"conv_1"`, `"prompt":{"id":"p"}`, `"truncation":"auto"`, `"background":true`} {
+	for _, bad := range []string{
+		`"stream":true`, `"store":true`, `"temperature":0`, `"max_output_tokens":16`,
+		`"conversation":"conv_1"`, `"prompt":{"id":"p"}`, `"truncation":"auto"`, `"background":true`,
+		`"prompt_cache_options":{"ttl":"1h"}`, `"prompt_cache_retention":"24h"`,
+	} {
 		res, b := e.do(http.MethodPost, path, strings.TrimSuffix(body, "}")+","+bad+"}", auth)
 		if res.StatusCode != 400 || !strings.Contains(string(b), "invalid_request_error") {
 			t.Errorf("field %s: %d %s", bad, res.StatusCode, b)
