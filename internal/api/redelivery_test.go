@@ -165,8 +165,10 @@ func TestARedeliveredToolResultIsANoOp(t *testing.T) {
 			}
 			// The reference's sentence (2026-10-22-duplicate-result-edges,
 			// setup.json idx 31).
-			code, body := readJSON(t, s.doRaw(http.MethodPost, "/v1/sessions/"+sid+"/events",
-				map[string]any{"events": []any{result("first")}}, auth))
+			res := s.doRaw(http.MethodPost, "/v1/sessions/"+sid+"/events",
+				map[string]any{"events": []any{result("first")}}, auth)
+			checkRefusalHeaders(t, res, "", "no-store")
+			code, body := readJSON(t, res)
 			if want := "Cannot send events to archived session: " + sid; code != http.StatusBadRequest || errMessage(body) != want {
 				t.Errorf("repeat on an archived session = %d %q, want 400 %q", code, errMessage(body), want)
 			}
@@ -278,7 +280,7 @@ func TestARedeliveredResultBesideOtherEvents(t *testing.T) {
 		refused := func(index int, batch ...any) {
 			t.Helper()
 			before := eventList(t, s, sid)
-			code, body := s.do(http.MethodPost, "/v1/sessions/"+sid+"/events", map[string]any{"events": batch})
+			code, body := s.uncachedSessionRefusal(http.MethodPost, "/v1/sessions/"+sid+"/events", map[string]any{"events": batch})
 			want := fmt.Sprintf("events[%d]: the preceding tool result was already resolved, so this `system.message` was not applied; "+
 				"if this batch is a retry of one that succeeded, no action is needed — otherwise re-send the bare tool result "+
 				"(its 200 no-op re-wakes the agent), then send the instruction in a `user.message`", index)

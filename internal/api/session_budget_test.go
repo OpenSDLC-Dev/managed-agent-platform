@@ -182,9 +182,21 @@ func TestBudgetLifecycleAndExactAdmission(t *testing.T) {
 	if status != 200 || read["title"] == "must roll back" || read["usage"].(map[string]any)["list_cost"].(map[string]any)["amount"] != "30" {
 		t.Fatalf("after refused write: %v", read)
 	}
-	status, body := s.do("POST", path+"/events", map[string]any{"events": []any{map[string]any{"type": "user.message", "content": []any{map[string]any{"type": "text", "text": "not admitted"}}}}})
-	if status != 400 || !strings.Contains(body["error"].(map[string]any)["message"].(string), "user.tool_confirmation") {
-		t.Fatalf("over budget %d %v", status, body)
+	// The budget check precedes any side effect, including an interrupt.
+	before := s.eventTypes(sid)
+	for _, tc := range []struct {
+		batch  []any
+		suffix string
+	}{
+		{[]any{userMessage("not admitted")}, "(rejected `user.message` at events[0])"},
+		{[]any{map[string]any{"type": "user.interrupt"}, userMessage("not admitted")}, "(rejected `user.message` at events[1])"},
+	} {
+		status, body := s.uncachedSessionRefusal("POST", path+"/events", map[string]any{"events": tc.batch})
+		wantErrMsg(t, status, body, 400, "invalid_request_error", "session budget reached: consumed list cost has met `budget.max_list_cost`; "+
+			"only `user.tool_confirmation`, `user.tool_result`, `user.custom_tool_result`, and `user.interrupt` are accepted until the budget is raised "+tc.suffix)
+	}
+	if !slices.Equal(s.eventTypes(sid), before) {
+		t.Fatal("rejected budget batch changed the event log")
 	}
 	post(map[string]any{"budget": budgetLimit("31")}, 200)
 	post(map[string]any{"budget": nil}, 200)
@@ -379,6 +391,10 @@ func TestBudgetUsesActualFallbackAndDetectsLostObservation(t *testing.T) {
 	status, v := s.do("GET", "/v1/sessions/"+sid, nil)
 	if status != 200 || v["usage"].(map[string]any)["list_cost"] != nil {
 		t.Fatalf("orphan read = %d %v", status, v)
+	}
+	status, v = s.uncachedSessionRefusal("POST", "/v1/sessions/"+sid+"/events", map[string]any{"events": []any{userMessage("not admitted")}})
+	if status != 400 || !strings.Contains(errMessage(v), "cannot verify") || strings.Contains(errMessage(v), "budget reached") {
+		t.Fatalf("unknown cost reported as exhausted: %d %v", status, v)
 	}
 	if status, v = s.do("POST", "/v1/sessions/"+sid, map[string]any{"budget": budgetLimit("12")}); status != 400 {
 		t.Fatalf("orphan cap = %d %v", status, v)

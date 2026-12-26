@@ -2,17 +2,11 @@ package api
 
 import "errors"
 
-// The page-token recordings distinguish Cache-Control from the retry
-// hint. Keep the headers on individual refusals, including nested lists.
-func uncachedPage(err error) error {
-	return &apiErrorWithHeaders{err: err, headers: map[string]string{"Cache-Control": "no-store"}}
-}
-
 // Preserve limit errors and decoded positions rejected by workspace or
 // storage checks. Only an undecodable token takes the recorded headers.
 func pageParseError(err error) error {
 	if errors.Is(err, errPageDecode) {
-		return uncachedPage(err)
+		return uncachedError(err)
 	}
 	return err
 }
@@ -39,27 +33,27 @@ func memoryPositionError(c *cursor) error {
 }
 
 var (
-	errBadCursor      = uncachedPage(errPageCursor)
-	errOtherEndpoint  = uncachedPage(errInvalid(pageTokenOtherEndpoint))
-	errMemoryMismatch = uncachedPage(errInvalid(memoryCursorMismatch))
+	errBadCursor      = uncachedError(errPageCursor)
+	errOtherEndpoint  = uncachedError(errInvalid(pageTokenOtherEndpoint))
+	errMemoryMismatch = uncachedError(errInvalid(memoryCursorMismatch))
 	errEnvPageBase64  = noRetry(errInvalid("Invalid page token: invalid base64 encoding"))
-	errVaultPage      = uncachedPage(errInvalid("page: invalid cursor"))
-	errMemoryPage     = uncachedPage(errInvalid(pageTokenInvalid))
+	errVaultPage      = uncachedError(errInvalid("page: invalid cursor"))
+	errMemoryPage     = uncachedError(errInvalid(pageTokenInvalid))
 )
 
 // The October 31 matrix gives the message and headers for each pair.
 // Unrecorded pairs keep the target's fallback.
 var foreignCursorErrors = map[cursorList]map[cursorList]error{
 	cursorAgents: {
-		cursorSessions:         uncachedPage(errInvalid(pageTokenEmptyCursor)),
+		cursorSessions:         uncachedError(errInvalid(pageTokenEmptyCursor)),
 		cursorEnvironments:     errBadCursor,
-		cursorMemoryStores:     uncachedPage(errInvalid("unsupported page token version 2")),
+		cursorMemoryStores:     uncachedError(errInvalid("unsupported page token version 2")),
 		cursorVaults:           errBadCursor,
 		cursorSkills:           errBadCursor,
 		cursorVaultCredentials: errBadCursor,
 		cursorAgentVersions:    errOtherEndpoint,
 		cursorSkillVersions:    errBadCursor,
-		cursorMemories:         uncachedPage(errInvalid("unsupported page token version 10")),
+		cursorMemories:         uncachedError(errInvalid("unsupported page token version 10")),
 		cursorMemoryVersions:   errBadCursor,
 		cursorSessionEvents:    errOtherEndpoint,
 	},

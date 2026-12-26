@@ -18,6 +18,11 @@ type pageHeaders struct {
 
 func checkPageHeaders(t *testing.T, res *http.Response, want pageHeaders) {
 	t.Helper()
+	checkRefusalHeaders(t, res, want.retry, want.cache)
+}
+
+func checkRefusalHeaders(t *testing.T, res *http.Response, retry, cache string) {
+	t.Helper()
 	check := func(name, value string) {
 		t.Helper()
 		var expected []string
@@ -28,8 +33,8 @@ func checkPageHeaders(t *testing.T, res *http.Response, want pageHeaders) {
 			t.Errorf("%s = %q, want %q", name, got, expected)
 		}
 	}
-	check("X-Should-Retry", want.retry)
-	check("Cache-Control", want.cache)
+	check("X-Should-Retry", retry)
+	check("Cache-Control", cache)
 }
 
 func checkPageRefusal(t *testing.T, s *tserver, path, message string, want pageHeaders) {

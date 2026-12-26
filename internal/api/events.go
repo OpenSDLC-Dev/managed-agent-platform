@@ -91,7 +91,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkID(id, "session"); err != nil {
+	if err := checkSessionPathID(id); err != nil {
 		return nil, err
 	}
 
@@ -158,9 +158,9 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 					return nil, err
 				}
 			}
-			for _, ev := range newEvents {
+			for i, ev := range newEvents {
 				if !budgetAdmits(ev.Type) {
-					return nil, errInvalid("Session budget reached. Only user.custom_tool_result, user.tool_confirmation, user.tool_result and user.interrupt events are accepted")
+					return nil, budgetRefusal(sum, ev.Type, i)
 				}
 			}
 		}
@@ -229,9 +229,9 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 		var keptScoped []bool
 		for i, ev := range newEvents {
 			if ev.Type == domain.EventSystemMessage && i > 0 && answered[i-1] {
-				return nil, errInvalid("events[%d]: the preceding tool result was already resolved, so this `system.message` was not applied; "+
+				return nil, uncachedError(errInvalid("events[%d]: the preceding tool result was already resolved, so this `system.message` was not applied; "+
 					"if this batch is a retry of one that succeeded, no action is needed — otherwise re-send the bare tool result "+
-					"(its 200 no-op re-wakes the agent), then send the instruction in a `user.message`", i)
+					"(its 200 no-op re-wakes the agent), then send the instruction in a `user.message`", i))
 			}
 			if budgetIdle && ev.Type == domain.EventUserInterrupt {
 				reply, err := eventWire(domain.Event{ID: domain.NewID(domain.PrefixEvent), SessionID: domain.ID(id), ThreadID: ev.ThreadID, Type: ev.Type, Body: ev.Payload}, events.ScopeSession)
@@ -353,7 +353,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 			if sent != nil && errors.As(err, &wa) {
 				wa.Index = sent[wa.Index]
 			}
-			return nil, errInvalid("%s", err)
+			return nil, uncachedError(errInvalid("%s", err))
 		}
 		primaryFlow = flow
 	}
@@ -943,7 +943,7 @@ func (s *server) sendSessionEvents(r *http.Request) (any, error) {
 // errArchivedSend is the reference's refusal of a send to an archived
 // session (2026-10-22-duplicate-result-edges, setup.json idx 31).
 func errArchivedSend(sessionID string) error {
-	return errInvalid("Cannot send events to archived session: %s", sessionID)
+	return uncachedError(errInvalid("Cannot send events to archived session: %s", sessionID))
 }
 
 // logDropped tells the operator which results a send that succeeded kept off
@@ -1778,7 +1778,7 @@ func (s *server) listEvents(r *http.Request, id string, query events.ListQuery, 
 			err := errInvalid("sessionstore GetEvents for thread %s: invalid_argument: cursor event %s does not belong to this thread",
 				threadID, page.cur.eventID)
 			if filters {
-				return nil, uncachedPage(err)
+				return nil, uncachedError(err)
 			}
 			return nil, err
 		}
@@ -1854,8 +1854,8 @@ func (s *server) listEvents(r *http.Request, id string, query events.ListQuery, 
 // types opted into via ?event_deltas[].
 func (s *server) streamSessionEvents(w http.ResponseWriter, r *http.Request) {
 	id := normalizeSessionID(r.PathValue("id"))
-	if err := checkID(id, "session"); err != nil {
-		writeError(w, r, err)
+	if !domain.WellFormedID(id, domain.PrefixSession) {
+		writeError(w, r, uncachedError(errInvalid("Invalid session ID: %s", id)))
 		return
 	}
 	s.streamEvents(w, r, id, events.ListQuery{Scope: events.ScopeSession}, func(ctx context.Context) (eventsView, error) {

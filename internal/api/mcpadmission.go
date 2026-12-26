@@ -74,8 +74,9 @@ func checkMCPServers(config []byte, servers []json.RawMessage, updating bool) er
 	if updating && judged.Type == domain.EnvCloud {
 		recovery = " Then create a new Cloud session to use the updated network policy."
 	}
-	return classified("mcp_egress_blocked_error", errInvalid(
+	refusal := errInvalid(
 		"MCP server host(s) blocked by environment network policy: %s. "+
 			"Add these hosts to the environment's allowed_hosts, or set allow_mcp_servers=true.%s",
-		strings.Join(blocked, ", "), recovery))
+		strings.Join(blocked, ", "), recovery)
+	return classified("mcp_egress_blocked_error", uncachedError(refusal))
 }

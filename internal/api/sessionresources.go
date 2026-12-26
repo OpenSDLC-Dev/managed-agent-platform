@@ -342,7 +342,7 @@ func (in resourceInput) mountWords(resolved bool) string {
 // ancestor, path first. The sentence names a github_repository, so a collision
 // whose later element is a file — never recorded — keeps ours.
 func errRepoMountOverlap(first, second string) error {
-	return errInvalid("Invalid `github_repository` resource: `mount_path` overlaps another resource: %s and %s; set distinct `mount_path` values", first, second)
+	return uncachedError(errInvalid("Invalid `github_repository` resource: `mount_path` overlaps another resource: %s and %s; set distinct `mount_path` values", first, second))
 }
 
 // properPathAncestor reports whether clean path a is a proper ancestor
@@ -551,7 +551,7 @@ func parseRepoResource(obj map[string]json.RawMessage, f resourceFlavor, i int) 
 	if len(token) > maxAuthorizationTokenBytes {
 		return resourceInput{}, errInvalid("authorization_token must be at most %d bytes", maxAuthorizationTokenBytes)
 	}
-	checkout, err := parseCheckout(obj)
+	checkout, err := parseCheckout(obj, f)
 	if err != nil {
 		return resourceInput{}, err
 	}
@@ -562,7 +562,7 @@ func parseRepoResource(obj map[string]json.RawMessage, f resourceFlavor, i int) 
 	if set && !null && given == "" {
 		if f == resourceForSession {
 			// 2026-10-15 repo-followups setup[9].
-			return resourceInput{}, errInvalid("resources.%d.github_repository.mount_path: must be at least 1 character", i)
+			return resourceInput{}, uncachedError(errInvalid("resources.%d.github_repository.mount_path: must be at least 1 character", i))
 		}
 		return resourceInput{}, errEmptyMountPath()
 	}
@@ -656,14 +656,19 @@ func validRepoURLSegment(s string) bool {
 // null means the repository's default branch, resolved at clone time, and is
 // stored and rendered as no key, as the reference renders an omitted one
 // (2026-10-15 repo-followups setup[3]; a null one is unrecorded).
-func parseCheckout(obj map[string]json.RawMessage) (*checkoutJSON, error) {
+func parseCheckout(obj map[string]json.RawMessage, f resourceFlavor) (*checkoutJSON, error) {
 	raw, ok := obj["checkout"]
 	if !ok || isNull(raw) {
 		return nil, nil
 	}
 	var co map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &co); err != nil {
-		return nil, errInvalid("checkout must be an object")
+		// Keep the malformed value out of the response.
+		invalid := errInvalid("checkout must be an object")
+		if f == resourceForSession {
+			return nil, uncachedError(invalid)
+		}
+		return nil, invalid
 	}
 	typ, err := requiredString(co, "type")
 	if err != nil {
@@ -765,7 +770,7 @@ func resolveRepoMountPath(p, repoName string, f resourceFlavor) (string, error) 
 		// The recorded sentence quotes the path as sent, so it is said only of
 		// one short enough to quote.
 		if f == resourceForSession && len(p) <= maxMountPathBytes {
-			return "", errInvalid("Invalid `github_repository` resource: mount path %q escapes %s", p, defaultRepoMountRoot)
+			return "", uncachedError(errInvalid("Invalid `github_repository` resource: mount path %q escapes %s", p, defaultRepoMountRoot))
 		}
 		return "", errInvalid("mount_path must resolve to a path under %s", root)
 	}

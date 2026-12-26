@@ -25,7 +25,7 @@ func whileAwaiting(typ string, index int, ids ...string) string {
 func sendRefusedWhileAwaiting(t *testing.T, s *tserver, sessionID, want string, evs ...map[string]any) {
 	t.Helper()
 	before, status := s.eventTypes(sessionID), s.sessionStatus(sessionID)
-	code, body := s.do(http.MethodPost, "/v1/sessions/"+sessionID+"/events", map[string]any{"events": evs})
+	code, body := s.uncachedSessionRefusal(http.MethodPost, "/v1/sessions/"+sessionID+"/events", map[string]any{"events": evs})
 	wantErrMsg(t, code, body, http.StatusBadRequest, "invalid_request_error", want)
 	if got := s.eventTypes(sessionID); strings.Join(got, ",") != strings.Join(before, ",") {
 		t.Errorf("a refused send changed the log: %v, was %v", got, before)

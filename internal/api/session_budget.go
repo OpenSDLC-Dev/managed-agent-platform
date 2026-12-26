@@ -114,3 +114,12 @@ func budgetAdmits(event domain.EventType) bool {
 	}
 	return false
 }
+
+func budgetRefusal(sum sessioncost.Snapshot, event domain.EventType, index int) error {
+	const allowed = "only `user.tool_confirmation`, `user.tool_result`, `user.custom_tool_result`, and `user.interrupt` are accepted"
+	reason, until := "session budget reached: consumed list cost has met `budget.max_list_cost`", "the budget is raised"
+	if sum.Unknown {
+		reason, until = "cannot verify the remaining session budget", "costs are known"
+	}
+	return uncachedError(errInvalid("%s; %s until %s (rejected `%s` at events[%d])", reason, allowed, until, event, index))
+}

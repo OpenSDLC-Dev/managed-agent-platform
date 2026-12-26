@@ -220,8 +220,8 @@ func TestMetadataRejectsNUL(t *testing.T) {
 // work item), a 400 on an id-shaped query filter, the page cursor, or the
 // free-form types[] filter (#135). Where the reference answers a malformed id
 // apart from an absent one, it is that 400 in its words instead (#841): an
-// agent path id here, and a thread path id, which
-// TestThreadsPrimaryOnEverySession sweeps.
+// agent paths and the three session management paths below (#78).
+// TestThreadsPrimaryOnEverySession sweeps thread IDs.
 func TestPathAndQueryRejectNUL(t *testing.T) {
 	s := newTestServer(t)
 	agent := createAgent(t, s, map[string]any{"name": "nul-id", "model": "m"})
@@ -256,8 +256,22 @@ func TestPathAndQueryRejectNUL(t *testing.T) {
 		wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", "Invalid agent ID.")
 	}
 
-	// Every other path id → 404 not_found_error (the shape an unknown id
-	// already returns).
+	// Only these three management routes distinguish a malformed session
+	// from a missing one. The Worker check below still masks both.
+	for _, tc := range []struct {
+		method, suffix string
+		body           any
+		want           string
+	}{
+		{http.MethodGet, "", nil, "The request was invalid"},
+		{http.MethodPost, "/events", map[string]any{"events": []any{}}, "The request was invalid"},
+		{http.MethodGet, "/events/stream", nil, "Invalid session ID: sesn_\x00"},
+	} {
+		status, res := s.uncachedSessionRefusal(tc.method, "/v1/sessions/sesn_"+nul+tc.suffix, tc.body)
+		wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", tc.want)
+	}
+
+	// The remaining paths in this sweep mask a malformed ID as missing.
 	for name, tc := range map[string]struct {
 		method, path string
 		body         any
@@ -266,13 +280,10 @@ func TestPathAndQueryRejectNUL(t *testing.T) {
 		"env update":      {http.MethodPost, "/v1/environments/env_" + nul, map[string]any{"name": "x"}},
 		"env delete":      {http.MethodDelete, "/v1/environments/env_" + nul, nil},
 		"env archive":     {http.MethodPost, "/v1/environments/env_" + nul + "/archive", nil},
-		"session get":     {http.MethodGet, "/v1/sessions/sesn_" + nul, nil},
 		"session update":  {http.MethodPost, "/v1/sessions/sesn_" + nul, map[string]any{"title": "x"}},
 		"session delete":  {http.MethodDelete, "/v1/sessions/sesn_" + nul, nil},
 		"session archive": {http.MethodPost, "/v1/sessions/sesn_" + nul + "/archive", nil},
-		"events send":     {http.MethodPost, "/v1/sessions/sesn_" + nul + "/events", map[string]any{"events": []any{}}},
 		"events list":     {http.MethodGet, "/v1/sessions/sesn_" + nul + "/events", nil},
-		"events stream":   {http.MethodGet, "/v1/sessions/sesn_" + nul + "/events/stream", nil},
 	} {
 		status, res := s.do(tc.method, tc.path, tc.body)
 		if status != http.StatusNotFound {

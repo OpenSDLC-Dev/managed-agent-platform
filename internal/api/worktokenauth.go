@@ -146,11 +146,8 @@ func requireWorkToken(pool *pgxpool.Pool, next *http.ServeMux) http.Handler {
 				return
 			}
 		case isSessionEventsPath(p), isBareSessionPath(p):
-			// The decoded path's id, as requireEnvironmentKeyForSession reads
-			// it, so the handler and this check agree on the session.
-			id, _, _ := splitSession(r.URL.Path)
-			sid := normalizeSessionID(id)
-			if err := checkID(sid, "session"); err != nil {
+			sid, err := workerSessionID(p)
+			if err != nil {
 				writeError(w, r, err)
 				return
 			}

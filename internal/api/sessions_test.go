@@ -880,6 +880,9 @@ func TestSessionUpdate(t *testing.T) {
 		map[string]any{"type": "mcp_toolset", "mcp_server_name": "docs"},
 	}
 	mcp := []any{map[string]any{"type": "url", "name": "docs", "url": "https://mcp.example.com"}}
+	// tools belongs under agent (2026-11-01-cloud-read-range, setup 7).
+	status, refused := s.uncachedSessionRefusal(http.MethodPost, "/v1/sessions/"+id, map[string]any{"tools": tools})
+	wantErrMsg(t, status, refused, http.StatusBadRequest, "invalid_request_error", `Failed to parse request body: unknown field "tools"`)
 	status, updated := s.do(http.MethodPost, "/v1/sessions/"+id, map[string]any{
 		"title":    "titled",
 		"metadata": map[string]any{"drop": nil, "new": "3"},
@@ -1024,6 +1027,13 @@ func TestSessionListFiltersAndBidirectionalPagination(t *testing.T) {
 	wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
 }
 
+func (s *tserver) uncachedSessionRefusal(method, path string, body any) (int, map[string]any) {
+	s.t.Helper()
+	res := s.doRaw(method, path, body, map[string]string{"x-api-key": s.managementKey()})
+	checkRefusalHeaders(s.t, res, "", "no-store")
+	return s.decode(res)
+}
+
 func TestSessionArchiveAndDelete(t *testing.T) {
 	s := newTestServer(t)
 	agentID, envID := fixture(t, s)
@@ -1055,7 +1065,7 @@ func TestSessionArchiveAndDelete(t *testing.T) {
 	}
 	// The reference's words for a deleted session's GET (2026-09-05 batch3
 	// `rec84.session.get.after-delete`, #540).
-	status, body := s.do(http.MethodGet, "/v1/sessions/"+id, nil)
+	status, body := s.uncachedSessionRefusal(http.MethodGet, "/v1/sessions/"+id, nil)
 	wantErrMsg(t, status, body, http.StatusNotFound, "not_found_error", "Session not found: "+id)
 	status, body = s.do(http.MethodDelete, "/v1/sessions/sesn_missing", nil)
 	wantErr(t, status, body, http.StatusNotFound, "not_found_error")
@@ -1704,11 +1714,13 @@ func TestSessionUpdateFollowsTheSessionsStatus(t *testing.T) {
 		{"title": title},
 		{"metadata": map[string]any{"probe": "accepted"}},
 	}
-	refuses := func(id string, patches []map[string]any, msg string) {
+	refuses := func(id string, patches []map[string]any, msg, cache string) {
 		t.Helper()
 		_, before := s.do(http.MethodGet, "/v1/sessions/"+id, nil)
 		for _, p := range patches {
-			status, body := s.do(http.MethodPost, "/v1/sessions/"+id, p)
+			res := s.doRaw(http.MethodPost, "/v1/sessions/"+id, p, map[string]string{"x-api-key": s.managementKey()})
+			checkRefusalHeaders(t, res, "", cache)
+			status, body := s.decode(res)
 			wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", msg)
 		}
 		_, after := s.do(http.MethodGet, "/v1/sessions/"+id, nil)
@@ -1739,7 +1751,7 @@ func TestSessionUpdateFollowsTheSessionsStatus(t *testing.T) {
 
 	const whileRunning = "Cannot update agent while session is running. Send a `user.interrupt` event first."
 	running := inStatus(string(domain.SessionRunning))
-	refuses(running, agentPatches, whileRunning)
+	refuses(running, agentPatches, whileRunning, "no-store")
 	// Past the recordings, which sent each of these fields alone: any other
 	// agent value is an agent update too, refused before its own checks run, and
 	// it takes the fields beside it down with it (docs/DIVERGENCES.md, the
@@ -1749,7 +1761,7 @@ func TestSessionUpdateFollowsTheSessionsStatus(t *testing.T) {
 		{"agent": "raw"},
 		{"agent": map[string]any{"system": "sneaky"}},
 		{"title": title, "agent": map[string]any{"tools": []any{}}},
-	}, whileRunning)
+	}, whileRunning, "no-store")
 	// JSON null is no patch at all, here as on an idle session.
 	_, before := s.do(http.MethodGet, "/v1/sessions/"+running, nil)
 	got := applies(running, append([]map[string]any{{"agent": nil}}, propertyPatches...))
@@ -1796,14 +1808,14 @@ func TestSessionUpdateFollowsTheSessionsStatus(t *testing.T) {
 	// change nothing as well.
 	const ended = "Cannot modify archived session"
 	terminated := inStatus(string(domain.SessionTerminated))
-	refuses(terminated, append(slices.Clone(all), map[string]any{}, map[string]any{"agent": nil}), ended)
+	refuses(terminated, append(slices.Clone(all), map[string]any{}, map[string]any{"agent": nil}), ended, "no-store")
 
 	// The checks that read no row answer ahead of both status refusals.
 	for _, id := range []string{running, terminated} {
 		refuses(id, []map[string]any{{"vault_ids": []any{}, "agent": clearTools["agent"]}},
-			"vault_ids updates are not yet supported")
+			"vault_ids updates are not yet supported", "")
 		refuses(id, []map[string]any{{"nonsense": 1, "agent": clearTools["agent"]}},
-			`Failed to parse request body: unknown field "nonsense"`)
+			`Failed to parse request body: unknown field "nonsense"`, "no-store")
 	}
 
 	// An archived session renders terminated, so it answers the same whatever its
@@ -1812,14 +1824,14 @@ func TestSessionUpdateFollowsTheSessionsStatus(t *testing.T) {
 	if status, body := s.do(http.MethodPost, "/v1/sessions/"+archived+"/archive", nil); status != http.StatusOK {
 		t.Fatalf("archive: %d %v", status, body)
 	}
-	refuses(archived, all, ended)
+	refuses(archived, all, ended, "no-store")
 	// Archiving refuses a running session, so this row is forged.
 	archivedRunning := inStatus(string(domain.SessionRunning))
 	if _, err := s.pool.Exec(context.Background(),
 		`UPDATE sessions SET archived_at = now() WHERE id = $1`, archivedRunning); err != nil {
 		t.Fatalf("archive the running row: %v", err)
 	}
-	refuses(archivedRunning, all, ended)
+	refuses(archivedRunning, all, ended, "no-store")
 }
 
 // The refusal's own advice, on a session that really runs: its title still
@@ -1974,4 +1986,118 @@ func postDuringRunningFlip(t *testing.T, suffix, payload string) (int, map[strin
 		t.Fatalf("request: %v", r.err)
 	}
 	return r.status, r.body
+}
+
+// Console session creation recordings from October 13 and 15 (repository
+// inputs), October 22 and 31 (budgets) and November 7 (MCP hosts).
+// Public errors inherit no-store. The Console also marks them private.
+func TestSessionCreateRefusalHeaders(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	before := sessionCount(t, s)
+	repo := func(path string) map[string]any { return repoBody("local-test", map[string]any{"mount_path": path}) }
+	input := func(repos ...any) map[string]any {
+		return map[string]any{"agent": agent, "environment_id": env, "resources": repos}
+	}
+	declared := mcpAgent(t, s, [2]string{"unicode", "https://b%C3%BCcher.example/mcp"})
+	restricted := envWith(t, s, limited([]string{"other.example"}, false))
+	for name, body := range map[string]map[string]any{
+		"empty":    input(repo("")),
+		"escape":   input(repo("../x")),
+		"overlap":  input(repo("/tmp"), repo("/workspace/tmp")),
+		"nested":   input(repo("/tmp"), repo("/workspace/tmp/sub")),
+		"network":  {"agent": declared, "environment_id": restricted},
+		"checkout": input(repoBody("local-test", map[string]any{"checkout": "local-test-private"})),
+		"budget": {"agent": agent, "environment_id": env, "budget": map[string]any{
+			"type": "limit", "max_list_cost": map[string]any{"amount": "0.5", "currency": "USD"},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			check := func(resp *http.Response, cache string) {
+				t.Helper()
+				status, obj := s.decode(resp)
+				wantErr(t, status, obj, http.StatusBadRequest, "invalid_request_error")
+				checkRefusalHeaders(t, resp, "", cache)
+				if name == "budget" && !strings.Contains(errMessage(obj), "CNY fen") {
+					t.Error("missing whole-fen requirement")
+				}
+				if name == "checkout" && errMessage(obj) != "checkout must be an object" {
+					t.Error("unexpected checkout message")
+				}
+				if strings.Contains(errMessage(obj), "local-test") {
+					t.Error("input credential in refusal")
+				}
+			}
+			check(s.doRaw(http.MethodPost, "/v1/sessions", body, map[string]string{"x-api-key": s.managementKey()}), "no-store")
+			check(s.doRaw(http.MethodPost, "/api/organizations/default/proxy/v1/sessions", body, s.cookieHeaders()), "no-store, private")
+		})
+	}
+	if sessionCount(t, s) != before {
+		t.Fatal("rejected create added a session")
+	}
+}
+
+// Browser rows 14–16 and 18–20 in the October 31 rescheduling lifecycle
+// trace reject "undefined" on these three routes. A Worker still sees
+// the same 404 for malformed, missing and foreign sessions.
+func TestSessionPathRefusals(t *testing.T) {
+	s := newTestServer(t)
+	_, env, own, _, key := storeWorker(t, s, "path-reader")
+	_, _, token := pollItem(t, s, env, key)
+	_, foreign, _ := selfHostedWorker(t, s, "path-other")
+	workers := []map[string]string{asBearer(key), asBearer(token)}
+	for _, auth := range workers {
+		for _, id := range []string{strings.Replace(own, "_", "%5F", 1), "session_" + strings.TrimPrefix(own, "sesn_")} {
+			resp := s.doRaw(http.MethodGet, "/v1/sessions/"+id, nil, auth)
+			status, body := s.decode(resp)
+			if status != http.StatusOK || body["id"] != own {
+				t.Fatalf("worker session spelling: %d, %v", status, body["id"])
+			}
+		}
+	}
+	for _, tc := range []struct {
+		method, suffix string
+		body           any
+	}{
+		{"GET", "", nil},
+		{"POST", "/events", map[string]any{"events": []any{userMessage("test")}}},
+		{"GET", "/events/stream", nil},
+	} {
+		t.Run(tc.method+tc.suffix, func(t *testing.T) {
+			request := func(prefix, id string, auth map[string]string) *http.Response {
+				return s.doRaw(tc.method, prefix+"/v1/sessions/"+id+tc.suffix, tc.body, auth)
+			}
+			for _, via := range []struct {
+				prefix, cache string
+				auth          map[string]string
+			}{
+				{"", "no-store", map[string]string{"x-api-key": s.managementKey()}},
+				{"/api/organizations/default/proxy", "no-store, private", s.cookieHeaders()},
+			} {
+				for _, id := range []string{"undefined", "agent_01abcdef", "sesn_", "sesn_bad.id"} {
+					resp := request(via.prefix, id, via.auth)
+					status, body := s.decode(resp)
+					want := "The request was invalid"
+					if tc.suffix == "/events/stream" {
+						want = "Invalid session ID: " + id
+					}
+					wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", want)
+					checkRefusalHeaders(t, resp, "", via.cache)
+				}
+				for _, id := range []string{"sesn_01aaaaaaaaaaaaaaaaaaaaaa", "session_missing"} {
+					status, body := s.decode(request(via.prefix, id, via.auth))
+					wantErr(t, status, body, http.StatusNotFound, "not_found_error")
+				}
+			}
+			for _, auth := range workers {
+				for _, id := range []string{"undefined", own + "%2F", "sesn_%00", "sesn_%FF", "sesn_01aaaaaaaaaaaaaaaaaaaaaa", foreign} {
+					status, body := s.decode(request("", id, auth))
+					wantErr(t, status, body, http.StatusNotFound, "not_found_error")
+				}
+			}
+		})
+	}
+	// The event list is a different route with no matching recording.
+	status, body := s.do("GET", "/v1/sessions/undefined/events", nil)
+	wantErr(t, status, body, http.StatusNotFound, "not_found_error")
 }
