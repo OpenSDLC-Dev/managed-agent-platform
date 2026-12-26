@@ -457,15 +457,24 @@ func TestARefusedRefreshIsTheCredentialsFault(t *testing.T) {
 			issuer := newTokenEndpoint(t, answer)
 
 			v := newVault(t, pool, false)
-			newRefreshableCred(t, pool, cipher, v, refreshable{
+			id := newRefreshableCred(t, pool, cipher, v, refreshable{
 				expiresAt: ago(time.Hour), endpoint: issuer.URL,
 				sealed: map[string]string{"access_token": "expired", "refresh_token": "refresh-1"},
 			})
-
-			_, err := vaultresolve.MCPCredentialFor(workspace.WithID(context.Background(), workspace.Default), pool, cipher,
-				[]string{v}, mcpServer)
+			// A second match must not hide a refusal from the selected credential.
+			other := newVault(t, pool, false)
+			newSealedMCPCred(t, pool, cipher, other, "static_bearer", mcpServer, "other")
+			token, err := vaultresolve.MCPCredentialFor(workspace.WithID(t.Context(), workspace.Default), pool, cipher,
+				[]string{v, other}, mcpServer)
 			if !errorsIsUnusable(err) {
 				t.Fatalf("err = %v, want it marked ErrCredentialUnusable", err)
+			}
+			if token != "" || issuer.calls() != 1 {
+				t.Fatalf("returned token = %t, exchanges = %d, want no token and one exchange", token != "", issuer.calls())
+			}
+			_, stored := storedCred(t, pool, cipher, id)
+			if stored["access_token"] != "expired" || stored["refresh_token"] != "refresh-1" {
+				t.Error("a refusal changed the stored tokens")
 			}
 		})
 	}

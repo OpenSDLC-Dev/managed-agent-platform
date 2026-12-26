@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -31,13 +32,18 @@ import (
 // end to end rather than against a hand-placed plaintext.
 func (h *harness) attachVaultWithMCPCredential(t *testing.T, serverURL, token string) {
 	t.Helper()
+	h.attachMCPAuth(t, serverURL, "static_bearer", nil, map[string]string{"token": token})
+}
+
+func (h *harness) attachMCPAuth(t *testing.T, serverURL, kind string, authFields map[string]any, secret map[string]string) {
+	t.Helper()
 	ctx := workspace.WithID(context.Background(), workspace.Default)
 	vaultID := domain.NewID("vlt").String()
 	if _, err := h.pool.Exec(ctx,
 		`INSERT INTO vaults (id, display_name) VALUES ($1, 'test vault')`, vaultID); err != nil {
 		t.Fatalf("insert vault: %v", err)
 	}
-	sealed, err := json.Marshal(map[string]string{"token": token})
+	sealed, err := json.Marshal(secret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,15 +51,16 @@ func (h *harness) attachVaultWithMCPCredential(t *testing.T, serverURL, token st
 	if err != nil {
 		t.Fatalf("seal token: %v", err)
 	}
-	auth, err := json.Marshal(map[string]string{
-		"type": "static_bearer", "mcp_server_url": serverURL})
+	doc := map[string]any{"type": kind, "mcp_server_url": serverURL}
+	maps.Copy(doc, authFields)
+	auth, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.pool.Exec(ctx,
 		`INSERT INTO vault_credentials (id, vault_id, auth_type, auth, secret_ciphertext, secret_key_id, cred_key)
-		 VALUES ($1, $2, 'static_bearer', $3::jsonb, $4, $5, $6)`,
-		domain.NewID("vcrd").String(), vaultID, auth, ct, keyID, "url:"+serverURL); err != nil {
+		 VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)`,
+		domain.NewID("vcrd").String(), vaultID, kind, auth, ct, keyID, "url:"+serverURL); err != nil {
 		t.Fatalf("insert mcp credential: %v", err)
 	}
 	if _, err := h.pool.Exec(ctx,
@@ -154,6 +161,61 @@ func TestMCPCallCarriesTheVaultsBearerToken(t *testing.T) {
 		t.Errorf("an authenticated call emitted %d session errors, want 0", len(errs))
 	}
 	_ = useID
+}
+
+// The issuer in the resolver tests returns HTTP 400. Here the address guard
+// rejects the refresh before sending it. Both are definitive failures (#590).
+func TestMCPCallAfterRefreshRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refresh bool
+	}{
+		{"refused", true},
+		{"no_refresh", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := mcpHarness(t)
+			server, seen := serveRequiringBearer(t, "old-access",
+				mcptest.Tool{Name: "ask", Blocks: []mcptest.Block{{Type: "text", Text: "accepted"}}})
+			auth := map[string]any{"expires_at": time.Now().UTC().Add(-time.Hour)}
+			secret := map[string]string{"access_token": "old-access"}
+			if tc.refresh {
+				issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					t.Error("the refresh must not reach a loopback issuer")
+					w.WriteHeader(http.StatusBadRequest)
+				}))
+				defer issuer.Close()
+				auth["refresh"] = map[string]any{
+					"client_id": "test", "token_endpoint": issuer.URL,
+					"token_endpoint_auth": map[string]string{"type": "none"},
+				}
+				secret["refresh_token"] = "old-refresh"
+			}
+			h.attachMCPAuth(t, server, "mcp_oauth", auth, secret)
+			h.declareListedMCPServers(t, [2]string{"docs", server})
+			useID := h.appendMCPToolUse(t, "docs", "ask", `{}`)
+			h.enqueueMCP(t)
+			h.stepOnce(t)
+
+			results := h.mcpResults(t)
+			if len(results) != 1 || results[0]["mcp_tool_use_id"] != useID {
+				t.Fatal("expected one result for the pending call")
+			}
+			bearer, reached := seen()
+			if !tc.refresh {
+				if !reached || bearer != "Bearer old-access" || results[0]["is_error"] == true || len(h.sessionErrors(t)) != 0 {
+					t.Fatal("a credential without a refresh token should leave the decision to the MCP server")
+				}
+				return
+			}
+			if reached || results[0]["is_error"] != true {
+				t.Fatalf("MCP server reached = %t, want an undelivered call with an error result", reached)
+			}
+			if got := mcpErrorType(t, h); got != "mcp_authentication_failed_error" {
+				t.Fatalf("session error type = %q", got)
+			}
+		})
+	}
 }
 
 // A server that requires a credential the session's vaults do not register is an
