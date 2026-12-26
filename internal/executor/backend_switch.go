@@ -43,7 +43,11 @@ func (e *Executor) holdBackend(ctx context.Context, stop context.CancelCauseFunc
 			// Close can return while PostgreSQL still holds the session lock.
 			// Wait for release on a healthy connection. A broken connection
 			// still drops its lock when the server observes the disconnect.
-			_, _ = conn.Exec(end, `SELECT pg_advisory_unlock_shared`+backendLock)
+			if _, err := conn.Exec(end, `SELECT pg_advisory_unlock_shared`+backendLock); err != nil {
+				// On timeout pgx can defer the disconnect until its separate
+				// cancellation request finishes, even after Close returns.
+				_ = conn.PgConn().Conn().Close()
+			}
 		}
 		_ = conn.Close(end)
 	}
