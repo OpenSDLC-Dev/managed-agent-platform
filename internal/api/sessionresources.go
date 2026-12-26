@@ -57,11 +57,8 @@ const maxMountPathBytes = 1024
 // decision 3).
 const defaultRepoMountRoot = "/workspace/"
 
-// maxAuthorizationTokenBytes caps a github_repository authorization_token (400
-// above it — INFERRED, plan 25 decision 3): real PATs are under a hundred
-// bytes, and the cap keeps every secrets.Cipher backend inside its plaintext
-// ceiling (gcpkms wraps ErrPlaintextTooLarge at 64 KiB, 8 KiB on HSM keys), so
-// an oversized token can never degrade into a backend-dependent 500.
+// The inferred github_repository token limit is an API rule (plan 25,
+// decision 3). Keep it independent of the configured cipher.
 const maxAuthorizationTokenBytes = 8192
 
 // maxReposPerSession caps github_repository resources per session (INFERRED,

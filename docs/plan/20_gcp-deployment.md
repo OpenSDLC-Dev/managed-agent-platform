@@ -252,61 +252,18 @@ resources deleted and the sweep verified empty afterwards.
 2. **Model endpoint: the existing public Anthropic-protocol endpoint**, as one
    `brain.modelProviders` route with `upstream_model` set (the #88 metric-cardinality
    note in values.yaml). Design principle 4; zero code.
-3. **Cipher: `internal/secrets/gcpkms`, KMS `Encrypt`/`Decrypt` directly — this is what
-   removes OpenBao.** Two different things are easy to conflate here, so to be explicit:
-   the *cipher* is a runtime encryption service for the platform's vault feature
-   (ciphertext in Postgres, keys never leaving the service), which is OpenBao transit
-   today and Cloud KMS after this slice; it is unrelated to how the deployment's own
-   Kubernetes Secret is produced (Decision 6). Secret Manager is not a substitute for
-   either — it stores secrets for retrieval and has no encrypt/decrypt API for arbitrary
-   payloads, so it is nowhere in the runtime path. Mode-1 still runs the bundled OpenBao
-   (fewest moving parts, and it exercises the out-of-the-box install other self-hosters
-   use); **mode-2 drops the OpenBao StatefulSet entirely**, and with it the `bao-token`
-   the Secret carries today — KMS needs only a key resource name, which is not a secret,
-   plus Workload Identity. keyID is the CryptoKey resource name and Decrypt refuses any
-   other (the OpenBao backend's guard).
-   Auth is ADC — Workload Identity on GKE, no static key material. **The key-dependent
-   plaintext ceiling is accepted as a backend-visible behavioural limit**, and the plan
-   states it that way rather than as a theoretical ceiling nothing approaches, because
-   the code says otherwise: the API bounds a request body at 4 MiB
-   (`maxBodyBytes`, `internal/api/wire.go`), places no length bound on `token`,
-   `client_secret`, `access_token`, `refresh_token` or `secret_value`
-   (`internal/api/vaultcredauth.go`), and seals the JSON object built from them
-   (`internal/api/vaultcredentials.go`). So a credential the API accepts today, and that
-   OpenBao transit stores, can be refused by the gcpkms backend. That is a real
-   difference between two ciphers behind one interface, and it is handled as one:
-   - The backend rejects oversized plaintext with its own clear error naming the limit,
-     never a raw `InvalidArgument` from the KMS client — and, critically, that error has
-     to *reach the caller*, which today it would not. `vaultcredentials.go` wraps a
-     `Cipher.Encrypt` failure with `fmt.Errorf`, and `writeError` renders any
-     non-`apiError` as a logged internal fault reported as a generic `api_error`. An
-     oversize refusal would therefore surface as a 500 saying nothing, with the useful
-     message visible only in the server's log. So this is not only a cipher change: the
-     `secrets.Cipher` seam grows a **sentinel error for "plaintext too large"**, the
-     vault-credential handler classifies it into the `errInvalid` family, and the caller
-     gets a 4xx whose message names the limit. A test that accepted a generic 500 would
-     bless exactly the behaviour this decision is trying to avoid.
-   - It is registered in **docs/DIVERGENCES.md** — not a wire divergence from the
-     reference, but the same discipline: a backend that cannot serve every input its
-     interface accepts says so in the registry rather than in a code comment.
-   - An **API-level boundary test** pins it: a credential create that succeeds under the
-     local cipher and is refused, cleanly, under a gcpkms cipher at the boundary.
-   - Ciphertext carries a **format marker** from the first commit, so envelope
-     encryption can be introduced later without a migration of stored rows. This is the
-     one piece of the escape hatch that is cheap now and expensive retrofitted.
+3. **Credential encryption**. Mode 1 runs bundled OpenBao. Mode 2 uses
+   [Cloud KMS](../../internal/secrets/gcpkms/gcpkms.go) through Workload Identity.
+   PostgreSQL stores the ciphertext and CryptoKey resource name. The deployment
+   Secret has a separate lifecycle (Decision 6).
 
-   **Envelope encryption** — a local AES-256-GCM data key wrapped by KMS, which removes
-   the ceiling entirely and cuts KMS round-trips — is
-   [#242](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/242), deferred
-   rather than built now: it roughly doubles the backend's complexity, and real vault
-   material (OAuth and bearer tokens, environment-variable values) sits three orders of
-   magnitude under the limit. Deferred with the marker in place is a decision that can be
-   revisited; deferred without it is one that cannot. Tests: the
-   full `secretstest` contract against an in-process fake KMS gRPC server (hermetic —
-   `make test` never touches GCP) plus an explicit at-and-over-the-ceiling case, and a
-   live tier under the repo's standing consent contract (`.env` supplies the key name,
-   `RUN_LIVE_KMS_TESTS=1` supplies consent, opted-in missing config fails rather than
-   skips).
+   [#242](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/242) supersedes
+   the direct-encryption size limit. Each v2 write seals the payload locally with
+   a fresh AES-256-GCM key. KMS wraps or unwraps that key in one call per operation.
+   The reader also accepts v1 direct ciphertext. Upgrade all readers and writers
+   together [before allowing v2 writes](../../deploy/helm/managed-agent-platform/README.md#google-cloud-kms-gcpkmskeyname).
+   The [local gRPC tests](../../internal/secrets/gcpkms/envelope_test.go) cover
+   both formats and the raw KMS limits. Live checks still require `RUN_LIVE_KMS_TESTS=1`.
 4. **Two acceptance phases, dictated by the chart.** Mode-1: bundled
    Postgres/MinIO/OpenBao, inline values — proves images, the K8s sandbox path, the
    gate, skills/files/vaults end-to-end on GKE. Mode-2: Cloud SQL + GCS + KMS +
@@ -718,11 +675,9 @@ Each slice is one PR unless noted; TDD per CLAUDE.md (the failing test first).
   limit**. `Hardening.PidsLimit` is Docker-only and the Pod API has no equivalent, so on
   GKE that containment is the kubelet's `podPidsLimit` — node configuration, set on the
   sandbox node pool in slice 4 and documented as required in slice 5.
-- **Slice 3 — `internal/secrets/gcpkms` + chart knob + `cmd/` wiring.** The direct-KMS
-  cipher of Decision 3: the ciphertext format marker, the plaintext guard
-  behind a **`secrets` sentinel error** that the vault-credential handler classifies
-  into the `errInvalid` family — without that classification the refusal is a generic
-  500 and the limit reaches nobody but the log — and the env plumbing.
+- **Slice 3 — `internal/secrets/gcpkms` + chart knob + `cmd/` wiring.** The original
+  implementation introduced the v1 marker, a size error for bounded ciphers and
+  the environment settings. Decision 3 describes the current v2 writer.
 
   That plumbing is a naming contract, so it is settled here rather than at
   implementation time, following the shape `internal/secrets/env.go` (moved to

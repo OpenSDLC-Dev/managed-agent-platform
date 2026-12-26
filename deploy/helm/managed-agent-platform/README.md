@@ -536,21 +536,19 @@ cipher role. It is also why each component has a ServiceAccount rather than fall
 back to the namespace's `default` — annotating `default` would hand one Google
 identity to every pod in the namespace that also defaults.
 
-Two refusals are worth knowing before you deploy. A **CryptoKeyVersion** name
-(`.../cryptoKeys/K/cryptoKeyVersions/1`) fails the render: `Encrypt` accepts one
-where `Decrypt` refuses it, so a release configured with a version would seal
-credentials it could never unseal. And Cloud KMS's raw `Encrypt` bounds
-plaintext where OpenBao's transit engine does not — so a vault credential whose
-sealed secrets exceed the bound is answered with a `400` naming the limit where
-another cipher would have stored it
-([docs/DIVERGENCES.md](../../../docs/DIVERGENCES.md)).
+Use a **CryptoKey** name. The chart rejects a CryptoKeyVersion because the
+decrypt operation needs the parent key.
 
-That bound depends on the key you point at, which is why the platform reads it
-from the key at startup rather than assuming: **65536 bytes** for a
-software-protected key, but only **8192** for an HSM one, where the service
-bounds plaintext plus AAD together. Nothing in a resource name says which you
-have. Real credential material — OAuth and bearer tokens, environment-variable
-values — sits orders of magnitude below either.
+**Upgrade from `gcpkms:v1:`**. Pause writes and drain all old control planes,
+executors and model gateways that share the database, including other releases.
+Upgrade every reader and writer before resuming traffic or background work.
+A mixed rolling deployment can leave older processes unable to read new records.
+After the first v2 write, keep all binaries on versions that understand v2.
+
+New records use a fresh AES-256-GCM data key wrapped by the configured KMS key.
+Only the data key goes to KMS. The 4 MiB API request limit and field-specific
+limits still apply. Existing v1 rows remain readable without rewriting them.
+Keep the original CryptoKey and the versions needed by stored rows and backups.
 
 ## Single sign-on and roles (`identity.*`, `casdoor.*`)
 

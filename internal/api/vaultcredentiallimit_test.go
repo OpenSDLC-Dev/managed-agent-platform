@@ -3,33 +3,41 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets/gcpkms"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets/gcpkms/gcpkmstest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets/local"
 )
 
-// A cipher that bounds plaintext size refuses credential material the API
-// itself accepts — maxBodyBytes admits 4 MiB and no secret field is length-
-// bounded — so a gcpkms deployment answers a request an openbao one would
-// have stored. That is a real difference between two ciphers behind one
-// interface, and plan 20's Decision 3 is explicit that it must reach the
-// caller as the caller's error: "a test that accepted a generic 500 would
-// bless exactly the behaviour this decision is trying to avoid."
-//
-// So this drives the real HTTP surface with a real gcpkms cipher rather than
-// unit-testing the cipher in isolation, and it asserts the SAME request twice
-// — stored under the local cipher, refused under gcpkms — because a refusal
-// nobody can contrast with an acceptance proves only that something failed.
+// Keep the error mapping for bounded ciphers independent of the KMS format.
+const testSealLimit = 65536
+
+type boundedCipher struct{ secrets.Cipher }
+
+func (b boundedCipher) Encrypt(ctx context.Context, value []byte) ([]byte, string, error) {
+	if len(value) > testSealLimit {
+		return nil, "", fmt.Errorf("%w: test limit %d", secrets.ErrPlaintextTooLarge, testSealLimit)
+	}
+	return b.Cipher.Encrypt(ctx, value)
+}
+
+func boundedServer(t *testing.T) *tserver {
+	t.Helper()
+	c, err := local.New(local.Config{KeyID: "bounded", Key: bytes.Repeat([]byte{1}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newTestServerWithCipher(t, boundedCipher{c})
+}
+
 func TestOversizeCredentialSecretIsRefusedWithAFourHundred(t *testing.T) {
-	// One byte past what Cloud KMS will seal. The sealed plaintext is the JSON
-	// object built from the secret fields, so it is larger still — this is
-	// comfortably over, and TestTheCeilingIsExactAndClassified pins the exact
-	// boundary where it belongs, on the cipher.
-	huge := strings.Repeat("k", gcpkms.MaxPlaintextBytes+1)
+	huge := strings.Repeat("k", testSealLimit+1)
 	body := func() map[string]any {
 		return map[string]any{"auth": map[string]any{
 			"type":         "environment_variable",
@@ -48,16 +56,9 @@ func TestOversizeCredentialSecretIsRefusedWithAFourHundred(t *testing.T) {
 		}
 	})
 
-	t.Run("gcpkms refuses it, naming the limit", func(t *testing.T) {
-		cipher, err := gcpkms.New(context.Background(), gcpkms.Config{
-			KeyName: gcpkmstest.KeyName,
-			Client:  gcpkmstest.NewClient(t),
-		})
-		if err != nil {
-			t.Fatalf("gcpkms.New: %v", err)
-		}
-		s := newTestServerWithCipher(t, cipher)
-		vaultID := createVault(t, s, "under gcpkms")
+	t.Run("bounded cipher refuses it, naming the limit", func(t *testing.T) {
+		s := boundedServer(t)
+		vaultID := createVault(t, s, "under test limit")
 
 		status, resp := s.do("POST", "/v1/vaults/"+vaultID+"/credentials", body())
 		if status != http.StatusBadRequest {
@@ -71,7 +72,7 @@ func TestOversizeCredentialSecretIsRefusedWithAFourHundred(t *testing.T) {
 		// shorten and by how much. A 400 saying "something went wrong" would
 		// pass a status assertion and still be the defect.
 		message, _ := errObj["message"].(string)
-		for _, want := range []string{"65536", "Cloud KMS"} {
+		for _, want := range []string{"65536", "test limit"} {
 			if !strings.Contains(message, want) {
 				t.Errorf("message %q does not mention %q", message, want)
 			}
@@ -89,19 +90,9 @@ func TestOversizeCredentialSecretIsRefusedWithAFourHundred(t *testing.T) {
 		}
 	})
 
-	// The update path re-seals too, and docs/DIVERGENCES.md claims BOTH answer
-	// 400 — so both are driven. A create-only test would let the update path
-	// regress to a 500 while the registry kept saying otherwise.
-	t.Run("gcpkms refuses an oversize update too", func(t *testing.T) {
-		cipher, err := gcpkms.New(context.Background(), gcpkms.Config{
-			KeyName: gcpkmstest.KeyName,
-			Client:  gcpkmstest.NewClient(t),
-		})
-		if err != nil {
-			t.Fatalf("gcpkms.New: %v", err)
-		}
-		s := newTestServerWithCipher(t, cipher)
-		vaultID := createVault(t, s, "update under gcpkms")
+	t.Run("bounded cipher refuses an oversize update too", func(t *testing.T) {
+		s := boundedServer(t)
+		vaultID := createVault(t, s, "update under test limit")
 
 		// A credential small enough to store, then grown past the ceiling.
 		status, resp := s.do("POST", "/v1/vaults/"+vaultID+"/credentials", map[string]any{
@@ -154,34 +145,13 @@ func TestOversizeCredentialSecretIsRefusedWithAFourHundred(t *testing.T) {
 	})
 }
 
-// The third seal in the codebase is the one mcp_oauth_validate performs on the
-// tokens a refresh returned. It is the awkward one: the caller sent nothing
-// oversize, the token endpoint did, and the rotation may already have burned
-// the old refresh token — so the answer cannot be "your request was fine".
-// resealFailed still classifies it 4xx, because the alternative is a bare 500
-// that tells the operator nothing about why their credential stopped working.
-// Without this test that whole branch is unexecuted.
-func TestAnOversizeRefreshedTokenIsRefusedWithAFourHundred(t *testing.T) {
-	cipher, err := gcpkms.New(context.Background(), gcpkms.Config{
-		KeyName: gcpkmstest.KeyName,
-		Client:  gcpkmstest.NewClient(t),
-	})
-	if err != nil {
-		t.Fatalf("gcpkms.New: %v", err)
-	}
-	s := newTestServerWithCipher(t, cipher)
+func largeRefresh(t *testing.T, s *tserver) (*oauthMCPFixture, string, string) {
+	t.Helper()
 	f := newOAuthMCPFixture(t)
-	vaultID := createVault(t, s, "reseal under gcpkms")
+	vaultID := createVault(t, s, "rotate large token")
 
-	// Reaching the re-seal takes a credential that ALREADY holds a large
-	// secret, and that is not an artificial setup — it is the only way in.
-	// readProbeBody caps the token-endpoint response at validateBodyMax plus
-	// the longest stored secret, so a small credential can never be handed a
-	// response big enough to burst the ceiling: the read truncates it first and
-	// the exchange fails as unparseable long before any seal. The stored
-	// refresh token is what raises that cap. Sized to leave room under the
-	// ceiling for the rest of the sealed object.
-	seeded := strings.Repeat("r", gcpkms.MaxPlaintextBytes-2000)
+	// A long stored secret also raises the response read cap for the grant.
+	seeded := strings.Repeat("r", testSealLimit-2000)
 	credID := createCredential(t, s, vaultID, map[string]any{
 		"type": "mcp_oauth", "mcp_server_url": f.mcp.URL, "access_token": "at-original",
 		"refresh": map[string]any{
@@ -191,12 +161,16 @@ func TestAnOversizeRefreshedTokenIsRefusedWithAFourHundred(t *testing.T) {
 		},
 	})["id"].(string)
 
-	// Now the endpoint rotates in an access token that fits through that raised
-	// read cap and still does not fit under the cipher's ceiling.
 	f.grantJSON = fmt.Sprintf(
 		`{"access_token":%q,"refresh_token":"rt-new","expires_in":3600,"token_type":"Bearer"}`,
-		strings.Repeat("t", gcpkms.MaxPlaintextBytes+500))
+		strings.Repeat("t", testSealLimit+500))
 
+	return f, vaultID, credID
+}
+
+func TestAnOversizeRefreshedTokenIsRefusedWithAFourHundred(t *testing.T) {
+	s := boundedServer(t)
+	_, vaultID, credID := largeRefresh(t, s)
 	status, resp := s.do("POST", validatePath(vaultID, credID), nil)
 	if status != http.StatusBadRequest {
 		t.Fatalf("validate with an oversize refreshed token = %d, want 400 (a 500 here is the defect); body %v",
@@ -218,4 +192,68 @@ func TestAnOversizeRefreshedTokenIsRefusedWithAFourHundred(t *testing.T) {
 	if strings.Contains(message, strings.Repeat("t", 64)) {
 		t.Error("the refusal echoed the token it refused to seal")
 	}
+}
+
+func TestKMSVaultEnvelope(t *testing.T) {
+	c, err := gcpkms.New(t.Context(), gcpkms.Config{KeyName: gcpkmstest.KeyName, Client: gcpkmstest.NewClient(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServerWithCipher(t, c)
+	check := func(t *testing.T, id string, want map[string]string) {
+		t.Helper()
+		var ct, auth []byte
+		var key string
+		if err := s.pool.QueryRow(t.Context(), `SELECT secret_ciphertext,secret_key_id,auth FROM vault_credentials WHERE id=$1`, id).Scan(&ct, &key, &auth); err != nil {
+			t.Fatal(err)
+		}
+		if key != gcpkmstest.KeyName || !bytes.HasPrefix(ct, []byte("gcpkms:v2:")) {
+			t.Fatal("missing v2 envelope or key ID")
+		}
+		raw, err := c.Decrypt(t.Context(), ct, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var secrets map[string]string
+		if err := json.Unmarshal(raw, &secrets); err != nil {
+			t.Fatal(err)
+		}
+		for field, value := range want {
+			if secrets[field] != value || bytes.Contains(auth, []byte(value)) || bytes.Contains(ct, []byte(value)) {
+				t.Fatalf("%s not preserved exclusively in sealed material", field)
+			}
+		}
+	}
+	t.Run("body limit", func(t *testing.T) {
+		vaultID := createVault(t, s, "KMS large secrets")
+		path := "/v1/vaults/" + vaultID + "/credentials"
+		const prefix = `{"auth":{"type":"environment_variable","secret_name":"BIG","networking":{"type":"unrestricted"},"secret_value":"`
+		const suffix = `"}}`
+		secret := strings.Repeat("k", (4<<20)-len(prefix)-len(suffix))
+		status, resp := s.do("POST", path, prefix+secret+suffix)
+		if status != http.StatusOK || resp["id"] == nil {
+			t.Fatalf("create at 4 MiB returned %d", status)
+		}
+		id := resp["id"].(string)
+		check(t, id, map[string]string{"secret_value": secret})
+		next := strings.Repeat("x", testSealLimit+1)
+		status, _ = s.do("POST", path+"/"+id, map[string]any{"auth": map[string]any{"type": "environment_variable", "secret_value": next}})
+		if status != http.StatusOK {
+			t.Fatalf("update returned %d", status)
+		}
+		check(t, id, map[string]string{"secret_value": next})
+		status, _ = s.do("POST", path, prefix+secret+"x"+suffix)
+		if status != http.StatusRequestEntityTooLarge {
+			t.Fatalf("create one byte over 4 MiB returned %d", status)
+		}
+	})
+	t.Run("refresh", func(t *testing.T) {
+		f, vaultID, id := largeRefresh(t, s)
+		status, resp := s.do("POST", validatePath(vaultID, id), nil)
+		want := strings.Repeat("t", testSealLimit+500)
+		if status != http.StatusOK || resp["status"] != "valid" || f.lastBearer != "Bearer "+want {
+			t.Fatalf("large grant failed, status %d", status)
+		}
+		check(t, id, map[string]string{"access_token": want, "refresh_token": "rt-new", "client_secret": "cs-secret"})
+	})
 }
