@@ -803,8 +803,13 @@ func TestMemoryList(t *testing.T) {
 		"path_prefix=%2F&depth=-1": depthZero, "path_prefix=%2Fx%2F&depth=-1": depthZero,
 		"path_prefix=": emptyPrefix, "path_prefix=&depth=0": emptyPrefix,
 	} {
-		status, body := s.do(http.MethodGet, "/v1/memory_stores/"+store+"/memories?"+q, nil)
-		wantInvalidRequest(t, q, status, body, msg)
+		t.Run(q, func(t *testing.T) {
+			var want pageHeaders
+			if msg == depthZero || msg == emptyPrefix || q == "page=@@@" {
+				want.cache = "no-store"
+			}
+			checkPageRefusal(t, s, "/v1/memory_stores/"+store+"/memories?"+q, msg, want)
+		})
 	}
 	// A cursor from another list's grammar is not a depth=1 memory cursor.
 	// Without a depth the list is time-keyed like the store list, so there the
@@ -869,22 +874,18 @@ func TestMemoryListPrefixAndDepth(t *testing.T) {
 	}
 	status, body := s.do(http.MethodGet, "/v1/memory_stores/memstore_0000000000000000000000gk/memories?path_prefix=%2Fx", nil)
 	wantInvalidRequest(t, "a missing store", status, body, unslashed)
-	// The depth=0 refusal also comes before the store id is judged, as the
-	// reference was recorded answering beside a root prefix (2026-10-22
-	// memory-list-order idx 37 `missing-store.depth0`, idx 40
-	// `missing-store.valid-id.depth0`; #979). The second id is the recorded
-	// one, of the reference's format, which this platform cannot parse; without
-	// the refusal it answers the recorded 404, in the recorded words (idx 39
-	// `missing-store.valid-id.control`).
+	// The October 22 memory-list-order capture (rows 37–40) checks depth
+	// before the store. Row 38's zeroes are legal in local IDs, so the
+	// missing store returns 404 here. All four errors prohibit caching.
 	const recordedID = "memstore_01KjguWkm5aE3snTZqYkkZKA"
-	for _, id := range []string{"memstore_0000000000000000000000gk", recordedID} {
+	const zerosID = "memstore_010000000000000000000000"
+	for _, id := range []string{"memstore_0000000000000000000000gk", zerosID, recordedID} {
+		path := "/v1/memory_stores/" + id + "/memories"
 		for _, q := range []string{"path_prefix=%2Fx%2F&depth=0", "path_prefix=%2F&depth=0", "depth=0"} {
-			status, body = s.do(http.MethodGet, "/v1/memory_stores/"+id+"/memories?"+q, nil)
-			wantInvalidRequest(t, q+" on a missing store", status, body, "depth: must be greater than or equal to 1")
+			checkPageRefusal(t, s, path+"?"+q, "depth: must be greater than or equal to 1", pageHeaders{cache: "no-store"})
 		}
+		checkListError(t, s, path, http.StatusNotFound, "not_found_error", "memory store "+id+" not found", pageHeaders{cache: "no-store"})
 	}
-	status, body = s.do(http.MethodGet, "/v1/memory_stores/"+recordedID+"/memories", nil)
-	wantErrMsg(t, status, body, http.StatusNotFound, "not_found_error", "memory store "+recordedID+" not found")
 	// An omitted prefix means "/", which is every path. The unrecorded
 	// "segment-aligned" neighbours still match literally.
 	for _, q := range []string{"", "path_prefix=%2F"} {
