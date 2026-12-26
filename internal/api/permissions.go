@@ -48,6 +48,7 @@ func workspacePermissions(s login.Session) []accountPermission {
 		permission("scoped_api_keys:manage", keys.AtLeast(identity.RoleDeveloper)),
 		permission("scoped_api_keys:manage_all", keys.AtLeast(identity.RoleAdmin)),
 		permission("environment_keys:manage", admin),
+		permission("webhooks:manage", admin),
 		permission("playground:use", s.PlaygroundAccess),
 		permission("workspace_usage:view", role.CanReadUsageSummary()),
 		permission("usage_requests:view", role.ResourceRole().AtLeast(identity.RoleDeveloper)),

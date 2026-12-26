@@ -250,6 +250,10 @@ func TestOutcomeNeedsRevisionThenSatisfied(t *testing.T) {
 		agentReply("added sensitivity analysis"),
 		graderReply("now complete", "satisfied"),
 	}, nil)
+	if _, err := h.pool.Exec(t.Context(), `INSERT INTO webhook_endpoints(id,workspace_id,name,description,url,signing_secret,key_id)
+        VALUES('one','default','notify','','https://example.org/hook','fixture','test')`); err != nil {
+		t.Fatal(err)
+	}
 	h.wakeOutcome(t, "Build it", 3)
 	h.drain(t)
 
@@ -264,6 +268,11 @@ func TestOutcomeNeedsRevisionThenSatisfied(t *testing.T) {
 	ends := h.eventsOfType(t, domain.EventSpanOutcomeEvalEnd)
 	if len(ends) != 2 {
 		t.Fatalf("end events = %d, want 2", len(ends))
+	}
+	var queued int
+	if err := h.pool.QueryRow(t.Context(), `SELECT count(DISTINCT event_id) FROM webhook_deliveries
+        WHERE endpoint_id='one' AND session_id=$1 AND created_at IN ($2,$3)`, h.sessionID, ends[0].CreatedAt, ends[1].CreatedAt).Scan(&queued); err != nil || queued != 2 {
+		t.Fatalf("revision and satisfaction queued %d notifications: %v", queued, err)
 	}
 	// The revision turn saw the grader's feedback.
 	if len(h.provider.calls) != 4 {

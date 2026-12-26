@@ -106,7 +106,7 @@ func (s *server) requireCookie(next *http.ServeMux) http.Handler {
 		}
 		ctx := context.WithValue(workspace.WithID(r.Context(), session.WorkspaceKey), cookieContextKey{}, session)
 		role := session.Role
-		if hint == "" && session.WorkspaceChoices > 1 && (route == consoleProxyPath || route == consoleProxyRootPath || route == consoleTokensPath || route == consoleRevokePath || route == consoleDeploymentInitiatorPath || route == consoleOrgAPIKeyPath) {
+		if hint == "" && session.WorkspaceChoices > 1 && (route == consoleWebhooksPath || route == consoleWebhookPath || route == consoleProxyPath || route == consoleProxyRootPath || route == consoleTokensPath || route == consoleRevokePath || route == consoleDeploymentInitiatorPath || route == consoleOrgAPIKeyPath) {
 			writeError(w, r, errInvalid("select a workspace"))
 			return
 		}
@@ -114,7 +114,7 @@ func (s *server) requireCookie(next *http.ServeMux) http.Handler {
 		case "/api/auth/session", "/api/auth/workspaces", "/api/auth/logout":
 			// Every active signed-in account can inspect its own session and leave it.
 			role = identity.RoleUser
-		case consoleProxyPath, consoleProxyRootPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleTokensPath, consoleRevokePath:
+		case consoleWebhooksPath, consoleWebhookPath, consoleProxyPath, consoleProxyRootPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleTokensPath, consoleRevokePath:
 			role = session.WorkspaceRole.ResourceRole()
 		case consoleWorkspacesPath:
 			// The directory lists the workspaces this person administers across tabs.
@@ -214,7 +214,7 @@ func (s *server) dispatchLoginAuth(next *http.ServeMux) http.Handler {
 			privatePattern = pattern
 		}
 		switch privatePattern {
-		case consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleProxyPath, consoleProxyRootPath:
+		case consoleWebhooksPath, consoleWebhookPath, consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleProxyPath, consoleProxyRootPath:
 			cookieOnly = true
 		}
 		if cookieOnly {

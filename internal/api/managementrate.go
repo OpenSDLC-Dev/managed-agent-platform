@@ -25,14 +25,14 @@ var createQuota = requestQuota{"create", 300}
 // Both kinds of deployment run reserve their slot when recording the run.
 func managementQuota(pattern string) requestQuota {
 	_, path, _ := strings.Cut(pattern, " ")
-	if !strings.HasPrefix(path, "/v1/") || pattern == "POST /v1/deployments/{id}/run" {
+	if (!strings.HasPrefix(path, "/v1/") && path != consoleWebhookPath && path != consoleWebhooksPath) || pattern == "POST /v1/deployments/{id}/run" {
 		return requestQuota{}
 	}
 	if path == "/v1/memory_stores" || strings.HasPrefix(path, "/v1/memory_stores/") {
 		return requestQuota{"memory", 30000}
 	}
 	switch pattern {
-	case "POST /v1/agents", "POST /v1/environments", "POST /v1/deployments",
+	case "POST " + consoleWebhooksPath, "POST /v1/agents", "POST /v1/environments", "POST /v1/deployments",
 		"POST /v1/sessions", "POST /v1/sessions/{id}/resources",
 		"POST /v1/vaults", "POST /v1/vaults/{id}/credentials",
 		"POST /v1/skills", "POST /v1/skills/{id}/versions",

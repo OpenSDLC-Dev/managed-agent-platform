@@ -23,6 +23,8 @@ func TestMethodlessProxyRouteInventory(t *testing.T) {
 			want = append(want, method+" "+path)
 		}
 	}
+	const hooks = "/api/organizations/default/proxy/v1/webhooks"
+	want = append(want, "GET "+hooks, "POST "+hooks, "GET "+hooks+"/{id}", "POST "+hooks+"/{id}", "DELETE "+hooks+"/{id}")
 	slices.Sort(got)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
@@ -48,7 +50,8 @@ func TestMethodlessProxyRouteInventory(t *testing.T) {
 		t.Run(pattern, func(t *testing.T) {
 			method, template, _ := strings.Cut(pattern, " ")
 			path := fillRoute(template, "env_fixture", "sesn_fixture", "file_fixture", "work_fixture", "skill_fixture", "skver_fixture")
-			if path != "/api/organizations/default/proxy/v1" && path != "/api/organizations/default/proxy/v1/agents" {
+			adminOnly := template == hooks || template == hooks+"/{id}"
+			if !adminOnly && path != "/api/organizations/default/proxy/v1" && path != "/api/organizations/default/proxy/v1/agents" {
 				t.Fatalf("proxy inventory did not address a real resource or its root: %s", path)
 			}
 			for kind, key := range keys {
@@ -83,7 +86,9 @@ func TestMethodlessProxyRouteInventory(t *testing.T) {
 			// A real developer cookie distinguishes resource operations and method
 			// fallbacks from an unserved path. The root itself has no resource.
 			wantStatus := http.StatusMethodNotAllowed
-			if path == "/api/organizations/default/proxy/v1" {
+			if adminOnly {
+				wantStatus = http.StatusForbidden
+			} else if path == "/api/organizations/default/proxy/v1" {
 				wantStatus = http.StatusNotFound
 			} else {
 				switch method {
