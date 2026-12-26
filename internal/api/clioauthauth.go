@@ -57,7 +57,22 @@ func requireCLIOAuth(pool *pgxpool.Pool, next http.Handler) http.Handler {
 			writeError(w, r, err)
 			return
 		}
+		if !workspace.Matches(r.Header.Values("anthropic-workspace-id"), authority.WorkspaceID) {
+			writeError(w, r, errForbidden("workspace is not served by this platform"))
+			return
+		}
+		// The recorded CLI workspace list is private on both success and
+		// scope denial. Invalid credentials and workspace hints exit above.
+		if r.Method == http.MethodGet && r.URL.Path == cliWorkspacesPath {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		if err := cliResourceScope(r, authority); err != nil {
+			switch r.Method + " " + r.URL.Path {
+			case "GET " + cliWorkspacesPath, "GET /v1/files", "GET /v1/skills":
+				err = noRetry(err)
+			case "GET /v1/agents", "POST /v1/agents", "GET /v1/sessions":
+				err = uncachedError(err)
+			}
 			writeError(w, r, err)
 			return
 		}
@@ -77,9 +92,6 @@ func cliAuditPath(r *http.Request) bool {
 }
 
 func cliResourceScope(r *http.Request, a clioauth.Authority) error {
-	if !workspace.Matches(r.Header.Values("anthropic-workspace-id"), a.WorkspaceID) {
-		return errForbidden("workspace is not served by this platform")
-	}
 	if cliAuditPath(r) {
 		if !a.Has(clioauth.OrgAdmin) || a.Role != identity.RoleAdmin {
 			return errForbidden("Authentication method not allowed for this endpoint.")

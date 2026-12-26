@@ -245,6 +245,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Should-Retry", "false")
 		}
+		// Only the recorded CLI scope refusals carry this hint. Other
+		// 403s include workspace, role and protocol restrictions.
+		if (err == errCLIModelsScope && r.Method == http.MethodGet && path == "/v1/models") ||
+			((err == errCLIMessagesScope || err == errCLICountScope) && r.Method == http.MethodPost) {
+			w.Header().Set("X-Should-Retry", "false")
+		}
 		writeError(w, r, err)
 		return
 	}
