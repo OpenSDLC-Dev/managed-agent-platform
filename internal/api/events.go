@@ -1718,11 +1718,10 @@ func (s *server) listSessionEvents(r *http.Request) (any, error) {
 }
 
 // listEvents renders one page of a session's log on the surface scope
-// selects. filters admits the session list's order / types[] / created_at
-// params; the thread lists carry none, so there they are refused rather than
-// silently defaulted. resolve settles the 404 — after the params, so a bad
-// request on a missing resource stays a 400, as every list here answers —
-// and the view this surface renders under.
+// selects. Only session lists support descending order and filters. A
+// thread request may explicitly select its default ascending order.
+// Resolve the view after validating parameters so a malformed request
+// still returns 400 when the resource is missing.
 func (s *server) listEvents(r *http.Request, id string, query events.ListQuery, filters bool, resolve func(context.Context) (eventsView, error)) (any, error) {
 	ctx := r.Context()
 	list := cursorSessionEvents
@@ -1739,6 +1738,9 @@ func (s *server) listEvents(r *http.Request, id string, query events.ListQuery, 
 	}
 	if !filters {
 		for _, key := range []string{"order", "types", "types[]", "created_at[gt]", "created_at[gte]", "created_at[lt]", "created_at[lte]"} {
+			if key == "order" && slices.Equal(q[key], []string{"asc"}) {
+				continue
+			}
 			if _, ok := q[key]; ok {
 				return nil, errInvalid("%s is not supported on a thread's events", key)
 			}
