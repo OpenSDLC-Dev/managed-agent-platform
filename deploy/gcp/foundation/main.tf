@@ -109,10 +109,7 @@ resource "google_kms_crypto_key" "cipher" {
   # The default is DELETE, which destroys every key version. See the header.
   deletion_policy = "PREVENT"
 
-  # SOFTWARE, stated rather than defaulted, because the protection level decides
-  # the plaintext ceiling the cipher enforces: 64 KiB here, 8 KiB on an HSM key
-  # (internal/secrets/gcpkms). Both work; an operator choosing HSM should know
-  # they are also choosing the smaller bound.
+  # Both SOFTWARE and HSM can wrap the 32-byte data keys used by gcpkms.
   version_template {
     algorithm        = "GOOGLE_SYMMETRIC_ENCRYPTION"
     protection_level = "SOFTWARE"

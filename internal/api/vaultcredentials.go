@@ -37,20 +37,8 @@ type credentialJSON struct {
 var errSecretsUnavailable = &apiError{http.StatusInternalServerError, errTypeAPI,
 	"a secrets cipher is not configured on this deployment; vault credential secrets are unavailable"}
 
-// sealFailed classifies a Cipher.Encrypt failure on a credential write.
-//
-// Most such failures are the deployment's — an unreachable OpenBao, a revoked
-// token — and stay a 500. One is the caller's: a cipher that bounds plaintext
-// size refuses material this API itself would have accepted, since maxBodyBytes
-// admits 4 MiB and no credential secret field carries a length bound of its
-// own. Today that is gcpkms, where Cloud KMS's Encrypt stops at the ceiling the
-// key's protection level implies — 64 KiB, or 8 KiB on an HSM key
-// (docs/plan/20_gcp-deployment.md, Decision 3, and the DIVERGENCES entry).
-//
-// Left unclassified it would render as a generic api_error 500 whose useful
-// text — the size and the limit — appears only in the server's log, telling the
-// one person who could shorten the value nothing at all. The sentinel is the
-// seam's, not the backend's, so a second bounded cipher inherits this.
+// sealFailed reports a bounded cipher's explicit size error to the caller.
+// Other cipher errors stay internal.
 func sealFailed(err error) error {
 	if errors.Is(err, secrets.ErrPlaintextTooLarge) {
 		return errInvalid("cannot seal the credential's secrets: %s", err)

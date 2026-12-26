@@ -580,16 +580,11 @@ localCipher:
 # NOT expressed here is the IAM half — the Kubernetes ServiceAccounts below must
 # be bound to a Google service account holding
 # roles/cloudkms.cryptoKeyEncrypterDecrypter on this key. See
-# controlplane.serviceAccount.annotations and executor.serviceAccount.annotations.
+# controlplane, executor and (when enabled) modelgateway serviceAccount.annotations.
 #
-# One behavioural consequence worth knowing before choosing it: Cloud KMS's raw
-# Encrypt bounds plaintext where OpenBao's transit engine does not, so a vault
-# credential whose sealed secrets exceed the bound is refused with a 400 naming
-# the limit where another cipher would have stored it (docs/DIVERGENCES.md). The
-# bound depends on the key — 65536 bytes for a software-protected one, 8192 for
-# an HSM one — and the platform reads it from the key at startup, since a
-# resource name does not say which you have. Real credential material sits orders
-# of magnitude below either.
+# Each new record gets a local data key. KMS wraps only that key. Before
+# enabling v2 writes, stop all old readers and writers sharing the database.
+# Follow the Cloud KMS upgrade check in README.md, including for existingSecret.
 gcpKMS:
   keyName: ""
 

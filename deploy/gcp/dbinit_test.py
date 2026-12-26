@@ -91,7 +91,7 @@ class Postgres:
         # `docker run` is INSIDE the guard, not before it: a run that fails after
         # the daemon created the container -- a failed start, or the CLI
         # interrupted between creation and the reply -- leaves the named
-        # container behind while returning non-zero. `docker rm -f` on a name
+        # container behind while returning non-zero. `docker rm -fv` on a name
         # that does not exist is a harmless no-op, so covering the case costs
         # nothing and not covering it leaks under exactly the conditions nobody
         # reproduces on demand. The temp directory goes the same way.
@@ -105,16 +105,20 @@ class Postgres:
             self._enable_tls()
             self._create_database()
         except BaseException:
-            run("docker", "rm", "-f", self.name)
-            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            self._cleanup(check=False)
             raise
         return self
 
     def __exit__(self, *exc):
-        # Whatever a run spawns, it owns -- including on the failure paths.
-        run("docker", "rm", "-f", self.name)
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+        self._cleanup(check=True)
         return False
+
+    def _cleanup(self, *, check):
+        # The postgres image allocates an anonymous volume for PGDATA.
+        try:
+            run("docker", "rm", "-f", "-v", self.name, check=check)
+        finally:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def _wait_ready(self):
         # `-h 127.0.0.1` probes the SAME transport every later connection uses,

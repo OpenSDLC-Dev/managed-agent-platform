@@ -339,7 +339,7 @@ jobs:
         run: python3 -I "$CHART/ci/gate_default_test.py"
       - name: sandbox namespace ownership and executor binding
         run: python3 -I "$CHART/ci/sandbox_namespace_test.py"
-      - name: sandbox executor upgrade and rollback
+      - name: executor and Cloud KMS upgrade and rollback
         run: python3 -I deploy/helm/check_executor_upgrade_test.py
       - name: sandbox hardening and RuntimeClass are off by default and complete when set
         run: |
@@ -600,13 +600,13 @@ jobs:
             || { echo "gcpkms-key-name decoded to '${got:-<none>}', want '$KEY'" >&2; exit 1; }
           echo "$out" | grep 'secrets-backend: "Z2Nwa21z"' > /dev/null \
             || { echo "expected secrets-backend to be gcpkms (base64 Z2Nwa21z)" >&2; exit 1; }
-          # Both processes that hold the cipher must receive the name, and must
+          # All processes that hold the cipher must receive the name, and must
           # read it from the Secret key the Secret actually writes. Asserting
           # only that the env var exists would pass a secretKeyRef pointing at a
           # key nothing renders — the variable would simply arrive unset
           # (optional: true) and the process would run cipher-less, silently.
           # So the assertion is the env NAME and its KEY together.
-          for t in controlplane executor; do
+          for t in controlplane executor modelgateway; do
             rendered="$(helm template t "$CHART" -f "$VALUES" --set openbao.enabled=false \
               --set "gcpKMS.keyName=$KEY" --show-only "templates/$t-deployment.yaml")"
             echo "$rendered" | grep -A4 'name: GCPKMS_KEY_NAME' | grep 'key: gcpkms-key-name' > /dev/null \
@@ -626,7 +626,7 @@ jobs:
           # Workload Identity is an annotation and nothing else, so a chart that
           # silently dropped it would leave ADC with no identity and every
           # credential write failing at runtime with nothing rendered to blame.
-          for t in controlplane brain executor; do
+          for t in controlplane brain executor modelgateway; do
             tpl="templates/$t-serviceaccount.yaml"
             [ "$t" = executor ] && tpl=templates/executor-rbac.yaml
             helm template t "$CHART" -f "$VALUES" \
@@ -638,7 +638,7 @@ jobs:
           # An annotated ServiceAccount the Deployment does not USE grants
           # nothing, and that mismatch renders perfectly: assert the binding
           # between the two, not just that each exists.
-          for t in controlplane brain executor; do
+          for t in controlplane brain executor modelgateway; do
             sa="$(helm template t "$CHART" -f "$VALUES" --show-only "templates/$t-deployment.yaml" \
               | awk '$1 == "serviceAccountName:" && !seen { print $2; seen = 1 }')"
             [ "$sa" = "t-managed-agent-platform-$t" ] \

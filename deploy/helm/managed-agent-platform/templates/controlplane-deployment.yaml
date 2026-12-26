@@ -30,9 +30,9 @@ spec:
       {{- include "map.cloudSQLProxy" . | nindent 6 }}
       containers:
         - name: controlplane
+          command: ["/controlplane{{ include "map.kmsEntrypointSuffix" . }}"]
           image: {{ include "map.image" (dict "ctx" . "component" "controlplane") | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/controlplane"]
           ports:
             - name: http
               containerPort: {{ .Values.controlplane.service.port }}

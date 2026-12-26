@@ -51,9 +51,9 @@ spec:
       {{- include "map.cloudSQLProxy" . | nindent 6 }}
       containers:
         - name: modelgateway
+          command: ["/modelgateway{{ include "map.kmsEntrypointSuffix" . }}"]
           image: {{ include "map.image" (dict "ctx" . "component" "modelgateway") | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/modelgateway"]
           ports:
             - name: http
               containerPort: {{ .Values.modelgateway.service.port }}

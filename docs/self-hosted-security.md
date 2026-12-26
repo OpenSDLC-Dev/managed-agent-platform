@@ -965,13 +965,13 @@ restore-ordering constraint you own:
   CryptoKey at all, so no `terraform destroy` can take them; only a version
   destruction can, which is why the scheduled-destruction window is the thing to
   watch and why the key belongs **outside** the lifecycle of anything you rebuild
-  routinely. One
-  behavioural consequence to know before choosing it: KMS's raw `Encrypt` bounds
-  plaintext where OpenBao's transit engine does not, so a credential whose sealed
-  secrets exceed the bound is refused with a `400` naming the limit rather than
-  stored (docs/DIVERGENCES.md). The bound is the key's, not a constant — 65536
-  bytes for a software-protected key and 8192 for an HSM one — and the platform
-  reads it from the key at startup.
+  routinely.
+- **Cloud KMS credential upgrades.** Each new v2 record uses a fresh data key
+  wrapped by Cloud KMS. The API request and field limits still apply. The
+  reader also accepts direct v1 ciphertext. Retain key versions required by
+  backups of either format. Before resuming writes, [stop and upgrade every
+  reader and writer](../deploy/helm/managed-agent-platform/README.md#google-cloud-kms-gcpkmskeyname)
+  across releases. A v1-only binary cannot open v2 records.
 
 ### 8. Principal retention
 
