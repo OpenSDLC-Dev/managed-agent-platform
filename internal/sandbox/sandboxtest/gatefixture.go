@@ -38,7 +38,7 @@ var (
 // BuildGateImage builds the repo's gate image (docker build --target gate)
 // once per test process and returns its tag. A build failure is a hard test
 // failure — the repo convention for a missing daemon, not a skip.
-func BuildGateImage(t *testing.T) string {
+func BuildGateImage(t testing.TB) string {
 	t.Helper()
 	gateImageOnce.Do(func() {
 		_, file, _, ok := runtime.Caller(0)
@@ -65,7 +65,7 @@ func BuildGateImage(t *testing.T) string {
 // this process's network namespace. MAP_DOCKER_HOST_ADDR overrides all three,
 // as MAP_K8S_HOST_ADDR does for the Kubernetes harness. Listeners meant to be
 // reached this way must bind all interfaces, not loopback.
-func DockerHostAddr(t *testing.T) string {
+func DockerHostAddr(t testing.TB) string {
 	t.Helper()
 	if addr := os.Getenv("MAP_DOCKER_HOST_ADDR"); addr != "" {
 		return addr
@@ -106,7 +106,7 @@ func DockerHostAddr(t *testing.T) string {
 // gateway names a namespace this process is not in and nothing answers there.
 // A daemon that cannot be asked is treated as sharing this namespace: that is
 // the pre-existing behaviour, and the caller's own error is the better one.
-func DockerDesktop(t *testing.T) bool {
+func DockerDesktop(t testing.TB) bool {
 	t.Helper()
 	out, err := dockertest.CLI(context.Background(), "info", "--format", "{{.OperatingSystem}}").Output()
 	if err != nil {
@@ -124,7 +124,7 @@ func DockerDesktop(t *testing.T) bool {
 // for the wrong reason — the gate rows poll for a proxied 200 and the firewall
 // test asserts a gate-uid dial succeeds — and MAP_DOCKER_HOST_ADDR is the way
 // out.
-func outboundAddr(t *testing.T) string {
+func outboundAddr(t testing.TB) string {
 	t.Helper()
 	c, err := net.Dial("udp4", "192.0.2.1:9")
 	if err != nil {
@@ -158,7 +158,7 @@ func StartGateStub(t *testing.T, mode domain.NetworkingType) *GateStub {
 // backend under test's containers can reach the test host at (the Docker
 // bridge gateway, a kind network gateway, ...). The listener always binds
 // 0.0.0.0; hostAddr only decides how the served config and the fixture name it.
-func StartGateStubAt(t *testing.T, hostAddr string, mode domain.NetworkingType) *GateStub {
+func StartGateStubAt(t testing.TB, hostAddr string, mode domain.NetworkingType) *GateStub {
 	t.Helper()
 	// The direct and proxied probes must dial the same IP even where the
 	// sandbox has no DNS. Only the gate could resolve Docker Desktop's alias.
