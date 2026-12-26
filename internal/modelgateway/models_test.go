@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/anthropics/anthropic-sdk-go"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anthropics/anthropic-sdk-go"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/apikey"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway"
@@ -100,10 +101,107 @@ func TestUnusableOwnedKeysAreRefused(t *testing.T) {
 						if res.StatusCode != 401 || res.Header.Get("x-platform-signed-out") != "" {
 							t.Fatalf("owned key admitted before routing: status=%d body=%s", res.StatusCode, raw)
 						}
+						// Without anthropic-version only the explicit prefix selects Anthropic.
+						checkModelKeyHeaders(t, res, prefix == "/anthropic" && route.method == "GET" && route.path == "/v1/models")
 					})
 				}
 			}
 		}
+	}
+}
+
+func checkModelKeyHeaders(t *testing.T, res *http.Response, want bool) {
+	t.Helper()
+	var retry, cache []string
+	if want {
+		retry, cache = []string{"false"}, []string{"no-store"}
+	}
+	if got := res.Header.Values("X-Should-Retry"); !slices.Equal(got, retry) {
+		t.Errorf("x-should-retry = %q, want %q", got, retry)
+	}
+	if got := res.Header.Values("Cache-Control"); !slices.Equal(got, cache) {
+		t.Errorf("cache-control = %q, want %q", got, cache)
+	}
+}
+
+// The recorded 401 followed both deactivation and workspace archival. The
+// local check also refuses a disabled key before its workspace is archived.
+func TestModelListDisabledKey(t *testing.T) {
+	e := newEnv(t)
+	const owner = "principal_models"
+	e.ownedKey(owner, "user", "admin", "key_default")
+	const key, live = "sk-map-api01-model-list", "sk-map-api01-research-live"
+	_, err := e.pool.Exec(e.ctx, `INSERT INTO workspaces(id,public_id,name) VALUES('research','wrkspc_00000000000000000000000002','Research')`)
+	e.must(err)
+	_, err = e.pool.Exec(e.ctx, `INSERT INTO api_keys(id,name,workspace_id,owner_principal_id,owned_key_hash,created_by)
+        VALUES('key_research','Research','research',$1,$2,$1),('key_other','Other','research',$1,$3,$1)`, owner, apikey.Hash(key), apikey.Hash(live))
+	e.must(err)
+	e.start()
+	for _, value := range []string{key, live} {
+		res, _ := e.do("GET", "/v1/models", "", map[string]string{"x-api-key": value, "anthropic-version": "2023-06-01"})
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("active key: %d", res.StatusCode)
+		}
+		checkModelKeyHeaders(t, res, false)
+	}
+	refused := func(name, value string) {
+		t.Run(name, func(t *testing.T) {
+			_, err := e.client(value).Models.List(e.ctx, anthropic.ModelListParams{})
+			var apiErr *anthropic.Error
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("list models: %v", err)
+			}
+			typ, msg, rid := errorOf(t, []byte(apiErr.RawJSON()))
+			if typ != "authentication_error" || msg != "invalid x-api-key" || rid == "" || rid != apiErr.RequestID {
+				t.Fatalf("unexpected authentication error: %s", apiErr.RawJSON())
+			}
+			checkModelKeyHeaders(t, apiErr.Response, true)
+		})
+	}
+	tag, err := e.pool.Exec(e.ctx, `UPDATE api_keys SET status='inactive' WHERE owned_key_hash=$1`, apikey.Hash(key))
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("disable key: %v, %v", tag, err)
+	}
+	refused("disabled", key)
+	refused("unknown", "sk-map-api01-unknown")
+	tag, err = e.pool.Exec(e.ctx, `UPDATE workspaces SET archived_at=clock_timestamp() WHERE id='research'`)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("archive workspace: %v, %v", tag, err)
+	}
+	refused("disabled-and-workspace-archived", key)
+	refused("workspace-archived", live)
+}
+
+func TestModelListHeaderBoundaries(t *testing.T) {
+	e := newEnv(t)
+	e.start()
+	const list = "/v1/models"
+	const unknown = "sk-map-api01-unknown"
+	for _, tc := range []struct {
+		name, method, path, header, value string
+		hints                             bool
+	}{
+		{"v2-key", "GET", list, "Authorization", "Bearer " + unknown, true},
+		{"other", "GET", list, "Authorization", "Bearer opaque-fixture", false},
+		{"environment", "GET", list, "Authorization", "Bearer sk-map-env01-unknown", false},
+		{"oauth", "GET", list, "Authorization", "Bearer sk-map-oat01-unknown", false},
+		{"delegated", "GET", list, "x-api-key", "itk_unknown", false},
+		{"missing", "GET", list, "", "", false},
+		{"wrong-method", "POST", list, "x-api-key", unknown, false},
+		{"explicit-openai", "GET", "/openai" + list, "x-api-key", unknown, false},
+		{"model-detail", "GET", list + "/item", "x-api-key", unknown, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := map[string]string{"anthropic-version": "2023-06-01"}
+			if tc.header != "" {
+				headers[tc.header] = tc.value
+			}
+			res, raw := e.do(tc.method, tc.path, "", headers)
+			if res.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status=%d body=%s", res.StatusCode, raw)
+			}
+			checkModelKeyHeaders(t, res, tc.hints)
+		})
 	}
 }
 

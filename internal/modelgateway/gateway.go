@@ -238,6 +238,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// nothing about which paths exist.
 	c, err := h.authenticate(r, path, openAI)
 	if err != nil {
+		// Anthropic clients send API keys in x-api-key (v1) or as Bearer (v2).
+		// Keep an unknown key indistinguishable from a disabled one.
+		if err == errInvalidAPIKey && !openAI && r.Method == http.MethodGet && path == "/v1/models" &&
+			(r.Header.Get("x-api-key") != "" || strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+apikey.IssuedPrefix)) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Should-Retry", "false")
+		}
 		writeError(w, r, err)
 		return
 	}
