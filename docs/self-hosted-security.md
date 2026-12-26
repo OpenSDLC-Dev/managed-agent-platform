@@ -54,13 +54,12 @@ tests and the reference design commits to.
   the request's auth header back cannot land the key in a `session.error` event
   (which is append-only and re-served to clients). A model's *successful* output
   is a trusted boundary and is never redacted — it is the content the session
-  exists to record. Tool-time credentials (vaults) never enter the sandbox
-  either: the sandbox sees only an opaque `vltph_` placeholder, and the
-  per-session egress gate substitutes the real value on admitted plain-HTTP
-  egress alone — in-sandbox HTTPS keeps its placeholders until the
-  TLS-terminating phase ([#166](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/166)).
-  Live on both gate-wired backends; BYOC delivery is a
-  [Reserved seam](#reserved-seams-and-tracked-gaps).
+  exists to record. Cloud sandboxes receive opaque `vltph_` placeholders
+  for vault environment variables. The per-session gate substitutes values
+  in admitted HTTP requests it can read, including absolute-form `https://`
+  requests sent without CONNECT. It cannot substitute inside a CONNECT
+  tunnel. See the
+  [HTTPS and self-hosted worker limits](#reserved-seams-and-tracked-gaps).
 
 - **Auth is scoped and hashed at rest.** Public management calls take owned keys
   as `x-api-key` or Bearer; unowned keys are refused.
@@ -1914,13 +1913,20 @@ with tracking issues, not silent omissions:
   disk quota the platform can rely on across storage drivers (so the opt-in
   `SANDBOX_EPHEMERAL_STORAGE_BYTES` is Kubernetes-only), and AppArmor/SELinux
   profiles are still the runtime's defaults.
-- **Tool-time credential injection (vaults)** — delivered on both gate-wired
-  backends: the sandbox sees only opaque placeholders, substituted at the gate
-  on admitted plain-HTTP egress (in-sandbox HTTPS keeps its placeholders until
-  the TLS-terminating phase,
-  [#166](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/166)).
-  BYOC worker delivery is
-  [#165](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/165).
+- **HTTPS from Cloud sandboxes** ([#166](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/166)).
+  On Docker and Kubernetes, the gate checks the CONNECT destination and
+  preserves end-to-end TLS inside the tunnel. A CLI using CONNECT sends
+  placeholders in headers and bodies literally to the service. Expect
+  authentication to fail. An absolute-form `https://` request sent to the
+  proxy without CONNECT is different. The gate can read the request and
+  substitute matching credentials before it opens TLS to the destination.
+  Keep end-to-end TLS enabled. Switching to HTTP would expose the credential
+  between the gate and the destination.
+- **Self-hosted workers** ([#165](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/165)).
+  Attaching a vault does not deliver its credentials to a worker. A poll can
+  carry a `sessions_token` in `work.secret` when the session uses a memory
+  store. Keep the poll response out of logs. Listing work or fetching a
+  single item returns a null `secret`.
 
 ## See also
 
