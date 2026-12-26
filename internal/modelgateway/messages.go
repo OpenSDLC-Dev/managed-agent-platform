@@ -212,14 +212,14 @@ func (rt route) servedUnder(prefix string) bool {
 // deployments on its own protocol.
 func (h *handler) inference(w http.ResponseWriter, r *http.Request, c caller, path string) {
 	start := time.Now()
-	if top, ok := readRequest(w, r); ok {
+	if top, ok := readRequest(w, r, path); ok {
 		h.serve(w, r, c, path, path, top, nil, start)
 	}
 }
 
 // readRequest is the request's body, a JSON object, or false once the
 // caller has been answered why it is not one.
-func readRequest(w http.ResponseWriter, r *http.Request) (map[string]json.RawMessage, bool) {
+func readRequest(w http.ResponseWriter, r *http.Request, surface string) (map[string]json.RawMessage, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -234,6 +234,12 @@ func readRequest(w http.ResponseWriter, r *http.Request) (map[string]json.RawMes
 	if err := json.Unmarshal(body, &top); err != nil || top == nil {
 		writeError(w, r, invalid("Failed to parse request body as JSON"))
 		return nil, false
+	}
+	if (surface == "/v1/responses" || surface == responseCountPath) && (top["prompt_cache_options"] != nil || top["prompt_cache_retention"] != nil) {
+		if !uniqueCacheFields(body) {
+			writeError(w, r, invalid("prompt_cache_options and prompt_cache_retention must each appear at most once"))
+			return nil, false
+		}
 	}
 	return top, true
 }
@@ -303,6 +309,18 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		writeError(w, r, h.spendRefusal(w, r, c, delegated, spendErr))
 		return
 	}
+	// Limit the entire fallback chain before choosing prices or admitting
+	// the request. A native Messages caller still controls cache_control.
+	if resp != nil && resp.ChatCacheOptions != nil {
+		attempts = slices.DeleteFunc(attempts, func(at catalog.Attempt) bool {
+			p, _ := profile.Lookup(at.Provider.Profile)
+			return !p.SupportsCacheTTL(at.Deployment.UpstreamModel, at.Protocol)
+		})
+		if len(attempts) == 0 {
+			writeError(w, r, invalid("prompt_cache_options.ttl: no upstream of model %s supports the requested cache lifetime", model))
+			return
+		}
+	}
 	// An attempt on another protocol converts the request (convert): a
 	// count has no Chat Completions or Gemini counterpart, so it is the
 	// passthrough attempts' to make, and a request a conversion cannot carry
@@ -324,11 +342,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 			return slices.ContainsFunc(attempts, func(at catalog.Attempt) bool { return at.Protocol == up })
 		}
 		if proto == profile.Anthropic && on(profile.OpenAI) {
-			if b, err := convert.Request(top, "", nil); err != nil {
-				refused[profile.OpenAI] = err
-			} else {
-				_ = json.Unmarshal(b, &asChat)
-			}
+			asChat, refused[profile.OpenAI] = convert.Request(top, "", nil)
 		}
 		if proto == profile.OpenAI && on(profile.Anthropic) {
 			asMessages, refused[profile.Anthropic] = convert.ChatRequest(top, defaultMaxTokens(snap, a))

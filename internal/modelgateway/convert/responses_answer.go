@@ -8,10 +8,11 @@ import (
 
 // ResponseMeta is what a Response carries beside its output.
 type ResponseMeta struct {
-	ID        string // resp_…, which the items' ids extend
-	Model     string // the name the caller sent
-	CreatedAt int64  // Unix seconds
-	Echo      map[string]json.RawMessage
+	ID               string // resp_…, which the items' ids extend
+	Model            string // the name the caller sent
+	CreatedAt        int64  // Unix seconds
+	Echo             map[string]json.RawMessage
+	ChatCacheOptions json.RawMessage
 }
 
 // itemID is the id of the output item at index n: the response's own,

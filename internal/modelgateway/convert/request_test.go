@@ -17,9 +17,13 @@ func request(t *testing.T, body string) map[string]any {
 	if err := json.Unmarshal([]byte(body), &top); err != nil {
 		t.Fatal(err)
 	}
-	b, err := convert.Request(top, "up", map[string]string{"enabled": "enabled", "adaptive": "enabled", "disabled": "disabled"})
+	fields, err := convert.Request(top, "up", map[string]string{"enabled": "enabled", "adaptive": "enabled", "disabled": "disabled"})
 	if err != nil {
 		t.Fatalf("Request(%s): %v", body, err)
+	}
+	b, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(b, &out); err != nil {
@@ -96,12 +100,10 @@ func TestRequestThinking(t *testing.T) {
 	} {
 		var top map[string]json.RawMessage
 		_ = json.Unmarshal([]byte(`{"model":"a","max_tokens":8,`+hi+`,"thinking":`+c.in+`}`), &top)
-		b, err := convert.Request(top, "up", c.vendor)
+		out, err := convert.Request(top, "up", c.vendor)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var out map[string]json.RawMessage
-		_ = json.Unmarshal(b, &out)
 		if string(out["thinking"]) != c.want {
 			t.Errorf("thinking %s for %v became %s, want %s", c.in, c.vendor, out["thinking"], c.want)
 		}

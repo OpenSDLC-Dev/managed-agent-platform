@@ -45,7 +45,7 @@ func TestResponsesRequestFieldDispositions(t *testing.T) {
 		"reasoning":{"effort":"minimal","summary":"auto"},"text":{"format":{"type":"json_schema","name":"t","schema":{"type":"object"},"strict":true},"verbosity":"low"},
 		"metadata":{"k":"v"},"truncation":"disabled","store":true,"include":["reasoning.encrypted_content"],"top_logprobs":0,
 		"max_tool_calls":3,"stream_options":{"include_obfuscation":false},"service_tier":"auto","prompt_cache_key":"p",
-		"prompt_cache_retention":"24h","safety_identifier":"s","user":"u","background":false,"previous_response_id":null}`)
+		"prompt_cache_retention":null,"safety_identifier":"s","user":"u","background":false,"previous_response_id":null}`)
 	want := decoded(t, `{"model":"alias","max_tokens":64,"temperature":0.5,"top_p":0.9,"stream":true,"system":"be brief",
 		"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],
 		"tools":[{"name":"get_time","description":"time","input_schema":{"type":"object"},"strict":true}],
@@ -138,7 +138,9 @@ func TestResponsesRequestEffort(t *testing.T) {
 		`"reasoning":{"effort":null,"summary":"detailed"}`:                                ``,
 		`"reasoning":{"context":"all_turns","mode":"standard","generate_summary":"auto"}`: ``,
 		`"reasoning":{"context":"auto","mode":null}`:                                      ``,
-		`"prompt_cache_options":{"mode":"explicit","ttl":"30m","prewarm":false}`:          ``,
+		`"prompt_cache_options":{"mode":"implicit","ttl":"1h","prewarm":false}`:           `"cache_control":{"type":"ephemeral","ttl":"1h"}`,
+		`"prompt_cache_options":{"ttl":"5m"}`:                                             `"cache_control":{"type":"ephemeral","ttl":"5m"}`,
+		`"prompt_cache_options":{"mode":"implicit","ttl":null}`:                           ``,
 		`"prompt_cache_options":{"comparison_response_id":null}`:                          ``,
 		`"text":{"format":{"type":"text"},"verbosity":"high"}`:                            ``,
 	} {
@@ -193,8 +195,13 @@ func TestResponsesRequestRefusals(t *testing.T) {
 		`{"model":"m","input":"hi","reasoning":{"context":"recent"}}`:                                                          `reasoning.context: "recent" is not supported`,
 		`{"model":"m","input":"hi","reasoning":{"mode":"pro"}}`:                                                                `reasoning.mode: "pro" is not supported`,
 		`{"model":"m","input":"hi","reasoning":{"effort":"low","budget":1}}`:                                                   "reasoning.budget: not supported",
+		`{"model":"m","input":"hi","prompt_cache_options":{"mode":"explicit","ttl":"30m","prewarm":false}}`:                    "prompt_cache_options.ttl:",
+		`{"model":"m","input":"hi","prompt_cache_options":{"ttl":"1h","mode":"explicit"}}`:                                     "prompt_cache_options.mode:",
+		`{"model":"m","input":"hi","prompt_cache_options":{"ttl":"1h","ttl":null}}`:                                            "prompt_cache_options: must be an object with unique keys",
 		`{"model":"m","input":"hi","prompt_cache_options":{"prewarm":true}}`:                                                   "prompt_cache_options.prewarm: the gateway always generates",
 		`{"model":"m","input":"hi","prompt_cache_options":{"comparison_response_id":"resp_1"}}`:                                "prompt_cache_options.comparison_response_id: the gateway stores no response",
+		`{"model":"m","input":"hi","prompt_cache_retention":"24h"}`:                                                            "prompt_cache_retention: not supported",
+		`{"model":"m","input":"hi","prompt_cache_retention":"in_memory","prompt_cache_options":{"ttl":"5m"}}`:                  "prompt_cache_retention: not supported",
 		`{"model":"m","input":"hi","prompt_cache_options":"x"}`:                                                                "prompt_cache_options: must be an object",
 	} {
 		var top map[string]json.RawMessage

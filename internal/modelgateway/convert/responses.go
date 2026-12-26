@@ -6,6 +6,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	josejson "github.com/go-jose/go-jose/v4/json"
 )
 
 // ResponsesCountRequest projects the stateless input of a Responses
@@ -36,6 +38,9 @@ type Responses struct {
 	// instructions, metadata, tools, tool_choice, parallel_tool_calls,
 	// temperature and top_p.
 	Echo map[string]json.RawMessage
+	// ChatCacheOptions carries the Chat equivalent of an explicit
+	// cache_control lifetime in Messages. Omitted lifetimes stay omitted.
+	ChatCacheOptions json.RawMessage
 }
 
 // ResponsesRequest converts a Responses request to a Messages one, for a
@@ -62,7 +67,8 @@ type Responses struct {
 //     thinking toggle (openai-generic), none reaches it as nothing, as a
 //     Messages request's disabled thinking does (Request), so its model
 //     reasons as by default; and text.format json_schema
-//     (output_config.format);
+//     (output_config.format); prompt_cache_options.ttl (cache_control
+//     on Messages and prompt_cache_options on Chat);
 //   - echoed only: metadata, as Messages' metadata takes a user_id alone,
 //     and truncation disabled, which is what the gateway does;
 //   - dropped: store, as nothing is stored whatever it says; include, but
@@ -71,11 +77,11 @@ type Responses struct {
 //     Messages model has no knob for (responsesEffort has reasoning's other
 //     fields); max_tool_calls, which counts built-in tool calls, and those
 //     are refused; stream_options, service_tier, prompt_cache_key,
-//     prompt_cache_retention, prompt_cache_options, safety_identifier and
-//     user, an OpenAI account's knobs; and top_logprobs 0;
+//     safety_identifier and user, an OpenAI account's knobs; and top_logprobs 0;
 //   - refused: previous_response_id, conversation and prompt, which name
 //     stored state, as does prompt_cache_options.comparison_response_id;
 //     prompt_cache_options.prewarm true, which asks for no answer;
+//     prompt_cache_retention, whose storage policy a write TTL cannot express;
 //     background true; truncation auto, which would drop input the gateway
 //     cannot choose; text.format json_object, which Messages cannot ask for
 //     without a schema; logprobs, which Messages does not return; and
@@ -90,6 +96,7 @@ func ResponsesRequest(top map[string]json.RawMessage) (Responses, error) {
 		"top_p": json.RawMessage("1"),
 	}
 	var instructions string
+	var chatCacheOptions json.RawMessage
 	var choice map[string]any
 	parallel := true
 	config := map[string]any{}
@@ -189,8 +196,8 @@ func ResponsesRequest(top map[string]json.RawMessage) (Responses, error) {
 			return Responses{}, fmt.Errorf("prompt: the gateway stores no prompt template")
 		case "prompt_cache_options":
 			var opts map[string]json.RawMessage
-			if json.Unmarshal(v, &opts) != nil {
-				return Responses{}, fmt.Errorf("prompt_cache_options: must be an object")
+			if josejson.Unmarshal(v, &opts) != nil {
+				return Responses{}, fmt.Errorf("prompt_cache_options: must be an object with unique keys")
 			}
 			var prewarm bool
 			if json.Unmarshal(opts["prewarm"], &prewarm) == nil && prewarm {
@@ -199,8 +206,19 @@ func ResponsesRequest(top map[string]json.RawMessage) (Responses, error) {
 			if !null(opts["comparison_response_id"]) {
 				return Responses{}, fmt.Errorf("prompt_cache_options.comparison_response_id: the gateway stores no response")
 			}
+			if !null(opts["ttl"]) {
+				ttl, _ := text(opts, "ttl")
+				if ttl != "5m" && ttl != "1h" {
+					return Responses{}, fmt.Errorf("prompt_cache_options.ttl: must be 5m or 1h")
+				}
+				if mode, _ := text(opts, "mode"); !null(opts["mode"]) && mode != "implicit" {
+					return Responses{}, fmt.Errorf("prompt_cache_options.mode: only implicit supports a cache lifetime")
+				}
+				out["cache_control"] = encode(map[string]string{"type": "ephemeral", "ttl": ttl})
+				chatCacheOptions = encode(map[string]string{"mode": "implicit", "ttl": ttl})
+			}
 		case "store", "max_tool_calls", "stream_options", "service_tier", "prompt_cache_key",
-			"prompt_cache_retention", "safety_identifier", "user":
+			"safety_identifier", "user":
 		default:
 			return Responses{}, fmt.Errorf("%s: not supported by the gateway's Responses API", k)
 		}
@@ -223,7 +241,7 @@ func ResponsesRequest(top map[string]json.RawMessage) (Responses, error) {
 	if len(config) > 0 {
 		out["output_config"] = encode(config)
 	}
-	return Responses{Messages: out, Echo: echo}, nil
+	return Responses{Messages: out, Echo: echo, ChatCacheOptions: chatCacheOptions}, nil
 }
 
 func setToolChoice(out map[string]json.RawMessage, choice map[string]any, parallel bool) {
