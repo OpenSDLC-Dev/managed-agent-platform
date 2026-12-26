@@ -18,6 +18,7 @@ import (
 const backendLock = `('executor_backend'::regclass::oid::int, 0)`
 
 var (
+	errBackendLockLost = errors.New("lost sandbox backend lock")
 	errSwitching       = errors.New("sandbox backend switch in progress")
 	errExecutorsActive = errors.New("stop all Cloud executors before switching the sandbox backend")
 	errUnbound         = errors.New("no sandbox backend is bound yet")
@@ -55,7 +56,7 @@ func (e *Executor) holdBackend(ctx context.Context, stop context.CancelCauseFunc
 		for watch.Err() == nil {
 			if _, err := conn.WaitForNotification(watch); err != nil {
 				if watch.Err() == nil {
-					stop(fmt.Errorf("lost sandbox backend lock: %w", err))
+					stop(fmt.Errorf("%w: %w", errBackendLockLost, err))
 				}
 				return
 			}

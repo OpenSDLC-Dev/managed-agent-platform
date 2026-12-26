@@ -22,7 +22,9 @@ The executor [tracks sandbox instances](../internal/executor/workspace.go) by co
 
 ### Switching the Cloud sandbox backend
 
-Each executor needs four pool connections and two dedicated PostgreSQL sessions for the backend lock and reaper notifications. To replace the bound Docker engine or Kubernetes namespace, including a namespace recreated under the same name, use the [executor maintenance command](../cmd/executor/backend.go).
+Each executor needs four pool connections and two dedicated PostgreSQL sessions for the backend lock and reaper notifications. Losing the lock connection stops claims, sandbox operations and MCP file writes. Already claimed Web and MCP requests can finish under their existing leases before the replica exits. Operator shutdown still cancels all work.
+
+To replace the bound Docker engine or Kubernetes namespace, including a namespace recreated under the same name, use the [executor maintenance command](../cmd/executor/backend.go).
 
 1. Drain work and stop **all** Cloud executors sharing this database. Use an image that supports `/executor backend`. Older executors ignore these arguments and start processing work without a switch lock. Keep the target dedicated and empty of Platform sandboxes, gates and guard volumes through restart.
 2. Set the executor's `DATABASE_URL`, Helm ownership settings if applicable, and **target** sandbox configuration. Run `/executor backend status` and independently verify both IDs.

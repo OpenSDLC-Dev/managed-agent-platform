@@ -191,13 +191,8 @@ func TestSwitchBackendExcludesReplicas(t *testing.T) {
 	h.checkBinding(t, target.id)
 }
 
-func TestBackendLockLossStopsRun(t *testing.T) {
-	h := newHarness(t, &fakeSandbox{})
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- h.exec.Run(ctx) }()
-	waitFor(t, func() bool { _, err := CurrentBackend(ctx, h.pool); return err == nil })
+func disconnectBackendLock(t *testing.T, ctx context.Context, h *harness) {
+	t.Helper()
 	var killed bool
 	if err := h.pool.QueryRow(ctx, `SELECT pg_terminate_backend(pid) FROM pg_locks
         WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
@@ -205,6 +200,16 @@ func TestBackendLockLossStopsRun(t *testing.T) {
         AND mode='ShareLock' AND granted`).Scan(&killed); err != nil || !killed {
 		t.Fatalf("disconnect lock holder: %v %v", killed, err)
 	}
+}
+
+func TestBackendLockLossStopsRun(t *testing.T) {
+	h := newHarness(t, &fakeSandbox{})
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.exec.Run(ctx) }()
+	waitFor(t, func() bool { _, err := CurrentBackend(ctx, h.pool); return err == nil })
+	disconnectBackendLock(t, ctx, h)
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "lost sandbox backend lock") {
 		t.Fatalf("lock loss: %v", err)
 	}
