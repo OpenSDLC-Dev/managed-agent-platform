@@ -437,22 +437,7 @@ func TestProvisionRefusesAContainerItDoesNotOwn(t *testing.T) {
 		{"the label under a different key", `{"session-id":"whatever"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/json") {
-					t.Errorf("unexpected %s %s for unowned container", r.Method, r.URL.Path)
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				fmt.Fprintf(w, `{"Id":"squatter","State":{"Running":false},"Config":{"Labels":%s},
-					"HostConfig":{"NetworkMode":"container:foreign-gate"}}`, tc.labels)
-			})
-			_, err := p.Provision(context.Background(), spec())
-			if err == nil {
-				t.Fatal("adopted a container the platform does not own")
-			}
-			if errors.Is(err, sandbox.ErrGateShapeMismatch) || !strings.Contains(err.Error(), "not this platform's sandbox") {
-				t.Errorf("err = %v", err)
-			}
+			checkUnownedContainer(t, tc.labels, false)
 		})
 	}
 }
@@ -516,30 +501,49 @@ func TestProvisionAdoptsAMatchingLimitedContainer(t *testing.T) {
 // A create conflict alone does not establish ownership. Check the label even
 // when the winner appears after a delay.
 func TestProvisionRefusesToAdoptAnUnownedRaceWinner(t *testing.T) {
-	var inspects int
-	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
-			inspects++
-			if inspects <= 2 {
-				w.WriteHeader(http.StatusNotFound)
-				io.WriteString(w, `{"message":"No such container"}`)
-				return
+	checkUnownedContainer(t, `{}`, true)
+}
+
+// Keep the image, workdir and ordinary network identical to a legitimate
+// sandbox. A stale Gate must not change the reason for refusal either.
+func checkUnownedContainer(t *testing.T, labels string, afterConflict bool) {
+	t.Helper()
+	s := spec()
+	for _, mode := range []string{networkMode(s.Networking), "container:foreign-gate"} {
+		t.Run(mode, func(t *testing.T) {
+			var mu sync.Mutex
+			var step int
+			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				step++
+				if afterConflict && step == 2 {
+					if r.Method != http.MethodPost || r.URL.Path != "/containers/create" {
+						t.Errorf("expected a create, got %s %s", r.Method, r.URL.Path)
+					}
+					w.WriteHeader(http.StatusConflict)
+					io.WriteString(w, `{"message":"Conflict. The container name is already in use"}`)
+					return
+				}
+				if r.Method != http.MethodGet || r.URL.Path != "/containers/"+containerName(s.SessionID)+"/json" {
+					t.Errorf("unexpected %s %s for unowned container", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if afterConflict && (step == 1 || step == 3) {
+					w.WriteHeader(http.StatusNotFound)
+					io.WriteString(w, `{"message":"No such container"}`)
+					return
+				}
+				fmt.Fprintf(w, `{"Id":"squatter","State":{"Running":%t},"Config":{"Labels":%s,"Image":%q,"WorkingDir":%q},
+					"HostConfig":{"NetworkMode":%q}}`, afterConflict, labels, s.Image, sandbox.DefaultWorkdir, mode)
+			})
+			_, err := p.Provision(t.Context(), s)
+			if err == nil || errors.Is(err, sandbox.ErrGateShapeMismatch) ||
+				!strings.Contains(err.Error(), "not this platform's sandbox") {
+				t.Errorf("err = %v, want refusal on ownership alone", err)
 			}
-			io.WriteString(w, `{"Id":"squatter","State":{"Running":true},"Config":{"Labels":{}},"HostConfig":{"NetworkMode":"container:foreign-gate"}}`)
-		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
-			w.WriteHeader(http.StatusConflict)
-			io.WriteString(w, `{"message":"Conflict. The container name is already in use"}`)
-		case strings.HasSuffix(r.URL.Path, "/start"):
-			t.Error("an unowned race winner was started")
-		default:
-			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		}
-	})
-	if _, err := p.Provision(context.Background(), spec()); err == nil ||
-		errors.Is(err, sandbox.ErrGateShapeMismatch) ||
-		!strings.Contains(err.Error(), "not this platform's sandbox") {
-		t.Errorf("err = %v, want a refusal to adopt an unowned race winner", err)
+		})
 	}
 }
 
