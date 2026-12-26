@@ -337,6 +337,8 @@ func envelopeMessage(body map[string]any) string {
 // consoleRoutePaths maps the path constants used by server.go registrations.
 // An unknown name fails the test rather than leaving a route unrequested.
 var consoleRoutePaths = map[string]string{
+	"consoleWebhooksPath":              "/api/organizations/default/proxy/v1/webhooks",
+	"consoleWebhookPath":               "/api/organizations/default/proxy/v1/webhooks/{id}",
 	"cliAuthorizePath":                 "/oauth/authorize",
 	"cliTokenPath":                     "/v1/oauth/token",
 	"consoleTokensPath":                "/api/oauth/organizations/default/environments/{id}/tokens",

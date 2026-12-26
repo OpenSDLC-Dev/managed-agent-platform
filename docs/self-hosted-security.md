@@ -1265,6 +1265,29 @@ direct requests stay keyed on transport `RemoteAddr`. Without that token,
 requests through a proxy share its peer bucket. Origin checks never trust
 forwarded host or protocol headers.
 
+#### Outcome webhooks
+
+Workspace admins can use the Console session and its CSRF token to `POST` to
+`/api/organizations/default/proxy/v1/webhooks` in the selected workspace.
+
+```json
+{"name":"Reviews","url":"https://hooks.example.com/outcomes","enabled_events":["session.outcome_evaluation_ended"]}
+```
+
+Save the returned `signing_secret` once. Configure the control plane's secrets
+cipher and allow outbound HTTPS to the public receiver on port 443. Anyone
+who can read endpoint metadata can read the URL. Keep credentials out of it.
+Verify the signature over the raw request with the SDK before processing,
+deduplicate by `webhook-id` and return a 2xx response. Fetch the session for
+details. Delivery can be duplicated, delayed or lost.
+
+Use `GET` on the collection or `/{id}` to check `state` and `disabled_reason`.
+A redirect or non-public DNS answer disables the endpoint immediately.
+Other failures allow up to three attempts per event. A failure after 24 hours
+without a successful delivery disables the endpoint. To resume, `POST`
+`{"state":"enabled"}` to `/{id}`. Disabling or deleting cancels pending
+deliveries. New and re-enabled endpoints receive only new events.
+
 #### Playground
 
 In Members, an admin can enable or withdraw Playground access for a `user`.

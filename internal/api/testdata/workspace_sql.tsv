@@ -216,5 +216,7 @@ internal/sessioncost/search.go.SettleWebTool	c763036c7cea919c	The trusted execut
 internal/store/store.go	4b095bd79385aca0	Tombstone records the session being deleted inside its checked transaction.
 internal/vaultresolve/mcprefresh.go.persistRotation	0f55443396a02d16	OAuth rotation follows a credential selected from an attached vault in the claim workspace; the update compares the prior ciphertext.
 internal/vaultresolve/mcprefresh.go.rotatedElsewhere	a28902d5308ea146	OAuth rotation follows a credential selected from an attached vault in the claim workspace; the update compares the prior ciphertext.
+internal/webhook/runner.go.claim	66427b3f52e9c044	A control plane worker leases a due delivery with its endpoint and reads the workspace from that endpoint.
+internal/webhook/runner.go.settle	6f0cf6bf2bc8204f 83ef45c4752f3818	The same transaction locks the endpoint by workspace, lease and event before rescheduling or deleting this delivery.
 internal/worktoken/worktoken.go.Authenticate	6e62c7b0c26ab747	Hash authentication resolves a machine credential and its owning session.
 internal/worktoken/worktoken.go.Mint	c84f26ed1523116d	Internal credential lifecycle is keyed by its owning session, claim or generation.

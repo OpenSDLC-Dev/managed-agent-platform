@@ -87,6 +87,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/telemetry"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/version"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/webhook"
 )
 
 var (
@@ -245,7 +246,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	if cipher == nil {
-		slog.Info("secrets cipher not configured; vault credential storage will report the absence")
+		slog.Info("secrets cipher not configured; vault credentials and webhook signing are unavailable")
 	}
 
 	// Password mode needs no IdP. Other login modes validate their verifier at
@@ -351,6 +352,11 @@ func run(ctx context.Context) error {
 	// and waiting on a loop nothing has told to stop would hang the shutdown
 	// this is here to make orderly.
 	sweepCtx, stopSweeps := context.WithCancel(ctx)
+	webhooksDone := make(chan struct{})
+	go func() {
+		defer close(webhooksDone)
+		webhook.Run(sweepCtx, pool, cipher)
+	}()
 	retentionDone := make(chan struct{})
 	go func() { defer close(retentionDone); api.StartMemoryRetention(sweepCtx, pool) }()
 	filesDone := make(chan struct{})
@@ -376,6 +382,7 @@ func run(ctx context.Context) error {
 	}
 	defer func() {
 		stopSweeps()
+		<-webhooksDone
 		<-retentionDone
 		<-filesDone
 		<-schedulerDone

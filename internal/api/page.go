@@ -88,6 +88,7 @@ const (
 	cursorThreadEvents     cursorList = "thread_events"
 	cursorVaults           cursorList = "vaults"
 	cursorVaultCredentials cursorList = "vault_credentials"
+	cursorWebhooks         cursorList = "webhooks"
 	cursorWork             cursorList = "work"
 )
 
@@ -96,7 +97,7 @@ func (list cursorList) valid() bool {
 	case cursorAgents, cursorAgentVersions, cursorDeployments, cursorDeploymentRuns, cursorDreams,
 		cursorEnvironments, cursorFiles, cursorMemories, cursorMemoryStores, cursorMemoryVersions,
 		cursorServiceAccounts, cursorSessions, cursorSessionEvents, cursorSkills, cursorSkillVersions,
-		cursorThreads, cursorThreadEvents, cursorVaults, cursorVaultCredentials, cursorWork:
+		cursorThreads, cursorThreadEvents, cursorVaults, cursorVaultCredentials, cursorWebhooks, cursorWork:
 		return true
 	default:
 		return false

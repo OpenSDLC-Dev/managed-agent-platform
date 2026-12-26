@@ -286,6 +286,13 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc(consoleProxyPath, roleGate(identity.RoleDeveloper, proxy))
 	mux.HandleFunc(consoleProxyRootPath, roleGate(identity.RoleDeveloper, proxy))
 
+	// Webhooks have a Console route only. They never enter the public /v1 mux.
+	mux.HandleFunc("POST "+consoleWebhooksPath, noStore(s.handle(identity.RoleAdmin, s.createWebhook)))
+	mux.HandleFunc("GET "+consoleWebhooksPath, noStore(s.handle(identity.RoleAdmin, s.listWebhooks)))
+	mux.HandleFunc("GET "+consoleWebhookPath, noStore(s.handle(identity.RoleAdmin, s.getWebhook)))
+	mux.HandleFunc("POST "+consoleWebhookPath, noStore(s.handle(identity.RoleAdmin, s.updateWebhook)))
+	mux.HandleFunc("DELETE "+consoleWebhookPath, noStore(s.handle(identity.RoleAdmin, s.deleteWebhook)))
+
 	// Administration surfaces require native browser sessions.
 	// Dispatch enforces cookie-only admission; each handler checks provenance too.
 	mux.HandleFunc("GET "+consoleMembersPath, noStore(s.handle(identity.RoleAdmin, s.listMembers)))
@@ -303,7 +310,7 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("GET "+consoleSessionCreatorsPath, noStore(s.handle(identity.RoleDeveloper, s.sessionCreators)))
 	mux.HandleFunc("GET "+consoleDeploymentInitiatorPath, noStore(s.handle(identity.RoleAdmin, s.getDeploymentInitiator)))
 	mux.HandleFunc("POST "+consoleDeploymentInitiatorPath, noStore(s.handle(identity.RoleAdmin, s.setDeploymentInitiator)))
-	for _, pattern := range []string{consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath} {
+	for _, pattern := range []string{consoleWebhooksPath, consoleWebhookPath, consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath} {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, errMethodNotAllowed)
 		})
