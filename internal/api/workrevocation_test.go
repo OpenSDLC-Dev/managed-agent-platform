@@ -6,10 +6,9 @@ import (
 	"testing"
 )
 
-// The October 31 cleanup recordings list work in two archived environments.
-// Two others poll after revocation. All four responses carry no-store.
-// Only the lists carry the retry header.
-// Exercise the same route before archival and keep unrelated 401s unchanged.
+// The October 31 recordings show no-store on both routes and a retry hint
+// on archived lists. The October poll recorder filtered retry headers.
+// The September 19 polls preserved them and had no hint.
 func TestRevokedKeyWorkListRetryHeader(t *testing.T) {
 	s := newTestServer(t)
 	for _, state := range []string{"active", "archived"} {
