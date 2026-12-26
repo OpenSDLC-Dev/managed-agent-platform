@@ -20,6 +20,18 @@ Cloud executor replicas for one platform share one Docker engine or one Kubernet
 
 The executor [tracks sandbox instances](../internal/executor/workspace.go) by container ID or Pod UID. It can restart a stopped container or restore a ready checkpoint. If the backend is unreachable during provisioning, the unstarted batch remains available for [reclaim](../internal/executor/workspace_test.go) on the bound backend. If neither is available after a workspace disappears, the affected threads [wait for new input](../acceptance/unknown_tool_test.go). The event log remains available. Stop all Cloud executors before applying migration 0086 and upgrade them together with the control plane.
 
+### Switching the Cloud sandbox backend
+
+Each executor needs four pool connections and two dedicated PostgreSQL sessions for the backend lock and reaper notifications. Losing the lock connection stops claims, sandbox operations and MCP file writes. Already claimed Web and MCP requests can finish under their existing leases before the replica exits. Operator shutdown still cancels all work.
+
+To replace the bound Docker engine or Kubernetes namespace, including a namespace recreated under the same name, use the [executor maintenance command](../cmd/executor/backend.go).
+
+1. Drain work and stop **all** Cloud executors sharing this database. Use an image that supports `/executor backend`. Older executors ignore these arguments and start processing work without a switch lock. Keep the target dedicated and empty of Platform sandboxes, gates and guard volumes through restart.
+2. Set the executor's `DATABASE_URL`, Helm ownership settings if applicable, and **target** sandbox configuration. Run `/executor backend status` and independently verify both IDs.
+3. Run `/executor backend switch --from CURRENT_ID --to TARGET_ID` with the two printed values. If the response is lost, check status before retrying. Start the replicas against the confirmed target.
+
+The [transaction](../internal/executor/backend_switch.go) revokes old Cloud Gate tokens and keeps ready checkpoints and published downloads. It leaves the old containers and Pods in place. Workspaces without a ready checkpoint follow the reset flow above. A switch back requires an empty target too.
+
 ## Execution flow
 
 A client message queues a model turn. The claiming brain checks the session initiator's current membership, replays the thread and commits the response. Sandbox work runs asynchronously. Approvals and results settle against the originating tool call before its thread continues. A replacement brain can read the same history. [Initiator tests](../internal/brain/initiator_test.go) · [replay order](../internal/brain/replay_order_test.go) · [out-of-order tool results](../internal/events/orderedtools_test.go)

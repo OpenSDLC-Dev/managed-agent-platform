@@ -255,6 +255,22 @@ func New(cfg Config) (*Provider, error) {
 	return &Provider{api: api, gateNetwork: gateNetwork, revoker: cfg.GateTokenRevoker}, nil
 }
 
+// CheckEmpty also counts stopped sandboxes, orphan gates and attached
+// guards, even when their session label is empty.
+func (p *Provider) CheckEmpty(ctx context.Context) error {
+	containers, err := p.api.listContainers(ctx, sessionLabel)
+	if err != nil {
+		return err
+	}
+	if len(containers) != 0 {
+		return errors.New("docker: target has Platform sandbox or gate containers")
+	}
+	if containers == nil {
+		return errors.New("docker: missing target container inventory")
+	}
+	return p.api.checkNoGuards(ctx)
+}
+
 // Owned finds sessions through their containers or a guard volume left after
 // both containers disappeared. A failed volume release remains discoverable.
 func (p *Provider) Owned(ctx context.Context) ([]domain.ID, error) {

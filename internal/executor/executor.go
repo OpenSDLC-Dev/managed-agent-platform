@@ -289,6 +289,9 @@ type Executor struct {
 	log      *events.Log
 	queue    *queue.Queue
 	provider sandbox.Provider
+	// Only set on the run-local copy. A remote MCP call can finish without
+	// its optional spill, but that write needs the same fence as tool_exec.
+	onBackendStop func(context.CancelFunc) func() bool
 	// blobs sources skill archives for materialization; nil (a storage-less
 	// deploy) skips materialization with a log line, never a fault.
 	blobs blob.Store
@@ -347,36 +350,55 @@ func New(pool *pgxpool.Pool, log *events.Log, q *queue.Queue, provider sandbox.P
 const sessionSlots = 2
 
 // MinPoolConns reserves a session lock per execution slot, one for
-// the reaper and a connection for lease renewal. LISTEN is outside the pool.
+// the reaper and a connection for lease renewal. LISTEN and the backend
+// lock each use a dedicated session outside the pool.
 const MinPoolConns = sessionSlots + 2
 
 // Run drains in-flight work before releasing the provider and pool to its caller.
 func (e *Executor) Run(ctx context.Context) error {
-	id, err := e.bindBackend(ctx)
+	work, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	release, err := e.holdBackend(work, stop)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
 		return err
 	}
-	work, stop := context.WithCancelCause(ctx)
-	defer stop(nil)
+	defer release()
+	id, err := e.bindBackend(work)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if cause := context.Cause(work); cause != nil {
+			return cause
+		}
+		return err
+	}
 	// Keep the binding local to this run. A subsequent startup must bind again.
 	bound := *e
 	bound.provider = &boundBackend{target: e.provider, id: id, stop: stop}
-	err = bound.runBound(work)
+	bound.onBackendStop = func(cancel context.CancelFunc) func() bool {
+		unregister := context.AfterFunc(work, cancel)
+		if work.Err() != nil {
+			cancel()
+		}
+		return unregister
+	}
+	err = bound.runBound(work, ctx)
 	if cause := context.Cause(work); cause != nil && ctx.Err() == nil {
 		return cause
 	}
 	return err
 }
 
-func (e *Executor) runBound(ctx context.Context) error {
+func (e *Executor) runBound(ctx, parent context.Context) error {
 	// The reaper rides Run's lifetime: the derived cancel stops it when Run
 	// returns for any reason, not only a cancelled caller, and Run waits for
 	// it — a caller that closes the pool after Run must not race a reap pass
 	// still in flight. Caller cancellation and a failed backend check both
-	// stop the claim loop and cancel in-flight operations.
+	// stop the claim loop and cancel in-flight sandbox operations.
 	if e.cfg.SandboxIdleTTL > 0 && e.blobs == nil {
 		slog.Warn("idle-TTL sandbox reaping disabled: no object store configured to hold checkpoints")
 	}
@@ -388,10 +410,18 @@ func (e *Executor) runBound(ctx context.Context) error {
 	// shutdown just as a reap pass would.
 	listenDone := make(chan struct{})
 	go func() { defer close(listenDone); e.listenReapKicks(runCtx) }()
+	// An isolated loss of the dedicated lock must not discard a paid
+	// Web result or turn a remote MCP operation into an unknown outcome.
+	// Drain only already claimed requests, under the caller and queue leases.
+	requests, stopRequests := context.WithCancel(parent)
+	defer stopRequests()
 	busy := make(map[string]bool, sessionSlots)
 	done := make(chan string, sessionSlots)
 	defer func() {
 		cancel()
+		if !errors.Is(context.Cause(ctx), errBackendLockLost) {
+			stopRequests()
+		}
 		for len(busy) > 0 {
 			delete(busy, <-done)
 		}
@@ -413,7 +443,11 @@ func (e *Executor) runBound(ctx context.Context) error {
 				sid := item.SessionID.String()
 				busy[sid] = true
 				go func() {
-					e.runItem(runCtx, item)
+					itemCtx := runCtx
+					if item.Kind == queue.WebExec || item.Kind == queue.MCPExec {
+						itemCtx = requests
+					}
+					e.runItem(itemCtx, item)
 					done <- sid
 				}()
 				continue

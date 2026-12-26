@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +12,27 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/backend"
 )
+
+func TestBackendCommandRequiresExplicitSwitch(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	for _, s := range []string{
+		"", "status", "backend", "backend status extra", "backend switch",
+		"backend switch --from old", "backend switch --to new",
+		"backend switch --from old --from new", "backend switch --from old --to old",
+		"backend switch --from old --to new --force", "backend switch --from  --to new",
+	} {
+		var out bytes.Buffer
+		if err := backendCommand(t.Context(), strings.Split(s, " "), &out); !errors.Is(err, errBackendUsage) || out.Len() != 0 {
+			t.Errorf("invalid %q returned %q, %v", s, out.String(), err)
+		}
+	}
+	for _, s := range []string{"backend status", "backend switch --from docker:old --to k8s:boxes:new"} {
+		var out bytes.Buffer
+		if err := backendCommand(t.Context(), strings.Fields(s), &out); err == nil || !strings.Contains(err.Error(), "DATABASE_URL is required") || out.Len() != 0 {
+			t.Errorf("%q did not require a database: %q, %v", s, out.String(), err)
+		}
+	}
+}
 
 // The third allowed-hosts list goes through the front end the two API lists
 // share, and alone still converts a Unicode name to its A-label (plan 43, #609).

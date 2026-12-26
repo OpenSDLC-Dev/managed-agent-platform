@@ -243,7 +243,8 @@ paths on different hosts can refer to different engines.
 Before upgrading, stop all older executors and keep them stopped on rollback.
 Preserve the original engine while reusing the database. A failed identity
 check stops the executor at startup, before polling or before sandbox access.
-Changing daemons does not update the binding.
+To move to an empty daemon, stop all executors and follow the
+[offline switch procedure](../../docs/ARCHITECTURE.md#switching-the-cloud-sandbox-backend).
 
 The executor runs each session's tools in a per-session sandbox container. Under
 compose it uses the **docker** backend and mounts the host Docker socket

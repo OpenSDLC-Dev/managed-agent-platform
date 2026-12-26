@@ -12,10 +12,20 @@ import (
 
 var helmSharedID = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
 
+// CheckExistingBinding checks the same deployment boundary as migration
+// without claiming a database or changing its sharing policy. Hold the
+// migration lock until the maintenance transaction has finished.
+func CheckExistingBinding(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, migrateLockID); err != nil {
+		return fmt.Errorf("lock database binding: %w", err)
+	}
+	return checkDatabaseBinding(ctx, tx, false)
+}
+
 // The first successful external Helm migration owns this database. The
 // advisory lock serializes the first claim with all other migrations. Use
 // one database-wide marker even if two DSNs specify different search paths.
-func checkDatabaseBinding(ctx context.Context, tx pgx.Tx) error {
+func checkDatabaseBinding(ctx context.Context, tx pgx.Tx, migrate bool) error {
 	release := os.Getenv("DATABASE_HELM_RELEASE")
 	shared := os.Getenv("DATABASE_HELM_SHARED_ID")
 	if shared != "" && (release == "" || !helmSharedID.MatchString(shared)) {
@@ -35,6 +45,9 @@ func checkDatabaseBinding(ctx context.Context, tx pgx.Tx) error {
 	if !bound {
 		if release == "" {
 			return nil
+		}
+		if !migrate {
+			return errors.New("database has no binding for this Helm release")
 		}
 		if _, err := tx.Exec(ctx, `CREATE TABLE public.map_helm_binding (
 			singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
@@ -62,6 +75,9 @@ func checkDatabaseBinding(ctx context.Context, tx pgx.Tx) error {
 	}
 	// Only the original release can opt an existing private binding into sharing.
 	if shared != "" {
+		if !migrate {
+			return errors.New("database is not configured for shared Helm access")
+		}
 		_, err := tx.Exec(ctx, `UPDATE public.map_helm_binding SET shared_id=$1 WHERE singleton`, shared)
 		return err
 	}

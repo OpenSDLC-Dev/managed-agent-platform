@@ -61,6 +61,18 @@ func HashToken(token string) string {
 const revokeSQL = `UPDATE session_gate_tokens SET revoked_at = now()
 	 WHERE session_id = $1 AND revoked_at IS NULL`
 
+// RevokeCloud retires the old backend's gates in the same transaction as
+// a switch. Wait for any final token writes before taking the UPDATE snapshot.
+func RevokeCloud(ctx context.Context, tx pgx.Tx) (int64, error) {
+	if _, err := tx.Exec(ctx, `LOCK TABLE session_gate_tokens IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE session_gate_tokens t SET revoked_at=clock_timestamp()
+        FROM sessions s JOIN environments e ON e.workspace_id=s.workspace_id AND e.id=s.environment_id
+        WHERE s.id=t.session_id AND e.kind='cloud' AND t.revoked_at IS NULL`)
+	return tag.RowsAffected(), err
+}
+
 type transactionStarter interface {
 	Begin(context.Context) (pgx.Tx, error)
 }

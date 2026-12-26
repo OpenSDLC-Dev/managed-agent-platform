@@ -192,7 +192,9 @@ namespace. Its Role permits Pod management and exec only in the sandbox
 namespace and lets it read that namespace's UID by name. Every executor
 replica checks the same UID at startup, before polling for work and before
 provisioning or reaping. A failed check stops the executor. Recreating a namespace
-changes its UID even if the name stays the same.
+changes its UID even if the name stays the same. To reconnect the database to
+an empty replacement, follow the [offline backend switch](../../../docs/ARCHITECTURE.md#switching-the-cloud-sandbox-backend)
+with the new release's executor settings and ServiceAccount.
 
 **Before the first executor starts**, decide whether the database will
 outlive the release. Helm needs permission to manage the default namespace.
@@ -226,10 +228,11 @@ the command and annotation in the rollback revision and live workloads.
 If the database is still unbound and sandboxes share the platform namespace,
 choose a dedicated namespace in the values file. Existing Pods do not move.
 
-**After binding**, keep the original namespace object. Draining sessions
-does not clear the binding. Changing the target can delete the old namespace,
-and a new UID prevents executor startup even after a rollback. This version
-has no command to change the binding.
+**After binding**, draining sessions, upgrading or rolling back leaves the
+binding in place. A chart change can delete the old namespace. Recreating
+it gives it a new UID and blocks startup. To move to an empty namespace,
+stop all executors and follow the [offline switch procedure](../../../docs/ARCHITECTURE.md#switching-the-cloud-sandbox-backend)
+with an executor image that supports `/executor backend switch`.
 
 ## The model gateway (`modelgateway.enabled`)
 
@@ -306,7 +309,7 @@ that support the binding. Use the previous working values plus
 `--set-string externalDatabase.sharedId="$SHARED_ID"`, with the exact ID from
 the sharing upgrade. Wait for the owner to become ready before starting
 other releases. Restoring the sharing ID leaves the sandbox binding intact.
-The executor still requires the original namespace object.
+The executor still requires the currently bound namespace UID.
 
 Run `controlplane -import-anthropic-skills` with the same database settings
 as the release. Outside its pods, pass `DATABASE_HELM_RELEASE=namespace/name`

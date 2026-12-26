@@ -104,6 +104,13 @@ func (s *mcpSpiller) write(ctx context.Context, id domain.ID, content []mcp.Cont
 	}
 	ctx, cancel := context.WithTimeout(ctx, spillTimeout)
 	defer cancel()
+	if s.exec.onBackendStop != nil {
+		unregister := s.exec.onBackendStop(cancel)
+		defer unregister()
+		if ctx.Err() != nil {
+			return ""
+		}
+	}
 	sb := s.sandbox(ctx)
 	if sb == nil {
 		return ""

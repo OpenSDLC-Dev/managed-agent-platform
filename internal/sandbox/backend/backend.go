@@ -5,6 +5,7 @@
 package backend
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -62,8 +63,15 @@ type Config struct {
 	K8sImagePullSecrets string
 }
 
+// Provider includes an inventory check for an offline backend switch.
+// Owned only returns sessions the reaper can identify and safely clean up.
+type Provider interface {
+	sandbox.Provider
+	CheckEmpty(context.Context) error
+}
+
 // New builds the named sandbox provider, or an error naming the accepted set.
-func New(cfg Config) (sandbox.Provider, error) {
+func New(cfg Config) (Provider, error) {
 	switch cfg.Backend {
 	case "", "docker":
 		return docker.New(docker.Config{
