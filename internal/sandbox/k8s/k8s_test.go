@@ -349,6 +349,12 @@ func TestK8sLimitedNetworkingFailsClosedWhenFlushNoOps(t *testing.T) {
 // store), and stands in for the controlplane + egress origin on one host
 // listener the gate sidecar can reach from a pod.
 func k8sGateFixture(t *testing.T, mode domain.NetworkingType) sandboxtest.GateFixture {
+	t.Helper()
+	return gateFixture(t, mode)
+}
+
+func gateFixture(t testing.TB, mode domain.NetworkingType) sandboxtest.GateFixture {
+	t.Helper()
 	image := sandboxtest.BuildGateImage(t)
 	kubeCtx := sandboxtest.KubeContext(t)
 	// On kind, the pods run this run's own image of the gate: the suite's
@@ -394,7 +400,7 @@ func k8sGateFixture(t *testing.T, mode domain.NetworkingType) sandboxtest.GateFi
 // the host through it), else host.docker.internal. MAP_K8S_HOST_ADDR overrides
 // all three for anything else; on Desktop the delegated fixture honours its own
 // MAP_DOCKER_HOST_ADDR too, MAP_K8S_HOST_ADDR winning when both are set.
-func k8sHostAddr(t *testing.T, kubeCtx string) string {
+func k8sHostAddr(t testing.TB, kubeCtx string) string {
 	t.Helper()
 	if addr := os.Getenv("MAP_K8S_HOST_ADDR"); addr != "" {
 		return addr
