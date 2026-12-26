@@ -64,8 +64,8 @@ func newServer(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher) *ser
 // Option is an optional handler setting or collaborator.
 type Option func(*server)
 
-// WithLogin installs native browser login. Existing private credentials remain
-// available until their planned removal; public /v1 never accepts a cookie.
+// WithLogin installs browser login for private requests. Public /v1
+// routes do not accept browser cookies as credentials.
 func WithLogin(manager *login.Manager, rp *identity.RelyingParty) Option {
 	return func(s *server) {
 		s.login, s.rp = manager, rp
@@ -234,16 +234,9 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("POST /v1/dreams/{id}/archive", s.handle(identity.RoleDeveloper, s.archiveDream))
 	mux.HandleFunc("POST /v1/dreams/{id}/cancel", s.handle(identity.RoleDeveloper, s.cancelDream))
 
-	// Existing environment-key management routes mirror the reference console's
-	// private paths. During rollout they retain management-key and IdP lanes
-	// beside native cookies (loginauth.go); this is not every private route's
-	// admission policy. Issuing a worker credential is the credential surface
-	// the reference gates behind console roles, and the whole SECTION is gated —
-	// list included — because knowing which hosts hold keys, and their names, is
-	// itself the inventory an attacker would want. `admin` rather than
-	// `developer` is a local judgment recorded as INFERRED in docs/DIVERGENCES.md:
-	// the reference's Developer role can manage API keys, so a future recording
-	// may justify relaxing this.
+	// Require the same workspace admin authority for listing host names,
+	// issuing credentials and revoking them. dispatchLoginAuth selects
+	// the Console session before these handlers run.
 	mux.HandleFunc("POST "+consoleTokensPath, noStore(s.handle(identity.RoleAdmin, s.createEnvironmentKey)))
 	mux.HandleFunc("GET "+consoleTokensPath, s.handle(identity.RoleAdmin, s.listEnvironmentKeys))
 	mux.HandleFunc("POST "+consoleRevokePath, s.handleNoContent(identity.RoleAdmin, s.revokeEnvironmentKey))

@@ -21,15 +21,9 @@ import (
 // CLI's /v1 wire. Their paths mirror the reference console's private API;
 // docs/DIVERGENCES.md records departures and the newer private extensions.
 //
-// Human callers require admin. These existing routes retain management-key and
-// IdP credentials beside native cookies during rollout. dispatchLoginAuth picks
-// cookie admission before dispatchAuth's explicit console management arm. Their
-// paths never enter a worker or gate lane. New private routes must declare their
-// own admission policy rather than inherit these legacy credentials.
-//
-// Legacy console installs hold the management key server-side. A single key
-// cannot distinguish the console from another caller; native cookies do not
-// remove that authority from these existing routes in this slice.
+// The Console requires a workspace admin session, including for the
+// listing. See requireCookie for workspace selection and CSRF checks.
+// Fleet issuance uses its own scoped route in fleet.go.
 
 // The two console-API path patterns, mirrored segment-for-segment from the
 // reference console's private API as observed on 2026-08-10 (docs/plan/30).

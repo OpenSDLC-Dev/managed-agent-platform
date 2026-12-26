@@ -873,55 +873,42 @@ keys to remove their guessable values and missing expiry, not to enable SSO.
 
 What you own:
 
-- **Provisioning.** Treat key creation as a privileged, audited operation. The
-  operator surface is the console API — off the `/v1` wire, under
-  `/api/oauth/organizations/default/environments/{environment_id}/tokens`, and
-  authenticated with a native admin browser session. API keys are refused here.
-  The managed-agent-console drives it from an environment's page, so a key is
-  generated, shown once and copied without anyone touching the control-plane
-  database; a headless operator calls it directly:
+- **Manual provisioning.** Sign in to the Console as an administrator of
+  the target workspace. Select that workspace, open the self-hosted
+  environment and generate a named key. Copy the `access_token` once
+  into the Worker's secret store. For automated issuance, use a fleet
+  rule as described below.
 
-  ```sh
-  # issue — the access_token is the only copy that will ever exist
-  curl -sX POST "$CONTROLPLANE/api/oauth/organizations/default/environments/$ENV/tokens" \
-    -H "x-api-key: $MANAGEMENT_KEY" -H 'content-type: application/json' \
-    -d '{"name":"build-host-1"}'
-  # list (never shows a secret) and revoke one host's key
-  curl -s "$CONTROLPLANE/api/oauth/organizations/default/environments/$ENV/tokens" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  curl -sX POST "$CONTROLPLANE/api/oauth/organizations/default/environments/$ENV/tokens/$KEY_ID/revoke" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  ```
+  The private Console API uses
+  `/api/oauth/organizations/default/environments/{environment_id}/tokens`.
+  It requires the browser session cookie. Omit `x-api-key` and
+  `Authorization`, even with a valid session. When several workspaces
+  are available, send the selected workspace ID in `X-Workspace-Id`.
+  Both POST requests require the configured `Origin` and the session's
+  `X-CSRF-Token`.
 
-  An administrator can manually issue a key even for a `cloud` or archived
-  environment. A `cloud` environment's key has nothing to do: the
-  platform's own executor runs that environment's work in-process, so the work
-  API refuses the key's poll (400) and work listing (404) and answers its stats
-  with zeros, and that environment's sessions, their events and event stream,
-  and the files they mount refuse it with one 404. It still reads the skills,
-  which are workspace-global, as the reference's does. So there is no reason
-  to issue one, and the console neither offers it nor shows a `cloud`
-  environment's keys: revoking one is API-only.
+  | Request relative to the environment | Result |
+  | --- | --- |
+  | `POST /tokens` with `{"name":"build-host-1"}` | Returns `access_token` and `expires_in` once |
+  | `GET /tokens` | Lists IDs, names and timestamps of unrevoked keys without secrets |
+  | `POST /tokens/{token_id}/revoke` | Revokes that key and returns 204 |
 
-  ```sh
-  curl -s "$CONTROLPLANE/api/oauth/organizations/default/environments/$CLOUD_ENV/tokens" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  curl -sX POST "$CONTROLPLANE/api/oauth/organizations/default/environments/$CLOUD_ENV/tokens/$KEY_ID/revoke" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  ```
+  Use these same private endpoints to list and revoke keys for a `cloud`
+  environment. The Console UI hides them. The private API permits manual
+  issuance even for Cloud and archived environments. A Cloud key can
+  read workspace skills but cannot poll, list work or access Cloud
+  sessions, events and mounted files. Work statistics return zero counts.
 
-  A manually issued key for an archived `self_hosted` environment retains
-  polling and access to sessions, files and skills. This lets the worker
-  drain queued work. Archiving revokes fleet keys for that environment.
-  Keep the administrator's management key on the server.
+  A manual key for an archived `self_hosted` environment still permits
+  polling and access to sessions, files and skills so workers can drain
+  queued work. Archiving an environment revokes its fleet keys.
 - **Manual rotation.** Rotate each host's key before the one-year expiry
   and immediately on suspected compromise. Issue a replacement, restart
   the worker with its new `ANTHROPIC_ENVIRONMENT_KEY` and revoke the old
   key. Other workers can keep running.
-- **Transport secrecy.** The key travels as a Bearer token — terminate TLS in
-  front of the control plane, and keep the value out of images, logs, and shell
-  history. (The management `x-api-key` is hashed at rest the same way, and has a
-  lifecycle of its own — §10 below.)
+- **Transport secrecy.** Use TLS. Keep the Worker key out of images, logs
+  and shell history. Keep administrator cookies and CSRF tokens in the
+  browser.
 
 #### Workload identity for service accounts
 
@@ -1746,7 +1733,7 @@ What you own:
   still unconfirmed. The four private key routes require developer, while workspace
   reads, environment-key administration and Memory redaction retain admin.
   An admin cookie may name an active service account, never another human.
-  All issuance and mutations require the browser session; API keys cannot authorize them.
+  Issuing and updating management API keys requires a browser session.
 - **Withdrawal during a key mutation.** The body is read before any authority
   lock. The transaction then locks principals, rechecks current human authority
   and any selected browser session, and holds these locks through commit.
