@@ -58,6 +58,15 @@ func measureProvision(b *testing.B, spec sandbox.Spec) (time.Duration, time.Dura
 	if _, err := p.ExistingInstanceID(ctx, spec.SessionID); !errors.Is(err, sandbox.ErrNotFound) {
 		b.Fatalf("fresh session already present or lookup failed: %v", err)
 	}
+	// Retire the fresh session even when creation succeeded but the
+	// reply was lost. Wait for deletion outside the measured interval.
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		if err := p.Reap(cleanup, spec.SessionID); err != nil {
+			b.Error(err)
+		}
+	}()
 	b.StartTimer()
 	start := time.Now()
 	first, err := p.Provision(ctx, spec)
@@ -66,13 +75,6 @@ func measureProvision(b *testing.B, spec sandbox.Spec) (time.Duration, time.Dura
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
-		defer stop()
-		if err := first.Destroy(cleanup); err != nil {
-			b.Error(err)
-		}
-	}()
 	const file = "/workspace/provision-marker"
 	if err := first.WriteFile(ctx, file, []byte(spec.SessionID)); err != nil {
 		b.Fatal(err)
