@@ -938,6 +938,9 @@ for item operations. Send `{"enabled":false}` to disable an issuer or rule.
 
 1. Create a `federation_issuers` entry, for example
    `{"name":"build","issuer_url":"https://id.example.org"}`.
+   The issuer's `max_jwt_lifetime_seconds` limits the incoming assertion's
+   `exp - iat` to 3600 seconds by default (range 1–176400). A two-hour
+   assertion exceeds that default even if you exchange it immediately.
    Discovery uses the issuer's published keys. Alternatively set `jwks.type`
    to `explicit_url` with `url`, or `inline` with public `keys`. Fetches use
    public DNS names on HTTPS port 443. A custom `ca_cert_pem` replaces system
@@ -959,7 +962,8 @@ for item operations. Send `{"enabled":false}` to disable an issuer or rule.
 
    Every condition must match. A trailing `*` selects a prefix. Other subjects
    match exactly. An update replaces each supplied `match`, `target` or `jwks`
-   object in full. Set `token_lifetime_seconds` to 60–86400 (default 3600).
+   object in full. The rule's `token_lifetime_seconds` sets the lifetime of
+   the issued access token in seconds (range 60–86400, default 3600).
 3. Configure the [SDK or CLI](https://platform.claude.com/docs/en/manage-claude/wif-reference)
    with the installation base URL, `ANTHROPIC_ORGANIZATION_ID` set to the
    organization UUID from CLI login (`OrganizationID` in
@@ -979,8 +983,11 @@ for item operations. Send `{"enabled":false}` to disable an issuer or rule.
 
 For fleet issuance send `POST /v1/organizations/environments/{id}/tokens`
 with the workload Bearer and `{"name":"runner-1"}`. Provision the Worker
-with the returned `access_token`, then rotate and restart it before
-`expires_in` elapses. The workload token itself cannot run Worker operations.
+with the returned `access_token`. Every key issued with the same workload
+token expires when that token expires. Before the key's `expires_in` elapses,
+exchange a fresh assertion for a new workload token, use that token to issue
+a replacement key and restart the Worker with the replacement. The workload
+token itself cannot run Worker operations.
 Editing the issuer or rule, or losing the required role, permanently
 invalidates the affected tokens and fleet keys. After restoring a grant,
 exchange a fresh assertion and replace those keys. Manually issued keys
