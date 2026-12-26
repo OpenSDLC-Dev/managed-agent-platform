@@ -132,6 +132,7 @@ internal/events/toolflow.go.toolAnswer	cc3e004b01792167	Internal event-log opera
 internal/events/toolflow.go.toolUsesByID	5cbc6b7d74b081aa	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/toolflow.go.unconfirmedAskEvents	de55cbc3bfb96280	Internal event-log operation for the authorized session or its locked worker claim.
 internal/events/usage.go.writeSessionClock	acb74d4f3cc3f6ac	Internal event-log operation for the authorized session or its locked worker claim.
+internal/executor/backend_switch.go.SwitchBackend	35e05987c82225e4	An offline installation switch under the exclusive backend lock invalidates only Cloud instances joined by workspace and session without a ready checkpoint.
 internal/executor/checkpoint.go.captureCheckpoint	19a0e8064e462ffd	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/drain.go.settleDrain	c33104a1158159c6	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/executor.go.sessionForRun	15429254c2597fdc b1fc66d84793ef49 bbe4455f6d75de33	The executor claim fixes the session and environment for its output, events and resource credentials.
@@ -155,6 +156,7 @@ internal/executor/webprovenance.go.webFetchSource	a1647fe051bfb062	The executor 
 internal/gatetoken/gatetoken.go	de9e56d9587e6c8c	Internal credential lifecycle is keyed by its owning session, claim or generation.
 internal/gatetoken/gatetoken.go.Authenticate	d46064bfca1836e8	Hash authentication resolves a machine credential and its owning session.
 internal/gatetoken/gatetoken.go.Ensure	8dba0cd9f68d098f ffd832f541cdf55b	Internal credential lifecycle is keyed by its owning session, claim or generation.
+internal/gatetoken/gatetoken.go.RevokeCloud	7ac0856b156d5242	The offline switch retires Cloud tokens across the bound installation by joining each owning session to the environment in its workspace.
 internal/gatetoken/gatetoken.go.RevokeIfCurrent	38ec8c99af7127e4	Internal credential lifecycle is keyed by its owning session, claim or generation.
 internal/inferencetoken/inferencetoken.go.Authenticate	51119148b640deef	The token hash and live claim derive the session and its registered workspace.
 internal/inferencetoken/inferencetoken.go.Mint	d1e856ed76d5c8fa	Internal credential lifecycle is keyed by its owning session, claim or generation.
