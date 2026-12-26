@@ -263,6 +263,23 @@ type volumeInfo struct {
 	Labels map[string]string
 }
 
+func (c *apiClient) checkNoGuards(ctx context.Context) error {
+	var out struct {
+		Volumes  []volumeInfo
+		Warnings []string
+	}
+	if err := c.filteredList(ctx, "/volumes", url.Values{}, map[string][]string{"label": {guardSessionLabel}}, &out); err != nil {
+		return err
+	}
+	if out.Volumes == nil || len(out.Warnings) != 0 {
+		return errors.New("docker: target volume inventory is incomplete")
+	}
+	if len(out.Volumes) != 0 {
+		return errors.New("docker: target has Platform guard volumes")
+	}
+	return nil
+}
+
 func (c *apiClient) listUnusedGuards(ctx context.Context, label string) ([]volumeInfo, error) {
 	var out struct{ Volumes []volumeInfo }
 	err := c.filteredList(ctx, "/volumes", url.Values{},

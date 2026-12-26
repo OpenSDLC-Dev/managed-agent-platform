@@ -347,20 +347,32 @@ func New(pool *pgxpool.Pool, log *events.Log, q *queue.Queue, provider sandbox.P
 const sessionSlots = 2
 
 // MinPoolConns reserves a session lock per execution slot, one for
-// the reaper and a connection for lease renewal. LISTEN is outside the pool.
+// the reaper and a connection for lease renewal. LISTEN and the backend
+// lock each use a dedicated session outside the pool.
 const MinPoolConns = sessionSlots + 2
 
 // Run drains in-flight work before releasing the provider and pool to its caller.
 func (e *Executor) Run(ctx context.Context) error {
-	id, err := e.bindBackend(ctx)
+	work, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	release, err := e.holdBackend(work, stop)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
 		return err
 	}
-	work, stop := context.WithCancelCause(ctx)
-	defer stop(nil)
+	defer release()
+	id, err := e.bindBackend(work)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if cause := context.Cause(work); cause != nil {
+			return cause
+		}
+		return err
+	}
 	// Keep the binding local to this run. A subsequent startup must bind again.
 	bound := *e
 	bound.provider = &boundBackend{target: e.provider, id: id, stop: stop}

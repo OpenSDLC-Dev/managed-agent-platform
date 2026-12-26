@@ -396,6 +396,19 @@ func adoptable(pod *corev1.Pod, spec sandbox.Spec, workdir string) error {
 	return nil
 }
 
+// CheckEmpty includes terminating pods and pods with an empty session label.
+func (p *Provider) CheckEmpty(ctx context.Context) error {
+	pods, err := p.client.cs.CoreV1().Pods(p.client.namespace).List(ctx,
+		metav1.ListOptions{LabelSelector: sessionLabel, Limit: 1})
+	if err != nil {
+		return fmt.Errorf("k8s: check target namespace: %w", err)
+	}
+	if len(pods.Items) != 0 || pods.Continue != "" {
+		return errors.New("k8s: target namespace has Platform sandbox pods")
+	}
+	return nil
+}
+
 // Owned lists the distinct session ids of every pod in this namespace carrying
 // the ownership label — the gate rides inside the sandbox pod here, so one pod
 // is a session's entire holding.

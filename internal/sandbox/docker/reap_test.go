@@ -34,6 +34,53 @@ func summaryJSON(id, name string, sid domain.ID) string {
 	return fmt.Sprintf(`{"Id":%q,"Names":[%q],"Labels":{%q:%q}}`, id, "/"+name, sessionLabel, string(sid))
 }
 
+func TestCheckEmptyIncludesAllPlatformHoldings(t *testing.T) {
+	const empty = `{"Volumes":[],"Warnings":null}`
+	for _, tc := range []struct {
+		name, containers, volumes string
+		ok                        bool
+	}{
+		{"empty", "[]", empty, true},
+		{"stopped", "[" + summaryJSON("c", "map-sesn_old", "sesn_old") + "]", empty, false},
+		{"orphan gate", "[" + summaryJSON("g", "map-gate", "") + "]", empty, false},
+		{"guard", "[]", `{"Volumes":[{"Name":"guard"}]}`, false},
+		{"partial", "[]", `{"Volumes":[],"Warnings":["driver down"]}`, false},
+		{"missing volumes", "[]", `{}`, false},
+		{"missing containers", "null", empty, false},
+		{"list error", "[]", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				var filter map[string][]string
+				if r.Method != http.MethodGet || json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filter) != nil || len(filter) != 1 {
+					t.Errorf("unexpected inventory request: %s %s", r.Method, r.URL)
+				}
+				switch r.URL.Path {
+				case "/containers/json":
+					if r.URL.Query().Get("all") != "1" || !slices.Equal(filter["label"], []string{sessionLabel}) {
+						t.Errorf("containers filter: %s", r.URL)
+					}
+					io.WriteString(w, tc.containers)
+				case "/volumes":
+					if !slices.Equal(filter["label"], []string{guardSessionLabel}) {
+						t.Errorf("volume filter: %s", r.URL)
+					}
+					if tc.volumes == "" {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					io.WriteString(w, tc.volumes)
+				default:
+					t.Errorf("unexpected inventory path: %s", r.URL)
+				}
+			})
+			if err := p.CheckEmpty(t.Context()); (err == nil) != tc.ok {
+				t.Fatalf("empty=%t: %v", tc.ok, err)
+			}
+		})
+	}
+}
+
 func TestReapRetriesAnOrphanedGuardAfterBothContainersDisappear(t *testing.T) {
 	sid := domain.ID("sesn_oldguard")
 	exists, deletes := true, 0

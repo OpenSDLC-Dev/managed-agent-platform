@@ -57,6 +57,36 @@ func readyPod(sid domain.ID) *corev1.Pod {
 		sandbox.Spec{SessionID: sid, Image: "img"})
 }
 
+func TestCheckEmptyIncludesTerminatingPods(t *testing.T) {
+	other := readyPod("sesn_other")
+	other.Namespace = "other"
+	foreign := readyPod("sesn_foreign")
+	foreign.Namespace = "default"
+	delete(foreign.Labels, sessionLabel)
+	if err := fakeProvider(other, foreign).CheckEmpty(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	pod := readyPod("sesn_old")
+	pod.Namespace = "default"
+	if err := fakeProvider(pod).CheckEmpty(t.Context()); err == nil {
+		t.Fatal("accepted occupied namespace")
+	}
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	pod.Labels[sessionLabel] = ""
+	if err := fakeProvider(pod).CheckEmpty(t.Context()); err == nil {
+		t.Fatal("ignored terminating pod with empty label")
+	}
+	p := fakeProvider()
+	offline := errors.New("cannot list pods")
+	p.client.cs.(*fake.Clientset).PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, offline
+	})
+	if err := p.CheckEmpty(t.Context()); !errors.Is(err, offline) {
+		t.Fatalf("ignored inventory error: %v", err)
+	}
+}
+
 func TestPodNameSanitizesSessionID(t *testing.T) {
 	if got := podName(domain.ID("sesn_ABC123")); got != "map-sesn-abc123" {
 		t.Errorf("podName = %q, want map-sesn-abc123 (one '_' → '-', lowercased)", got)

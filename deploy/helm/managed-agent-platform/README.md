@@ -192,7 +192,9 @@ namespace. Its Role permits Pod management and exec only in the sandbox
 namespace and lets it read that namespace's UID by name. Every executor
 replica checks the same UID at startup, before polling for work and before
 provisioning or reaping. A failed check stops the executor. Recreating a namespace
-changes its UID even if the name stays the same.
+changes its UID even if the name stays the same. To reconnect the database to
+an empty replacement, follow the [offline backend switch](../../../docs/ARCHITECTURE.md#switching-the-cloud-sandbox-backend)
+with the new release's executor settings and ServiceAccount.
 
 **Before the first executor starts**, decide whether the database will
 outlive the release. Helm needs permission to manage the default namespace.

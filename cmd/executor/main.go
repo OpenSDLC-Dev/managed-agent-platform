@@ -3,14 +3,14 @@
 // inside per-session Docker containers, and appends the agent.tool_result
 // events the brain resumes on. It collects cloud session outputs for idle
 // and grading harvests. Its web and MCP drivers serve both environment kinds.
-// Disposable "hands" — run as many as needed; a container dying is one
-// tool-call error, not a lost session.
+// Replicas share one sandbox backend. For an offline replacement use
+// executor backend status and executor backend switch --from CURRENT_ID --to TARGET_ID.
 // Configuration is environment-driven:
 //
 //	DATABASE_URL             Postgres DSN (required; same database as the
 //	                         controlplane and brain). Allow at least 4 pool
-//	                         connections plus one dedicated connection for
-//	                         the reap listener per executor.
+//	                         connections plus two dedicated sessions for
+//	                         the reap listener and backend lock per executor.
 //	EXECUTOR_IMAGE           sandbox base image (default "debian:stable-slim")
 //	EXECUTOR_WORKDIR         working directory inside the sandbox (default
 //	                         "/workspace")
@@ -188,7 +188,12 @@ func main() {
 		ServiceName: "executor",
 		Endpoint:    os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
 		Insecure:    os.Getenv("OTEL_EXPORTER_OTLP_INSECURE") == "true",
-	}, run) {
+	}, func(ctx context.Context) error {
+		if len(os.Args) > 1 {
+			return backendCommand(ctx, os.Args[1:], os.Stdout)
+		}
+		return run(ctx)
+	}) {
 		os.Exit(1)
 	}
 }
@@ -215,6 +220,37 @@ func checkGateNetwork(ctx context.Context, provider sandbox.Provider) error {
 		return fmt.Errorf("SANDBOX_DOCKER_GATE_NETWORK: %w", err)
 	}
 	return nil
+}
+
+func sandboxProvider(ctx context.Context, revoker sandbox.GateTokenRevoker) (backend.Provider, error) {
+	sandboxStallTimeout, err := sandbox.ParseStallTimeout("SANDBOX_STALL_TIMEOUT", os.Getenv("SANDBOX_STALL_TIMEOUT"))
+	if err != nil {
+		return nil, err
+	}
+
+	provider, err := backend.New(backend.Config{
+		Backend:             os.Getenv("SANDBOX_BACKEND"),
+		GateTokenRevoker:    revoker,
+		StallTimeout:        sandboxStallTimeout,
+		DockerHost:          os.Getenv("DOCKER_HOST"),
+		DockerGateNetwork:   os.Getenv("SANDBOX_DOCKER_GATE_NETWORK"),
+		K8sKubeconfig:       os.Getenv("SANDBOX_K8S_KUBECONFIG"),
+		K8sContext:          os.Getenv("SANDBOX_K8S_CONTEXT"),
+		K8sNamespace:        os.Getenv("SANDBOX_K8S_NAMESPACE"),
+		K8sRuntimeClass:     os.Getenv("SANDBOX_K8S_RUNTIME_CLASS"),
+		K8sNodeSelector:     os.Getenv("SANDBOX_K8S_NODE_SELECTOR"),
+		K8sTolerations:      os.Getenv("SANDBOX_K8S_TOLERATIONS"),
+		K8sImagePullSecrets: os.Getenv("SANDBOX_K8S_IMAGE_PULL_SECRETS"),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := checkGateNetwork(ctx, provider); err != nil {
+		return nil, err
+	}
+
+	return provider, nil
 }
 
 func run(ctx context.Context) error {
@@ -352,30 +388,8 @@ func run(ctx context.Context) error {
 	// literal above, where the pool does not exist yet.
 	cfg.ReapKickConn = pool.Config().ConnConfig.Copy()
 
-	sandboxStallTimeout, err := sandbox.ParseStallTimeout("SANDBOX_STALL_TIMEOUT", os.Getenv("SANDBOX_STALL_TIMEOUT"))
+	provider, err := sandboxProvider(ctx, executor.GateTokenRevoker(pool))
 	if err != nil {
-		return err
-	}
-
-	provider, err := backend.New(backend.Config{
-		Backend:             os.Getenv("SANDBOX_BACKEND"),
-		GateTokenRevoker:    executor.GateTokenRevoker(pool),
-		StallTimeout:        sandboxStallTimeout,
-		DockerHost:          os.Getenv("DOCKER_HOST"),
-		DockerGateNetwork:   os.Getenv("SANDBOX_DOCKER_GATE_NETWORK"),
-		K8sKubeconfig:       os.Getenv("SANDBOX_K8S_KUBECONFIG"),
-		K8sContext:          os.Getenv("SANDBOX_K8S_CONTEXT"),
-		K8sNamespace:        os.Getenv("SANDBOX_K8S_NAMESPACE"),
-		K8sRuntimeClass:     os.Getenv("SANDBOX_K8S_RUNTIME_CLASS"),
-		K8sNodeSelector:     os.Getenv("SANDBOX_K8S_NODE_SELECTOR"),
-		K8sTolerations:      os.Getenv("SANDBOX_K8S_TOLERATIONS"),
-		K8sImagePullSecrets: os.Getenv("SANDBOX_K8S_IMAGE_PULL_SECRETS"),
-	})
-	if err != nil {
-		return err
-	}
-
-	if err := checkGateNetwork(ctx, provider); err != nil {
 		return err
 	}
 

@@ -118,7 +118,7 @@ func migrateOnce(ctx context.Context, pool *pgxpool.Pool, through string) error 
 	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", migrateLockWait.Milliseconds())); err != nil {
 		return fmt.Errorf("store: bound database binding lock waits: %w", err)
 	}
-	if err := checkDatabaseBinding(ctx, tx); err != nil {
+	if err := checkDatabaseBinding(ctx, tx, true); err != nil {
 		return fmt.Errorf("store: check database binding: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
