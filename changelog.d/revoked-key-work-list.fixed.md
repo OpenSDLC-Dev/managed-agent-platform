@@ -1,3 +1,3 @@
-- Listing work with a revoked environment key now returns a single
-  `x-should-retry: false` header on the 401 response. Work polling keeps
-  its existing response (#78).
+- Listing or polling work with a revoked environment key returns a 401
+  with `Cache-Control: no-store`. Only the list also sends
+  `x-should-retry: false` (#78).
