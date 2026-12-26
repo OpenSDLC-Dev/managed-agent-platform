@@ -34,10 +34,15 @@ func checkPageHeaders(t *testing.T, res *http.Response, want pageHeaders) {
 
 func checkPageRefusal(t *testing.T, s *tserver, path, message string, want pageHeaders) {
 	t.Helper()
+	checkListError(t, s, path, http.StatusBadRequest, "invalid_request_error", message, want)
+}
+
+func checkListError(t *testing.T, s *tserver, path string, code int, kind, message string, want pageHeaders) {
+	t.Helper()
 	check := func(res *http.Response, headers pageHeaders) {
 		t.Helper()
 		status, body := s.decode(res)
-		wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error", message)
+		wantErrMsg(t, status, body, code, kind, message)
 		checkPageHeaders(t, res, headers)
 	}
 	check(s.doRaw(http.MethodGet, path, nil, map[string]string{"x-api-key": s.managementKey()}), want)
