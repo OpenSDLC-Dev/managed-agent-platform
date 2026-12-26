@@ -1470,7 +1470,7 @@ func (s *server) readSessions(r *http.Request, directory bool) (any, error) {
 	}
 	page, err := parsePage(workspace.ID(r.Context()), q)
 	if err != nil {
-		return nil, err
+		return nil, pageParseError(err)
 	}
 	includeArchived, err := parseBoolParam(q, "include_archived")
 	if err != nil {

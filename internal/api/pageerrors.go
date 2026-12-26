@@ -1,25 +1,67 @@
 package api
 
+import "errors"
+
+// The page-token recordings distinguish Cache-Control from the retry
+// hint. Keep the headers on individual refusals, including nested lists.
+func uncachedPage(err error) error {
+	return &apiErrorWithHeaders{err: err, headers: map[string]string{"Cache-Control": "no-store"}}
+}
+
+// Preserve limit errors and decoded positions rejected by workspace or
+// storage checks. Only an undecodable token takes the recorded headers.
+func pageParseError(err error) error {
+	if errors.Is(err, errPageDecode) {
+		return uncachedPage(err)
+	}
+	return err
+}
+
+// The memories and store lists use the same wording for both syntax
+// errors and positions that cannot be used in this workspace.
+func memoryPageParseError(err error) error {
+	if errors.Is(err, errPageDecode) {
+		return errMemoryPage
+	}
+	if errors.Is(err, errPageCursor) {
+		return errInvalid(pageTokenInvalid)
+	}
+	return err
+}
+
+// Both recorded depth mismatches used forward memory cursors. Local
+// reverse or non-memory positions keep the plain error.
+func memoryPositionError(c *cursor) error {
+	if c.list == cursorMemories && c.dir == dirNext && !c.versioned && !c.seqKeyed {
+		return errMemoryMismatch
+	}
+	return foreignCursorError(cursorMemories, c, memoryCursorMismatch)
+}
+
 var (
-	errEnvPageBase64 = noRetry(errInvalid("Invalid page token: invalid base64 encoding"))
-	errVaultPage     = errInvalid("page: invalid cursor")
-	errMemoryPage    = errInvalid(pageTokenInvalid)
+	errBadCursor      = uncachedPage(errPageCursor)
+	errOtherEndpoint  = uncachedPage(errInvalid(pageTokenOtherEndpoint))
+	errMemoryMismatch = uncachedPage(errInvalid(memoryCursorMismatch))
+	errEnvPageBase64  = noRetry(errInvalid("Invalid page token: invalid base64 encoding"))
+	errVaultPage      = uncachedPage(errInvalid("page: invalid cursor"))
+	errMemoryPage     = uncachedPage(errInvalid(pageTokenInvalid))
 )
 
-// The 2026-10-31 cursor-parent-binding recording gives both the message
-// and the retry header for each pair. Unrecorded pairs keep the target's fallback.
+// The October 31 matrix gives the message and headers for each pair.
+// Unrecorded pairs keep the target's fallback.
 var foreignCursorErrors = map[cursorList]map[cursorList]error{
 	cursorAgents: {
-		cursorEnvironments:     errPageCursor,
-		cursorMemoryStores:     errInvalid("unsupported page token version 2"),
-		cursorVaults:           errPageCursor,
-		cursorSkills:           errPageCursor,
-		cursorVaultCredentials: errPageCursor,
-		cursorAgentVersions:    errInvalid(pageTokenOtherEndpoint),
-		cursorSkillVersions:    errPageCursor,
-		cursorMemories:         errInvalid("unsupported page token version 10"),
-		cursorMemoryVersions:   errPageCursor,
-		cursorSessionEvents:    errInvalid(pageTokenOtherEndpoint),
+		cursorSessions:         uncachedPage(errInvalid(pageTokenEmptyCursor)),
+		cursorEnvironments:     errBadCursor,
+		cursorMemoryStores:     uncachedPage(errInvalid("unsupported page token version 2")),
+		cursorVaults:           errBadCursor,
+		cursorSkills:           errBadCursor,
+		cursorVaultCredentials: errBadCursor,
+		cursorAgentVersions:    errOtherEndpoint,
+		cursorSkillVersions:    errBadCursor,
+		cursorMemories:         uncachedPage(errInvalid("unsupported page token version 10")),
+		cursorMemoryVersions:   errBadCursor,
+		cursorSessionEvents:    errOtherEndpoint,
 	},
 	cursorEnvironments: {
 		cursorAgents:       errEnvPageBase64,
@@ -29,12 +71,15 @@ var foreignCursorErrors = map[cursorList]map[cursorList]error{
 		cursorSkills:       noRetry(errInvalid("Invalid page token format: expected 'env_id|version'")),
 	},
 	cursorSessions: {
-		cursorEnvironments: errPageCursor,
-		cursorMemoryStores: errPageCursor,
-		cursorVaults:       errPageCursor,
-		cursorSkills:       errPageCursor,
+		cursorAgents:       errOtherEndpoint,
+		cursorEnvironments: errBadCursor,
+		cursorMemoryStores: errBadCursor,
+		cursorVaults:       errBadCursor,
+		cursorSkills:       errBadCursor,
 	},
 	cursorMemoryStores: {
+		cursorAgents:       errMemoryMismatch,
+		cursorSessions:     errMemoryMismatch,
 		cursorEnvironments: errMemoryPage,
 		cursorVaults:       errMemoryPage,
 		cursorSkills:       errMemoryPage,
@@ -50,10 +95,16 @@ var foreignCursorErrors = map[cursorList]map[cursorList]error{
 		cursorAgents: errVaultPage,
 	},
 	cursorAgentVersions: {
-		cursorAgents: errInvalid(pageTokenOtherEndpoint),
+		cursorAgents: errOtherEndpoint,
 	},
 	cursorSkillVersions: {
 		cursorAgents: errSkillsPageToken,
+	},
+	cursorSessionEvents: {
+		cursorAgents: errOtherEndpoint,
+	},
+	cursorMemories: {
+		cursorAgents: errMemoryMismatch,
 	},
 	cursorMemoryVersions: {
 		cursorAgents: errMemoryPage,

@@ -720,11 +720,8 @@ func (s *server) listMemories(r *http.Request) (any, error) {
 		}
 	}
 	page, err := parsePage(workspace.ID(r.Context()), q)
-	if errors.Is(err, errPageCursor) {
-		return nil, errInvalid(pageTokenInvalid)
-	}
 	if err != nil {
-		return nil, err
+		return nil, memoryPageParseError(err)
 	}
 	// "Capped at 20 when view=full" — silently, as documented, since the
 	// caller's own limit is otherwise a legal one.
@@ -820,7 +817,7 @@ func (s *server) listMemories(r *http.Request) (any, error) {
 		 WHERE memory_store_id = $1 AND left(path, length($2::text)) = $2::text`
 		if page.cur != nil {
 			if page.cur.foreignToTime(cursorMemories) || page.cur.dir != dirNext {
-				return nil, errInvalid(memoryCursorMismatch)
+				return nil, memoryPositionError(page.cur)
 			}
 			args = append(args, page.cur.t, page.cur.id)
 			query += fmt.Sprintf(` AND (created_at, id) < ($%d, $%d)`, len(args)-1, len(args))
@@ -842,7 +839,7 @@ func (s *server) listMemories(r *http.Request) (any, error) {
 		 WHERE true`
 		if page.cur != nil {
 			if page.cur.list != cursorMemories || !page.cur.pathKeyed || page.cur.dir != dirNext {
-				return nil, errInvalid(memoryCursorMismatch)
+				return nil, memoryPositionError(page.cur)
 			}
 			args = append(args, page.cur.path)
 			query += fmt.Sprintf(` AND key > $%d`, len(args))

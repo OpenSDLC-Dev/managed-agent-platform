@@ -991,9 +991,9 @@ func TestMemoryListPrefixAndDepth(t *testing.T) {
 	}
 	timeCursor := wantCursor(t, body)
 	for _, q := range []string{"page=" + pathCursor, "depth=1&page=" + timeCursor} {
-		status, body := s.do(http.MethodGet, "/v1/memory_stores/"+store+"/memories?"+q, nil)
-		wantInvalidRequest(t, q, status, body,
-			"page token does not match this request's parameters or API version; restart pagination from the first page")
+		checkPageRefusal(t, s, "/v1/memory_stores/"+store+"/memories?"+q,
+			"page token does not match this request's parameters or API version; restart pagination from the first page",
+			pageHeaders{cache: "no-store"})
 	}
 
 	// A depth=1 cursor is not bound to limit, view or path_prefix: the

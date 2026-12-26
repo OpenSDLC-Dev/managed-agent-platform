@@ -522,7 +522,7 @@ func (s *server) listAgents(r *http.Request) (any, error) {
 	}
 	page, err := parsePage(workspace.ID(r.Context()), q)
 	if err != nil {
-		return nil, err
+		return nil, pageParseError(err)
 	}
 	includeArchived, err := parseBoolParam(q, "include_archived")
 	if err != nil {
@@ -615,7 +615,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 	}
 	page, err := parsePage(workspace.ID(r.Context()), r.URL.Query())
 	if err != nil {
-		return nil, err
+		return nil, pageParseError(err)
 	}
 
 	var (
