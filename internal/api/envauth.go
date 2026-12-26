@@ -74,8 +74,8 @@ func authenticateEnvironmentKey(ctx context.Context, pool *pgxpool.Pool, key str
 // 170, 52 and 61). lookupEnvironmentKey returns it to every lane that reads an
 // environment key, the management lane included (answerEnvironmentKey); where
 // it is answered and where it is not is docs/DIVERGENCES.md's *Environment key
-// revocation and expiry*. The reference's bodies carry a null request_id and
-// no request-id header; this one carries the request id every response does.
+// revocation and expiry*. The September captures had no request ID. The October 31
+// work list and poll captures include it in both the header and the body.
 var errRevokedEnvironmentKey = errAuth("OAuth access token has been revoked.")
 
 // bearerToken extracts a non-empty Authorization: Bearer token. ok reports
@@ -93,12 +93,16 @@ func bearerToken(r *http.Request) (token string, ok bool) {
 // errRevokedEnvironmentKey, the one place that answer is chosen; why the
 // prefix decides it is docs/DIVERGENCES.md's *Environment key revocation and
 // expiry*. Any other error is a failed lookup, the lane's to answer.
-func lookupEnvironmentKey(ctx context.Context, pool *pgxpool.Pool, token string) (environmentCredential, error) {
-	keyScope, revoked, err := authenticateEnvironmentKey(ctx, pool, token)
+func lookupEnvironmentKey(r *http.Request, router *http.ServeMux, pool *pgxpool.Pool, token string) (environmentCredential, error) {
+	keyScope, revoked, err := authenticateEnvironmentKey(r.Context(), pool, token)
 	switch {
 	case err != nil:
 		return environmentCredential{}, err
 	case revoked && strings.HasPrefix(token, environmentKeySecretPrefix):
+		// The October 31 recordings mark the work list but leave poll unmarked.
+		if r.Method == http.MethodGet && servedPattern(router, r) == "GET /v1/environments/{id}/work" {
+			return environmentCredential{}, noRetry(errRevokedEnvironmentKey)
+		}
 		return environmentCredential{}, errRevokedEnvironmentKey
 	}
 	return keyScope, nil
@@ -113,13 +117,13 @@ func lookupEnvironmentKey(ctx context.Context, pool *pgxpool.Pool, token string)
 // lane it looks up any Bearer, prefixed or not, since a grandfathered key is
 // still a worker's credential here; and a failed lookup is the 500 an outage
 // is on every authenticating lane.
-func resolveEnvironmentKey(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool) (environmentCredential, bool) {
+func resolveEnvironmentKey(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, router *http.ServeMux) (environmentCredential, bool) {
 	token, hasBearer := bearerToken(r)
 	if !hasBearer || token == "" {
 		writeError(w, r, errAuth("missing Authorization: Bearer environment key"))
 		return environmentCredential{}, false
 	}
-	keyScope, err := lookupEnvironmentKey(r.Context(), pool, token)
+	keyScope, err := lookupEnvironmentKey(r, router, pool, token)
 	switch {
 	case err != nil:
 		// The revoked 401, or an outage's 500.
@@ -167,7 +171,7 @@ func answerEnvironmentKey(w http.ResponseWriter, r *http.Request, pool *pgxpool.
 	if !ok || !strings.HasPrefix(token, environmentKeySecretPrefix) {
 		return false
 	}
-	keyScope, err := lookupEnvironmentKey(r.Context(), pool, token)
+	keyScope, err := lookupEnvironmentKey(r, router, pool, token)
 	switch {
 	case errors.Is(err, errRevokedEnvironmentKey):
 		writeError(w, r, err)
@@ -179,13 +183,7 @@ func answerEnvironmentKey(w http.ResponseWriter, r *http.Request, pool *pgxpool.
 	case keyScope.id == "":
 		return false
 	}
-	// ServeMux.Handler names the pattern a non-canonical path (/v1//agents,
-	// /v1/./agents) cleans to, beside the redirect it would answer instead of
-	// serving it; the route was recorded refusing a request, not a redirect.
-	if p := r.URL.EscapedPath(); p != canonicalPath(p) {
-		return false
-	}
-	_, pattern := router.Handler(r)
+	pattern := servedPattern(router, r)
 	refusal := environmentKeyRefusals[pattern]
 	if refusal == nil {
 		return false
@@ -207,6 +205,16 @@ func lookupFailureLevel(err error) slog.Level {
 		return slog.LevelDebug
 	}
 	return slog.LevelWarn
+}
+
+// Authentication runs before ServeMux sets r.Pattern. Handler also names the
+// target of a path-cleaning redirect, which must not get that route's refusal.
+func servedPattern(router *http.ServeMux, r *http.Request) string {
+	if p := r.URL.EscapedPath(); p != canonicalPath(p) {
+		return ""
+	}
+	_, pattern := router.Handler(r)
+	return pattern
 }
 
 // canonicalPath is p as ServeMux cleans it before routing (net/http's
@@ -289,9 +297,9 @@ func errNotSelfHostedKey(envID string) error {
 // answering it (pollWork, listWork, statsWork read the kind from the context).
 // It is the skill reads' environment-key lane too, where a cloud key is
 // served, as recorded (2026-09-05 batch2 idx 57, 59, 62).
-func requireEnvironmentKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
+func requireEnvironmentKey(pool *pgxpool.Pool, next *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keyScope, ok := resolveEnvironmentKey(w, r, pool)
+		keyScope, ok := resolveEnvironmentKey(w, r, pool, next)
 		if !ok {
 			return
 		}
@@ -307,9 +315,9 @@ func requireEnvironmentKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
 // `x-should-retry: false` every other 404 on this lane takes (downloadFile;
 // #842), so it says nothing about the file either. Which reason fired is the
 // operator's, in the log.
-func requireSelfHostedEnvironmentKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
+func requireSelfHostedEnvironmentKey(pool *pgxpool.Pool, next *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keyScope, ok := resolveEnvironmentKey(w, r, pool)
+		keyScope, ok := resolveEnvironmentKey(w, r, pool, next)
 		if !ok {
 			return
 		}
@@ -336,9 +344,9 @@ func requireSelfHostedEnvironmentKey(pool *pgxpool.Pool, next http.Handler) http
 // dual-auth. A key whose environment is not self_hosted is refused before the
 // session is looked up (errNotSelfHostedKey), so it neither reaches nor probes
 // any session.
-func requireEnvironmentKeyForSession(pool *pgxpool.Pool, next http.Handler) http.Handler {
+func requireEnvironmentKeyForSession(pool *pgxpool.Pool, next *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keyScope, ok := resolveEnvironmentKey(w, r, pool)
+		keyScope, ok := resolveEnvironmentKey(w, r, pool, next)
 		if !ok {
 			return
 		}

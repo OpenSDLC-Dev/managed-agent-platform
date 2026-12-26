@@ -433,11 +433,10 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 // same router that will dispatch them so /poll stays worker-only, including
 // when a literal is percent-encoded or the method is HEAD.
 func managedWorkRoute(mux *http.ServeMux, r *http.Request) bool {
-	if !isWorkPath(r.URL.Path) || r.URL.EscapedPath() != canonicalPath(r.URL.EscapedPath()) {
+	if !isWorkPath(r.URL.Path) {
 		return false
 	}
-	_, pattern := mux.Handler(r)
-	switch pattern {
+	switch servedPattern(mux, r) {
 	case "GET /v1/environments/{id}/work/stats",
 		"GET /v1/environments/{id}/work/{work_id}",
 		"POST /v1/environments/{id}/work/{work_id}":
