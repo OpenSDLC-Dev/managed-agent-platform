@@ -461,16 +461,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 			if oerr := ours(existing, spec.SessionID); oerr != nil {
 				return oerr
 			}
-			if strings.HasPrefix(existing.HostConfig.NetworkMode, "container:") {
-				// A legacy gated workspace never passed UID-guard admission;
-				// refuse it intact with plain ErrSpecMismatch rather than
-				// triggering automatic migration.
-				if err := guardedSandbox(existing, borrowedGuard(existing.Mounts)); err != nil {
-					return err
-				}
-			}
-			return fmt.Errorf("docker: sandbox %s gate shape (%q) does not match requested gate: %w (%w)",
-				existing.ID, existing.HostConfig.NetworkMode, sandbox.ErrGateShapeMismatch, sandbox.ErrSpecMismatch)
+			return gateShapeMismatch(existing, spec)
 		}
 		gate, token, gerr := p.ensureGate(ctx, spec, beforeCreate)
 		if gerr != nil {
@@ -486,33 +477,11 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 	info, ierr := p.api.inspectContainer(ctx, name)
 	switch {
 	case ierr == nil:
-		if oerr := ours(info, spec.SessionID); oerr != nil {
-			return nil, oerr
+		if err := adoptable(info, spec, workdir, gateID); err != nil {
+			return nil, err
 		}
-		if pairedWithGate(info, gateID) {
-			// Adopt: ungated, or already paired with this session's current gate —
-			// but only a container created from the spec this call is asking for,
-			// checked before it is started or anything runs in it.
-			if aerr := adoptable(info, spec, workdir, gateID); aerr != nil {
-				return nil, aerr
-			}
-			sb, _, err := p.startSandbox(ctx, info, workdir, gateID, volume, !info.State.Running)
-			return sb, err
-		}
-		// The sandbox's egress path no longer matches the session's shape:
-		// refuse intact rather than deleting an existing workspace inside
-		// Provision. The caller owns checkpointing, reaping (which also revokes
-		// any old gate token), re-provisioning, and restoring.
-		oldGuard := borrowedGuard(info.Mounts)
-		if gateID != "" && strings.HasPrefix(info.HostConfig.NetworkMode, "container:") {
-			// A legacy workspace has never passed UID-guard admission; refuse
-			// it intact with plain ErrSpecMismatch even if its gate died.
-			if err := guardedSandbox(info, oldGuard); err != nil {
-				return nil, err
-			}
-		}
-		return nil, fmt.Errorf("docker: sandbox %s gate shape (%q) does not match requested gate %q: %w (%w)",
-			info.ID, info.HostConfig.NetworkMode, gateID, sandbox.ErrGateShapeMismatch, sandbox.ErrSpecMismatch)
+		sb, _, err := p.startSandbox(ctx, info, workdir, gateID, volume, !info.State.Running)
+		return sb, err
 	case !statusIs(ierr, 404):
 		return nil, ierr
 	}
@@ -541,19 +510,9 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 	}
 	createdSandbox := cerr == nil
 	if statusIs(cerr, 409) { // another executor created it first
-		winner, werr := p.api.inspectContainer(ctx, name)
+		winner, werr := p.api.inspectCreateWinner(ctx, name)
 		if werr != nil {
 			return nil, werr
-		}
-		if oerr := ours(winner, spec.SessionID); oerr != nil {
-			return nil, oerr
-		}
-		if !pairedWithGate(winner, gateID) {
-			// The race winner is not paired with this session's gate. Fail closed
-			// rather than adopt a sandbox with the wrong egress path; the retry's
-			// adoption above removes and rebuilds the stale winner.
-			return nil, fmt.Errorf("docker: raced sandbox %s for session %s is not paired with gate %s",
-				winner.ID, spec.SessionID, gateID)
 		}
 		if aerr := adoptable(winner, spec, workdir, gateID); aerr != nil {
 			return nil, aerr
@@ -807,23 +766,29 @@ func ours(info containerInfo, sessionID domain.ID) error {
 	return nil
 }
 
-// adoptable refuses an owned container whose fixed-at-create configuration is
-// not what this call's spec asks for. `ours` answers "was this container
-// created for this session?"; this answers "was it created from the spec being
-// requested?" — a limited request must never ride a `bridge` container's route
-// out, and a different image or workdir is a different sandbox, not this one
-// found again. Both adoption paths (the existing container and the lost create
-// race) make the same check, before the container is started or anything runs
-// in it. A mismatch fails closed with sandbox.ErrSpecMismatch and removes
-// nothing: the platform has no replacement lifecycle for a live session's
-// sandbox, and deleting on a caller-supplied spec would hand a caller's bug the
-// container's filesystem (#29). A gated container's network mode is not
-// re-checked here — pairedWithGate has already pinned it to container:<gateID> —
-// and Spec.Env and Spec.Hardening, equally fixed at create, are deliberately
-// not compared: a changed Env silently keeps the created value by contract
-// (sandboxtest's SpecEnvBoundAtProvision — the gate's placeholder stability
-// rides on it), and hardening follows the same adopt-as-created rule.
+// The caller checkpoints and migrates an owned workspace on a Gate shape
+// change. A legacy gated workspace without a verified UID guard cannot be
+// admitted to a new Gate, even if the old one has disappeared.
+func gateShapeMismatch(info containerInfo, spec sandbox.Spec) error {
+	if spec.Gate != nil && strings.HasPrefix(info.HostConfig.NetworkMode, "container:") {
+		if err := guardedSandbox(info, borrowedGuard(info.Mounts)); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("docker: sandbox %s gate shape (%q) does not match requested gate: %w (%w)",
+		info.ID, info.HostConfig.NetworkMode, sandbox.ErrGateShapeMismatch, sandbox.ErrSpecMismatch)
+}
+
+// Both a pre-existing sandbox and a create winner must pass the same checks
+// before start. Check ownership first so a foreign workspace can never trigger
+// migration. Env and Hardening retain their values from creation (#29).
 func adoptable(info containerInfo, spec sandbox.Spec, workdir, gateID string) error {
+	if err := ours(info, spec.SessionID); err != nil {
+		return err
+	}
+	if !pairedWithGate(info, gateID) {
+		return gateShapeMismatch(info, spec)
+	}
 	if gateID == "" {
 		if want := networkMode(spec.Networking); info.HostConfig.NetworkMode != want {
 			return fmt.Errorf("docker: container %s has network mode %q where session %s asked for %q: %w",

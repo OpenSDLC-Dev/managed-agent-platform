@@ -93,7 +93,7 @@ func (p *Provider) ensureGate(ctx context.Context, spec sandbox.Spec, beforeCrea
 		id, err = p.api.createContainer(ctx, name, cfg)
 	}
 	if statusIs(err, 409) { // another executor won the create; adopt its gate
-		won, werr := p.api.inspectContainer(ctx, name)
+		won, werr := p.api.inspectCreateWinner(ctx, name)
 		if werr != nil {
 			return containerInfo{}, "", werr
 		}
