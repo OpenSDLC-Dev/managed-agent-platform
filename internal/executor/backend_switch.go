@@ -35,12 +35,18 @@ func (e *Executor) holdBackend(ctx context.Context, stop context.CancelCauseFunc
 		return nil, err
 	}
 	conn := pooled.Hijack()
+	var locked bool
 	closeConn := func() {
 		end, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if locked {
+			// Close can return while PostgreSQL still holds the session lock.
+			// Wait for release on a healthy connection. A broken connection
+			// still drops its lock when the server observes the disconnect.
+			_, _ = conn.Exec(end, `SELECT pg_advisory_unlock_shared`+backendLock)
+		}
 		_ = conn.Close(end)
 	}
-	var locked bool
 	if err := conn.QueryRow(start, `SELECT pg_try_advisory_lock_shared`+backendLock).Scan(&locked); err != nil {
 		closeConn()
 		return nil, fmt.Errorf("lock sandbox backend: %w", err)
