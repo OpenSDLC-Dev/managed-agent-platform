@@ -362,10 +362,9 @@ func TestAResponsesRequestIsRefusedInItsOwnWords(t *testing.T) {
 		t.Errorf("parallel_tool_calls false, no tools: %v", err)
 	}
 	for path, want := range map[string]string{
-		"/v1/responses/resp_1":              "stateless",
-		"/v1/responses/resp_1/input_items":  "stateless",
-		"/openai/v1/responses/input_tokens": "/openai/v1/responses/input_tokens: not supported by the gateway's Responses API",
-		"/v1/responses/compact":             "/v1/responses/compact: not supported by the gateway's Responses API",
+		"/v1/responses/resp_1":             "stateless",
+		"/v1/responses/resp_1/input_items": "stateless",
+		"/v1/responses/compact":            "/v1/responses/compact: not supported by the gateway's Responses API",
 	} {
 		resp, b := e.do(http.MethodPost, path, "{}", map[string]string{"Authorization": "Bearer " + key})
 		var env struct {

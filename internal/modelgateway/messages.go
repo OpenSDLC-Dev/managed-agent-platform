@@ -191,6 +191,7 @@ var routes = map[string]route{
 	"/v1/messages/count_tokens": {profile.Anthropic, store.KindChat, "", "count_tokens", "count_tokens"},
 	"/v1/chat/completions":      {profile.OpenAI, store.KindChat, "/chat/completions", "chat_completions", "chat"},
 	"/v1/responses":             {profile.OpenAI, store.KindChat, "", "responses", "chat"}, // served as /v1/messages (responses.go)
+	responseCountPath:           {profile.OpenAI, store.KindChat, "", "count_tokens", "count_tokens"},
 	"/v1/embeddings":            {profile.OpenAI, store.KindEmbedding, "/embeddings", "embeddings", "embeddings"},
 	"/v1/rerank":                {profile.OpenAI, store.KindRerank, "/rerank", "rerank", "rerank"},
 }
@@ -281,7 +282,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 		writeError(w, r, invalid("model: %s serves %s, not %s", model, a.Kind, rt.kind))
 		return
 	}
-	if resp != nil {
+	if resp != nil && !count {
 		resp.Model = model
 		if _, ok := top["max_tokens"]; !ok {
 			top["max_tokens"] = encodeJSON(defaultMaxTokens(snap, a))
@@ -290,7 +291,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, c caller, path, 
 	attempts := snap.Plan(a, proto, r.Header.Get(SessionHeader), h.draw)
 	if len(attempts) == 0 {
 		msg := fmt.Sprintf("model %s has no enabled upstream on the %s protocol", model, protocolNames[proto])
-		if resp != nil || path == "/v1/chat/completions" { // more than one eligible protocol
+		if (resp != nil && !count) || path == "/v1/chat/completions" { // more than one eligible protocol
 			msg = fmt.Sprintf("model %s has no enabled upstream", model)
 		}
 		writeError(w, r, &apiError{http.StatusServiceUnavailable, "api_error", msg})
@@ -957,6 +958,11 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 	}
 	var answer []byte
 	switch {
+	case c.resp != nil && c.path == "/v1/messages/count_tokens":
+		answer, err = responseCountAnswer(b)
+		if err != nil {
+			return &failure{status: http.StatusBadGateway, typ: "api_error", err: err}, false
+		}
 	case up == profile.Gemini:
 		c.out.tokens = geminiUsageOf(member(b, "usageMetadata"))
 		if answer, err = convert.GeminiAnswer(b, c.alias, requestID(r), callerUsage(c.out.tokens), wrap.wrap, geminiToolNames(c.top)); err != nil {
@@ -988,7 +994,7 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, c call, at cat
 			c.out.tokens = usageOf(nil, usage)
 		}
 	}
-	if c.resp != nil {
+	if c.resp != nil && c.path == "/v1/messages" {
 		if answer, err = convert.ResponsesAnswer(answer, *c.resp); err != nil {
 			return &failure{status: http.StatusBadGateway, typ: "api_error",
 				err: fmt.Errorf("upstream answer could not be converted: %w", red.Error(err))}, false

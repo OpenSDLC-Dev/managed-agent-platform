@@ -261,15 +261,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, notAllowed(r.Method, "POST"))
 			return
 		}
-		if path == "/v1/responses" {
-			h.responses(w, r, c)
+		if path == "/v1/responses" || path == responseCountPath {
+			h.responses(w, r, c, path)
 			return
 		}
 		h.inference(w, r, c, path)
-	case stored && (path == "/v1/responses/input_tokens" || path == "/v1/responses/compact"):
-		writeError(w, r, notFound("%s: not supported by the gateway's Responses API, which serves POST /v1/responses alone", r.URL.Path))
+	case stored && path == "/v1/responses/compact":
+		writeError(w, r, notFound("%s: not supported by the gateway's Responses API", r.URL.Path))
 	case stored:
-		writeError(w, r, notFound("%s: the gateway's Responses API is stateless — it stores no response, and serves POST /v1/responses alone", r.URL.Path))
+		writeError(w, r, notFound("%s: the gateway's Responses API is stateless — it stores no response", r.URL.Path))
 	case models:
 		if r.Method != http.MethodGet {
 			writeError(w, r, notAllowed(r.Method, "GET"))

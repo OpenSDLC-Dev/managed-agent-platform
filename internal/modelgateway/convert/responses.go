@@ -8,6 +8,23 @@ import (
 	"strings"
 )
 
+// ResponsesCountRequest projects the stateless input of a Responses
+// token count onto the same Messages request used for generation.
+func ResponsesCountRequest(top map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	for _, k := range slices.Sorted(maps.Keys(top)) {
+		switch k {
+		case "model", "input", "instructions", "parallel_tool_calls", "tool_choice", "tools", "text", "reasoning", "truncation",
+			"previous_response_id", "conversation", "prompt": // the shared converter explains stored-state refusals
+		default:
+			if !null(top[k]) {
+				return nil, fmt.Errorf("%s: not supported for input token counts", k)
+			}
+		}
+	}
+	req, err := ResponsesRequest(top)
+	return req.Messages, err
+}
+
 // Responses is a Responses request (POST /v1/responses) converted to a
 // Messages one (ResponsesRequest).
 type Responses struct {

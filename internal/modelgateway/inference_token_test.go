@@ -148,7 +148,7 @@ func TestDelegatedInferenceRouteScope(t *testing.T) {
 	e.start()
 	// A malformed body reaches each inference handler; stored responses retain
 	// their documented stateless 404. Scope rejection would return 403 first.
-	for _, path := range []string{"/v1/messages", "/anthropic/v1/messages", "/v1/messages/count_tokens", "/anthropic/v1/messages/count_tokens", "/v1/chat/completions", "/openai/v1/chat/completions", "/v1/responses", "/openai/v1/responses", "/v1/embeddings", "/openai/v1/embeddings", "/v1/rerank"} {
+	for _, path := range []string{"/v1/messages", "/anthropic/v1/messages", "/v1/messages/count_tokens", "/anthropic/v1/messages/count_tokens", "/v1/chat/completions", "/openai/v1/chat/completions", "/v1/responses", "/openai/v1/responses", "/v1/responses/input_tokens", "/openai/v1/responses/input_tokens", "/v1/embeddings", "/openai/v1/embeddings", "/v1/rerank"} {
 		res, raw := e.do("POST", path, `{`, map[string]string{"x-api-key": item.InferenceToken})
 		if res.StatusCode != 400 {
 			t.Errorf("inference %s: %d %s", path, res.StatusCode, raw)

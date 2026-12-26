@@ -15,9 +15,12 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/upstream"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
+	josejson "github.com/go-jose/go-jose/v4/json"
 )
 
-// responses serves POST /v1/responses, OpenAI's Responses API without its
+const responseCountPath = "/v1/responses/input_tokens"
+
+// responses serves POST /v1/responses and its input count, OpenAI's Responses API without its
 // state: the request converts to a Messages one (convert.ResponsesRequest),
 // which is served as /v1/messages is — routing, retries, thinking
 // provenance, a conversion to Chat Completions for an OpenAI-only
@@ -26,10 +29,19 @@ import (
 // envelope. The ledger records it under its own endpoint, on the OpenAI
 // protocol. Nothing is stored, so a stored response's routes are refused
 // (ServeHTTP), as is a request naming one.
-func (h *handler) responses(w http.ResponseWriter, r *http.Request, c caller) {
+func (h *handler) responses(w http.ResponseWriter, r *http.Request, c caller, surface string) {
 	start := time.Now()
 	top, ok := readRequest(w, r)
 	if !ok {
+		return
+	}
+	if surface == responseCountPath {
+		input, err := convert.ResponsesCountRequest(top)
+		if err != nil {
+			writeError(w, r, invalid("%s", err))
+			return
+		}
+		h.serve(w, r, c, "/v1/messages/count_tokens", surface, input, &convert.ResponseMeta{}, start)
 		return
 	}
 	conv, err := convert.ResponsesRequest(top)
@@ -38,7 +50,20 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request, c caller) {
 		return
 	}
 	meta := &convert.ResponseMeta{ID: "resp_" + strings.TrimPrefix(requestID(r), "req_"), CreatedAt: start.Unix(), Echo: conv.Echo}
-	h.serve(w, r, c, "/v1/messages", "/v1/responses", conv.Messages, meta, start)
+	h.serve(w, r, c, "/v1/messages", surface, conv.Messages, meta, start)
+}
+
+// Only the input count belongs to this response. Vendor usage fields, model
+// names and other metadata cannot become output or billable tokens.
+func responseCountAnswer(b []byte) ([]byte, error) {
+	// Require a single exact key. The default decoder silently selects
+	// the last of two conflicting counts.
+	var fields map[string]json.RawMessage
+	var n *int64
+	if josejson.Unmarshal(b, &fields) != nil || json.Unmarshal(fields["input_tokens"], &n) != nil || n == nil || *n < 0 {
+		return nil, errors.New("upstream returned an invalid input_tokens count")
+	}
+	return encodeJSON(map[string]any{"object": "response.input_tokens", "input_tokens": *n}), nil
 }
 
 // defaultMaxTokens is the max_tokens a Responses request that sets no
