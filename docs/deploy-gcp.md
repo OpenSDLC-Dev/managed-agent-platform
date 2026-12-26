@@ -541,9 +541,10 @@ Every Cloud session requires the gate, including `unrestricted` sessions without
 vaults. When Helm sees a [GKE version](https://docs.cloud.google.com/kubernetes-engine/versioning)
 (`X.Y.Z-gke.N`), the chart rejects `gvisor` in `sandboxRuntimeClass.name` or a
 literal `SANDBOX_K8S_RUNTIME_CLASS` in `executor.extraEnv`. Use a compatible
-runtime. For offline rendering, pass the target cluster version to
-`helm template --kube-version`. Helm cannot check values resolved inside the
-pod or recognize a runtime by its name alone.
+runtime. The check needs the full server version. Offline rendering can miss
+it because some Helm versions strip the provider suffix from `--kube-version`
+(for example, [Helm 3.20.2](https://github.com/helm/helm/blob/v3.20.2/pkg/chartutil/capabilities.go#L78-L90)).
+Helm cannot inspect values resolved inside a pod.
 
 NetworkPolicy *does* bind on gVisor pods — raw-IP egress times out at the TCP layer, so
 that enforcement is non-cooperative — and an HTTPS `CONNECT` tunnel from inside gVisor to a
