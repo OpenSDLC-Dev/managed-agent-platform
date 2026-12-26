@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dockerhost"
@@ -426,10 +427,8 @@ func TestProvisionStartsStoppedContainer(t *testing.T) {
 	}
 }
 
-// The container name is derived from the session id, so anything on the daemon
-// can hold it. Only the ownership label says the platform built it — and with
-// it, that the network mode baked in at create time is the one this session
-// asked for. A `limited` session must not adopt a `bridge` container.
+// A foreign container may match the generated name and look like a stale
+// Gate pair. Only an owned workspace can trigger checkpoint and migration.
 func TestProvisionRefusesAContainerItDoesNotOwn(t *testing.T) {
 	for _, tc := range []struct{ name, labels string }{
 		{"no labels at all", `{}`},
@@ -438,27 +437,21 @@ func TestProvisionRefusesAContainerItDoesNotOwn(t *testing.T) {
 		{"the label under a different key", `{"session-id":"whatever"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var touched []string
 			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
-				touched = append(touched, r.URL.Path)
-				switch {
-				case strings.HasSuffix(r.URL.Path, "/json"):
-					fmt.Fprintf(w, `{"Id":"squatter","State":{"Running":false},"Config":{"Labels":%s}}`, tc.labels)
-				default:
-					w.WriteHeader(http.StatusNoContent)
+				if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/json") {
+					t.Errorf("unexpected %s %s for unowned container", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
 				}
+				fmt.Fprintf(w, `{"Id":"squatter","State":{"Running":false},"Config":{"Labels":%s},
+					"HostConfig":{"NetworkMode":"container:foreign-gate"}}`, tc.labels)
 			})
 			_, err := p.Provision(context.Background(), spec())
 			if err == nil {
 				t.Fatal("adopted a container the platform does not own")
 			}
-			if !strings.Contains(err.Error(), "not this platform's sandbox") {
+			if errors.Is(err, sandbox.ErrGateShapeMismatch) || !strings.Contains(err.Error(), "not this platform's sandbox") {
 				t.Errorf("err = %v", err)
-			}
-			for _, path := range touched {
-				if strings.HasSuffix(path, "/start") {
-					t.Error("a container the platform does not own was started")
-				}
 			}
 		})
 	}
@@ -526,15 +519,15 @@ func TestProvisionRefusesToAdoptAnUnownedRaceWinner(t *testing.T) {
 	var inspects int
 	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/json"):
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
 			inspects++
 			if inspects <= 2 {
 				w.WriteHeader(http.StatusNotFound)
 				io.WriteString(w, `{"message":"No such container"}`)
 				return
 			}
-			io.WriteString(w, `{"Id":"squatter","State":{"Running":true},"Config":{"Labels":{}}}`)
-		case r.URL.Path == "/containers/create":
+			io.WriteString(w, `{"Id":"squatter","State":{"Running":true},"Config":{"Labels":{}},"HostConfig":{"NetworkMode":"container:foreign-gate"}}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
 			w.WriteHeader(http.StatusConflict)
 			io.WriteString(w, `{"message":"Conflict. The container name is already in use"}`)
 		case strings.HasSuffix(r.URL.Path, "/start"):
@@ -544,6 +537,7 @@ func TestProvisionRefusesToAdoptAnUnownedRaceWinner(t *testing.T) {
 		}
 	})
 	if _, err := p.Provision(context.Background(), spec()); err == nil ||
+		errors.Is(err, sandbox.ErrGateShapeMismatch) ||
 		!strings.Contains(err.Error(), "not this platform's sandbox") {
 		t.Errorf("err = %v, want a refusal to adopt an unowned race winner", err)
 	}
@@ -758,6 +752,41 @@ func TestProvisionAdoptsRaceWinner(t *testing.T) {
 	}
 	if sb.ID() != "winner" {
 		t.Errorf("id = %q, want the winner's container", sb.ID())
+	}
+}
+
+type missingWinner struct{ inspections int }
+
+func (m *missingWinner) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet || r.URL.Path != "/containers/winner/json" {
+		return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+	}
+	m.inspections++
+	return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+}
+
+func TestCreateWinnerLookupDeadline(t *testing.T) {
+	// Set a deadline one millisecond into each successive wait. A late
+	// return counts as a failure even if the next HTTP request is canceled.
+	for i, ms := range []int{1, 26, 76, 176, 376} {
+		t.Run(fmt.Sprintf("wait-%d", i+1), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &missingWinner{}
+				api := apiClient{
+					http:         &http.Client{Transport: transport},
+					base:         "http://docker.invalid",
+					stallTimeout: time.Minute,
+				}
+				budget := time.Duration(ms) * time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), budget)
+				defer cancel()
+				start := time.Now()
+				_, err := api.inspectCreateWinner(ctx, "winner")
+				if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed != budget || transport.inspections != i+1 {
+					t.Fatalf("lookup after %s and %d inspections: %v, want deadline at %s after %d inspections", elapsed, transport.inspections, err, budget, i+1)
+				}
+			})
+		})
 	}
 }
 
