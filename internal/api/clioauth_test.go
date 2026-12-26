@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/login"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway"
 	gatewayadmin "github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/admin"
@@ -382,6 +383,42 @@ func TestCLIOAuthScopeMatrix(t *testing.T) {
 				t.Errorf("gateway admin accepted CLI bearer: HTTP %d", status)
 			}
 		})
+	}
+}
+
+// A collection's scope error can carry a retry or cache hint that does
+// not apply to individual resources. The two Anthropic gateway paths,
+// on the other hand, expose the same operation.
+func TestCLIScopeResponsePaths(t *testing.T) {
+	s := newTestServer(t)
+	gateway := cliGatewayFixture(t, s)
+	token := issueCLITokens(t, s, "user:profile")["access_token"].(string)
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/v1/files/" + domain.NewID(domain.PrefixFile).String(), http.StatusForbidden},
+		{"/v1/skills/" + domain.NewID(domain.PrefixSkill).String(), http.StatusForbidden},
+		{"/v1/agents/" + domain.NewID(domain.PrefixAgent).String(), http.StatusUnauthorized},
+		{"/v1/sessions/" + domain.NewID(domain.PrefixSession).String(), http.StatusUnauthorized},
+	} {
+		res := s.doRaw(http.MethodGet, tc.path, nil, asBearer(token))
+		checkResponseHeader(t, res, "X-Should-Retry", "")
+		checkResponseHeader(t, res, "Cache-Control", "")
+		if code, _ := s.decode(res); code != tc.want {
+			t.Errorf("%s: HTTP %d, want %d", tc.path, code, tc.want)
+		}
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/anthropic/v1/models"},
+		{http.MethodPost, "/anthropic/v1/messages"},
+		{http.MethodPost, "/anthropic/v1/messages/count_tokens"},
+	} {
+		res := cliGatewayResponse(t, gateway, tc.method, tc.path, "", token)
+		checkCLIScopeHeaders(t, res, http.StatusForbidden)
+		if code, _ := decodeCLIGateway(t, res); code != http.StatusForbidden {
+			t.Errorf("%s: HTTP %d, want scope denial", tc.path, code)
+		}
 	}
 }
 
