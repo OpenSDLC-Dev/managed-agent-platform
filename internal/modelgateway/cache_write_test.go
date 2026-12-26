@@ -161,9 +161,11 @@ func TestResponsesCacheRouting(t *testing.T) {
 				`"prompt_cache_options":{"ttl":"1h"},"prompt_cache_options":null`,
 				`"prompt_cache_options":{"ttl":"5m"},"\u0070rompt_cache_options":{"ttl":"1h"}`,
 			} {
-				res, b := e.do("POST", "/v1/responses", `{"model":"pro","input":"hello",`+fields+"}", hdr)
-				if res.StatusCode != 400 || !strings.Contains(string(b), "prompt_cache_") || !strings.Contains(string(b), "invalid_request_error") {
-					t.Errorf("ambiguous cache settings %s: %d %s", fields, res.StatusCode, b)
+				for _, path := range []string{"/v1/responses", "/openai/v1/responses", "/v1/responses/input_tokens", "/openai/v1/responses/input_tokens"} {
+					res, b := e.do("POST", path, `{"model":"pro","input":"hello",`+fields+"}", hdr)
+					if res.StatusCode != 400 || !strings.Contains(string(b), "prompt_cache_") || !strings.Contains(string(b), "invalid_request_error") {
+						t.Errorf("%s ambiguous cache settings %s: %d %s", path, fields, res.StatusCode, b)
+					}
 				}
 			}
 			if len(other.recorded())+len(f.recorded())+len(e.ledger()) != 0 {

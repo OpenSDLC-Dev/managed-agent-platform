@@ -235,7 +235,7 @@ func readRequest(w http.ResponseWriter, r *http.Request, surface string) (map[st
 		writeError(w, r, invalid("Failed to parse request body as JSON"))
 		return nil, false
 	}
-	if surface == "/v1/responses" && (top["prompt_cache_options"] != nil || top["prompt_cache_retention"] != nil) {
+	if (surface == "/v1/responses" || surface == responseCountPath) && (top["prompt_cache_options"] != nil || top["prompt_cache_retention"] != nil) {
 		if !uniqueCacheFields(body) {
 			writeError(w, r, invalid("prompt_cache_options and prompt_cache_retention must each appear at most once"))
 			return nil, false
