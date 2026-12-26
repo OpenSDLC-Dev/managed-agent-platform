@@ -894,10 +894,10 @@ What you own:
   | `POST /tokens/{token_id}/revoke` | Revokes that key and returns 204 |
 
   Use these same private endpoints to list and revoke keys for a `cloud`
-  environment. The Console UI hides them. The private API permits manual
-  issuance even for Cloud and archived environments. A Cloud key can
-  read workspace skills but cannot poll, list work or access Cloud
-  sessions, events and mounted files. Work statistics return zero counts.
+  environment. The private API permits manual issuance even for Cloud
+  and archived environments. A Cloud key can read workspace skills
+  but cannot poll, list work or access Cloud sessions, events and
+  mounted files. Work statistics return zero counts.
 
   A manual key for an archived `self_hosted` environment still permits
   polling and access to sessions, files and skills so workers can drain
@@ -975,6 +975,16 @@ invalidates the affected tokens and fleet keys. Archiving an environment
 revokes its fleet keys. After restoring a grant,
 exchange a fresh assertion and replace those keys. Manually issued keys
 keep their usual lifecycle.
+
+**Before rolling back to binaries without federation**, pause automation
+that exchanges assertions or issues fleet keys. Switch Workers that must
+keep running to manual keys and restart them. While the newer control
+plane is still available, disable every federation issuer with
+`{"enabled":false}`. Confirm that the old fleet keys now return 401 and
+the replacements can list work.
+Keep migration 0089 in place and roll back the control plane and gateway
+together. Older binaries accept unrevoked Worker keys until expiry but
+cannot renew them through federation or disable an issuer.
 
 ### 7. Credential-cipher key material and backup pairing
 
@@ -1115,7 +1125,8 @@ when `CONSOLE_PUBLIC_ORIGIN` is set. Member and service-account management
 requires a human admin cookie. Public owned-key admission enforces the owner's
 current stored role. Human developers issue and manage their own owned keys;
 admins may also assign service accounts and manage other keys. Unowned keys
-are refused. Public `/v1` refuses human JWTs and assertions.
+are refused. Public resource routes reject human JWTs and raw assertions.
+Send a signed workload assertion only to `POST /v1/oauth/token` for exchange.
 
 Descriptive email and name claims lose NUL before UTF-8-safe byte bounding.
 A subject containing NUL is an authentication failure, never normalized into
@@ -1220,7 +1231,9 @@ archival keeps the service-account name reserved. No restoration endpoint exists
 These routes issue no API keys. Slice 3's preparatory database guard archives
 any owned keys when their principal is deactivated; restoring the principal restores no key.
 Existing keys remain unowned and are not archived merely because their issuer is removed.
-Owned keys are issued through the separate private key routes. Environment keys remain independent and require separate revocation.
+Owned keys are issued through the separate private key routes. Revoke
+manual environment keys separately. Archiving a service account also
+invalidates its workload tokens and fleet keys (see [section 6](#6-environment-key-lifecycle)).
 
 #### Native browser login
 
@@ -1884,29 +1897,12 @@ with tracking issues, not silent omissions:
   [#47](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/47),
   [#225](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/225),
   [#831](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/831)
-- **Environment-key issuance UX** — **closed (#43); the console screens remain.**
-  Keys are issued, listed and revoked through the console API (§6 above) — off
-  the `/v1` wire, reached with either the management `x-api-key` or an SSO
-  identity holding `admin`, one key per host — so no operator has
-  to seed a key into the database any more, and the curl workflow above is the
-  whole story for a headless deployment. Accepted end to end on 2026-08-10
-  against a real `ant beta:worker` on a console-issued key, including per-host
-  revocation taking one worker down while another kept polling
-  ([docs/HISTORY.md](./HISTORY.md)). What remains is presentation, not
-  capability: the managed-agent-console screens that drive those routes are that
-  repo's plan 07. Three limits are stated rather than papered over: this is a
-  management-credential surface, so it delegates no authority the management
-  `x-api-key` did not already carry and there is no separate "can mint worker
-  keys" role — a human reaching it over SSO needs the general `admin` role
-  (plan 31, [#56](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/56)),
-  the whole surface including the listing, while the management key itself
-  remains ungated because it has always meant full authority; and a key still
-  cannot be scoped to less than its whole environment. A third limit was lifted on 2026-08-11: the acceptance now also
-  covers a worker *executing* a pulled tool call on such a key — a real
-  `ant beta:worker` claimed a `tool_exec` item, ran `bash` in-process and settled
-  the result back, closing
+- **Console-issued Worker keys.** The [August 2026 acceptance runs](./HISTORY.md)
+  verified per-host revocation with `ant beta:worker` on August 10
+  ([#43](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/43))
+  and tool execution on August 11
   ([#363](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/363)).
-  [#43](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/43)
+  See [section 6](#6-environment-key-lifecycle) for current permissions and rotation.
 - **Sandbox `securityContext` / `runtimeClassName`** — **closed (#65).** The
   platform now sets cgroup limits and capability drops on every sandbox by
   default, and non-root, a read-only root filesystem and a hardened

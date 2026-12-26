@@ -128,6 +128,11 @@ func TestFleetCredentialLifecycle(t *testing.T) {
 	for _, config := range []string{rulePath + "/" + rule, issuerPath + "/" + issuer} {
 		key = mint()
 		call("POST", config, `{"enabled":false}`, h, 200)
+		// Before a binary rollback, disabling the policy must already
+		// retire its Worker keys while manual replacements stay usable.
+		call("GET", work, "", key, 401)
+		call("GET", work, "", as(manual), 200)
+		call("POST", endpoint, body, fleet, 401)
 		call("POST", config, `{"enabled":true}`, h, 200)
 		stale(key)
 	}
