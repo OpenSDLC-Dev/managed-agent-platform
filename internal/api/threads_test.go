@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -494,6 +496,59 @@ func TestAChildArchiveReIdleDropsAStaleInterval(t *testing.T) {
 	}
 }
 
+// Receipt sequence is stable even if a queued message gets a later
+// processed_at than the end of the request that was already in flight.
+func TestThreadEventsWhileAPendingInputIsConsumed(t *testing.T) {
+	s := newTestServer(t)
+	id := eventsFixture(t, s)
+	sid := domain.ID(id)
+	path := "/v1/sessions/" + id + "/threads/" + domain.PrimaryThreadID(sid).String() + "/events"
+	sendEvents(t, s, id, userMessage("first"))
+	log := events.NewLog(s.pool)
+	ctx, req, err := log.StartModelRequest(t.Context(), sid, events.Backend{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := sendEvents(t, s, id, userMessage("during request"))[0]
+	end, err := req.EndEvent(false, domain.ModelUsage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appended, err := log.Append(ctx, sid, []events.NewEvent{end})
+	req.Finish(ctx, false, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	list := func(query string) map[string]any {
+		t.Helper()
+		status, body := s.do(http.MethodGet, path+query, nil)
+		if status != http.StatusOK {
+			t.Fatalf("thread history: %d %v", status, body)
+		}
+		return body
+	}
+	n := len(listData(t, list(""))) - 1
+	if n < 1 {
+		t.Fatal("pending input and request end missing")
+	}
+	first := list("?order=asc&limit=" + strconv.Itoa(n))
+	page := wantCursor(t, first)
+	if got := listData(t, first); len(got) != n || !reflect.DeepEqual(got[n-1], pending) {
+		t.Fatalf("first page did not end with the pending input: %v", got)
+	}
+	checkPrimaryInputStamp(t, s, id, pending)
+	rest := list("?page=" + page)
+	rows := listData(t, rest)
+	if len(rows) != 2 || rows[0]["id"] != appended[0].ID.String() || rows[1]["type"] != "span.model_request_start" || nextPage(t, rest) != "" {
+		t.Fatalf("continuation after processing: %v", rest)
+	}
+	full := listData(t, list("?order=asc"))
+	if len(full) != n+2 || full[n-1]["id"] != pending["id"] || full[n-1]["processed_at"] == nil || !reflect.DeepEqual(full[n:], rows) {
+		t.Fatal("the pending input moved across the cursor when consumed")
+	}
+}
+
 // The primary thread's events are the session's: the same rows, the same
 // ids, on the list and on the stream; the thread list carries no filters.
 func TestPrimaryThreadEventsAreTheSessionView(t *testing.T) {
@@ -520,10 +575,17 @@ func TestPrimaryThreadEventsAreTheSessionView(t *testing.T) {
 	}
 	// Paging with the seq cursor, ascending only.
 	_, p1 := s.do(http.MethodGet, tpath+"/events?limit=4", nil)
-	if _, p2 := s.do(http.MethodGet, tpath+"/events?limit=4&page="+wantCursor(t, p1), nil); len(listData(t, p2)) != 3 {
-		t.Errorf("second page = %v, want the last 3", p2)
+	for _, order := range []string{"", "&order=asc"} {
+		status, p2 := s.do(http.MethodGet, tpath+"/events?limit=4&page="+wantCursor(t, p1)+order, nil)
+		if status != http.StatusOK || !reflect.DeepEqual(listData(t, p2), td[4:]) || nextPage(t, p2) != "" {
+			t.Errorf("second page (%q) = %d %v, want the last 3", order, status, p2)
+		}
 	}
-	for _, qs := range []string{"?order=desc", "?types[]=user.message", "?created_at[gt]=2020-01-01T00:00:00Z"} {
+	for _, qs := range []string{
+		"?order=desc", "?order=", "?order=ASC", "?order=asc&order=desc", "?order=desc&order=asc", "?order=asc&order=asc",
+		"?types[]=user.message", "?created_at[gt]=2020-01-01T00:00:00Z", "?order=asc&types=user.message",
+		"?order=asc&created_at[lte]=2020-01-01T00:00:00Z",
+	} {
 		status, body := s.do(http.MethodGet, tpath+"/events"+qs, nil)
 		wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
 		if msg := errMessage(body); !strings.Contains(msg, "not supported on a thread's events") {
@@ -533,9 +595,11 @@ func TestPrimaryThreadEventsAreTheSessionView(t *testing.T) {
 	// A descending cursor minted by the session list is foreign here: it
 	// would walk backwards past the order refusal.
 	_, desc := s.do(http.MethodGet, "/v1/sessions/"+sid+"/events?order=desc&limit=2", nil)
-	status, body := s.do(http.MethodGet, tpath+"/events?page="+wantCursor(t, desc), nil)
-	wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
-	status, body = s.do(http.MethodGet, "/v1/sessions/"+sid+"/threads/sthr_0000000000000000000000000/events", nil)
+	for _, order := range []string{"", "&order=asc"} {
+		status, body := s.do(http.MethodGet, tpath+"/events?page="+wantCursor(t, desc)+order, nil)
+		wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
+	}
+	status, body := s.do(http.MethodGet, "/v1/sessions/"+sid+"/threads/sthr_0000000000000000000000000/events", nil)
 	wantErr(t, status, body, http.StatusNotFound, "not_found_error")
 	// A missing session is named as such on every thread route, and a bad
 	// parameter on it is still the 400 every list answers first.
@@ -623,6 +687,7 @@ func TestChildThreadViewAndCrossPosts(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("child events: %d %v", status, cres)
 	}
+	wantExplicitChildHistory(t, s, "/v1/sessions/"+sid+"/threads/"+child+"/events", cres)
 	own := listData(t, cres)
 	if len(own) != 3 {
 		t.Fatalf("child view = %v, want its three rows only", own)
@@ -692,6 +757,31 @@ func TestArchiveThreadAfterTargetedInterrupt(t *testing.T) {
 	wantOneAnswer(t, s, sid, call, "agent.tool_result")
 }
 
+// The five explicit-order Console requests include one after child archival.
+func wantExplicitChildHistory(t *testing.T, s *tserver, path string, want map[string]any) {
+	t.Helper()
+	history := path + "?beta=true&limit=1000&order=asc"
+	if status, got := s.do(http.MethodGet, history, nil); status != http.StatusOK || !reflect.DeepEqual(got, want) {
+		t.Errorf("explicit child order changed the API view: %d %v", status, got)
+	}
+	if status, got := s.doCookie(http.MethodGet, "/api/organizations/default/proxy"+history, nil); status != http.StatusOK || !reflect.DeepEqual(got, want) {
+		t.Errorf("explicit child order changed the Console view: %d %v", status, got)
+	}
+
+	rows := listData(t, want)
+	if len(rows) < 2 {
+		t.Fatal("child history must span pages")
+	}
+	status, first := s.do(http.MethodGet, path+"?limit=1&order=asc", nil)
+	if status != http.StatusOK || !reflect.DeepEqual(listData(t, first), rows[:1]) {
+		t.Fatalf("first child page: %d %v", status, first)
+	}
+	status, rest := s.do(http.MethodGet, path+"?order=asc&page="+wantCursor(t, first), nil)
+	if status != http.StatusOK || !reflect.DeepEqual(listData(t, rest), rows[1:]) || nextPage(t, rest) != "" {
+		t.Errorf("child continuation: %d %v", status, rest)
+	}
+}
+
 // Refuse a primary archive, archive an idle child once, then archive
 // the session with its remaining child and leave the primary alone.
 func TestThreadArchive(t *testing.T) {
@@ -750,6 +840,7 @@ func TestThreadArchive(t *testing.T) {
 			"closing result and the terminated event", types)
 	}
 	_, cres := s.do(http.MethodGet, path+idle+"/events", nil)
+	wantExplicitChildHistory(t, s, path+idle+"/events", cres)
 	own := listData(t, cres)
 	ownTypes := make([]string, 0, len(own))
 	for _, ev := range own {

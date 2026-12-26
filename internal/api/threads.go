@@ -550,9 +550,8 @@ func threadScope(sessionID, threadID string) events.ListQuery {
 }
 
 // listThreadEvents implements GET /v1/sessions/{id}/threads/{tid}/events:
-// the thread's own view, ascending by seq, limit/page only — the params carry
-// no order, types[] or created_at filters, so sending one is a 400 rather
-// than a silent default.
+// the thread's own view, ascending by seq. The SDK sends limit and page.
+// Recorded Console requests also send order=asc.
 func (s *server) listThreadEvents(r *http.Request) (any, error) {
 	sessionID, threadID, err := threadIDs(r)
 	if err != nil {
