@@ -288,8 +288,8 @@ func (s *server) archiveThread(r *http.Request) (any, error) {
 			return nil, errInvalid("Cannot archive a thread of terminated session: %s", sessionID)
 		}
 		if row.status == string(domain.SessionRunning) {
-			return nil, errInvalid("Thread %s cannot be archived while its status is %q. "+
-				"Send user.interrupt with session_thread_id set to bring it to idle first.", threadID, row.status)
+			return nil, uncachedError(errInvalid("Thread %s cannot be archived while its status is %q. "+
+				"Send user.interrupt with session_thread_id set to bring it to idle first.", threadID, row.status))
 		}
 		if row.status != string(domain.SessionIdle) {
 			return nil, errInvalid("thread %s is %s; only an idle thread can be archived", threadID, row.status)

@@ -18,18 +18,13 @@ type pageHeaders struct {
 
 func checkPageHeaders(t *testing.T, res *http.Response, want pageHeaders) {
 	t.Helper()
-	check := func(name, value string) {
-		t.Helper()
-		var expected []string
-		if value != "" {
-			expected = []string{value}
-		}
-		if got := res.Header.Values(name); !slices.Equal(got, expected) {
-			t.Errorf("%s = %q, want %q", name, got, expected)
-		}
-	}
-	check("X-Should-Retry", want.retry)
-	check("Cache-Control", want.cache)
+	checkRefusalHeaders(t, res, want.retry, want.cache)
+}
+
+func checkRefusalHeaders(t *testing.T, res *http.Response, retry, cache string) {
+	t.Helper()
+	checkResponseHeader(t, res, "X-Should-Retry", retry)
+	checkResponseHeader(t, res, "Cache-Control", cache)
 }
 
 func checkPageRefusal(t *testing.T, s *tserver, path, message string, want pageHeaders) {

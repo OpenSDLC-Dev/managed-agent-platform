@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -624,9 +625,8 @@ func isWorkPath(p string) bool {
 // splitSession parses /v1/sessions/{id}[/{sub...}]. ok is true when p is under
 // /v1/sessions/ with a non-empty {id}; id is the first segment and sub is the
 // remainder after it ("" for the bare /v1/sessions/{id}). The collection route
-// /v1/sessions is ok=false. One splitter feeds both the auth-lane predicates
-// (on the escaped path) and the middleware's ownership id (on the decoded path),
-// so the routed handler and the environment it checks can never drift apart.
+// /v1/sessions is ok=false. Use URL.EscapedPath so the route and the
+// ownership check agree on the segment boundaries.
 func splitSession(p string) (id, sub string, ok bool) {
 	const prefix = "/v1/sessions/"
 	if !strings.HasPrefix(p, prefix) {
@@ -642,6 +642,19 @@ func splitSession(p string) (id, sub string, ok bool) {
 		return "", "", false
 	}
 	return id, sub, true
+}
+
+// Decode one segment as ServeMux does. A slash inside the segment
+// belongs to a malformed ID. Both worker credentials must see a 404
+// before the management handler can report the syntax error.
+func workerSessionID(escapedPath string) (string, error) {
+	raw, _, _ := splitSession(escapedPath)
+	id, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", errNotFound("session not found")
+	}
+	id = normalizeSessionID(id)
+	return id, checkID(id, "session")
 }
 
 // isSessionEventsPath reports whether p is a session events route:

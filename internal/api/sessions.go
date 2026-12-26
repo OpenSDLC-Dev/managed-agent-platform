@@ -642,7 +642,8 @@ func (s *server) createSession(r *http.Request) (any, error) {
 	}
 	cap, err := parseBudget(obj["budget"])
 	if err != nil {
-		return nil, err
+		// Fractional amounts in the October 22 and 31 Console captures.
+		return nil, uncachedError(err)
 	}
 	rawInitial, err := parseInitialEvents(obj, false)
 	if err != nil {
@@ -1190,20 +1191,28 @@ func numberEqual(a, b json.Number) bool {
 	return xok && yok && x.Cmp(y) == 0
 }
 
-// getSession answers a missing session — and, as checkID does everywhere, a
-// malformed id — in the reference's words for this route (2026-09-05 batch3
-// `rec84.session.get.after-delete`, #540). The other session routes keep ours:
-// only this one is recorded.
+// The Console refused a malformed session ID on GET, event send and
+// stream (2026-10-31-rescheduling-lifecycle, chrome-network rows 14–20).
+// Environment credentials pass the ownership check before these handlers.
+func checkSessionPathID(id string) error {
+	if !domain.WellFormedID(id, domain.PrefixSession) {
+		return uncachedError(errInvalid("The request was invalid"))
+	}
+	return nil
+}
+
+// A missing session keeps the GET wording from 2026-09-05 batch3,
+// `rec84.session.get.after-delete` (#540).
 func (s *server) getSession(r *http.Request) (any, error) {
 	ctx := r.Context()
 	id := normalizeSessionID(r.PathValue("id"))
-	if !domain.ID(id).Valid() {
-		return nil, errNotFound("Session not found: %s", id)
+	if err := checkSessionPathID(id); err != nil {
+		return nil, err
 	}
 	row, err := scanSession(s.pool.QueryRow(ctx,
 		`SELECT `+sessionColumns+` FROM sessions WHERE sessions.workspace_id = $2 AND id = $1`, id, workspace.ID(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, errNotFound("Session not found: %s", id)
+		return nil, uncachedError(errNotFound("Session not found: %s", id))
 	}
 	if err != nil {
 		return nil, err
@@ -1219,7 +1228,7 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if err := rejectUnknownKeys(obj, "title", "metadata", "agent", "vault_ids", "budget"); err != nil {
-		return nil, err
+		return nil, uncachedError(err)
 	}
 	if _, ok := obj["vault_ids"]; ok {
 		// The field is wholly unsupported on update ("Not yet supported;
@@ -1262,14 +1271,14 @@ func (s *server) updateSession(r *http.Request) (any, error) {
 	// stores terminated on a session row today; #577's failed model request is
 	// the one that will.
 	if row.wireStatus() == string(domain.SessionTerminated) {
-		return nil, errInvalid("Cannot modify archived session")
+		return nil, uncachedError(errInvalid("Cannot modify archived session"))
 	}
 	// A running session refuses any non-null agent, one that would change nothing
 	// too, and still takes title and metadata
 	// (2026-10-18-session-update-running). Rescheduling takes all four
 	// (2026-10-31-mcp-listing), so it has no arm here.
 	if present(obj["agent"]) && row.status == string(domain.SessionRunning) {
-		return nil, errInvalid("Cannot update agent while session is running. Send a `user.interrupt` event first.")
+		return nil, uncachedError(errInvalid("Cannot update agent while session is running. Send a `user.interrupt` event first."))
 	}
 	metadata := map[string]string{}
 	if err := json.Unmarshal(row.metaJSON, &metadata); err != nil {

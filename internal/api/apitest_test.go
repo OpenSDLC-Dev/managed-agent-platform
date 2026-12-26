@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,17 @@ import (
 )
 
 const testKey = "map-test-key-0123456789"
+
+func checkResponseHeader(t *testing.T, res *http.Response, name, want string) {
+	t.Helper()
+	var expected []string
+	if want != "" {
+		expected = []string{want}
+	}
+	if got := res.Header.Values(name); !slices.Equal(got, expected) {
+		t.Errorf("%s = %q, want %q", name, got, expected)
+	}
+}
 
 func TestMain(m *testing.M) {
 	os.Exit(pgtest.Main(m))

@@ -141,7 +141,8 @@ func TestPercentEncodedMCPHostAtSessionAdmission(t *testing.T) {
 				sid := createSession(t, s, map[string]any{"agent": plain, "environment_id": env})["id"].(string)
 				check := func(path string, body any) {
 					t.Helper()
-					status, res := s.do(http.MethodPost, path, body)
+					resp := s.doRaw(http.MethodPost, path, body, map[string]string{"x-api-key": s.managementKey()})
+					status, res := s.decode(resp)
 					if policy.admits {
 						if status != http.StatusOK {
 							t.Fatalf("POST %s: %d %v", path, status, res)
@@ -153,6 +154,7 @@ func TestPercentEncodedMCPHostAtSessionAdmission(t *testing.T) {
 					if path != "/v1/sessions" {
 						msg += " Then create a new Cloud session to use the updated network policy."
 					}
+					checkRefusalHeaders(t, resp, "", "no-store")
 					wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", msg)
 				}
 				check("/v1/sessions", map[string]any{"agent": declared, "environment_id": env})
@@ -308,7 +310,7 @@ func TestSessionUpdateRefusesAnMCPHostItsEnvironmentBlocks(t *testing.T) {
 	refused := func(sid, msg string) {
 		t.Helper()
 		_, before := s.do(http.MethodGet, "/v1/sessions/"+sid, nil)
-		status, res := s.do(http.MethodPost, "/v1/sessions/"+sid, naming)
+		status, res := s.uncachedSessionRefusal(http.MethodPost, "/v1/sessions/"+sid, naming)
 		wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", msg)
 		_, after := s.do(http.MethodGet, "/v1/sessions/"+sid, nil)
 		for _, k := range []string{"agent", "updated_at"} {

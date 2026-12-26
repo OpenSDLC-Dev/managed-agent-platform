@@ -372,22 +372,13 @@ func requireEnvironmentKeyForSession(pool *pgxpool.Pool, next *http.ServeMux) ht
 			writeError(w, r, errNotSelfHostedKey(keyScope.id))
 			return
 		}
-		// Extract the id from the decoded path so that, for a real (slashless)
-		// session id, it matches what the routed handler reads via PathValue. The
-		// two diverge only for an id that encodes a %2F, which is never a real
-		// session, so the handler 404s either way (see splitSession).
-		id, _, _ := splitSession(r.URL.Path)
-		sid := normalizeSessionID(id)
-		// A malformed session id (an unstorable byte, a wrong prefix/alphabet)
-		// cannot name a stored session; reject it on shape here, before it binds
-		// into this ownership lookup as a 500 — the same 404 an absent or
-		// other-environment session gets, so a worker still cannot probe ids.
-		if err := checkID(sid, "session"); err != nil {
+		sid, err := workerSessionID(r.URL.EscapedPath())
+		if err != nil {
 			writeError(w, r, err)
 			return
 		}
 		var sessEnv string
-		err := pool.QueryRow(r.Context(),
+		err = pool.QueryRow(r.Context(),
 			`SELECT environment_id FROM sessions WHERE id = $1 AND workspace_id=$2`, sid, keyScope.workspaceID).Scan(&sessEnv)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && sessEnv != keyScope.id) {
 			writeError(w, r, errNotFound("session %s not found", sid))

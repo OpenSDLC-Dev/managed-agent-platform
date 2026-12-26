@@ -732,7 +732,7 @@ func (s *server) listMemories(r *http.Request) (any, error) {
 		// of the depth refusal (2026-10-22 memory-list-order
 		// `depth0.empty-prefix`; #979).
 		if v == "" {
-			return nil, uncachedPage(errInvalid("invalid parameter 'path_prefix' in query: empty value is not allowed"))
+			return nil, uncachedError(errInvalid("invalid parameter 'path_prefix' in query: empty value is not allowed"))
 		}
 		if !storableText(v) {
 			return nil, errInvalid("path_prefix must be valid text")
@@ -760,7 +760,7 @@ func (s *server) listMemories(r *http.Request) (any, error) {
 			// and for -1 (2026-09-02 free_batch1 `mem.list.prefix/x/.depth0`;
 			// 2026-10-22 memory-list-order `depth0.no-prefix` and
 			// `depth.negative-root-prefix`; #979).
-			return nil, uncachedPage(errInvalid("depth: must be greater than or equal to 1"))
+			return nil, uncachedError(errInvalid("depth: must be greater than or equal to 1"))
 		case err != nil || n > 1:
 			// The reference's words for depth=2 (2026-09-02 free_batch1
 			// `mem.list.depth2`; #540), shared by a depth that is not an
@@ -775,12 +775,12 @@ func (s *server) listMemories(r *http.Request) (any, error) {
 	// `missing-store.valid-id.depth0`; #979). Only the cursor-kind check below,
 	// which needs the depth, follows it.
 	if err := checkID(storeID, "memory store"); err != nil {
-		return nil, uncachedPage(err)
+		return nil, uncachedError(err)
 	}
 	if err := s.checkMemoryStore(ctx, storeID); err != nil {
 		var apiErr *apiError
 		if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
-			return nil, uncachedPage(err)
+			return nil, uncachedError(err)
 		}
 		return nil, err
 	}

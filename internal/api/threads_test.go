@@ -671,7 +671,7 @@ func TestArchiveThreadAfterTargetedInterrupt(t *testing.T) {
 		}
 	}
 	check(child, "running", false)
-	status, body := s.do(http.MethodPost, path+child+"/archive", nil)
+	status, body := s.uncachedSessionRefusal(http.MethodPost, path+child+"/archive", nil)
 	wantErrMsg(t, status, body, http.StatusBadRequest, "invalid_request_error",
 		"Thread "+child+` cannot be archived while its status is "running". Send user.interrupt with session_thread_id set to bring it to idle first.`)
 	check(child, "running", false)

@@ -38,9 +38,8 @@ func privateStream(t *testing.T, s *nativeServer, path, cookie string) (*sseStre
 		res.Body.Close()
 		t.Fatalf("stream did not flush headers: %d %s", res.StatusCode, raw)
 	}
-	if res.Header.Get("Content-Length") != "" || res.Header.Get("Cache-Control") != "no-store, private, no-transform" {
-		t.Errorf("SSE Content-Length = %q, Cache-Control = %q", res.Header.Get("Content-Length"), res.Header.Get("Cache-Control"))
-	}
+	checkResponseHeader(t, res, "Content-Length", "")
+	checkResponseHeader(t, res, "Cache-Control", "no-store, private, no-transform")
 	st := &sseStream{cancel: cancel, frames: make(chan sseFrame, 64)}
 	done := make(chan error, 1)
 	go func() {

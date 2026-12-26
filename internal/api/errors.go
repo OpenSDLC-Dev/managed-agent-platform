@@ -95,12 +95,14 @@ func withDetails(e *apiError, d errorDetails) error {
 
 // apiErrorWithHeaders is an error the reference pins response headers to: an
 // *apiError, or an *apiErrorWithFields when the error carries members too.
-// Only the refusals noRetry marks are, whose `x-should-retry: false` is
-// contract rather than decoration — so, for the reason above, the map sits in
-// its own type instead of a nil field on every other error.
+// Cache-Control and x-should-retry are independent on the wire.
 type apiErrorWithHeaders struct {
 	err     error
 	headers map[string]string
+}
+
+func uncachedError(err error) error {
+	return &apiErrorWithHeaders{err: err, headers: map[string]string{"Cache-Control": "no-store"}}
 }
 
 func (e *apiErrorWithHeaders) Error() string { return e.err.Error() }
