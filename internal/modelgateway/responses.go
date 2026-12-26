@@ -16,6 +16,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/upstream"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	josejson "github.com/go-jose/go-jose/v4/json"
+	wirejson "github.com/segmentio/encoding/json"
 )
 
 const responseCountPath = "/v1/responses/input_tokens"
@@ -31,7 +32,7 @@ const responseCountPath = "/v1/responses/input_tokens"
 // (ServeHTTP), as is a request naming one.
 func (h *handler) responses(w http.ResponseWriter, r *http.Request, c caller, surface string) {
 	start := time.Now()
-	top, ok := readRequest(w, r)
+	top, ok := readRequest(w, r, surface)
 	if !ok {
 		return
 	}
@@ -49,7 +50,8 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request, c caller, su
 		writeError(w, r, invalid("%s", err))
 		return
 	}
-	meta := &convert.ResponseMeta{ID: "resp_" + strings.TrimPrefix(requestID(r), "req_"), CreatedAt: start.Unix(), Echo: conv.Echo}
+	meta := &convert.ResponseMeta{ID: "resp_" + strings.TrimPrefix(requestID(r), "req_"), CreatedAt: start.Unix(),
+		Echo: conv.Echo, ChatCacheOptions: conv.ChatCacheOptions}
 	h.serve(w, r, c, "/v1/messages", surface, conv.Messages, meta, start)
 }
 
@@ -246,3 +248,24 @@ func (p *responsesStream) idle() []byte { return []byte(": ping\n\n") }
 func (p *responsesStream) draining() bool { return p.failed || p.inner.draining() }
 
 func (p *responsesStream) failure(typ, msg string) []byte { return p.s.Failure(typ, msg) }
+
+// The request is already valid JSON. Check only top-level cache keys,
+// including escaped spellings. A second null would otherwise erase a
+// requested policy or lifetime before validation. Avoid copying the input.
+func uniqueCacheFields(body []byte) bool {
+	seen := map[string]bool{}
+	t := wirejson.NewTokenizer(body)
+	for t.Next() {
+		if !t.IsKey || t.Depth != 1 {
+			continue
+		}
+		name := string(t.String())
+		if name == "prompt_cache_options" || name == "prompt_cache_retention" {
+			if seen[name] {
+				return false
+			}
+			seen[name] = true
+		}
+	}
+	return t.Err == nil
+}

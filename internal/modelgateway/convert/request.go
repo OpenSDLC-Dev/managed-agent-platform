@@ -39,7 +39,7 @@ import (
 // name.
 //
 // The error names the field as the caller wrote it.
-func Request(top map[string]json.RawMessage, model string, thinking map[string]string) ([]byte, error) {
+func Request(top map[string]json.RawMessage, model string, thinking map[string]string) (map[string]json.RawMessage, error) {
 	if null(top["max_tokens"]) { // which Chat Completions leaves to the upstream
 		return nil, fmt.Errorf("max_tokens: required")
 	}
@@ -119,7 +119,7 @@ func Request(top map[string]json.RawMessage, model string, thinking map[string]s
 	} else if tools != nil {
 		out["tools"] = tools
 	}
-	return encode(out), nil
+	return out, nil
 }
 
 // null reports whether v is absent or JSON null, which the Messages API

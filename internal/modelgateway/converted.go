@@ -48,7 +48,14 @@ func convertedBody(c call, d store.Deployment, prof profile.Profile, strip bool)
 		}
 		top["messages"] = c.hist.messagesFor(d.ID, strip, profile.OpenAI)
 	}
-	return convert.Request(top, d.UpstreamModel, prof.ChatThinking)
+	out, err := convert.Request(top, d.UpstreamModel, prof.ChatThinking)
+	if err != nil {
+		return nil, err
+	}
+	if c.resp != nil && c.resp.ChatCacheOptions != nil {
+		out["prompt_cache_options"] = c.resp.ChatCacheOptions
+	}
+	return encodeJSON(out), nil
 }
 
 // toolNames reads a converted answer's function names back as the caller's

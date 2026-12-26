@@ -392,6 +392,17 @@ func zhipuChatIgnores(model string, req map[string]json.RawMessage) string {
 	return ""
 }
 
+// SupportsCacheTTL recognizes the models and protocols with documented
+// 5m and 1h writes. A family prefix alone cannot establish this capability.
+// https://platform.kimi.ai/docs/api/chat.md
+// https://platform.kimi.ai/docs/api/messages.md
+func (p Profile) SupportsCacheTTL(model string, proto Protocol) bool {
+	if p.Name != "moonshot" || (proto != Anthropic && proto != OpenAI) {
+		return false
+	}
+	return model == "kimi-k3" || model == "kimi-k3.1-pro" || model == "kimi-k3.1-pro-highspeed"
+}
+
 // kimiK3 matches kimi-k3 and the ids named after it, its snapshots among
 // them, in any case.
 var kimiK3 = regexp.MustCompile(`(?i)^kimi-k3([.-]|$)`)
