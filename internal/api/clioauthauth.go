@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/clioauth"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/federation"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/identity"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,6 +29,24 @@ func requireCLIOAuth(pool *pgxpool.Pool, next http.Handler) http.Handler {
 		token, ok := bearerToken(r)
 		if len(r.Header.Values("Authorization")) != 1 || !ok {
 			writeError(w, r, errAuth("invalid OAuth token"))
+			return
+		}
+		if federation.IsAccess(token) {
+			a, err := federation.Authenticate(r.Context(), pool, token)
+			if errors.Is(err, federation.ErrDenied) {
+				err = errAuth("invalid OAuth token")
+			}
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			req, err := workloadRequest(r, a)
+			if err != nil {
+				writeError(w, r, err)
+				return
+			}
+			markVerified(req.Context())
+			next.ServeHTTP(w, req)
 			return
 		}
 		authority, err := clioauth.Authenticate(r.Context(), pool, token)
@@ -80,10 +99,14 @@ func cliResourceScope(r *http.Request, a clioauth.Authority) error {
 	}
 }
 
-// The public role gate also admits owned admin keys. Organization audits require
-// a consented CLI grant, including when the router matches an escaped path.
+// Owned admin keys do not grant organization audits. Only an OAuth grant
+// with the organization scope can reach the registered reads.
 func cliAdminRead(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if a, ok := workloadFrom(r.Context()); ok && workloadAllows(a, r.Pattern, identity.RoleAdmin) {
+			next(w, r)
+			return
+		}
 		a, _ := r.Context().Value(cliOAuthContextKey{}).(clioauth.Authority)
 		if !a.Has(clioauth.OrgAdmin) || a.Role != identity.RoleAdmin {
 			writeError(w, r, errForbidden("Authentication method not allowed for this endpoint."))

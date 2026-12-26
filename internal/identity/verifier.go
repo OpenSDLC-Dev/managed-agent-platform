@@ -303,15 +303,15 @@ func (v *Verifier) VerifyNonce(ctx context.Context, token, expectedNonce string)
 	return id, err
 }
 
-func (v *Verifier) verify(ctx context.Context, token, expectedNonce string) (Identity, error) {
+func parseSigned(token string, algorithms []jose.SignatureAlgorithm) (*jwt.JSONWebToken, error) {
 	if len(token) > maxTokenBytes {
-		return Identity{}, reject("token exceeds the size limit")
+		return nil, reject("token exceeds the size limit")
 	}
 	// One call covers segment count, base64url strictness and the algorithm
 	// allowlist: alg:none and HS256 die here, before any key lookup.
-	tok, err := jwt.ParseSigned(token, v.algs)
+	tok, err := jwt.ParseSigned(token, algorithms)
 	if err != nil {
-		return Identity{}, reject("not a verifiable JWS")
+		return nil, reject("not a verifiable JWS")
 	}
 	hdr := tok.Headers[0]
 	// Neither crit nor b64 may appear, and both are refused HERE — before the key
@@ -334,12 +334,21 @@ func (v *Verifier) verify(ctx context.Context, token, expectedNonce string) (Ide
 	// than absorb.
 	for _, name := range [...]jose.HeaderKey{"crit", "b64"} {
 		if _, ok := hdr.ExtraHeaders[name]; ok {
-			return Identity{}, reject("crit or b64 header present")
+			return nil, reject("crit or b64 header present")
 		}
 	}
 	if hdr.KeyID == "" {
-		return Identity{}, reject("no kid")
+		return nil, reject("no kid")
 	}
+	return tok, nil
+}
+
+func (v *Verifier) verify(ctx context.Context, token, expectedNonce string) (Identity, error) {
+	tok, err := parseSigned(token, v.algs)
+	if err != nil {
+		return Identity{}, err
+	}
+	hdr := tok.Headers[0]
 	key, err := v.keys.get(ctx, hdr.KeyID)
 	if err != nil {
 		return Identity{}, err

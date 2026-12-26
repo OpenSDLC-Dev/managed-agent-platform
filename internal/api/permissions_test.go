@@ -110,6 +110,7 @@ func TestAccountPermissionsMatchConsole(t *testing.T) {
 		{"webhooks:manage", "GET", hooksPath, 200},
 		{"webhooks:manage", "POST", hooksPath, 400},
 		{"service_accounts:manage", "GET", serviceAccountsPath, 200},
+		{"federation:manage", "GET", issuerPath, 200},
 		{"workspace_members:manage", "GET", console + "members", 200},
 		{"workspaces:create", "POST", org + "workspaces", 400},
 		{"workspace:edit", "POST", strings.TrimSuffix(console, "/"), 400},
@@ -202,6 +203,7 @@ func blockedOrganizationPermissions() map[string]bool {
 	return map[string]bool{
 		"members:manage":          false,
 		"service_accounts:manage": false,
+		"federation:manage":       false,
 		"workspaces:create":       false,
 		"workspaces:archive":      false,
 		"gateway:view":            false,

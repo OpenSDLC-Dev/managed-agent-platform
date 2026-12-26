@@ -17,6 +17,7 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/principal"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
 )
@@ -114,21 +115,17 @@ func contentDigest(content string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// memoryActor is decision 6's attribution, and it is principalFrom's two lanes
-// under the reference's own actor union: a machine key writes as api_actor
-// carrying the key's row id, a human as user_actor carrying their principal id
-// (the reference's user_ ids are its Console's; ours are principal_, and the
-// difference is registered). session_actor is a write that arrives through
-// a session — the executor's sync (slice 4) and, here, a BYOC worker writing
-// with its sessions token (slice 5), attributed to the session the token is
-// scoped to; service_account_actor is never emitted. Nil when nothing
-// authenticated the write, which the wire renders as null.
+// Worker writes belong to the session. An owned key keeps its key ID even
+// when a service account owns it. A workload grant identifies the account.
 func memoryActor(ctx context.Context) map[string]string {
 	if sid := workSessionFrom(ctx); sid != "" {
 		return map[string]string{"type": "session_actor", "session_id": sid}
 	}
 	if id, _ := ctx.Value(ctxKeyPrincipal).(string); id != "" {
 		return map[string]string{"type": "api_actor", "api_key_id": id}
+	}
+	if a, ok := workloadFrom(ctx); ok {
+		return map[string]string{"type": "service_account_actor", "service_account_id": principal.PublicID(a.PrincipalID, "service_account")}
 	}
 	if p, ok := identityFrom(ctx); ok {
 		return map[string]string{"type": "user_actor", "user_id": p.ID}

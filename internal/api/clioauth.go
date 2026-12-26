@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -304,7 +305,12 @@ func oauthForm(w http.ResponseWriter, r *http.Request) (url.Values, error) {
 // The CLI sends refresh as JSON. Decode one object of string parameters and
 // refuse duplicate names, including equivalent JSON-escaped names.
 func oauthJSON(w http.ResponseWriter, r *http.Request) (url.Values, error) {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxOAuthInput))
+	// Only a JWT exchange can use the extra space for a full assertion.
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxOAuthInput+maxWorkloadAssertion))
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
 	start, err := dec.Token()
 	if err != nil || start != json.Delim('{') {
 		return nil, errInvalid("expected an OAuth parameter object")
@@ -328,6 +334,9 @@ func oauthJSON(w http.ResponseWriter, r *http.Request) (url.Values, error) {
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errInvalid("expected a single OAuth parameter object")
+	}
+	if len(body) > maxOAuthInput && params.Get("grant_type") != jwtBearerGrant {
+		return nil, errInvalid("OAuth parameters exceed the size limit")
 	}
 	return params, nil
 }
@@ -374,6 +383,13 @@ func (s *server) cliToken(w http.ResponseWriter, r *http.Request) {
 	}
 	var tokens clioauth.Tokens
 	switch params.Get("grant_type") {
+	case jwtBearerGrant:
+		if media != "application/json" {
+			writeError(w, r, errInvalid("workload exchanges require application/json"))
+			return
+		}
+		s.exchangeWorkload(w, r, params)
+		return
 	case "authorization_code":
 		if media != "application/x-www-form-urlencoded" {
 			writeCLITokenError(w, http.StatusBadRequest, "invalid_request")

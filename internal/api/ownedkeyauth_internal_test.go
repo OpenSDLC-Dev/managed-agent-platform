@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 
@@ -44,10 +45,11 @@ func TestOwnedKeyRoleNoneAndPrecedence(t *testing.T) {
 		t.Run(string(role), func(t *testing.T) {
 			ctx := context.WithValue(t.Context(), ctxKeyIdentity, identityPrincipal{ID: "principal_human", Role: identity.RoleAdmin})
 			ctx = context.WithValue(ctx, ownedKeyContextKey{}, apiKeyAuthority{KeyID: "apikey_selected", OwnerID: "principal_owner", Role: role})
-			if err := requireRole(ctx, identity.RoleNone); err == nil {
+			r := httptest.NewRequestWithContext(ctx, "GET", "/v1/agents", nil)
+			if err := requireRole(r, identity.RoleNone); err == nil {
 				t.Fatal("owned key bypassed RoleNone")
 			}
-			if err := requireRole(ctx, identity.RoleAdmin); (err == nil) != (role == identity.RoleAdmin) {
+			if err := requireRole(r, identity.RoleAdmin); (err == nil) != (role == identity.RoleAdmin) {
 				t.Fatalf("owned role=%s error=%v; human context must not override it", role, err)
 			}
 		})

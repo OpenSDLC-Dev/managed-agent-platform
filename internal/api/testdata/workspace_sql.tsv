@@ -30,6 +30,8 @@ internal/api/envkeys.go.ListEnvironmentKeys	677e8eb6f1ae1597 e3da37c6b2daede9	Th
 internal/api/envkeys.go.RevokeEnvironmentKey	0aa628c5ba2d37a2	The credential API checks the owning environment before listing or revoking its keys.
 internal/api/events.go.sendSessionEvents	0e9c3b1e2b7095d8 17f56cc170339e72	Session event admission or replay follows a scoped session lookup.
 internal/api/events.go.streamEvents	154c4dd34869b8a0	Session event admission or replay follows a scoped session lookup.
+internal/api/federation_console.go	48dd4c185c41379b	Only the human organization admin can enumerate the organization's workspace bindings or load one to edit.
+internal/api/federation_console.go.saveFederationRule	034e5540404e1c67	An organization admin can disable a rule by ID even after its workspace has been archived.
 internal/api/fileretention.go.purgeExpiredFiles	be66ec256cc45b7e	Installation-wide expiry job deletes retired objects or versions.
 internal/api/gateconfig.go.getGateConfig	3499eac2a4f7adb4 bd953529ed97b145	Gate token binds the session and its live workspace before rendering the gate configuration.
 internal/api/members.go	06286a07af470b08	Organization membership administration acts on an explicitly named grant.
@@ -153,6 +155,10 @@ internal/executor/repos.go.repoToken	d0f1b985d1c50341	The executor claim fixes t
 internal/executor/reposkills.go.recordRepoSkills	21193ac8c3037a0e	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/webpolicy.go.threadWebPolicies	8a505ebbc8bd785d cd4aef682cdce9dd	The executor reads the claimed session snapshot or a child agent matching both the claimed session and the issuing thread.
 internal/executor/webprovenance.go.webFetchSource	a1647fe051bfb062	The executor claim fixes the session and environment for its output, events and resource credentials.
+internal/federation/exchange.go.Exchange	2a28cf1f260dad3a	Resolve the rule's own active workspace before verifying its JWT. Recheck the binding and generation under the workspace lock.
+internal/federation/exchange.go.issue	8220b5d41143a7d1	Insert only for a locked rule and generation after checking the target's live grant in the bound workspace.
+internal/federation/exchange.go.pruneExpired	03239ffc1f5e9b7c	Global cleanup removes only expired grants and replay reservations by database time. It cannot select a live credential or return a row to the caller.
+internal/federation/token.go.lookup	044088a9ac245b35	The access-token digest and live issuer and rule revisions select one service account and workspace before routing.
 internal/gatetoken/gatetoken.go	de9e56d9587e6c8c	Internal credential lifecycle is keyed by its owning session, claim or generation.
 internal/gatetoken/gatetoken.go.Authenticate	d46064bfca1836e8	Hash authentication resolves a machine credential and its owning session.
 internal/gatetoken/gatetoken.go.Ensure	8dba0cd9f68d098f ffd832f541cdf55b	Internal credential lifecycle is keyed by its owning session, claim or generation.

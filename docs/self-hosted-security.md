@@ -30,7 +30,7 @@ deliberate divergences from the reference are in
 | **Sandbox egress** | The gate checks destination addresses for every cloud session. `limited` also enforces `allowed_hosts` and its two widening flags (§5). | Firewalling or `NetworkPolicy` for sensitive destinations, including private services |
 | **Runtime isolation** | Sets `runtimeClassName` on sandbox pods (`SANDBOX_K8S_RUNTIME_CLASS`; the chart's `sandboxRuntimeClass`) | Selecting a runtime that supports the gate firewall; on Docker, a daemon-level runtime or userns-remap |
 | **Sandbox placement** | On **Kubernetes**, puts your `nodeSelector` and `tolerations` on every sandbox pod (`SANDBOX_K8S_NODE_SELECTOR` / `SANDBOX_K8S_TOLERATIONS`; the chart's `sandboxPlacement`), and refuses a malformed one at startup | Building the node pool, labelling and tainting it, and keeping the platform's own workloads off it |
-| **Environment-key lifecycle** | Server-generated secrets, hash-only storage, one key per host with a one-year expiry, individual revocation, per-environment scope | Provisioning keys, rotation cadence, transport secrecy |
+| **Environment-key lifecycle** | Server-generated secrets, hash-only storage, one year for manual keys, workload token expiry for fleet keys, individual revocation, per-environment scope | Provisioning keys, rotation cadence, transport secrecy |
 | **Management-key lifecycle** | Server-generated secrets, hash-only storage, a masked hint as the only surviving trace; a reversible `inactive` and a permanent `archived`; an expiry the caller sets and the database's clock enforces, derived and never stored; current-owner authorization on every request | Choosing an expiry at all (absent means never), one key per consumer, rotation cadence, and configuring SSO if "which human issued this" must have an answer |
 | **Model / tool credentials** | Never enter the sandbox; redacted from error events | Securing the brain's provider config and any egress-time secrets |
 | **Auth transport** | Hashes `x-api-key` and environment keys at rest; scopes each | Terminating TLS; keeping keys off logs and out of images |
@@ -839,10 +839,9 @@ The platform owns the *primitive*; you own the *lifecycle*. `IssueEnvironmentKey
 mints a worker credential for an environment: the platform **generates** the
 secret (256 bits of CSPRNG behind an `sk-map-env01-` prefix), returns it once,
 and stores only its SHA-256 hash — nothing can render the value again, so a lost
-key is reissued rather than recovered. Each key carries a **name** and expires
-**one year** after issue, and an environment holds as many live keys as it has
-hosts: issue one per host, and `RevokeEnvironmentKey` retires that host alone
-without disturbing the others. Revocation is immediate (it takes effect on the
+key is reissued rather than recovered. A manually issued key carries a **name** and expires
+**one year** after issue. Fleet keys expire with the workload token below.
+Issue one key per host so `RevokeEnvironmentKey` retires that host alone. Revocation is immediate (it takes effect on the
 worker's next request), idempotent, and scoped to the owning environment — a key
 id cannot be revoked, or even confirmed to exist, through another environment.
 A key value is bound to one environment for life: `key_hash` is UNIQUE, so the
@@ -874,60 +873,118 @@ keys to remove their guessable values and missing expiry, not to enable SSO.
 
 What you own:
 
-- **Provisioning.** Treat key creation as a privileged, audited operation. The
-  operator surface is the console API — off the `/v1` wire, under
-  `/api/oauth/organizations/default/environments/{environment_id}/tokens`, and
-  authenticated with a native admin browser session. API keys are refused here.
-  The managed-agent-console drives it from an environment's page, so a key is
-  generated, shown once and copied without anyone touching the control-plane
-  database; a headless operator calls it directly:
+- **Manual provisioning.** Sign in to the Console as an administrator of
+  the target workspace. Select that workspace, open the self-hosted
+  environment and generate a named key. Copy the `access_token` once
+  into the Worker's secret store. For automated issuance, use a fleet
+  rule as described below.
 
-  ```sh
-  # issue — the access_token is the only copy that will ever exist
-  curl -sX POST "$CONTROLPLANE/api/oauth/organizations/default/environments/$ENV/tokens" \
-    -H "x-api-key: $MANAGEMENT_KEY" -H 'content-type: application/json' \
-    -d '{"name":"build-host-1"}'
-  # list (never shows a secret) and revoke one host's key
-  curl -s "$CONTROLPLANE/api/oauth/organizations/default/environments/$ENV/tokens" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  curl -sX POST "$CONTROLPLANE/api/oauth/organizations/default/environments/$ENV/tokens/$KEY_ID/revoke" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  ```
+  The private Console API uses
+  `/api/oauth/organizations/default/environments/{environment_id}/tokens`.
+  It requires the browser session cookie. Omit `x-api-key` and
+  `Authorization`, even with a valid session. When several workspaces
+  are available, send the selected workspace ID in `X-Workspace-Id`.
+  Both POST requests require the configured `Origin` and the session's
+  `X-CSRF-Token`.
 
-  Any environment can be issued a key, a `cloud` or an archived one included, as
-  the reference issues them. A `cloud` environment's key has nothing to do: the
-  platform's own executor runs that environment's work in-process, so the work
-  API refuses the key's poll (400) and work listing (404) and answers its stats
-  with zeros, and that environment's sessions, their events and event stream,
-  and the files they mount refuse it with one 404. It still reads the skills,
-  which are workspace-global, as the reference's does. So there is no reason
-  to issue one, and the console neither offers it nor shows a `cloud`
-  environment's keys: revoking one is API-only.
+  | Request relative to the environment | Result |
+  | --- | --- |
+  | `POST /tokens` with `{"name":"build-host-1"}` | Returns `access_token` and `expires_in` once |
+  | `GET /tokens` | Lists IDs, names and timestamps of unrevoked keys without secrets |
+  | `POST /tokens/{token_id}/revoke` | Revokes that key and returns 204 |
 
-  ```sh
-  curl -s "$CONTROLPLANE/api/oauth/organizations/default/environments/$CLOUD_ENV/tokens" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  curl -sX POST "$CONTROLPLANE/api/oauth/organizations/default/environments/$CLOUD_ENV/tokens/$KEY_ID/revoke" \
-    -H "x-api-key: $MANAGEMENT_KEY"
-  ```
+  Use these same private endpoints to list and revoke keys for a `cloud`
+  environment. The private API permits manual issuance even for Cloud
+  and archived environments. A Cloud key can read workspace skills
+  but cannot poll, list work or access Cloud sessions, events and
+  mounted files. Work statistics return zero counts.
 
-  An archived `self_hosted` environment's key keeps polling and keeps its
-  session, file and skill reads, so a worker can drain what the archive left
-  queued. **This
-  is a management-credential surface, not a separate permission tier** — anyone holding
-  the management `x-api-key` can mint worker keys, so guard that key
-  accordingly, and let the console's BFF hold it server-side rather than
-  shipping it to a browser.
-- **Rotation cadence.** The one-year expiry is a backstop, not a policy: rotate
-  on your own schedule, and immediately on suspected worker compromise, by
-  issuing a fresh key for that host, rolling it out to the worker's
-  `ANTHROPIC_ENVIRONMENT_KEY`, and revoking the old one. Because keys are
-  per-host, that is a rolling operation — the fleet's other workers keep running
-  throughout, which the previous rotate-on-mint model could not offer.
-- **Transport secrecy.** The key travels as a Bearer token — terminate TLS in
-  front of the control plane, and keep the value out of images, logs, and shell
-  history. (The management `x-api-key` is hashed at rest the same way, and has a
-  lifecycle of its own — §10 below.)
+  A manual key for an archived `self_hosted` environment still permits
+  polling and access to sessions, files and skills so workers can drain
+  queued work. Archiving an environment revokes its fleet keys.
+- **Manual rotation.** Rotate each host's key before the one-year expiry
+  and immediately on suspected compromise. Issue a replacement, restart
+  the worker with its new `ANTHROPIC_ENVIRONMENT_KEY` and revoke the old
+  key. Other workers can keep running.
+- **Transport secrecy.** Use TLS. Keep the Worker key out of images, logs
+  and shell history. Keep administrator cookies and CSRF tokens in the
+  browser.
+
+#### Workload identity for service accounts
+
+Upgrade the control plane and gateway together before enabling federation.
+An organization administrator can use the private Console API with a browser
+session and the usual CSRF header. Under `/api/console/organizations/default/`,
+`GET` lists or reads an item and `POST` creates or updates one. Append the ID
+for item operations. Send `{"enabled":false}` to disable an issuer or rule.
+
+1. Create a `federation_issuers` entry, for example
+   `{"name":"build","issuer_url":"https://id.example.org"}`.
+   The issuer's `max_jwt_lifetime_seconds` limits the incoming assertion's
+   `exp - iat` to 3600 seconds by default (range 1–176400). A two-hour
+   assertion exceeds that default even if you exchange it immediately.
+   Discovery uses the issuer's published keys. Alternatively set `jwks.type`
+   to `explicit_url` with `url`, or `inline` with public `keys`. Fetches use
+   public DNS names on HTTPS port 443. A custom `ca_cert_pem` replaces system
+   roots for this issuer. Allow a minute for cached signing keys to expire.
+2. Create a `federation_rules` entry using the returned issuer ID and an
+   existing service account. Replace both ID placeholders and the audience
+   with your installation's values.
+
+   ```json
+   {
+     "name": "build",
+     "issuer_id": "fdis_…",
+     "target": {"type": "service_account", "service_account_id": "svac_…"},
+     "workspace_id": "default",
+     "oauth_scope": "workspace:inference",
+     "match": {"audience": "https://platform.example.org", "subject_prefix": "repo:team/build:*", "claims": {"ref": "main"}}
+   }
+   ```
+
+   Every condition must match. A trailing `*` selects a prefix. Other subjects
+   match exactly. An update replaces each supplied `match`, `target` or `jwks`
+   object in full. The rule's `token_lifetime_seconds` sets the lifetime of
+   the issued access token in seconds (range 60–86400, default 3600).
+3. Configure the [SDK or CLI](https://platform.claude.com/docs/en/manage-claude/wif-reference)
+   with the installation base URL, `ANTHROPIC_ORGANIZATION_ID` set to the
+   organization UUID from CLI login (`OrganizationID` in
+   [oauth.go](../internal/clioauth/oauth.go)), `ANTHROPIC_FEDERATION_RULE_ID`
+   and `ANTHROPIC_IDENTITY_TOKEN_FILE`. Route `POST /v1/oauth/token` to the
+   control plane and model requests to the gateway on the same origin.
+   Refresh the file with a fresh signed assertion before exchange. By default a `jti`
+   can be used once per issuer while valid. The provider must include it for
+   replay protection.
+
+| Rule | Effective access |
+| --- | --- |
+| `workspace:inference` | Gateway requests in the bound workspace, including embeddings and rerank |
+| `workspace:developer` | Developer resource routes in the bound workspace |
+| `org:admin` without environments | Organization administrators can read workspace and API key metadata |
+| `org:admin` with `environment_ids` | Workspace administrators can only issue Worker keys for those active self-hosted environments |
+
+For fleet issuance send `POST /v1/organizations/environments/{id}/tokens`
+with the workload Bearer and `{"name":"runner-1"}`. Provision the Worker
+with the returned `access_token`. Every key issued with the same workload
+token expires when that token expires. Before the key's `expires_in` elapses,
+exchange a fresh assertion for a new workload token, use that token to issue
+a replacement key and restart the Worker with the replacement. The workload
+token itself cannot run Worker operations.
+Editing the issuer or rule, or losing the required role, permanently
+invalidates the affected tokens and fleet keys. Archiving an environment
+revokes its fleet keys. After restoring a grant,
+exchange a fresh assertion and replace those keys. Manually issued keys
+keep their usual lifecycle.
+
+**Before rolling back to binaries without federation**, pause automation
+that exchanges assertions or issues fleet keys. Switch Workers that must
+keep running to manual keys and restart them. While the newer control
+plane is still available, disable every federation issuer with
+`{"enabled":false}`. Confirm that the old fleet keys now return 401 and
+the replacements can list work.
+Keep migration 0089 in place and roll back the control plane and gateway
+together. Older binaries accept unrevoked Worker keys until expiry but
+cannot renew them through federation or disable an issuer.
 
 ### 7. Credential-cipher key material and backup pairing
 
@@ -1068,7 +1125,8 @@ when `CONSOLE_PUBLIC_ORIGIN` is set. Member and service-account management
 requires a human admin cookie. Public owned-key admission enforces the owner's
 current stored role. Human developers issue and manage their own owned keys;
 admins may also assign service accounts and manage other keys. Unowned keys
-are refused. Public `/v1` refuses human JWTs and assertions.
+are refused. Public resource routes reject human JWTs and raw assertions.
+Send a signed workload assertion only to `POST /v1/oauth/token` for exchange.
 
 Descriptive email and name claims lose NUL before UTF-8-safe byte bounding.
 A subject containing NUL is an authentication failure, never normalized into
@@ -1173,7 +1231,9 @@ archival keeps the service-account name reserved. No restoration endpoint exists
 These routes issue no API keys. Slice 3's preparatory database guard archives
 any owned keys when their principal is deactivated; restoring the principal restores no key.
 Existing keys remain unowned and are not archived merely because their issuer is removed.
-Owned keys are issued through the separate private key routes. Environment keys remain independent and require separate revocation.
+Owned keys are issued through the separate private key routes. Revoke
+manual environment keys separately. Archiving a service account also
+invalidates its workload tokens and fleet keys (see [section 6](#6-environment-key-lifecycle)).
 
 #### Native browser login
 
@@ -1686,7 +1746,7 @@ What you own:
   still unconfirmed. The four private key routes require developer, while workspace
   reads, environment-key administration and Memory redaction retain admin.
   An admin cookie may name an active service account, never another human.
-  All issuance and mutations require the browser session; API keys cannot authorize them.
+  Issuing and updating management API keys requires a browser session.
 - **Withdrawal during a key mutation.** The body is read before any authority
   lock. The transaction then locks principals, rechecks current human authority
   and any selected browser session, and holds these locks through commit.
@@ -1709,11 +1769,9 @@ What you own:
   operator's laptop) rather than sharing one, for the same reason environment
   keys are per-host: the blast radius of a leak is then one consumer, and
   archiving is a rolling operation.
-- **Expiry as policy, not backstop.** Unlike environment keys, which carry a
-  fixed one-year expiry, a management key expires only if you say so. Set one on
-  every key you issue to a machine — the credential that outlives the job it was
-  minted for is the one that leaks quietly — and leave it absent only where you
-  have a rotation process that does not depend on it.
+- **Management key expiry.** A management key expires only if you set an
+  expiration date. Set one on each key you issue to a machine unless you
+  already rotate it independently of its expiry.
 - **Transport secrecy.** Terminate TLS in front of the control plane, and keep
   the value out of images, logs, and shell history. `raw_key` appears in exactly
   one response body and nowhere else, which makes the issuing call the one to
@@ -1839,29 +1897,12 @@ with tracking issues, not silent omissions:
   [#47](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/47),
   [#225](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/225),
   [#831](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/831)
-- **Environment-key issuance UX** — **closed (#43); the console screens remain.**
-  Keys are issued, listed and revoked through the console API (§6 above) — off
-  the `/v1` wire, reached with either the management `x-api-key` or an SSO
-  identity holding `admin`, one key per host — so no operator has
-  to seed a key into the database any more, and the curl workflow above is the
-  whole story for a headless deployment. Accepted end to end on 2026-08-10
-  against a real `ant beta:worker` on a console-issued key, including per-host
-  revocation taking one worker down while another kept polling
-  ([docs/HISTORY.md](./HISTORY.md)). What remains is presentation, not
-  capability: the managed-agent-console screens that drive those routes are that
-  repo's plan 07. Three limits are stated rather than papered over: this is a
-  management-credential surface, so it delegates no authority the management
-  `x-api-key` did not already carry and there is no separate "can mint worker
-  keys" role — a human reaching it over SSO needs the general `admin` role
-  (plan 31, [#56](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/56)),
-  the whole surface including the listing, while the management key itself
-  remains ungated because it has always meant full authority; and a key still
-  cannot be scoped to less than its whole environment. A third limit was lifted on 2026-08-11: the acceptance now also
-  covers a worker *executing* a pulled tool call on such a key — a real
-  `ant beta:worker` claimed a `tool_exec` item, ran `bash` in-process and settled
-  the result back, closing
+- **Console-issued Worker keys.** The [August 2026 acceptance runs](./HISTORY.md)
+  verified per-host revocation with `ant beta:worker` on August 10
+  ([#43](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/43))
+  and tool execution on August 11
   ([#363](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/363)).
-  [#43](https://github.com/OpenSDLC-Dev/managed-agent-platform/issues/43)
+  See [section 6](#6-environment-key-lifecycle) for current permissions and rotation.
 - **Sandbox `securityContext` / `runtimeClassName`** — **closed (#65).** The
   platform now sets cgroup limits and capability drops on every sandbox by
   default, and non-root, a read-only root filesystem and a hardened

@@ -211,10 +211,8 @@ func TestConsoleIssuedKeyDrivesAWorkerAndIsRevocable(t *testing.T) {
 	}
 }
 
-// TestConsoleKeyRoutesRequireManagementAuth checks a legacy key-only install.
-// An environment key cannot mint or revoke another key. The explicit console
-// management arm must not select a worker lane for credential management.
-// Native-cookie and IdP admission have separate login and role contracts.
+// Even the owner's valid API key cannot take the place of a workspace
+// admin session or be used alongside its cookie.
 func TestConsoleKeyRoutesRequireManagementAuth(t *testing.T) {
 	s := newTestServer(t)
 	envID := selfHostedEnv(t, s, "auth")
@@ -229,13 +227,28 @@ func TestConsoleKeyRoutesRequireManagementAuth(t *testing.T) {
 		"list":   {http.MethodGet, consoleTokens(envID), nil},
 		"revoke": {http.MethodPost, consoleRevoke(envID, keyID), nil},
 	}
+	mixed := s.cookieHeaders()
+	mixed["x-api-key"] = s.managementKey()
+	bearer := s.cookieHeaders()
+	bearer["Authorization"] = "Bearer " + envKey
 	headers := map[string]map[string]string{
-		"no credential":     {},
-		"environment key":   {"Authorization": "Bearer " + envKey},
-		"wrong api key":     {"x-api-key": "map-not-the-key"},
-		"api key as bearer": {"Authorization": "Bearer " + testKey},
+		"no credential":               {},
+		"admin API key":               {"x-api-key": s.managementKey()},
+		"admin API key and session":   mixed,
+		"environment key and session": bearer,
+		"environment key":             {"Authorization": "Bearer " + envKey},
+		"wrong api key":               {"x-api-key": "map-not-the-key"},
+		"api key as bearer":           {"Authorization": "Bearer " + testKey},
 	}
 	for rname, route := range routes {
+		if route.method == http.MethodPost {
+			t.Run(rname+"/session without CSRF", func(t *testing.T) {
+				h := s.cookieHeaders()
+				delete(h, "X-CSRF-Token")
+				status, body := s.decode(s.doRaw(route.method, route.path, route.body, h))
+				wantErr(t, status, body, http.StatusForbidden, "permission_error")
+			})
+		}
 		for hname, h := range headers {
 			t.Run(rname+"/"+hname, func(t *testing.T) {
 				res := s.doRaw(route.method, route.path, route.body, h)
@@ -246,6 +259,9 @@ func TestConsoleKeyRoutesRequireManagementAuth(t *testing.T) {
 				wantErr(t, res.StatusCode, body, http.StatusUnauthorized, "authentication_error")
 			})
 		}
+	}
+	if got := onlyKeyID(t, s, envID); got != keyID {
+		t.Errorf("refused request changed environment keys: got %s, want %s", got, keyID)
 	}
 }
 

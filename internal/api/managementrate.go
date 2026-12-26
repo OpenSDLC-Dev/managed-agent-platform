@@ -32,7 +32,7 @@ func managementQuota(pattern string) requestQuota {
 		return requestQuota{"memory", 30000}
 	}
 	switch pattern {
-	case "POST " + consoleWebhooksPath, "POST /v1/agents", "POST /v1/environments", "POST /v1/deployments",
+	case fleetKeyPattern, "POST " + consoleWebhooksPath, "POST /v1/agents", "POST /v1/environments", "POST /v1/deployments",
 		"POST /v1/sessions", "POST /v1/sessions/{id}/resources",
 		"POST /v1/vaults", "POST /v1/vaults/{id}/credentials",
 		"POST /v1/skills", "POST /v1/skills/{id}/versions",
@@ -77,8 +77,9 @@ func (s *server) resourceHandler(min identity.Role, h http.HandlerFunc) http.Han
 	return roleGate(min, func(w http.ResponseWriter, r *http.Request) {
 		_, key := ownedKeyFrom(r.Context())
 		_, human := identityFrom(r.Context())
+		_, service := workloadFrom(r.Context())
 		q := managementQuota(r.Pattern)
-		if (key || human) && q.perMinute > 0 {
+		if (key || human || service) && q.perMinute > 0 {
 			result, err := q.admit(r.Context(), s.pool)
 			if err != nil {
 				writeError(w, r, err)

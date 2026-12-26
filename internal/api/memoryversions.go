@@ -163,12 +163,8 @@ func (s *server) listMemoryVersions(r *http.Request) (any, error) {
 		args = append(args, v)
 		query += fmt.Sprintf(` AND %s = $%d`, filter.column, len(args))
 	}
-	// The other two actor lanes take storableText instead of the prefix check:
-	// neither apikey_ nor svac_ is in knownPrefixes — both are off-wire
-	// identifiers — so the shape check would refuse every real one. This
-	// platform emits no service_account_actor, which is exactly why the lane
-	// has to exist: an ignored filter would hand a client that asked for one
-	// service account's writes the store's whole history.
+	// Neither apikey_ nor svac_ is in knownPrefixes. Match the credential
+	// recorded in created_by, even when the same account uses both kinds.
 	for _, filter := range []struct{ param, column string }{
 		{"api_key_id", "created_by->>'api_key_id'"},
 		{"service_account_id", "created_by->>'service_account_id'"},

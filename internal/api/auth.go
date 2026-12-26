@@ -114,11 +114,13 @@ func requireAPIKey(pool *pgxpool.Pool, next http.Handler) http.Handler {
 	})
 }
 
-// principalFrom is audit attribution: the selected owned credential row on the
-// public lane, or the human principal on the cookie lane.
+// Record the selected API key or the principal behind a browser or OAuth grant.
 func principalFrom(ctx context.Context) string {
 	if p, _ := ctx.Value(ctxKeyPrincipal).(string); p != "" {
 		return p
+	}
+	if a, ok := workloadFrom(ctx); ok {
+		return a.PrincipalID
 	}
 	if p, ok := identityFrom(ctx); ok {
 		return p.ID
