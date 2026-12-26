@@ -503,7 +503,17 @@ func TestGateUploadTimeoutContainsStalledOrigin(t *testing.T) {
 		mu.Unlock()
 	}()
 
-	healthy := echoOrigin(t)
+	// Acknowledge the exact upload without encoding and echoing 2 MiB of
+	// JSON under the same deadline that bounds the stalled request.
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil || n != 2<<20 {
+			t.Errorf("recovery origin read %d bytes, want 2 MiB, err = %v", n, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
 	defer healthy.Close()
 
 	g := gate.New(gate.Config{
@@ -512,7 +522,7 @@ func TestGateUploadTimeoutContainsStalledOrigin(t *testing.T) {
 		MaxBodyBytes:          4 << 20,
 		MaxTotalBodyBytes:     3 << 20,
 		MaxConcurrentRequests: 1,
-		UploadTimeout:         150 * time.Millisecond,
+		UploadTimeout:         750 * time.Millisecond,
 	})
 	gsrv := httptest.NewServer(g)
 	defer gsrv.Close()
