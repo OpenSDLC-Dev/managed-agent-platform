@@ -142,7 +142,7 @@ func resolveEnvironmentKey(w http.ResponseWriter, r *http.Request, pool *pgxpool
 		// not take on its work and skill routes (2026-09-02 batch2
 		// `work.list.via-console-org-auth`, `work.poll.via-console-org-auth`;
 		// 2026-09-03 batch2 `envkey.dead-key-verify`; #842).
-		writeError(w, r, noRetry(errAuth("invalid environment key")))
+		writeError(w, r, noRetry(invalidWorkerBearer(w, r, router, "invalid environment key")))
 		return environmentCredential{}, false
 	}
 	if !workspace.Matches(r.Header.Values("anthropic-workspace-id"), keyScope.publicID) {
@@ -213,6 +213,16 @@ func lookupFailureLevel(err error) slog.Level {
 		return slog.LevelDebug
 	}
 	return slog.LevelWarn
+}
+
+// The recorded heartbeat Bearer was redacted. Keep the existing retry
+// policy of each credential family and the distinct revoked-key refusal.
+func invalidWorkerBearer(w http.ResponseWriter, r *http.Request, router *http.ServeMux, fallback string) error {
+	if r.Method == http.MethodPost && servedPattern(router, r) == "POST /v1/environments/{id}/work/{work_id}/heartbeat" {
+		w.Header().Set("Cache-Control", "no-store")
+		return errAuth("Invalid bearer token")
+	}
+	return errAuth(fallback)
 }
 
 // Authentication runs before ServeMux sets r.Pattern. Handler also names the
