@@ -528,7 +528,7 @@ func TestProvisionRefusesToAdoptAnUnownedRaceWinner(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/json"):
 			inspects++
-			if inspects == 1 {
+			if inspects <= 2 {
 				w.WriteHeader(http.StatusNotFound)
 				io.WriteString(w, `{"message":"No such container"}`)
 				return
@@ -727,18 +727,20 @@ func TestProvisionSurfacesPullError(t *testing.T) {
 // container instead of failing the tool call.
 func TestProvisionAdoptsRaceWinner(t *testing.T) {
 	s := spec()
-	var inspects int
+	var inspects, creates int
 	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/json"):
 			inspects++
-			if inspects == 1 {
+			// The daemon reserves the name before the winner is visible.
+			if inspects <= 3 {
 				w.WriteHeader(http.StatusNotFound)
 				io.WriteString(w, `{"message":"No such container"}`)
 				return
 			}
 			io.WriteString(w, inspectJSON("winner", s, true))
 		case r.URL.Path == "/containers/create":
+			creates++
 			w.WriteHeader(http.StatusConflict)
 			io.WriteString(w, `{"message":"Conflict. The container name is already in use"}`)
 		case strings.HasSuffix(r.URL.Path, "/start"):
@@ -751,8 +753,44 @@ func TestProvisionAdoptsRaceWinner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
+	if creates != 1 || inspects != 4 {
+		t.Fatalf("requests: %d creates, %d inspections", creates, inspects)
+	}
 	if sb.ID() != "winner" {
 		t.Errorf("id = %q, want the winner's container", sb.ID())
+	}
+}
+
+func TestProvisionCannotInspectCreateWinner(t *testing.T) {
+	for code, wantInspects := range map[int]int{http.StatusNotFound: 7, http.StatusInternalServerError: 2} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var creates, inspects int
+			p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/json"):
+					inspects++
+					if inspects == 1 {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(code)
+				case r.URL.Path == "/containers/create":
+					creates++
+					w.WriteHeader(http.StatusConflict)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			sb, err := p.Provision(ctx, spec())
+			if sb != nil || !statusIs(err, code) || creates != 1 {
+				t.Fatalf("winner: %v, err %v, creates %d", sb, err, creates)
+			}
+			if inspects != wantInspects {
+				t.Fatalf("inspections = %d, want %d", inspects, wantInspects)
+			}
+		})
 	}
 }
 

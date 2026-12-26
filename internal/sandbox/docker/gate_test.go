@@ -1390,7 +1390,8 @@ func TestProvisionAdoptsGateCreateRace(t *testing.T) {
 				io.WriteString(w, sandboxJSON("sb1", s, "container:gate1"))
 			case gateName:
 				gateInspects++
-				if gateInspects == 1 {
+				// The daemon reserves the name before the winner is visible.
+				if gateInspects <= 3 {
 					http.Error(w, `{"message":"No such container: x"}`, http.StatusNotFound)
 					return
 				}
@@ -1426,8 +1427,8 @@ func TestProvisionAdoptsGateCreateRace(t *testing.T) {
 	if m.generated != 1 {
 		t.Errorf("Generate called %d times, want 1 (the create attempt)", m.generated)
 	}
-	if len(m.persisted) != 0 {
-		t.Errorf("a lost race persisted %v; it must discard its token so the winner's stays live", m.persisted)
+	if len(m.persisted) != 0 || len(m.scopedRevokes) != 0 || len(m.revoked) != 0 {
+		t.Error("a lost create race changed the gate token")
 	}
 }
 

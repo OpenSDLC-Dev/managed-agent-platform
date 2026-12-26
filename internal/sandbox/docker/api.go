@@ -315,6 +315,21 @@ func (c *apiClient) inspectContainer(ctx context.Context, ref string) (container
 	return info, err
 }
 
+// Docker can reserve a name before the new container is visible to inspect.
+// After a create conflict, retry only the lookup. Five waits total 775 ms.
+func (c *apiClient) inspectCreateWinner(ctx context.Context, name string) (containerInfo, error) {
+	info, err := c.inspectContainer(ctx, name)
+	for delay := 25 * time.Millisecond; statusIs(err, http.StatusNotFound) && delay <= 400*time.Millisecond; delay *= 2 {
+		select {
+		case <-ctx.Done():
+			return containerInfo{}, ctx.Err()
+		case <-time.After(delay):
+		}
+		info, err = c.inspectContainer(ctx, name)
+	}
+	return info, err
+}
+
 type hostConfig struct {
 	NetworkMode string `json:"NetworkMode"`
 	Init        bool   `json:"Init"`

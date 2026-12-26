@@ -541,7 +541,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 	}
 	createdSandbox := cerr == nil
 	if statusIs(cerr, 409) { // another executor created it first
-		winner, werr := p.api.inspectContainer(ctx, name)
+		winner, werr := p.api.inspectCreateWinner(ctx, name)
 		if werr != nil {
 			return nil, werr
 		}
@@ -549,9 +549,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 			return nil, oerr
 		}
 		if !pairedWithGate(winner, gateID) {
-			// The race winner is not paired with this session's gate. Fail closed
-			// rather than adopt a sandbox with the wrong egress path; the retry's
-			// adoption above removes and rebuilds the stale winner.
+			// Leave the workspace intact. Only the caller can migrate its gate.
 			return nil, fmt.Errorf("docker: raced sandbox %s for session %s is not paired with gate %s",
 				winner.ID, spec.SessionID, gateID)
 		}
