@@ -99,9 +99,17 @@ func lookupEnvironmentKey(r *http.Request, router *http.ServeMux, pool *pgxpool.
 	case err != nil:
 		return environmentCredential{}, err
 	case revoked && strings.HasPrefix(token, environmentKeySecretPrefix):
-		// The October 31 recordings mark the work list but leave poll unmarked.
-		if r.Method == http.MethodGet && servedPattern(router, r) == "GET /v1/environments/{id}/work" {
-			return environmentCredential{}, noRetry(errRevokedEnvironmentKey)
+		// Revocation ends authentication before the poll handler's noStore
+		// wrapper runs. Only the list also carries the recorded retry hint.
+		if r.Method == http.MethodGet {
+			switch servedPattern(router, r) {
+			case "GET /v1/environments/{id}/work":
+				return environmentCredential{}, &apiErrorWithHeaders{err: errRevokedEnvironmentKey,
+					headers: map[string]string{"Cache-Control": "no-store", "x-should-retry": "false"}}
+			case "GET /v1/environments/{id}/work/poll":
+				return environmentCredential{}, &apiErrorWithHeaders{err: errRevokedEnvironmentKey,
+					headers: map[string]string{"Cache-Control": "no-store"}}
+			}
 		}
 		return environmentCredential{}, errRevokedEnvironmentKey
 	}
