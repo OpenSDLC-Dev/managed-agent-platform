@@ -392,9 +392,9 @@ func parseCredNetworking(raw json.RawMessage) (encoded json.RawMessage, unrestri
 			// 63-character label bound the grammar does not hold an ASCII
 			// entry to (DIVERGENCES).
 			e, err := canonicalAllowedHost(h, func(string) error {
-				return errInvalid("auth.networking.allowed_hosts.%d: entry is not a valid hostname — "+
+				return uncachedError(errInvalid("auth.networking.allowed_hosts.%d: entry is not a valid hostname — "+
 					"use dot-separated labels of letters, digits, and hyphens, each 1 to 63 characters "+
-					"and not starting or ending with a hyphen, for example api.example.com or *.example.com", i)
+					"and not starting or ending with a hyphen, for example api.example.com or *.example.com", i))
 			})
 			if err != nil {
 				return nil, false, nil, err

@@ -466,3 +466,24 @@ func stampCreatedAt(t *testing.T, s *tserver, table string, oldestFirst ...strin
 			tag.RowsAffected(), table, len(oldestFirst), oldestFirst)
 	}
 }
+
+// Check the public refusal and the Console proxy's private cache policy.
+func checkPostRefusal(t *testing.T, s *tserver, path string, body any, message, cache string) {
+	t.Helper()
+	for _, via := range []struct {
+		prefix, cache string
+		auth          map[string]string
+	}{
+		{"", cache, map[string]string{"x-api-key": s.managementKey()}},
+		{"/api/organizations/default/proxy", "no-store, private", s.cookieHeaders()},
+	} {
+		resp := s.doRaw(http.MethodPost, via.prefix+path, body, via.auth)
+		status, res := s.decode(resp)
+		if message == "" {
+			wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
+		} else {
+			wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", message)
+		}
+		checkRefusalHeaders(t, resp, "", via.cache)
+	}
+}

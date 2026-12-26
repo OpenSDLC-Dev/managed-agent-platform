@@ -191,7 +191,7 @@ func TestAgentToolConfigRefusalsAreTheReferences(t *testing.T) {
 
 // An MCP server's name is at most 255 characters, as the SDK documents ("1-255
 // characters") and the reference was recorded answering on agent create: 255
-// accepted, 256 refused in these words (managed-agents-wire-recordings
+// accepted, 257 refused in these words (managed-agents-wire-recordings
 // 2026-10-22-mcp-name-ceiling/setup.json idx 5 `server255.agent.create`, idx 58
 // `server256.agent.create`; #980). Every route that takes mcp_servers[] from a
 // request refuses it, in the words and path that route was recorded refusing a
@@ -207,9 +207,13 @@ func TestAgentMCPServerNameIsCapped(t *testing.T) {
 		"mcp_servers": []any{server(maxName)},
 		"tools":       []any{map[string]any{"type": "mcp_toolset", "mcp_server_name": maxName}},
 	}))
+	// The case labelled server256 has 257 characters in the saved request.
+	// Check the adjacent boundary too.
+	for _, n := range []int{256, 257} {
+		wantAgentRejected(t, s, agentBody(map[string]any{"mcp_servers": []any{server(strings.Repeat("s", n))}}),
+			"mcp_servers.0.name: maximum string length is 255")
+	}
 	long := server(strings.Repeat("s", 256))
-	wantAgentRejected(t, s, agentBody(map[string]any{"mcp_servers": []any{long}}),
-		"mcp_servers.0.name: maximum string length is 255")
 
 	id := createAgent(t, s, agentBody(nil))["id"].(string)
 	wantUpdateRejected(t, s, id, map[string]any{"mcp_servers": []any{server("docs"), long}},
