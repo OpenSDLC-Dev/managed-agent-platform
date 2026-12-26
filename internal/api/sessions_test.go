@@ -1668,10 +1668,10 @@ func TestReschedulingSessionArchiveAndDelete(t *testing.T) {
 // metadata (2026-10-18-session-update-running); rescheduling takes all four
 // (2026-10-31-mcp-listing); an unarchived terminated session refuses all four
 // (2026-10-18-session-update-terminal). Each refusal is the reference's status
-// and words, and changes nothing. Every status here is forged on the row, so
-// that each is tested alone; nothing leaves a session row at rescheduling or
-// terminated across a commit today. TestAnInterruptLetsARefusedAgentPatchThrough
-// runs the path a real running session takes.
+// and words, and changes nothing. Set each status directly to isolate the
+// patch rules. TestAnInterruptLetsARefusedAgentPatchThrough covers a running
+// session and acceptance.TestContextOverflowTerminatesAndReaps reaches a
+// stored terminal state before exercising the separate resource routes.
 func TestSessionUpdateFollowsTheSessionsStatus(t *testing.T) {
 	s := newTestServer(t)
 	// The toolset gives a refused patch something to change, so the comparison

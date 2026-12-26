@@ -59,22 +59,41 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	blobs := blobtest.Mem()
 	cp := httptest.NewServer(api.NewHandler(pool, blobs, nil, nil, apitest.PasswordLogin(pool)))
 	t.Cleanup(cp.Close)
-	client := anthropic.NewClient(option.WithAPIKey(apitest.SetupKey(t, pool, cp.URL)), option.WithBaseURL(cp.URL))
+	client := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithMaxRetries(0), option.WithAPIKey(apitest.SetupKey(t, pool, cp.URL)), option.WithBaseURL(cp.URL))
 	env, err := client.Beta.Environments.New(ctx, anthropic.BetaEnvironmentNewParams{Name: "terminal-cloud"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	agent, err := client.Beta.Agents.New(ctx, anthropic.BetaAgentNewParams{Name: "terminal", Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "recorded-model"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := client.Beta.Sessions.New(ctx, anthropic.BetaSessionNewParams{
-		Agent: anthropic.BetaSessionNewParamsAgentUnion{OfString: anthropic.String(agent.ID)}, EnvironmentID: env.ID,
+	agent, err := client.Beta.Agents.New(ctx, anthropic.BetaAgentNewParams{
+		Name: "terminal", Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "recorded-model"},
+		Tools: []anthropic.BetaAgentNewParamsToolUnion{{OfAgentToolset20260401: &anthropic.BetaManagedAgentsAgentToolset20260401Params{Type: "agent_toolset_20260401"}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := uploadTerminalResource(t, client, "before.txt")
+	session, err := client.Beta.Sessions.New(ctx, anthropic.BetaSessionNewParams{
+		Agent: anthropic.BetaSessionNewParamsAgentUnion{OfString: anthropic.String(agent.ID)}, EnvironmentID: env.ID,
+		Resources: []anthropic.BetaSessionNewParamsResourceUnion{{OfFile: &before}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(session.Resources) != 1 || session.Resources[0].Type != "file" {
+		t.Fatalf("initial file resource missing: %s", session.RawJSON())
+	}
 	id := session.ID
+	original := session.Resources[0].AsFile()
+	if !strings.HasPrefix(original.ID, "sesrsc_") || !strings.HasPrefix(original.FileID, "file_") ||
+		original.FileID == before.FileID || original.MountPath != "/mnt/session/uploads/before.txt" {
+		t.Fatalf("initial file resource = %s", original.RawJSON())
+	}
+	// The resource names a session copy. Check its origin before using it as the baseline.
+	var source string
+	if err := pool.QueryRow(ctx, `SELECT source_file_id FROM files
+		WHERE id=$1 AND scope_type='session' AND scope_id=$2`, original.FileID, id).Scan(&source); err != nil || source != before.FileID {
+		t.Fatalf("initial file source = %q, %v, want %q", source, err, before.FileID)
+	}
 	sbx, err := docker.New(docker.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -169,6 +188,12 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	t.Run("unarchived_resources", func(t *testing.T) {
+		checkTerminalResources(t, client, id, original)
+		if found, err := b.RunOnce(t.Context()); err != nil || found || calls.Load() != 1 {
+			t.Fatalf("resource changes restarted the session: work=%v err=%v upstream calls=%d", found, err, calls.Load())
+		}
+	})
 	archived, err := client.Beta.Sessions.Archive(ctx, id, anthropic.BetaSessionArchiveParams{})
 	if err != nil {
 		t.Fatal(err)
@@ -192,4 +217,75 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	if err != nil || len(after.Data) != len(types) || after.Data[len(after.Data)-1].ID != terminal.ID {
 		t.Fatalf("terminal event log changed after archive or late send: %v", err)
 	}
+}
+
+func uploadTerminalResource(t *testing.T, client anthropic.Client, name string) anthropic.BetaManagedAgentsFileResourceParams {
+	t.Helper()
+	file, err := client.Beta.Files.Upload(t.Context(), anthropic.BetaFileUploadParams{
+		File: anthropic.File(strings.NewReader(name), name, "text/plain"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return anthropic.BetaManagedAgentsFileResourceParams{Type: "file", FileID: file.ID, MountPath: anthropic.String(name)}
+}
+
+// #1115 still needs a reference recording. These are local responses after
+// the actual terminal transition, before the archive request.
+func checkTerminalResources(t *testing.T, client anthropic.Client, sid string, original anthropic.BetaManagedAgentsFileResource) {
+	t.Helper()
+	ctx := t.Context()
+	resources := client.Beta.Sessions.Resources
+	check := func(want ...anthropic.BetaManagedAgentsFileResource) {
+		t.Helper()
+		s, err := client.Beta.Sessions.Get(ctx, sid, anthropic.BetaSessionGetParams{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Status != "terminated" || s.JSON.ArchivedAt.Raw() != "null" {
+			t.Fatalf("status=%s archived_at=%q", s.Status, s.JSON.ArchivedAt.Raw())
+		}
+		var list *http.Response
+		page, err := resources.List(ctx, sid, anthropic.BetaSessionResourceListParams{}, option.WithResponseInto(&list))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if list.StatusCode != http.StatusOK || page.NextPage != "" {
+			t.Fatalf("resource list status=%d next_page=%q", list.StatusCode, page.JSON.NextPage.Raw())
+		}
+		for _, got := range [][]anthropic.BetaManagedAgentsSessionResourceUnion{s.Resources, page.Data} {
+			if len(got) != len(want) {
+				t.Fatalf("got %d resources, want %d", len(got), len(want))
+			}
+			for i, file := range want {
+				if got[i].Type != "file" || got[i].ID != file.ID || got[i].FileID != file.FileID || got[i].MountPath != file.MountPath {
+					t.Fatalf("resource %d = %s, want %s", i, got[i].RawJSON(), file.RawJSON())
+				}
+			}
+		}
+	}
+	check(original)
+	input := uploadTerminalResource(t, client, "after.txt")
+	var add, del *http.Response
+	added, err := resources.Add(ctx, sid, anthropic.BetaSessionResourceAddParams{
+		BetaManagedAgentsFileResourceParams: input,
+	}, option.WithResponseInto(&add))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if add.StatusCode != http.StatusOK || added.Type != "file" || !strings.HasPrefix(added.ID, "sesrsc_") ||
+		added.ID == original.ID || !strings.HasPrefix(added.FileID, "file_") || added.FileID == input.FileID ||
+		added.FileID == original.FileID || added.MountPath != "/mnt/session/uploads/after.txt" ||
+		added.CreatedAt.IsZero() || added.UpdatedAt.IsZero() {
+		t.Fatalf("add after termination returned %d %s", add.StatusCode, added.RawJSON())
+	}
+	check(original, *added)
+	deleted, err := resources.Delete(ctx, original.ID, anthropic.BetaSessionResourceDeleteParams{SessionID: sid}, option.WithResponseInto(&del))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if del.StatusCode != http.StatusOK || deleted.Type != "session_resource_deleted" || deleted.ID != original.ID {
+		t.Fatalf("delete after termination returned %d %s", del.StatusCode, deleted.RawJSON())
+	}
+	check(*added)
 }
