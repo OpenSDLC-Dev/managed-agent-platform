@@ -32,16 +32,37 @@ def extract_yaml_scalar(block: str, key: str, indent: int = 2) -> str:
 
 
 class Discovery(BaseHTTPRequestHandler):
-    """Return the version field Helm reads from cluster discovery."""
+    """Supply the version and resource mappings needed by helm template --validate."""
+
+    # Serve the kinds in the example deployment so permitted cases can render
+    # all the way through REST mapping on both Helm 3 and Helm 4.
+    kinds = {
+        "v1": "ConfigMap Namespace Secret Service ServiceAccount",
+        "apps/v1": "Deployment StatefulSet",
+        "networking.k8s.io/v1": "NetworkPolicy Ingress",
+        "rbac.authorization.k8s.io/v1": "Role RoleBinding",
+        "policy/v1": "PodDisruptionBudget",
+    }
 
     def do_GET(self):
         major, minor, _ = self.server.version.lstrip("v").split(".", 2)
-        payload = {
+        groups = []
+        paths = {
             "/version": {"major": major, "minor": minor, "gitVersion": self.server.version},
             "/api": {"versions": ["v1"]},
-            "/apis": {"groups": []},
-            "/api/v1": {"groupVersion": "v1", "resources": []},
-        }.get(self.path.partition("?")[0])
+            "/apis": {"groups": groups},
+        }
+        for gv, kinds in self.kinds.items():
+            if "/" in gv:
+                group, version = gv.split("/")
+                ref = {"groupVersion": gv, "version": version}
+                groups.append({"name": group, "versions": [ref], "preferredVersion": ref})
+            resources = []
+            for kind in kinds.split():
+                plural = {"Ingress": "ingresses", "NetworkPolicy": "networkpolicies"}.get(kind, kind.lower() + "s")
+                resources.append({"kind": kind, "name": plural, "namespaced": kind != "Namespace"})
+            paths[("/api/" if gv == "v1" else "/apis/") + gv] = {"groupVersion": gv, "resources": resources}
+        payload = paths.get(self.path.partition("?")[0])
         self.send_response(200 if payload else 404)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -118,34 +139,44 @@ class GateDefaultTest(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("- name: WEBTOOL_ALLOWED_DOMAINS", ok.stdout)
 
+    def cluster_renderer(self):
+        # Helm 3.20 strips provider suffixes from --kube-version. Use cluster
+        # discovery for both refusal and success, isolated from real credentials.
+        home = TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = {"HOME": home.name, "PATH": os.environ["PATH"], "KUBECONFIG": os.devnull}
+        server = HTTPServer(("127.0.0.1", 0), Discovery)
+        self.addCleanup(server.server_close)
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+        def discover(version, values):
+            server.version = version
+            return self.render(
+                "--kube-apiserver", endpoint, "--validate", "--disable-openapi-validation",
+                "-f", "-", env=env, values=values,
+            )
+
+        return discover
+
     def test_gke_rejects_gvisor_before_scheduling_sandboxes(self):
-        # Helm 3.20 strips provider suffixes from --kube-version. Exercise
-        # server discovery instead, with no access to a real kubeconfig.
-        with TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Discovery) as server:
-            env = {"HOME": home, "PATH": os.environ["PATH"], "KUBECONFIG": os.devnull}
-            endpoint = f"http://127.0.0.1:{server.server_port}"
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                for version in ("v1.34.3-gke.200", "v1.35.6-gke.1638000", "v1.36.0-gke.1+preview"):
-                    server.version = version
-                    for values in [
-                        "sandboxRuntimeClass: {name: gvisor}",
-                        "sandboxRuntimeClass: {name: gvisor, create: true}",
-                        "executor:\n  extraEnv:\n    - {name: SANDBOX_K8S_RUNTIME_CLASS, value: gvisor}",
-                    ]:
-                        with self.subTest(version=version, values=values):
-                            result = self.render(
-                                "--kube-apiserver", endpoint, "--validate", "--disable-openapi-validation",
-                                "-f", "-", env=env, values=values,
-                            )
-                            self.assertNotEqual(result.returncode, 0)
-                            self.assertIn("GKE Sandbox (gvisor) cannot install the required gate", result.stderr)
-            finally:
-                server.shutdown()
-                thread.join()
+        discover = self.cluster_renderer()
+        for version in ("v1.34.3-gke.200", "v1.35.6-gke.1638000", "v1.36.0-gke.1+preview"):
+            for values in [
+                "sandboxRuntimeClass: {name: gvisor}",
+                "sandboxRuntimeClass: {name: gvisor, create: true}",
+                "executor:\n  extraEnv:\n    - {name: SANDBOX_K8S_RUNTIME_CLASS, value: gvisor}",
+            ]:
+                with self.subTest(version=version, values=values):
+                    result = discover(version, values)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("GKE Sandbox (gvisor) cannot install the required gate", result.stderr)
 
     def test_runtime_class_name_alone_does_not_identify_gke_sandbox(self):
+        discover = self.cluster_renderer()
         for version, name in [
             ("1.34.3-gke.200", ""),
             ("1.34.3-gke.200", "kata"),
@@ -155,7 +186,7 @@ class GateDefaultTest(unittest.TestCase):
         ]:
             with self.subTest(version=version, name=name):
                 values = f'sandboxRuntimeClass:\n  name: "{name}"\n'
-                result = self.render("--kube-version", version, "-f", "-", values=values)
+                result = discover("v" + version, values)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("- name: EXECUTOR_GATE_IMAGE", result.stdout)
                 if name:
