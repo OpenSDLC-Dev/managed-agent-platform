@@ -189,6 +189,10 @@ type Spec struct {
 	// readiness error and reclaim deliberately precede the comparison so a pod
 	// both wedged and mismatched is removed rather than stranded (k8s.go).
 	Image string
+	// PackageImage is an optional administrator-provided image containing
+	// the environment's packages. A failed pull can leave a normal base
+	// sandbox. The executor checks the actual Image before skipping installs.
+	PackageImage string
 	// Workdir is where commands run and where the toolset's relative paths
 	// resolve. Empty means DefaultWorkdir, resolved by the provider before the
 	// adoption comparison, so an empty spec and an explicit "/workspace" are
@@ -255,6 +259,19 @@ type Spec struct {
 	// A finished Pod may still carry a Gate even if its replacement
 	// does not. Retire only that Pod's token before removing it.
 	GateTokenRetirer GateTokenRetirer
+}
+
+// CreationImage prefers the matching package image on a fresh provision.
+func (s Spec) CreationImage() string {
+	if s.PackageImage != "" {
+		return s.PackageImage
+	}
+	return s.Image
+}
+
+// AcceptsImage applies to existing instances and the winner of a create race.
+func (s Spec) AcceptsImage(actual string) bool {
+	return actual != "" && (actual == s.Image || actual == s.PackageImage)
 }
 
 // Default resource limits applied to every egress-gate sidecar container
@@ -655,6 +672,9 @@ type Sandbox interface {
 	// InstanceID identifies this writable layer across adoptions. Unlike ID,
 	// a reused pod name must not identify a replacement.
 	InstanceID() string
+	// Image returns the image reference of the actual sandbox. The executor
+	// uses it to distinguish a prepared image from the normal install path.
+	Image() string
 	// Exec runs one command to completion and reports what it did (ExecRequest,
 	// ExecResult). A command that fails is not an error here: a non-zero exit,
 	// output on stderr, and a command killed at its deadline are all a finished

@@ -344,7 +344,7 @@ func TestAdmissionDoesNotInferIdentityFromAnImageExit(t *testing.T) {
 		Hardening: sandbox.Hardening{RunAsUser: &safe}}
 	resource := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, spec)
 	resource.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 77}}
-	err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true, resource.UID, &refusalHistory{})
+	_, err := fakeProvider(resource).waitReady(t.Context(), resource.Name, true, resource.UID, &refusalHistory{}, "")
 	if err == nil || !strings.Contains(err.Error(), "possible reserved gate UID") {
 		t.Fatalf("image startup exit 77: %v", err)
 	}
@@ -3715,7 +3715,7 @@ func TestPodInstanceSurvivesOnlyAdoption(t *testing.T) {
 			t.Fatalf("existing workspace %q: %v", id, err)
 		}
 		name, prior = sb.ID(), sb.InstanceID()
-		if err := p.waitReady(t.Context(), name, false, "different", &refusalHistory{}); !errors.Is(err, sandbox.ErrNotFound) {
+		if _, err := p.waitReady(t.Context(), name, false, "different", &refusalHistory{}, ""); !errors.Is(err, sandbox.ErrNotFound) {
 			t.Errorf("replaced while waiting: %v", err)
 		}
 		if err := adopted.Destroy(t.Context()); err != nil {

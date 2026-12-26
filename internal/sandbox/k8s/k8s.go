@@ -135,6 +135,12 @@ func podName(sessionID domain.ID) string {
 // exists. Two executors racing on the same session converge: the loser of the
 // create race adopts the winner's pod.
 func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	return p.provision(ctx, spec, spec.PackageImage)
+}
+
+// A failed pull changes the next create only. A concurrent winner may
+// still have successfully pulled the approved package image.
+func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImage string) (sandbox.Sandbox, error) {
 	if spec.SessionID.IsZero() {
 		return nil, errors.New("k8s: provision needs a session id")
 	}
@@ -184,7 +190,8 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 					return nil, err
 				}
 			}
-			if err := p.waitReady(ctx, name, gated, existing.UID, &history); err != nil {
+			ready, err := p.waitReady(ctx, name, gated, existing.UID, &history, "")
+			if err != nil {
 				if gated {
 					// A gated pod that never turns ready may be wedged for good: an
 					// executor that crashed between the pod create and the token
@@ -206,10 +213,10 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 			// deletes nothing and the platform has no other automatic teardown
 			// — un-doing the #198 recovery. Only a guarded activity probe
 			// may run before this check, never a tool or setup action.
-			if aerr := adoptable(existing, spec, workdir); aerr != nil {
+			if aerr := adoptable(ready, spec, workdir); aerr != nil {
 				return nil, aerr
 			}
-			return p.attach(name, workdir, gated, existing.UID), nil
+			return p.attachPod(ready, workdir), nil
 		}
 		// The pod's gate shape no longer matches the session's (a pre-gate pod
 		// for a now-gated session, or the reverse) — refuse intact rather than
@@ -230,7 +237,9 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 	if gated {
 		gateToken = spec.Gate.TokenMinter.Generate()
 	}
-	requested := p.podSpec(name, workdir, spec, gateToken)
+	createSpec := spec
+	createSpec.PackageImage = packageImage
+	requested := p.podSpec(name, workdir, createSpec, gateToken)
 	if err := checkGuard(requested); err != nil {
 		return nil, err
 	}
@@ -256,10 +265,21 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 		}
 		// The loser's generated token is discarded unpersisted; the winner's stays.
 		created = existing
+		packageImage = "" // never retire another creator's pod on a pull failure
 	} else if createErr != nil {
 		return nil, fmt.Errorf("k8s: create pod %s: %w", name, createErr)
 	}
 	if createErr == nil && gated {
+		// Validate the admission result before activating the token.
+		if !hasGateSidecar(created) {
+			return nil, fmt.Errorf("k8s: admitted pod %s lost its gate: %w", name, sandbox.ErrSpecMismatch)
+		}
+		if err := checkGuard(created); err != nil {
+			return nil, err
+		}
+		if err := adoptable(created, spec, workdir); err != nil {
+			return nil, err
+		}
 		if perr := spec.Gate.TokenMinter.Persist(ctx, spec.SessionID, gateToken); perr != nil {
 			// A lost commit reply leaves persistence uncertain. Retire this
 			// exact token before dropping the pod that makes it discoverable.
@@ -269,7 +289,14 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 				p.discardFailedGate(cleanupCtx, name, created.UID, spec, gateToken))
 		}
 	}
-	if err := p.waitReady(ctx, name, gated, created.UID, &history); err != nil {
+	ready, err := p.waitReady(ctx, name, gated, created.UID, &history, packageImage)
+	if errors.Is(err, errPackagePull) {
+		if err := p.retirePackageAttempt(ctx, ready, spec, gateToken); err != nil {
+			return nil, err
+		}
+		return p.provision(ctx, spec, "")
+	}
+	if err != nil {
 		if createErr == nil {
 			// We created this pod and it never came up — a bad image wedges it in
 			// ImagePullBackOff, and RestartPolicyNever never retries. Reclaim it so
@@ -281,7 +308,10 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sandbox.Sa
 		}
 		return nil, err
 	}
-	return p.attach(name, workdir, gated, created.UID), nil
+	if aerr := adoptable(ready, spec, workdir); aerr != nil {
+		return nil, aerr
+	}
+	return p.attachPod(ready, workdir), nil
 }
 
 // A pod created with an image-selected entrypoint cannot supply evidence of
@@ -348,8 +378,17 @@ func hasNetSetup(pod *corev1.Pod) bool {
 	return false
 }
 
-// adoptable answers the question ours does not: was this pod created from the
-// spec being requested? A pod spec is immutable, so a mismatch cannot be
+func sandboxContainer(pod *corev1.Pod) *corev1.Container {
+	for i := range pod.Spec.Containers {
+		if c := &pod.Spec.Containers[i]; c.Name == containerName {
+			return c
+		}
+	}
+	return nil
+}
+
+// adoptable checks session ownership again and compares the observed
+// pod with the requested spec. A mismatch cannot be
 // reconciled by adopting — the pod would keep the containment it was created
 // with, not the one this call asks for. Checked on both adoption paths before
 // the pod is handed to a tool run; a mismatch fails closed with
@@ -363,6 +402,9 @@ func hasNetSetup(pod *corev1.Pod) bool {
 // either, matching docker (sandboxtest's SpecEnvBoundAtProvision pins the Env
 // half).
 func adoptable(pod *corev1.Pod, spec sandbox.Spec, workdir string) error {
+	if err := ours(pod, spec.SessionID); err != nil {
+		return err
+	}
 	if spec.Gate == nil {
 		// An ungated pod's networking was fixed at create by whether the
 		// netsetup init container flushed its routes: present means limited,
@@ -372,16 +414,11 @@ func adoptable(pod *corev1.Pod, spec sandbox.Spec, workdir string) error {
 				pod.Name, got, spec.SessionID, want, sandbox.ErrSpecMismatch)
 		}
 	}
-	var sb *corev1.Container
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == containerName {
-			sb = &pod.Spec.Containers[i]
-		}
-	}
+	sb := sandboxContainer(pod)
 	if sb == nil {
 		return fmt.Errorf("k8s: pod %s carries no %s container: %w", pod.Name, containerName, sandbox.ErrSpecMismatch)
 	}
-	if sb.Image != spec.Image {
+	if !spec.AcceptsImage(sb.Image) {
 		// Verbatim: the API server stores the image string exactly as created.
 		// A mutating admission webhook that rewrites image references would
 		// make every adoption mismatch here; the platform does not
@@ -572,11 +609,15 @@ done`
 // name to free up, so the caller can immediately recreate it — a pod delete is
 // asynchronous and a too-early create answers 409.
 func (p *Provider) deleteAndWaitGone(ctx context.Context, name string, uid types.UID) error {
+	return p.deletePodVersion(ctx, name, uid, nil)
+}
+
+func (p *Provider) deletePodVersion(ctx context.Context, name string, uid types.UID, version *string) error {
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
 	zero := int64(0)
 	err := pods.Delete(ctx, name, metav1.DeleteOptions{
 		GracePeriodSeconds: &zero,
-		Preconditions:      &metav1.Preconditions{UID: &uid},
+		Preconditions:      &metav1.Preconditions{UID: &uid, ResourceVersion: version},
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("k8s: remove pod %s: %w", name, err)
@@ -893,7 +934,7 @@ func (p *Provider) podSpec(name, workdir string, spec sandbox.Spec, gateToken st
 			ImagePullSecrets: p.imagePullSecrets,
 			Containers: []corev1.Container{{
 				Name:            containerName,
-				Image:           spec.Image,
+				Image:           spec.CreationImage(),
 				ImagePullPolicy: corev1.PullIfNotPresent,
 				// Hold the pod open and guarantee the workdir exists. Nothing else
 				// runs here: every tool call is its own exec. Unlike the docker
@@ -1301,9 +1342,9 @@ fi
 // fails, or the deadline passes. A newly-created pod schedules and pulls
 // asynchronously, so unlike the docker backend the sandbox is not usable the
 // moment Provision's create call returns.
-func (p *Provider) waitReady(ctx context.Context, name string, gated bool, uid types.UID, history *refusalHistory) error {
+func (p *Provider) waitReady(ctx context.Context, name string, gated bool, uid types.UID, history *refusalHistory, optionalImage string) (*corev1.Pod, error) {
 	if uid == "" {
-		return errors.New("k8s: missing workspace pod UID")
+		return nil, errors.New("k8s: missing workspace pod UID")
 	}
 	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
@@ -1311,28 +1352,31 @@ func (p *Provider) waitReady(ctx context.Context, name string, gated bool, uid t
 	for {
 		pod, err := pods.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("k8s: wait ready %s: %w", name, err)
+			return nil, fmt.Errorf("k8s: wait ready %s: %w", name, err)
 		}
 		if pod.UID != uid {
-			return fmt.Errorf("k8s: pod %s was replaced during admission: %w", name, sandbox.ErrNotFound)
+			return nil, fmt.Errorf("k8s: pod %s was replaced during admission: %w", name, sandbox.ErrNotFound)
 		}
 		if gated {
 			if refused, _ := history.observe(pod); refused {
-				return fmt.Errorf("k8s: sandbox in pod %s exited before admission with status %d (possible reserved gate UID %d refusal)", name, uidguard.Refused, uidguard.GateUID)
+				return nil, fmt.Errorf("k8s: sandbox in pod %s exited before admission with status %d (possible reserved gate UID %d refusal)", name, uidguard.Refused, uidguard.GateUID)
 			}
 		}
 		if podFinished(pod) {
-			return fmt.Errorf("k8s: pod %s is %s before it became ready", name, pod.Status.Phase)
+			return nil, fmt.Errorf("k8s: pod %s is %s before it became ready", name, pod.Status.Phase)
 		}
 		if podReady(pod, gated) {
 			if hasGateSidecar(pod) != gated {
-				return fmt.Errorf("k8s: ready pod %s has a different gate configuration: %w", name, sandbox.ErrSpecMismatch)
+				return nil, fmt.Errorf("k8s: ready pod %s has a different gate configuration: %w", name, sandbox.ErrSpecMismatch)
 			}
-			return checkGuard(pod)
+			return pod, checkGuard(pod)
+		}
+		if failedPackagePull(pod, optionalImage) {
+			return pod, errPackagePull
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("k8s: pod %s not ready: %w", name, ctx.Err())
+			return nil, fmt.Errorf("k8s: pod %s not ready: %w", name, ctx.Err())
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
@@ -1387,17 +1431,20 @@ func (p *Provider) localSandbox(existing *corev1.Pod) (sandbox.Sandbox, error) {
 		}
 		return nil, sandbox.ErrNotFound
 	}
-	var workdir string
-	for _, c := range existing.Spec.Containers {
-		if c.Name == containerName {
-			workdir = c.WorkingDir
-		}
-	}
-	if workdir == "" {
+	c := sandboxContainer(existing)
+	if c == nil || c.WorkingDir == "" {
 		return nil, fmt.Errorf("k8s: pod %s carries no %s container: %w",
 			name, containerName, sandbox.ErrSpecMismatch)
 	}
-	return p.attach(name, workdir, gated, existing.UID), nil
+	return p.attachPod(existing, c.WorkingDir), nil
+}
+
+func (p *Provider) attachPod(observed *corev1.Pod, workdir string) *pod {
+	pd := p.attach(observed.Name, workdir, hasGateSidecar(observed), observed.UID)
+	if c := sandboxContainer(observed); c != nil {
+		pd.image = c.Image
+	}
+	return pd
 }
 
 func (p *Provider) attach(name, workdir string, gated bool, uid types.UID) *pod {
@@ -1409,6 +1456,7 @@ func (p *Provider) attach(name, workdir string, gated bool, uid types.UID) *pod 
 
 // The client also checks this UID on every exec connection.
 type pod struct {
+	image       string
 	uid         types.UID
 	client      *client
 	name        string
@@ -1418,7 +1466,8 @@ type pod struct {
 	probeLead   time.Duration
 }
 
-func (pd *pod) ID() string { return pd.name }
+func (pd *pod) Image() string { return pd.image }
+func (pd *pod) ID() string    { return pd.name }
 func (pd *pod) InstanceID() string {
 	if pd.uid == "" {
 		return ""
