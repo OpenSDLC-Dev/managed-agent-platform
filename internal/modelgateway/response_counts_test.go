@@ -1,8 +1,11 @@
 package modelgateway_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/responses"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func countParams(model string) responses.InputTokenCountParams {
@@ -101,7 +105,7 @@ func TestResponsesCountRefusals(t *testing.T) {
 	}
 	for _, bad := range []string{
 		`"stream":true`, `"store":true`, `"temperature":0`, `"max_output_tokens":16`,
-		`"conversation":"conv_1"`, `"prompt":{"id":"p"}`, `"truncation":"auto"`, `"background":true`,
+		`"conversation":"conv_1"`, `"prompt":{"id":"p"}`, `"personality":"friendly"`, `"truncation":"auto"`, `"background":true`,
 		`"prompt_cache_options":{"ttl":"1h"}`, `"prompt_cache_retention":"24h"`,
 	} {
 		res, b := e.do(http.MethodPost, path, strings.TrimSuffix(body, "}")+","+bad+"}", auth)
@@ -251,5 +255,102 @@ func TestResponsesCountFallback(t *testing.T) {
 		if len(calls) != 1 || calls[0].Path != "/v1/messages/count_tokens" || calls[0].Body["max_tokens"] != nil {
 			t.Fatalf("unexpected fallback route or call count (%d)", len(calls))
 		}
+	}
+}
+
+// A counter can echo the input even in an error's type and request ID.
+// Check both a terminal failure and an earlier attempt before a fallback.
+func TestResponsesCountFailurePrivacy(t *testing.T) {
+	const marker = "count-input-private"
+	var logs bytes.Buffer
+	prev, w, flags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() { slog.SetDefault(prev); log.SetOutput(w); log.SetFlags(flags) })
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	rec, _ := observed(t)
+	e := newEnv(t)
+	cases := []struct {
+		name           string
+		upstream, want int
+		typ            string
+	}{
+		{"auth", 401, 502, "api_error"},
+		{"balance", 402, 502, "api_error"},
+		{"permission", 403, 502, "api_error"},
+		{"opaque", 400, 400, "_OTHER"},
+		{"known", 400, 400, "invalid_request_error"},
+		{"recover", 503, 200, ""},
+		{"rotate", 401, 200, ""},
+	}
+	next := newFake(t, status(200, `{"input_tokens":42}`))
+	p := e.provider(next.URL)
+	e.credential(p, "sk-fallback", 1)
+	fallback := target(e.deployment(p, "fallback"), 1)
+	for _, tc := range cases {
+		typ := marker
+		if tc.name == "known" {
+			typ = tc.typ
+		}
+		reply := fmt.Sprintf(`{"type":"error","request_id":%q,"error":{"type":%q,"message":%q}}`, marker+"-id", typ, marker+"-message")
+		f := newFake(t, func(w http.ResponseWriter, r *http.Request, c fakeCall) {
+			if c.Path != "/v1/messages/count_tokens" || !bytes.Contains(c.Raw, []byte(marker)) {
+				t.Error("counter did not receive the marked input")
+			}
+			writeBody(w, tc.upstream, reply)
+		})
+		p := e.provider(f.URL)
+		e.credential(p, "sk-"+tc.name, 1)
+		targets := []store.Target{target(e.deployment(p, "up-"+tc.name), 0)}
+		if tc.want == 200 {
+			targets = append(targets, fallback)
+		}
+		e.alias(tc.name, targets...)
+	}
+	key := e.key()
+	e.start()
+	for _, path := range []string{"/v1/responses/input_tokens", "/openai/v1/responses/input_tokens"} {
+		for _, tc := range cases {
+			input := fmt.Sprintf(`{"model":%q,"input":%q}`, tc.name, marker)
+			res, b := e.do(http.MethodPost, path, input, map[string]string{"Authorization": "Bearer " + key})
+			if res.StatusCode != tc.want {
+				t.Fatalf("%s: HTTP %d, want %d", tc.name, res.StatusCode, tc.want)
+			}
+			if tc.want == 400 && !bytes.Contains(b, []byte(marker+"-message")) {
+				t.Errorf("%s: missing client error message", tc.name)
+			}
+			if tc.want != 400 && bytes.Contains(b, []byte(marker)) {
+				t.Errorf("%s: upstream diagnostics in reply", tc.name)
+			}
+			row := e.row(res.Header.Get("request-id"))
+			if strings.Contains(row.ErrorType, marker) {
+				t.Errorf("%s: input retained in ledger", tc.name)
+			}
+			if row.ErrorType != tc.typ || row.Tokens != nil || row.Cost != nil {
+				t.Errorf("%s: unexpected error class or billable usage", tc.name)
+			}
+		}
+	}
+	if len(next.recorded()) != 4 || len(e.ledger()) != 2*len(cases) {
+		t.Fatal("wrong number of fallbacks or ledger rows")
+	}
+	for _, kind := range []trace.SpanKind{trace.SpanKindClient, trace.SpanKindServer} {
+		n := 2 * len(cases)
+		if kind == trace.SpanKindClient {
+			n += 4
+		}
+		spans := ended(t, rec, kind, n)
+		if len(spans) != n {
+			t.Fatalf("%s: got %d spans, want %d", kind, len(spans), n)
+		}
+		for _, span := range spans {
+			if strings.Contains(fmt.Sprint(span.Attributes(), span.Status(), span.Events()), marker) {
+				t.Errorf("input retained on %s span", kind)
+			}
+		}
+	}
+	if !strings.Contains(logs.String(), "upstream refused a credential") {
+		t.Error("missing credential refusal diagnostic")
+	}
+	if strings.Contains(logs.String(), marker) {
+		t.Error("input retained in gateway log")
 	}
 }
