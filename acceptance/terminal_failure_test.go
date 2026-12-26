@@ -79,10 +79,21 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(session.Resources) != 1 || session.Resources[0].Type != "file" || session.Resources[0].ID == "" {
+	if len(session.Resources) != 1 || session.Resources[0].Type != "file" {
 		t.Fatalf("initial file resource missing: %s", session.RawJSON())
 	}
 	id := session.ID
+	original := session.Resources[0].AsFile()
+	if !strings.HasPrefix(original.ID, "sesrsc_") || !strings.HasPrefix(original.FileID, "file_") ||
+		original.FileID == before.FileID || original.MountPath != "/mnt/session/uploads/before.txt" {
+		t.Fatalf("initial file resource = %s", original.RawJSON())
+	}
+	// The resource names a session copy. Check its origin before using it as the baseline.
+	var source string
+	if err := pool.QueryRow(ctx, `SELECT source_file_id FROM files
+		WHERE id=$1 AND scope_type='session' AND scope_id=$2`, original.FileID, id).Scan(&source); err != nil || source != before.FileID {
+		t.Fatalf("initial file source = %q, %v, want %q", source, err, before.FileID)
+	}
 	sbx, err := docker.New(docker.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +189,7 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 		}
 	}
 	t.Run("unarchived_resources", func(t *testing.T) {
-		checkTerminalResources(t, client, id, session.Resources[0].AsFile())
+		checkTerminalResources(t, client, id, original)
 		if found, err := b.RunOnce(t.Context()); err != nil || found || calls.Load() != 1 {
 			t.Fatalf("resource changes restarted the session: work=%v err=%v upstream calls=%d", found, err, calls.Load())
 		}
