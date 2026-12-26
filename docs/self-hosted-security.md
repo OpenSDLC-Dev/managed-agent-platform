@@ -839,10 +839,9 @@ The platform owns the *primitive*; you own the *lifecycle*. `IssueEnvironmentKey
 mints a worker credential for an environment: the platform **generates** the
 secret (256 bits of CSPRNG behind an `sk-map-env01-` prefix), returns it once,
 and stores only its SHA-256 hash — nothing can render the value again, so a lost
-key is reissued rather than recovered. Each key carries a **name** and expires
-**one year** after issue, and an environment holds as many live keys as it has
-hosts: issue one per host, and `RevokeEnvironmentKey` retires that host alone
-without disturbing the others. Revocation is immediate (it takes effect on the
+key is reissued rather than recovered. A manually issued key carries a **name** and expires
+**one year** after issue. Fleet keys expire with the workload token below.
+Issue one key per host so `RevokeEnvironmentKey` retires that host alone. Revocation is immediate (it takes effect on the
 worker's next request), idempotent, and scoped to the owning environment — a key
 id cannot be revoked, or even confirmed to exist, through another environment.
 A key value is bound to one environment for life: `key_hash` is UNIQUE, so the
@@ -928,6 +927,64 @@ What you own:
   front of the control plane, and keep the value out of images, logs, and shell
   history. (The management `x-api-key` is hashed at rest the same way, and has a
   lifecycle of its own — §10 below.)
+
+#### Workload identity for service accounts
+
+Upgrade the control plane and gateway together before enabling federation.
+An organization administrator can use the private Console API with a browser
+session and the usual CSRF header. Under `/api/console/organizations/default/`,
+`GET` lists or reads an item and `POST` creates or updates one. Append the ID
+for item operations. Send `{"enabled":false}` to disable an issuer or rule.
+
+1. Create a `federation_issuers` entry, for example
+   `{"name":"build","issuer_url":"https://id.example.org"}`.
+   Discovery uses the issuer's published keys. Alternatively set `jwks.type`
+   to `explicit_url` with `url`, or `inline` with public `keys`. Fetches use
+   public DNS names on HTTPS port 443. A custom `ca_cert_pem` replaces system
+   roots for this issuer. Allow a minute for cached signing keys to expire.
+2. Create a `federation_rules` entry using the returned issuer ID and an
+   existing service account. Replace both ID placeholders and the audience
+   with your installation's values.
+
+   ```json
+   {
+     "name": "build",
+     "issuer_id": "fdis_…",
+     "target": {"type": "service_account", "service_account_id": "svac_…"},
+     "workspace_id": "default",
+     "oauth_scope": "workspace:inference",
+     "match": {"audience": "https://platform.example.org", "subject_prefix": "repo:team/build:*", "claims": {"ref": "main"}}
+   }
+   ```
+
+   Every condition must match. A trailing `*` selects a prefix. Other subjects
+   match exactly. An update replaces each supplied `match`, `target` or `jwks`
+   object in full. Set `token_lifetime_seconds` to 60–86400 (default 3600).
+3. Configure the [SDK or CLI](https://platform.claude.com/docs/en/manage-claude/wif-reference)
+   with the installation base URL, `ANTHROPIC_ORGANIZATION_ID` set to the
+   organization UUID from CLI login (`OrganizationID` in
+   [oauth.go](../internal/clioauth/oauth.go)), `ANTHROPIC_FEDERATION_RULE_ID`
+   and `ANTHROPIC_IDENTITY_TOKEN_FILE`. Route `POST /v1/oauth/token` to the
+   control plane and model requests to the gateway on the same origin.
+   Refresh the file with a fresh signed assertion before exchange. By default a `jti`
+   can be used once per issuer while valid. The provider must include it for
+   replay protection.
+
+| Rule | Effective access |
+| --- | --- |
+| `workspace:inference` | Gateway requests in the bound workspace, including embeddings and rerank |
+| `workspace:developer` | Developer resource routes in the bound workspace |
+| `org:admin` without environments | Organization administrators can read workspace and API key metadata |
+| `org:admin` with `environment_ids` | Workspace administrators can only issue Worker keys for those active self-hosted environments |
+
+For fleet issuance send `POST /v1/organizations/environments/{id}/tokens`
+with the workload Bearer and `{"name":"runner-1"}`. Provision the Worker
+with the returned `access_token`, then rotate and restart it before
+`expires_in` elapses. The workload token itself cannot run Worker operations.
+Editing the issuer or rule, or losing the required role, permanently
+invalidates the affected tokens and fleet keys. After restoring a grant,
+exchange a fresh assertion and replace those keys. Manually issued keys
+keep their usual lifecycle.
 
 ### 7. Credential-cipher key material and backup pairing
 

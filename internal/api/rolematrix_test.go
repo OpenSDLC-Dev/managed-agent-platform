@@ -78,6 +78,12 @@ func TestEveryIdentityReachableRouteDeclaresARole(t *testing.T) {
 			if reg.role != "RoleUser" {
 				t.Errorf("server.go:%d: %s must allow an authenticated user, got %q", reg.line, reg.pattern, reg.role)
 			}
+		case laneFleet:
+			// TestFleetCredentialLifecycle exercises the more restrictive
+			// rule and environment binding on this machine-only route.
+			if reg.isFunc || reg.role != "RoleAdmin" {
+				t.Errorf("%s must require a fleet administrator", reg.pattern)
+			}
 		case laneCLIOAuth:
 			// Consent and grant exchange verify protocol credentials inside
 			// their handlers. The organization reads require an OAuth admin.
@@ -246,6 +252,7 @@ type lane string
 const (
 	laneAuth       lane = "browser auth"
 	laneCLIOAuth   lane = "CLI OAuth"
+	laneFleet      lane = "workload fleet"
 	laneManagement lane = "management"
 	laneConsole    lane = "console"
 	laneWork       lane = "work"
@@ -262,6 +269,8 @@ func laneOf(pattern string) lane {
 		return laneAuth
 	}
 	switch pattern {
+	case "POST /v1/organizations/environments/{id}/tokens":
+		return laneFleet
 	case "GET /v1/environments/{id}/work/stats", "GET /v1/environments/{id}/work/{work_id}", "POST /v1/environments/{id}/work/{work_id}":
 		return laneManagement
 	case "GET +cliAuthorizePath", "POST +cliAuthorizePath", "POST +cliTokenPath",

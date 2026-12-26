@@ -214,7 +214,7 @@ func (s *server) dispatchLoginAuth(next *http.ServeMux) http.Handler {
 			privatePattern = pattern
 		}
 		switch privatePattern {
-		case consoleWebhooksPath, consoleWebhookPath, consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleProxyPath, consoleProxyRootPath:
+		case consoleWebhooksPath, consoleWebhookPath, consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleIssuersPath, consoleIssuerPath, consoleRulesPath, consoleRulePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath, consoleProxyPath, consoleProxyRootPath:
 			cookieOnly = true
 		}
 		if cookieOnly {

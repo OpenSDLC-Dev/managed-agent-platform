@@ -14,11 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// EnvironmentKeyTTL is how long an issued environment key authenticates. It
-// matches the reference console's own year — its issuance response reports
-// expires_in: 31536000 — and is not configurable: an operator wanting a
-// shorter-lived credential revokes it, and the alternative, a per-key TTL, is a
-// policy the reference does not offer and nobody has asked for.
+// EnvironmentKeyTTL is the reference Console's one-year lifetime. The
+// separate fleet route binds each key to its issuing workload token instead.
 const EnvironmentKeyTTL = 365 * 24 * time.Hour
 
 // environmentKeySecretPrefix marks an issued key as this platform's. The
@@ -85,12 +82,19 @@ type execer interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-func issueEnvironmentKey(ctx context.Context, db execer, environmentID, name string) (string, error) {
+func newEnvironmentKeySecret() (string, error) {
 	buf := make([]byte, environmentKeySecretBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", fmt.Errorf("api: generate environment key: %w", err)
 	}
-	key := environmentKeySecretPrefix + base64.RawURLEncoding.EncodeToString(buf)
+	return environmentKeySecretPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func issueEnvironmentKey(ctx context.Context, db execer, environmentID, name string) (string, error) {
+	key, err := newEnvironmentKeySecret()
+	if err != nil {
+		return "", err
+	}
 	// No ON CONFLICT clause: key_hash is UNIQUE, and against 256 bits of entropy
 	// a collision is not a condition to recover from but a broken CSPRNG —
 	// upserting over the incumbent row would hand this environment a credential

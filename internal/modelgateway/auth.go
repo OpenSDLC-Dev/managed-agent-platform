@@ -7,6 +7,7 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/apikey"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/clioauth"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/federation"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/inferencetoken"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modelgateway/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
@@ -70,6 +71,23 @@ func (h *handler) credential(r *http.Request, path string, openAI bool) (caller,
 		return caller{}, unauthenticated("invalid inference token")
 	}
 	if len(keys) == 0 && strings.HasPrefix(key, clioauth.AccessPrefix) {
+		if federation.IsAccess(key) {
+			a, err := federation.Authenticate(r.Context(), h.cfg.Keys, key)
+			if errors.Is(err, federation.ErrDenied) {
+				return caller{}, unauthenticated("invalid OAuth token")
+			}
+			if err != nil {
+				return caller{}, internal(r, "OAuth token lookup failed", err)
+			}
+			if !a.Allows(federation.Inference) {
+				return caller{}, forbidden("this token does not permit inference")
+			}
+			if !a.MatchesWorkspace(r.Header.Values("anthropic-workspace-id")) {
+				return caller{}, forbidden("workspace is not served by this platform")
+			}
+			r.Header.Del("anthropic-workspace-id")
+			return caller{principalID: a.PrincipalID, workspaceID: a.WorkspaceKey, workspacePublicID: a.WorkspaceID}, nil
+		}
 		return h.authenticateCLI(r, key, path, openAI)
 	}
 	// Read credential and current owner authority in one database snapshot.

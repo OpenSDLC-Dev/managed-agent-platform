@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/clioauth"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/identity"
@@ -22,12 +23,25 @@ func identityFrom(ctx context.Context) (identityPrincipal, bool) {
 	return p, ok
 }
 
-// requireRole checks owned-key authority or the authenticated browser session.
+// requireRole checks the selected credential against the matched route.
 // Scoped worker credentials keep their own rules.
 // RoleNone satisfies no principal-bound caller: an encoded work/gate segment
 // can miss dispatch's machine predicate but still match ServeMux's route.
 // That route's RoleNone must refuse before its handler checks work scope.
-func requireRole(ctx context.Context, min identity.Role) error {
+func requireRole(r *http.Request, min identity.Role) error {
+	ctx := r.Context()
+	if r.Pattern == fleetKeyPattern {
+		if a, ok := workloadFrom(ctx); ok && min == identity.RoleAdmin && a.MayIssueKey(r.PathValue("id")) {
+			return nil
+		}
+		return errForbidden("Authentication method not allowed for this endpoint.")
+	}
+	if a, ok := workloadFrom(ctx); ok {
+		if workloadAllows(a, r.Pattern, min) {
+			return nil
+		}
+		return errForbidden("Authentication method not allowed for this endpoint.")
+	}
 	if a, ok := ctx.Value(cliOAuthContextKey{}).(clioauth.Authority); ok && min == identity.RoleAdmin && !a.Has(clioauth.OrgAdmin) {
 		return errForbidden("Authentication method not allowed for this endpoint.")
 	}

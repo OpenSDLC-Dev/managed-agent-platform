@@ -27,6 +27,7 @@ func organizationPermissions(s login.Session) []accountPermission {
 	return []accountPermission{
 		permission("members:manage", admin),
 		permission("service_accounts:manage", admin),
+		permission("federation:manage", admin),
 		permission("workspaces:create", admin),
 		permission("workspaces:archive", admin),
 		permission("gateway:view", s.Role.AtLeast(identity.RoleDeveloper)),

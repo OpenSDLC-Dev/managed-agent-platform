@@ -141,7 +141,7 @@ test-race:
 		./internal/gate ./internal/gaterun/... ./internal/egress ./internal/dialguard \
 		./internal/mcp ./internal/modelgateway/convert ./internal/modelgateway/profile \
 		./internal/modelgateway/upstream ./internal/provider ./internal/cron ./internal/domain \
-		./internal/identity ./internal/oauthrefresh ./internal/skills ./internal/transcript \
+		./internal/identity ./internal/federation ./internal/oauthrefresh ./internal/skills ./internal/transcript \
 		./internal/webtool/... ./internal/webhook ./internal/events ./internal/queue ./internal/brain
 
 # Short fuzzing pass over every Fuzz* target in the repository (plan 75 slice 3).

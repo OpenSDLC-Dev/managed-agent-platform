@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/federation"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/identity"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
@@ -26,6 +28,8 @@ func lockResourceWrite(ctx context.Context, tx pgx.Tx) error {
 	var subject, keyID string
 	if key, ok := ownedKeyFrom(ctx); ok {
 		subject, keyID = key.OwnerID, key.KeyID
+	} else if a, ok := workloadFrom(ctx); ok {
+		subject = a.PrincipalID
 	} else if principal, ok := identityFrom(ctx); ok {
 		subject = principal.ID
 	}
@@ -36,6 +40,13 @@ func lockResourceWrite(ctx context.Context, tx pgx.Tx) error {
 	}
 	if !allowed {
 		return errForbidden("workspace access was withdrawn")
+	}
+	if a, ok := workloadFrom(ctx); ok {
+		fresh, err := a.Recheck(ctx, tx)
+		if errors.Is(err, federation.ErrDenied) || err == nil && !fresh.Allows(federation.Developer) {
+			return errForbidden("workload access was withdrawn")
+		}
+		return err
 	}
 	return nil
 }

@@ -69,34 +69,36 @@ const (
 type cursorList string
 
 const (
-	cursorAgents           cursorList = "agents"
-	cursorAgentVersions    cursorList = "agent_versions"
-	cursorDeployments      cursorList = "deployments"
-	cursorDeploymentRuns   cursorList = "deployment_runs"
-	cursorDreams           cursorList = "dreams"
-	cursorEnvironments     cursorList = "environments"
-	cursorFiles            cursorList = "files"
-	cursorMemories         cursorList = "memories"
-	cursorMemoryStores     cursorList = "memory_stores"
-	cursorMemoryVersions   cursorList = "memory_versions"
-	cursorServiceAccounts  cursorList = "service_accounts"
-	cursorSessions         cursorList = "sessions"
-	cursorSessionEvents    cursorList = "session_events"
-	cursorSkills           cursorList = "skills"
-	cursorSkillVersions    cursorList = "skill_versions"
-	cursorThreads          cursorList = "threads"
-	cursorThreadEvents     cursorList = "thread_events"
-	cursorVaults           cursorList = "vaults"
-	cursorVaultCredentials cursorList = "vault_credentials"
-	cursorWebhooks         cursorList = "webhooks"
-	cursorWork             cursorList = "work"
+	cursorAgents            cursorList = "agents"
+	cursorAgentVersions     cursorList = "agent_versions"
+	cursorDeployments       cursorList = "deployments"
+	cursorDeploymentRuns    cursorList = "deployment_runs"
+	cursorDreams            cursorList = "dreams"
+	cursorEnvironments      cursorList = "environments"
+	cursorFiles             cursorList = "files"
+	cursorMemories          cursorList = "memories"
+	cursorMemoryStores      cursorList = "memory_stores"
+	cursorMemoryVersions    cursorList = "memory_versions"
+	cursorServiceAccounts   cursorList = "service_accounts"
+	cursorFederationIssuers cursorList = "federation_issuers"
+	cursorFederationRules   cursorList = "federation_rules"
+	cursorSessions          cursorList = "sessions"
+	cursorSessionEvents     cursorList = "session_events"
+	cursorSkills            cursorList = "skills"
+	cursorSkillVersions     cursorList = "skill_versions"
+	cursorThreads           cursorList = "threads"
+	cursorThreadEvents      cursorList = "thread_events"
+	cursorVaults            cursorList = "vaults"
+	cursorVaultCredentials  cursorList = "vault_credentials"
+	cursorWebhooks          cursorList = "webhooks"
+	cursorWork              cursorList = "work"
 )
 
 func (list cursorList) valid() bool {
 	switch list {
 	case cursorAgents, cursorAgentVersions, cursorDeployments, cursorDeploymentRuns, cursorDreams,
 		cursorEnvironments, cursorFiles, cursorMemories, cursorMemoryStores, cursorMemoryVersions,
-		cursorServiceAccounts, cursorSessions, cursorSessionEvents, cursorSkills, cursorSkillVersions,
+		cursorServiceAccounts, cursorFederationIssuers, cursorFederationRules, cursorSessions, cursorSessionEvents, cursorSkills, cursorSkillVersions,
 		cursorThreads, cursorThreadEvents, cursorVaults, cursorVaultCredentials, cursorWebhooks, cursorWork:
 		return true
 	default:

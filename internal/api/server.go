@@ -9,6 +9,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/federation"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gateconfig"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/identity"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/login"
@@ -21,16 +22,17 @@ import (
 )
 
 type server struct {
-	pool     *pgxpool.Pool
-	log      *events.Log
-	broker   *events.Broker
-	queue    *queue.Queue
-	blobs    blob.Store
-	cipher   secrets.Cipher
-	login    *login.Manager
-	rp       *identity.RelyingParty
-	verifier *identity.Verifier
-	authMode login.Mode
+	pool      *pgxpool.Pool
+	log       *events.Log
+	broker    *events.Broker
+	queue     *queue.Queue
+	blobs     blob.Store
+	cipher    secrets.Cipher
+	login     *login.Manager
+	rp        *identity.RelyingParty
+	verifier  *identity.Verifier
+	workloads *federation.Resolver
+	authMode  login.Mode
 	// dreamRunner records that this process ticks a dream runner (plan 41
 	// §4.7). False is DREAM_TICK_INTERVAL="0", the one configuration in which
 	// a created dream would never reach a terminal state — the timeout is the
@@ -104,6 +106,7 @@ func WithObjectDeletes(q *ObjectDeleteQueue) Option {
 func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, verifier *identity.Verifier, opts ...Option) http.Handler {
 	s := newServer(pool, blobs, cipher)
 	s.verifier, s.authMode = verifier, login.ModeDisabled
+	s.workloads = federation.NewResolver()
 	if verifier != nil {
 		s.setupMapGrantsAdmin = verifier.RoleMapGrantsAdmin()
 		s.authMode = login.Mode(verifier.Mode())
@@ -117,6 +120,7 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("POST "+cliAuthorizePath, s.cliAuthorize)
 	mux.HandleFunc("POST "+cliTokenPath, s.cliToken)
 	mux.HandleFunc("GET /v1/organizations/workspaces", cliAdminRead(s.handle(identity.RoleAdmin, s.cliWorkspaces)))
+	mux.HandleFunc("POST /v1/organizations/environments/{id}/tokens", noStore(s.handle(identity.RoleAdmin, s.createFleetKey)))
 	mux.HandleFunc("GET /v1/organizations/api_keys", noStore(cliAdminRead(s.handle(identity.RoleAdmin, s.listAdminAPIKeys))))
 	mux.HandleFunc("GET /v1/organizations/api_keys/{id}", noStore(cliAdminRead(s.handle(identity.RoleAdmin, s.getAdminAPIKey))))
 
@@ -300,6 +304,14 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("GET "+consoleMemberPath, noStore(s.handle(identity.RoleAdmin, s.getMember)))
 	mux.HandleFunc("POST "+consoleMemberPath, noStore(s.handle(identity.RoleAdmin, s.updateMember)))
 	mux.HandleFunc("DELETE "+consoleMemberPath, noStore(s.handle(identity.RoleAdmin, s.removeMember)))
+	mux.HandleFunc("GET "+consoleIssuersPath, noStore(s.handle(identity.RoleAdmin, s.getFederationIssuer)))
+	mux.HandleFunc("POST "+consoleIssuersPath, noStore(s.handle(identity.RoleAdmin, s.saveFederationIssuer)))
+	mux.HandleFunc("GET "+consoleIssuerPath, noStore(s.handle(identity.RoleAdmin, s.getFederationIssuer)))
+	mux.HandleFunc("POST "+consoleIssuerPath, noStore(s.handle(identity.RoleAdmin, s.saveFederationIssuer)))
+	mux.HandleFunc("GET "+consoleRulesPath, noStore(s.handle(identity.RoleAdmin, s.getFederationRule)))
+	mux.HandleFunc("POST "+consoleRulesPath, noStore(s.handle(identity.RoleAdmin, s.saveFederationRule)))
+	mux.HandleFunc("GET "+consoleRulePath, noStore(s.handle(identity.RoleAdmin, s.getFederationRule)))
+	mux.HandleFunc("POST "+consoleRulePath, noStore(s.handle(identity.RoleAdmin, s.saveFederationRule)))
 	mux.HandleFunc("GET "+consoleServiceAccountsPath, noStore(s.handle(identity.RoleAdmin, s.listServiceAccounts)))
 	mux.HandleFunc("POST "+consoleServiceAccountsPath, noStore(s.handle(identity.RoleAdmin, s.createServiceAccount)))
 	mux.HandleFunc("GET "+consoleServiceAccountPath, noStore(s.handle(identity.RoleAdmin, s.getServiceAccount)))
@@ -310,7 +322,7 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 	mux.HandleFunc("GET "+consoleSessionCreatorsPath, noStore(s.handle(identity.RoleDeveloper, s.sessionCreators)))
 	mux.HandleFunc("GET "+consoleDeploymentInitiatorPath, noStore(s.handle(identity.RoleAdmin, s.getDeploymentInitiator)))
 	mux.HandleFunc("POST "+consoleDeploymentInitiatorPath, noStore(s.handle(identity.RoleAdmin, s.setDeploymentInitiator)))
-	for _, pattern := range []string{consoleWebhooksPath, consoleWebhookPath, consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath} {
+	for _, pattern := range []string{consoleWebhooksPath, consoleWebhookPath, consoleMembersPath, consoleMemberPath, consoleServiceAccountsPath, consoleServiceAccountPath, consoleServiceAccountArchivePath, consoleIssuersPath, consoleIssuerPath, consoleRulesPath, consoleRulePath, consoleDeploymentInitiatorPath, consoleAgentsOverviewPath, consoleSessionsPath, consoleSessionCreatorsPath} {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, errMethodNotAllowed)
 		})
@@ -364,7 +376,7 @@ func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, ver
 		writeError(w, r, errUnknownPath(r))
 	})
 	for _, pattern := range []string{
-		adminAPIKeysPath, adminAPIKeysPath + "/{id}",
+		adminAPIKeysPath, adminAPIKeysPath + "/{id}", "/v1/organizations/environments/{id}/tokens",
 		"/v1/agents", "/v1/agents/{id}", "/v1/agents/{id}/versions", "/v1/agents/{id}/archive",
 		"/v1/environments", "/v1/environments/{id}", "/v1/environments/{id}/archive",
 		"/v1/sessions", "/v1/sessions/{id}", "/v1/sessions/{id}/archive",
@@ -775,7 +787,7 @@ func errUnknownPath(r *http.Request) error {
 // test slice 3 adds can read every route's requirement from one file.
 func roleGate(min identity.Role, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := requireRole(r.Context(), min); err != nil {
+		if err := requireRole(r, min); err != nil {
 			writeError(w, r, err)
 			return
 		}
@@ -811,7 +823,7 @@ func (s *server) handle(min identity.Role, fn func(*http.Request) (any, error)) 
 // same error envelope as handle, but a bodiless 204 instead of 200 + JSON.
 func (s *server) handleNoContent(min identity.Role, fn func(*http.Request) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := requireRole(r.Context(), min); err != nil {
+		if err := requireRole(r, min); err != nil {
 			writeError(w, r, err)
 			return
 		}
