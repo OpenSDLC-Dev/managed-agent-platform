@@ -3,7 +3,6 @@ package gcpkms_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -34,176 +33,6 @@ func TestContract(t *testing.T) {
 	secretstest.Run(t, func(t *testing.T) secrets.Cipher { return newCipher(t) })
 }
 
-// The ceiling is the whole reason this backend needed a sentinel, so it is
-// pinned at the boundary rather than somewhere safely past it: the contract's
-// own largest case is 64 KiB, which is Cloud KMS's limit exactly, with zero
-// margin. One byte more must fail, and fail as the caller's error.
-func TestTheCeilingIsExactAndClassified(t *testing.T) {
-	ctx := context.Background()
-	c := newCipher(t)
-
-	at := bytes.Repeat([]byte("a"), c.MaxPlaintext())
-	ct, keyID, err := c.Encrypt(ctx, at)
-	if err != nil {
-		t.Fatalf("Encrypt at the ceiling (%d bytes): %v", len(at), err)
-	}
-	got, err := c.Decrypt(ctx, ct, keyID)
-	if err != nil {
-		t.Fatalf("Decrypt at the ceiling: %v", err)
-	}
-	if !bytes.Equal(got, at) {
-		t.Fatal("the ceiling-sized plaintext did not round-trip")
-	}
-
-	over := bytes.Repeat([]byte("a"), c.MaxPlaintext()+1)
-	_, _, err = c.Encrypt(ctx, over)
-	if !errors.Is(err, secrets.ErrPlaintextTooLarge) {
-		t.Fatalf("one byte over the ceiling = %v, want it to wrap ErrPlaintextTooLarge", err)
-	}
-	// The message is what a 4xx shows the caller, so it has to name the limit
-	// rather than merely report that one was hit.
-	for _, want := range []string{"65536", "65537"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("refusal %q does not mention %s", err, want)
-		}
-	}
-	if c.MaxPlaintext() != gcpkms.MaxPlaintextBytes {
-		t.Errorf("a software key resolved to a %d-byte ceiling, want %d",
-			c.MaxPlaintext(), gcpkms.MaxPlaintextBytes)
-	}
-}
-
-// The ceiling is a property of the KEY, not of Cloud KMS: an HSM key version
-// bounds plaintext at 8 KiB, and a resource name does not say which you have.
-// A backend that assumed the software ceiling would pass every test above and
-// still hand a caller the uninformative 500 this slice exists to remove — the
-// refusal would come from the service as a bare InvalidArgument, which carries
-// no sentinel to classify. So the ceiling is read from the key at startup, and
-// this pins that.
-func TestAnHSMKeyGetsTheSmallerCeiling(t *testing.T) {
-	ctx := context.Background()
-	// Both HSM levels, because both carry the 8 KiB bound and the fake enforces
-	// it for both — a level the fake limits but no test ever seals against is a
-	// limit nobody has checked, on either side.
-	for _, level := range []kmspb.ProtectionLevel{
-		kmspb.ProtectionLevel_HSM,
-		kmspb.ProtectionLevel_HSM_SINGLE_TENANT,
-	} {
-		t.Run(level.String(), func(t *testing.T) {
-			c, err := gcpkms.New(ctx, gcpkms.Config{
-				KeyName: gcpkmstest.KeyName,
-				Client:  gcpkmstest.NewClientFor(t, gcpkmstest.NewServer(t, level)),
-			})
-			if err != nil {
-				t.Fatalf("gcpkms.New against an HSM key: %v", err)
-			}
-			if c.MaxPlaintext() != gcpkms.MaxPlaintextBytesHSM {
-				t.Fatalf("an HSM key resolved to a %d-byte ceiling, want %d",
-					c.MaxPlaintext(), gcpkms.MaxPlaintextBytesHSM)
-			}
-			if _, _, err := c.Encrypt(ctx, bytes.Repeat([]byte("a"), gcpkms.MaxPlaintextBytesHSM)); err != nil {
-				t.Fatalf("Encrypt at the HSM ceiling: %v", err)
-			}
-			// The size the software ceiling would have waved through. It must be
-			// the classified refusal, not the service's InvalidArgument — and the
-			// service must be the kind that would actually have refused it, which
-			// is what makes this an end-to-end check rather than a restatement of
-			// the cipher's own guard.
-			_, _, err = c.Encrypt(ctx, bytes.Repeat([]byte("a"), gcpkms.MaxPlaintextBytesHSM+1))
-			if !errors.Is(err, secrets.ErrPlaintextTooLarge) {
-				t.Fatalf("one byte over the HSM ceiling = %v, want it to wrap ErrPlaintextTooLarge", err)
-			}
-			if !strings.Contains(err.Error(), "8192") {
-				t.Errorf("refusal %q does not name the HSM limit", err)
-			}
-		})
-	}
-}
-
-// Every protection level the SDK defines, and the ceiling each resolves to —
-// held to the SDK's own enum, so a level a later release adds fails here until
-// it has a row. HSM_SINGLE_TENANT is the row that matters: it is an HSM, it carries the
-// 8 KiB bound, and a `!= HSM` test would have handed it 64 KiB. Resolving on an
-// affirmative software/external level instead means a protection level added to
-// the SDK after this code was written also lands on the smaller bound rather
-// than on a limit nobody checked.
-func TestEveryProtectionLevelResolvesItsCeiling(t *testing.T) {
-	ctx := context.Background()
-	cases := []struct {
-		level kmspb.ProtectionLevel
-		want  int
-	}{
-		{kmspb.ProtectionLevel_SOFTWARE, gcpkms.MaxPlaintextBytes},
-		{kmspb.ProtectionLevel_EXTERNAL, gcpkms.MaxPlaintextBytes},
-		{kmspb.ProtectionLevel_EXTERNAL_VPC, gcpkms.MaxPlaintextBytes},
-		{kmspb.ProtectionLevel_HSM, gcpkms.MaxPlaintextBytesHSM},
-		{kmspb.ProtectionLevel_HSM_SINGLE_TENANT, gcpkms.MaxPlaintextBytesHSM},
-		{kmspb.ProtectionLevel_PROTECTION_LEVEL_UNSPECIFIED, gcpkms.MaxPlaintextBytesHSM},
-	}
-	listed := map[kmspb.ProtectionLevel]bool{}
-	for _, tc := range cases {
-		listed[tc.level] = true
-	}
-	for v := range kmspb.ProtectionLevel_name {
-		if level := kmspb.ProtectionLevel(v); !listed[level] {
-			t.Errorf("protection level %s has no row", level)
-		}
-	}
-	for _, tc := range cases {
-		t.Run(tc.level.String(), func(t *testing.T) {
-			c, err := gcpkms.New(ctx, gcpkms.Config{
-				KeyName: gcpkmstest.KeyName,
-				Client:  gcpkmstest.NewClientFor(t, gcpkmstest.NewServer(t, tc.level)),
-			})
-			if err != nil {
-				t.Fatalf("gcpkms.New: %v", err)
-			}
-			if c.MaxPlaintext() != tc.want {
-				t.Errorf("%s resolved to a %d-byte ceiling, want %d", tc.level, c.MaxPlaintext(), tc.want)
-			}
-		})
-	}
-}
-
-// A probe that does not say which protection level it used must not be read as
-// saying "not HSM". PROTECTION_LEVEL_UNSPECIFIED is the zero value, so an
-// omitted field decodes to it, and a `!= HSM` test would hand an HSM key the
-// 64 KiB ceiling — restoring the unclassified 500 for everything between the
-// two bounds. Real Cloud KMS populates the field; this pins that the code does
-// not depend on it doing so.
-func TestAnUnreportedProtectionLevelKeepsTheSmallerCeiling(t *testing.T) {
-	ctx := context.Background()
-	// An HSM-limited service — it refuses anything over 8192 — that answers
-	// without naming its level.
-	client := gcpkmstest.NewClientFor(t, &mangling{
-		KeyManagementServiceServer: gcpkmstest.NewServer(t, kmspb.ProtectionLevel_HSM),
-		encrypt: func(r *kmspb.EncryptResponse) {
-			r.ProtectionLevel = kmspb.ProtectionLevel_PROTECTION_LEVEL_UNSPECIFIED
-		},
-	})
-	c, err := gcpkms.New(ctx, gcpkms.Config{KeyName: gcpkmstest.KeyName, Client: client})
-	if err != nil {
-		t.Fatalf("gcpkms.New: %v", err)
-	}
-	if c.MaxPlaintext() != gcpkms.MaxPlaintextBytesHSM {
-		t.Fatalf("an unreported protection level resolved to a %d-byte ceiling, want the fail-closed %d",
-			c.MaxPlaintext(), gcpkms.MaxPlaintextBytesHSM)
-	}
-	// And the consequence that matters: the refusal is the classified one the
-	// API turns into a 400, not the service's InvalidArgument behind a 500.
-	_, _, err = c.Encrypt(ctx, bytes.Repeat([]byte("a"), gcpkms.MaxPlaintextBytesHSM+1))
-	if !errors.Is(err, secrets.ErrPlaintextTooLarge) {
-		t.Fatalf("over the ceiling = %v, want it to wrap ErrPlaintextTooLarge", err)
-	}
-}
-
-// The response-integrity guards can only be reached from a service that answers
-// wrongly, so without a fault-injection seam every one of them could be deleted
-// with the suite still green. Each row is a response shape that must not be
-// stored: the empty-ciphertext one is the sharp case, because an absent
-// checksum reads as 0 and CRC32C("") is also 0, so it would compare EQUAL and
-// be stored as a marker with nothing behind it — a credential that can never be
-// unsealed.
 func TestAMisbehavingServiceIsRefused(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -231,6 +60,8 @@ func TestAMisbehavingServiceIsRefused(t *testing.T) {
 		{"wrong ciphertext checksum", "checksum mismatch", func(r *kmspb.EncryptResponse) {
 			r.CiphertextCrc32C = wrapperspb.Int64(r.GetCiphertextCrc32C().GetValue() ^ 1)
 		}},
+		{"AAD checksum not verified", "did not verify", func(r *kmspb.EncryptResponse) { r.VerifiedAdditionalAuthenticatedDataCrc32C = false }},
+		{"wrapped key too long", "exceeds envelope length field", func(r *kmspb.EncryptResponse) { r.Ciphertext = make([]byte, 1<<16) }},
 		{"request checksum not verified", "did not verify", func(r *kmspb.EncryptResponse) {
 			r.VerifiedPlaintextCrc32C = false
 		}},
@@ -321,9 +152,6 @@ func (m *mangling) Decrypt(ctx context.Context, req *kmspb.DecryptRequest) (*kms
 	return resp, nil
 }
 
-// The marker is an escape hatch for envelope encryption (#242), and an escape
-// hatch nobody exercises is a comment. These are the four ways it has to
-// behave for a later v2 to be introducible without rewriting stored rows.
 func TestTheCiphertextFormatMarker(t *testing.T) {
 	ctx := context.Background()
 	c := newCipher(t)
@@ -331,7 +159,7 @@ func TestTheCiphertextFormatMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	const marker = "gcpkms:v1:"
+	const marker = "gcpkms:v2:"
 	if !bytes.HasPrefix(ct, []byte(marker)) {
 		t.Fatalf("ciphertext does not start with %q", marker)
 	}
@@ -341,13 +169,8 @@ func TestTheCiphertextFormatMarker(t *testing.T) {
 		name, wantIn string
 		in           []byte
 	}{
-		// Raw KMS ciphertext — what a naive implementation would have stored.
-		// Refused, so a row written by a marker-less build could never be
-		// mistaken for a current one.
 		{"unmarked", "format marker", raw},
-		// The case the marker exists for: a v2 row reaching a v1 build is
-		// named, not handed to KMS as if it were raw.
-		{"a newer format version", "version 2", append([]byte("gcpkms:v2:"), raw...)},
+		{"a newer format version", "version 3", append([]byte("gcpkms:v3:"), raw...)},
 		{"marker and nothing else", "nothing else", []byte(marker)},
 		{"a version that is not a number", "canonical", []byte("gcpkms:vX:payload")},
 		// Canonical digits and still not a version: the overflow branch, which
@@ -410,8 +233,6 @@ func TestNewProvesTheKeyIsUsable(t *testing.T) {
 	}
 }
 
-// Empty plaintext is not a size the ceiling covers, and sealing it would
-// produce a credential row whose secrets decrypt to nothing.
 func TestEncryptRejectsEmptyPlaintext(t *testing.T) {
 	if _, _, err := newCipher(t).Encrypt(context.Background(), nil); err == nil {
 		t.Fatal("Encrypt accepted empty plaintext")
@@ -432,8 +253,7 @@ func TestLiveContract(t *testing.T) {
 	})
 }
 
-// The ceiling measured against the real service, since a fake enforcing a
-// constant proves only that the constant is consistent with itself.
+// Check a record larger than the raw Encrypt limits on the opted-in live key.
 func TestLiveCeiling(t *testing.T) {
 	keyName := gcpkmstest.LiveKeyName(t)
 	ctx := context.Background()
@@ -441,17 +261,7 @@ func TestLiveCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gcpkms.New against real Cloud KMS: %v", err)
 	}
-	// Only the acceptance half reaches the service: the refusal is the cipher's
-	// own guard, which fires before any network call. So this proves real KMS
-	// accepts the ceiling we resolved for the configured key — it cannot detect
-	// the service raising its limit above ours.
-	if _, _, err := c.Encrypt(ctx, bytes.Repeat([]byte("a"), c.MaxPlaintext())); err != nil {
-		t.Errorf("real Cloud KMS refused %d bytes, which this key's ceiling says it accepts: %v",
-			c.MaxPlaintext(), err)
-	}
-	if _, _, err := c.Encrypt(ctx, bytes.Repeat([]byte("a"), c.MaxPlaintext()+1)); !errors.Is(err, secrets.ErrPlaintextTooLarge) {
-		t.Errorf("one byte over = %v, want ErrPlaintextTooLarge", err)
-	}
+	checkEnvelope(t, c, 4<<20)
 }
 
 // The chart refuses a malformed key name at render time and the cipher refuses

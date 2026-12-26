@@ -52,13 +52,7 @@ import (
 // bypassed.
 const KeyName = "projects/map-test/locations/global/keyRings/test-ring/cryptoKeys/test-key"
 
-// The real service's two raw-Encrypt ceilings, enforced here so a test that
-// removed the cipher's own guard would still see the refusal — from the far
-// side, as an InvalidArgument, which is exactly the unhelpful error the guard
-// exists to replace. Which one binds depends on the key's protection level,
-// and the fake models that too: an HSM key is where a single hard-coded 64 KiB
-// ceiling turns the cipher's 4xx back into a 500, so the fake has to be able to
-// be one.
+// Keep the raw KMS restrictions in force when testing envelope encryption.
 const (
 	maxPlaintextBytes    = 65536
 	maxPlaintextBytesHSM = 8192
@@ -129,7 +123,17 @@ type fake struct {
 	level kmspb.ProtectionLevel
 }
 
+func checkAAD(aad []byte, sum *wrapperspb.Int64Value) error {
+	if sum != nil && sum.GetValue() != int64(crc32.Checksum(aad, castagnoli)) {
+		return status.Error(codes.InvalidArgument, "AAD checksum mismatch")
+	}
+	return nil
+}
+
 func (f *fake) Encrypt(_ context.Context, req *kmspb.EncryptRequest) (*kmspb.EncryptResponse, error) {
+	if err := checkAAD(req.GetAdditionalAuthenticatedData(), req.GetAdditionalAuthenticatedDataCrc32C()); err != nil {
+		return nil, err
+	}
 	if req.GetName() != KeyName {
 		return nil, status.Errorf(codes.NotFound, "key %q not found", req.GetName())
 	}
@@ -139,7 +143,11 @@ func (f *fake) Encrypt(_ context.Context, req *kmspb.EncryptRequest) (*kmspb.Enc
 	if f.level == kmspb.ProtectionLevel_HSM || f.level == kmspb.ProtectionLevel_HSM_SINGLE_TENANT {
 		limit = maxPlaintextBytesHSM
 	}
-	if len(req.GetPlaintext()) > limit {
+	size := len(req.GetPlaintext())
+	if limit == maxPlaintextBytesHSM {
+		size += len(req.GetAdditionalAuthenticatedData())
+	}
+	if size > limit {
 		return nil, status.Errorf(codes.InvalidArgument,
 			"plaintext too large: max_expected_size:%d", limit)
 	}
@@ -154,7 +162,7 @@ func (f *fake) Encrypt(_ context.Context, req *kmspb.EncryptRequest) (*kmspb.Enc
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, status.Errorf(codes.Internal, "nonce: %v", err)
 	}
-	ct := f.aead.Seal(nonce, nonce, req.GetPlaintext(), nil)
+	ct := f.aead.Seal(nonce, nonce, req.GetPlaintext(), req.GetAdditionalAuthenticatedData())
 	return &kmspb.EncryptResponse{
 		// The real service answers with the CryptoKeyVersion it used, not the
 		// CryptoKey it was asked for. Mirrored so a backend that compared the
@@ -163,11 +171,15 @@ func (f *fake) Encrypt(_ context.Context, req *kmspb.EncryptRequest) (*kmspb.Enc
 		Ciphertext:              ct,
 		CiphertextCrc32C:        wrapperspb.Int64(int64(crc32.Checksum(ct, castagnoli))),
 		VerifiedPlaintextCrc32C: req.GetPlaintextCrc32C() != nil,
-		ProtectionLevel:         f.level,
+		VerifiedAdditionalAuthenticatedDataCrc32C: req.GetAdditionalAuthenticatedDataCrc32C() != nil,
+		ProtectionLevel: f.level,
 	}, nil
 }
 
 func (f *fake) Decrypt(_ context.Context, req *kmspb.DecryptRequest) (*kmspb.DecryptResponse, error) {
+	if err := checkAAD(req.GetAdditionalAuthenticatedData(), req.GetAdditionalAuthenticatedDataCrc32C()); err != nil {
+		return nil, err
+	}
 	if req.GetName() != KeyName {
 		return nil, status.Errorf(codes.NotFound, "key %q not found", req.GetName())
 	}
@@ -179,7 +191,7 @@ func (f *fake) Decrypt(_ context.Context, req *kmspb.DecryptRequest) (*kmspb.Dec
 	if len(ct) < f.aead.NonceSize() {
 		return nil, status.Error(codes.InvalidArgument, "ciphertext is too short")
 	}
-	pt, err := f.aead.Open(nil, ct[:f.aead.NonceSize()], ct[f.aead.NonceSize():], nil)
+	pt, err := f.aead.Open(nil, ct[:f.aead.NonceSize()], ct[f.aead.NonceSize():], req.GetAdditionalAuthenticatedData())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "decryption failed: the ciphertext is invalid")
 	}

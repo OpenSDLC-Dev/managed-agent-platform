@@ -210,7 +210,7 @@ the Service in the release namespace.
 Save work and drain sessions. Before starting **any** upgraded service,
 stop the old Cloud executors in **every** release sharing the database.
 They can run tools without recording the workspace identity. The chart
-starts the executor through `/executor-0086`. Older images lack this entry
+uses `/executor-0086` or `/executor-0086-kms-v2`. Older images lack this entry
 point and cannot start under the new chart. The upgrade check verifies
 the command and annotation in the rollback revision and live workloads.
 
@@ -219,7 +219,8 @@ the command and annotation in the rollback revision and live workloads.
    the previous replica count in Helm's automatic rollback target.
 2. Wait for the old Pods to exit. From the new source tree, run
    `python3 -I deploy/helm/check_executor_upgrade.py RELEASE NAMESPACE`
-   for each release. Staging CD runs this check for its own release.
+   for each release. For [Cloud KMS](#google-cloud-kms-gcpkmskeyname), follow
+   the combined procedure below. Staging CD checks its own release.
 3. Upgrade with the matching chart and images. Restore the desired replica
    count only on compatible versions. On failure keep the old executors
    at zero, fix the upgrade and retry. Subsequent compatible revisions
@@ -465,52 +466,32 @@ platform seals credential material through Cloud KMS. This is the one cipher
 option that puts **no key material in the release**: KMS needs a key name, which
 is not a secret, and an identity, which is an annotation.
 
-That identity is the half the chart cannot supply for you. Authentication is
-Application Default Credentials, which on GKE means Workload Identity, which
-means binding a Google service account holding
-`roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key to the two Kubernetes
-ServiceAccounts that hold a cipher:
+The control plane, executor and enabled model gateway need
+`roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key. The executor opens
+repository credentials and can rotate MCP tokens. The gateway seals and
+opens vendor keys. On GKE, bind only the corresponding Kubernetes service
+accounts to Google service accounts with these permissions.
 
-```
+```sh
 --set openbao.enabled=false \
 --set gcpKMS.keyName='projects/my-project/locations/us-central1/keyRings/map/cryptoKeys/credentials' \
 --set 'controlplane.serviceAccount.annotations.iam\.gke\.io/gcp-service-account=map-kms@my-project.iam.gserviceaccount.com' \
---set 'executor.serviceAccount.annotations.iam\.gke\.io/gcp-service-account=map-kms@my-project.iam.gserviceaccount.com'
+--set 'executor.serviceAccount.annotations.iam\.gke\.io/gcp-service-account=map-kms@my-project.iam.gserviceaccount.com' \
+--set 'modelgateway.serviceAccount.annotations.iam\.gke\.io/gcp-service-account=map-kms@my-project.iam.gserviceaccount.com'
 ```
 
-and, on the Google side, granting those two Kubernetes ServiceAccounts the right
-to impersonate it. **Use the names the chart actually created** — they are
-`<fullname>-controlplane` and `<fullname>-executor`, where `<fullname>` is the
-release name only when it already contains the chart name and `RELEASE-CHARTNAME`
-otherwise, so `helm install map ...` yields
-`map-managed-agent-platform-controlplane`. Read them off the cluster rather than
-constructing them:
+For that example, verify the accounts selected in the release before granting
+impersonation. Exclude the brain, which has no credential cipher.
 
-```
-# Select by THIS release's instance label, never by a name suffix: a namespace
-# holding another release — or any unrelated ServiceAccount ending in
-# -controlplane — would otherwise be granted the right to impersonate the KMS
-# identity and inherit its key permissions.
-kubectl get sa -n NAMESPACE \
-  -l app.kubernetes.io/instance=RELEASE \
-  -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'   # confirm the two names
+```sh
+kubectl get serviceaccounts -n NAMESPACE \
+  -l 'app.kubernetes.io/instance=RELEASE,app.kubernetes.io/component in (controlplane,executor,modelgateway)'
 
-for ksa in $(kubectl get sa -n NAMESPACE -l app.kubernetes.io/instance=RELEASE \
-               -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); do
-  gcloud iam service-accounts add-iam-policy-binding map-kms@my-project.iam.gserviceaccount.com \
-    --role roles/iam.workloadIdentityUser \
-    --member "serviceAccount:my-project.svc.id.goog[NAMESPACE/$ksa]"
-done
-```
+# Repeat for each verified KSA annotated with the Google account below.
+gcloud iam service-accounts add-iam-policy-binding map-kms@my-project.iam.gserviceaccount.com \
+  --role roles/iam.workloadIdentityUser \
+  --member "serviceAccount:my-project.svc.id.goog[NAMESPACE/KSA]"
 
-**Both need `roles/cloudkms.cryptoKeyEncrypterDecrypter`.** The control plane
-encrypts on write and decrypts for `mcp_oauth_validate`. The executor decrypts
-too, in two places: a `github_repository` clone opens the resource's sealed
-authorization token, and an MCP dial resolves a vault's bearer credential.
-Egress substitution is the one that stays control-plane side, at the
-gate-config endpoint.
-
-```
 gcloud kms keys add-iam-policy-binding credentials \
   --keyring map --location us-central1 \
   --member serviceAccount:map-kms@my-project.iam.gserviceaccount.com \
@@ -523,34 +504,34 @@ Ready and the install is green. The failures arrive per session — a clone ends
 in `session.error` `github_repository_clone_error` with reason `internal`, and
 a vault-credentialed MCP server reads as an authentication failure.
 
-The brain never gets the key name: it holds no cipher, so on KMS grounds it has
-no reason to hold the identity either. It does have a **ServiceAccount** of its
-own, for reasons that have nothing to do with KMS — reading the blob bucket
-(`gcsObjectStorage`, #240) and the Cloud SQL Auth Proxy below — and keeping that
-account separate is what stops the two from merging. **Do not annotate the
-brain's KSA onto the KMS account above**: if you do, the brain inherits that
-account's KMS decrypt, which is precisely the privilege it has no use for. Point
-it at its own Google service account, the one carrying
-`roles/storage.objectViewer` on the bucket and `roles/cloudsql.client` — and no
-cipher role. It is also why each component has a ServiceAccount rather than falling
-back to the namespace's `default` — annotating `default` would hand one Google
-identity to every pod in the namespace that also defaults.
+The brain uses its own service account for blob reads and Cloud SQL.
+Keep KMS permissions off that identity and the namespace's default account.
 
-Two refusals are worth knowing before you deploy. A **CryptoKeyVersion** name
-(`.../cryptoKeys/K/cryptoKeyVersions/1`) fails the render: `Encrypt` accepts one
-where `Decrypt` refuses it, so a release configured with a version would seal
-credentials it could never unseal. And Cloud KMS's raw `Encrypt` bounds
-plaintext where OpenBao's transit engine does not — so a vault credential whose
-sealed secrets exceed the bound is answered with a `400` naming the limit where
-another cipher would have stored it
-([docs/DIVERGENCES.md](../../../docs/DIVERGENCES.md)).
+Use a **CryptoKey** name. The chart rejects a CryptoKeyVersion because the
+decrypt operation needs the parent key.
 
-That bound depends on the key you point at, which is why the platform reads it
-from the key at startup rather than assuming: **65536 bytes** for a
-software-protected key, but only **8192** for an HSM one, where the service
-bounds plaintext plus AAD together. Nothing in a resource name says which you
-have. Real credential material — OAuth and bearer tokens, environment-variable
-values — sits orders of magnitude below either.
+**First upgrade from `gcpkms:v1:`**
+
+1. Pause automatic deployments, incoming writes and background work. Drain all
+   control planes, executors and model gateways across **every** release sharing
+   the database. Using each installed chart, images and values, save a revision
+   with `--set controlplane.replicas=0,executor.replicas=0,modelgateway.replicas=0 --wait`.
+   Scaling only the live objects leaves the rollback revision unsafe.
+2. Wait for the old Pods to exit. For each release run
+   `python3 -I deploy/helm/check_executor_upgrade.py RELEASE NAMESPACE --gcpkms`.
+   Staging checks its own release automatically. The check also covers
+   migration 0086. For non-Helm installations verify all old processes are stopped.
+3. Upgrade all readers and writers with matching images before resuming work.
+   The chart uses entry points ending in `-kms-v2` for Cloud KMS and for
+   `existingSecret`, where the cipher is only known at startup. Old images
+   lack these entry points. On failure, leave old services stopped and fix
+   forward. After a v2 write, only roll back to a v2-capable version.
+   Compatible versions support rolling upgrades.
+
+New records use a fresh AES-256-GCM data key wrapped by the configured KMS key.
+Only the data key goes to KMS. The 4 MiB API request limit and field-specific
+limits still apply. Existing v1 rows remain readable without rewriting them.
+Keep the original CryptoKey and the versions needed by stored rows and backups.
 
 ## Single sign-on and roles (`identity.*`, `casdoor.*`)
 

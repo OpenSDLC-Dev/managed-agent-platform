@@ -24,7 +24,7 @@ issue: "#1052"
    - Any expansion without `secret_value` returns `400 invalid_request_error`. Preserving destinations, narrowing destinations, omitting `networking`, updating `injection_location`, and metadata-only or `display_name`-only updates remain allowed without `secret_value`.
    - This mirrors the existing `token_endpoint_auth` arm-switch rule in `internal/api/vaultcredauth.go` and is recorded in `docs/DIVERGENCES.md` as a deliberate local hardening divergence.
 2. **Seal a fixed-size destination digest inside the encrypted secret map.** On create and on every auth update, store `approved_networking_sha256` inside the cipher-authenticated secret JSON map (`egress.NetworkingBindingDigest` over canonicalized, deduplicated, sorted entries).
-   - Fixed 64-hex-byte overhead avoids pushing large `allowed_hosts` lists past Cloud KMS HSM plaintext limits.
+   - The digest adds 64 hexadecimal characters regardless of the size of `allowed_hosts`.
    - Narrowing re-seals the narrower digest, so a caller cannot narrow and later re-expand without supplying `secret_value`.
    - `internal/vaultresolve.Credentials` verifies the digest against `c.auth.networking` whenever `approved_networking_sha256` is present and fails closed on mismatch. Existing credentials written before this change lack the key and remain readable until their next auth update.
    - `updateVaultCredential` compares both `secret_ciphertext` and `auth` in its `FOR UPDATE` compare-and-set check.

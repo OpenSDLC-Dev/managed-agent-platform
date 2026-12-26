@@ -26,7 +26,7 @@ spec:
       {{- include "map.cloudSQLProxy" . | nindent 6 }}
       containers:
         - name: executor
-          command: ["/executor-0086"]
+          command: ["/executor-0086{{ include "map.kmsEntrypointSuffix" . }}"]
           image: {{ include "map.image" (dict "ctx" . "component" "executor") | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:

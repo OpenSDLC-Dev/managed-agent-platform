@@ -19,13 +19,8 @@ import (
 	"errors"
 )
 
-// ErrPlaintextTooLarge reports material a cipher cannot seal because its
-// encryption service bounds the input. Not every backend has such a bound —
-// local and openbao seal any size — so this is a contract for the ones that
-// do: they wrap it, and a caller turning a Cipher failure into a response
-// classifies it as the caller's error rather than the server's. Without that,
-// the refusal reaches the client as a generic 500 and the useful message lives
-// only in the server's log (docs/plan/20_gcp-deployment.md, Decision 3).
+// ErrPlaintextTooLarge lets a size-limited cipher return a caller-visible
+// error. Wrapped messages must never contain the secret.
 var ErrPlaintextTooLarge = errors.New("secrets: plaintext is too large for this cipher")
 
 // Cipher encrypts and decrypts vault secret material. Implementations must
