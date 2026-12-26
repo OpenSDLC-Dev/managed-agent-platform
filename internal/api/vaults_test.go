@@ -1018,11 +1018,16 @@ func TestCredentialAllowedHostsRefuseAUnicodeName(t *testing.T) {
 		return auth
 	}
 
-	for _, host := range []string{"b\u00fccher.example", "*.B\u00dcCHER.example"} {
-		status, res := s.do("POST", "/v1/vaults/"+vaultID+"/credentials",
-			map[string]any{"auth": limited("api.example.com", host)})
-		wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", want)
+	path := "/v1/vaults/" + vaultID + "/credentials"
+	check := func(suffix string, auth map[string]any, message, cache string) {
+		t.Helper()
+		checkPostRefusal(t, s, path+suffix, map[string]any{"auth": auth}, message, cache)
 	}
+	check("", limited("bücher.example"), strings.Replace(want, ".1:", ".0:", 1), "no-store")
+	for _, host := range []string{"b\u00fccher.example", "*.B\u00dcCHER.example"} {
+		check("", limited("api.example.com", host), want, "no-store")
+	}
+	check("", limited("bad host"), "", "")
 
 	body := createCredential(t, s, vaultID, limited("xn--bcher-kva.example", "API.example.com", "192.0.2.1"))
 	got := body["auth"].(map[string]any)["networking"].(map[string]any)["allowed_hosts"].([]any)
@@ -1031,9 +1036,7 @@ func TestCredentialAllowedHostsRefuseAUnicodeName(t *testing.T) {
 	}
 
 	id := body["id"].(string)
-	status, res := s.do("POST", "/v1/vaults/"+vaultID+"/credentials/"+id, map[string]any{
-		"auth": map[string]any{"type": "environment_variable",
-			"networking": map[string]any{"type": "limited",
-				"allowed_hosts": []string{"xn--bcher-kva.example", "b\u00fccher.example"}}}})
-	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", want)
+	check("/"+id, map[string]any{"type": "environment_variable",
+		"networking": map[string]any{"type": "limited",
+			"allowed_hosts": []string{"xn--bcher-kva.example", "b\u00fccher.example"}}}, want, "no-store")
 }

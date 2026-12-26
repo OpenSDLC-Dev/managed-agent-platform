@@ -563,3 +563,44 @@ func TestAgentUpdateValidatesResultingSpec(t *testing.T) {
 		t.Fatalf("clearing both: status %d (body %v)", status, body)
 	}
 }
+
+// The Console recordings for tool names (2026-10-24), server names
+// (2026-10-22) and Unicode hosts (2026-11-07) carry no-store. Apply
+// that policy to these fields through both Agent and session handlers.
+func TestToolRefusalHeaders(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	session := createSession(t, s, map[string]any{"environment_id": env, "agent": agent})["id"].(string)
+	check := func(t *testing.T, path string, body any, cache string) {
+		t.Helper()
+		checkPostRefusal(t, s, path, body, "", cache)
+	}
+	tools := func(tool map[string]any) map[string]any {
+		return map[string]any{"tools": []any{tool}}
+	}
+	mcp := func(name, url string) map[string]any {
+		return map[string]any{"mcp_servers": []any{map[string]any{"type": "url", "name": name, "url": url}}}
+	}
+	for label, fields := range map[string]map[string]any{
+		"long tool":       tools(customTool(strings.Repeat("x", 129))),
+		"empty tool":      tools(customTool("")),
+		"tool class":      tools(customTool("bad.name")),
+		"reserved prefix": tools(customTool("mcp__marker")),
+		"long server":     mcp(strings.Repeat("x", 256), "https://example.com/mcp"),
+		"Unicode URL":     mcp("unicode", "https://bücher.example/mcp"),
+	} {
+		t.Run(label, func(t *testing.T) {
+			check(t, "/v1/agents", agentBody(fields), "no-store")
+			check(t, "/v1/agents/"+agent, fields, "no-store")
+			override := map[string]any{"type": "agent_with_overrides", "id": agent}
+			for k, v := range fields {
+				override[k] = v
+			}
+			check(t, "/v1/sessions", map[string]any{"environment_id": env, "agent": override}, "no-store")
+			check(t, "/v1/sessions/"+session, map[string]any{"agent": fields}, "no-store")
+		})
+	}
+	// The required fields are checked separately, before these bounds.
+	check(t, "/v1/agents", agentBody(tools(map[string]any{"type": "custom", "name": "bad.name"})), "")
+	check(t, "/v1/agents", agentBody(mcp("", "https://bücher.example/mcp")), "")
+}

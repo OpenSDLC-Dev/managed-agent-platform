@@ -191,7 +191,7 @@ func TestAgentToolConfigRefusalsAreTheReferences(t *testing.T) {
 
 // An MCP server's name is at most 255 characters, as the SDK documents ("1-255
 // characters") and the reference was recorded answering on agent create: 255
-// accepted, 256 refused in these words (managed-agents-wire-recordings
+// accepted, 257 refused in these words (managed-agents-wire-recordings
 // 2026-10-22-mcp-name-ceiling/setup.json idx 5 `server255.agent.create`, idx 58
 // `server256.agent.create`; #980). Every route that takes mcp_servers[] from a
 // request refuses it, in the words and path that route was recorded refusing a
@@ -207,9 +207,13 @@ func TestAgentMCPServerNameIsCapped(t *testing.T) {
 		"mcp_servers": []any{server(maxName)},
 		"tools":       []any{map[string]any{"type": "mcp_toolset", "mcp_server_name": maxName}},
 	}))
+	// The case labelled server256 has 257 characters in the saved request.
+	// Check the adjacent boundary too.
+	for _, n := range []int{256, 257} {
+		wantAgentRejected(t, s, agentBody(map[string]any{"mcp_servers": []any{server(strings.Repeat("s", n))}}),
+			"mcp_servers.0.name: maximum string length is 255")
+	}
 	long := server(strings.Repeat("s", 256))
-	wantAgentRejected(t, s, agentBody(map[string]any{"mcp_servers": []any{long}}),
-		"mcp_servers.0.name: maximum string length is 255")
 
 	id := createAgent(t, s, agentBody(nil))["id"].(string)
 	wantUpdateRejected(t, s, id, map[string]any{"mcp_servers": []any{server("docs"), long}},
@@ -259,6 +263,20 @@ func TestAnMCPServerURLWithAUnicodeHostIsRefused(t *testing.T) {
 		"agent": map[string]any{"mcp_servers": servers, "tools": tools}})
 	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error",
 		"session.agent.config.mcp_servers.0.url: must be a valid URI")
+
+	// The captures only put the URL first. Check the inferred index and
+	// refusal policy when a valid server precedes it.
+	pair := map[string]any{
+		"mcp_servers": []any{mcpServer("first"), servers[0]},
+		"tools":       []any{mcpToolset("first"), tools[0]},
+	}
+	const second = "mcp_servers.1.url: must be a valid URI"
+	checkPostRefusal(t, s, "/v1/agents", agentBody(pair), second, "no-store")
+	checkPostRefusal(t, s, "/v1/agents/"+id, pair, "agent."+second, "no-store")
+	checkPostRefusal(t, s, "/v1/sessions/"+sid, map[string]any{"agent": pair}, "session.agent.config."+second, "no-store")
+	override := map[string]any{"type": "agent_with_overrides", "id": agentID, "mcp_servers": pair["mcp_servers"], "tools": pair["tools"]}
+	checkPostRefusal(t, s, "/v1/sessions", map[string]any{"environment_id": envID, "agent": override},
+		"agent.agent_with_overrides.config."+second, "no-store")
 
 	// The check is on the whole url, not the host alone: an inference past the
 	// recorded case, pinned so that narrowing it is a decision, not an accident.

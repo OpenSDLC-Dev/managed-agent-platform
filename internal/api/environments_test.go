@@ -1351,11 +1351,12 @@ func TestEnvironmentAllowedHostsRefuseAUnicodeName(t *testing.T) {
 		return map[string]any{"type": "cloud", "networking": map[string]any{
 			"type": "limited", "allowed_hosts": hosts}}
 	}
-	status, res := s.do(http.MethodPost, "/v1/environments", map[string]any{
-		"name": "u-label", "config": limited("b\u00fccher.example")})
-	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", want)
+	// The host validator is shared with credentials. The two environment
+	// recordings lack the credential refusal's cache directive.
+	checkPostRefusal(t, s, "/v1/environments", map[string]any{
+		"name": "u-label", "config": limited("b\u00fccher.example")}, want, "")
 	// A character %q would escape, such as a soft hyphen, is quoted as written too.
-	status, res = s.do(http.MethodPost, "/v1/environments", map[string]any{
+	status, res := s.do(http.MethodPost, "/v1/environments", map[string]any{
 		"name": "soft-hyphen", "config": limited("soft\u00adhyphen.example")})
 	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error",
 		"`allowed_hosts` entries must be hostnames or wildcard patterns, "+
@@ -1363,9 +1364,8 @@ func TestEnvironmentAllowedHostsRefuseAUnicodeName(t *testing.T) {
 
 	env := createEnvironment(t, s, map[string]any{"name": "a-label", "config": limited("xn--bcher-kva.example")})
 	id := env["id"].(string)
-	status, res = s.do(http.MethodPost, "/v1/environments/"+id, map[string]any{
-		"config": limited("xn--bcher-kva.example", "b\u00fccher.example")})
-	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error", want)
+	checkPostRefusal(t, s, "/v1/environments/"+id, map[string]any{
+		"config": limited("xn--bcher-kva.example", "b\u00fccher.example")}, want, "")
 	_, got := s.do(http.MethodGet, "/v1/environments/"+id, nil)
 	if hosts := storedAllowedHosts(t, got); len(hosts) != 1 || hosts[0] != "xn--bcher-kva.example" {
 		t.Errorf("after the refused update the list = %v, want [\"xn--bcher-kva.example\"]", hosts)

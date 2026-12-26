@@ -564,7 +564,7 @@ func parseToolsWith(raw json.RawMessage, agentRoute bool, prefix string) ([]json
 			// tool-name-page-tokens idx 14; #987), and after the required
 			// fields, an order of ours.
 			if err := checkCustomToolName(*probe.Name, i, agentRoute, prefix); err != nil {
-				return nil, err
+				return nil, uncachedError(err)
 			}
 			// The frame an MCP tool's model-facing name is composed in is
 			// reserved, in the reference's words (2026-09-03 batch2
@@ -577,8 +577,8 @@ func parseToolsWith(raw json.RawMessage, agentRoute bool, prefix string) ([]json
 			// tools[] is never parsed again, so an agent stored before this
 			// check still resolves.
 			if strings.HasPrefix(*probe.Name, domain.MCPModelNamePrefix) {
-				return nil, errInvalid("%stools.%d.custom.name: custom tool name %q uses reserved MCP tool prefix",
-					prefix, i, *probe.Name)
+				return nil, uncachedError(errInvalid("%stools.%d.custom.name: custom tool name %q uses reserved MCP tool prefix",
+					prefix, i, *probe.Name))
 			}
 		case "mcp_toolset":
 			if probe.MCPServerName == "" {
@@ -664,7 +664,7 @@ func parseMCPServers(raw json.RawMessage, prefix, urlPrefix string, capName func
 			return nil, errInvalid(`mcp_servers entries require type "url", name, and url`)
 		}
 		if err := capName(fmt.Sprintf("%smcp_servers.%d.name", prefix, i), probe.Name, maxMCPServerNameRunes); err != nil {
-			return nil, err
+			return nil, uncachedError(err)
 		}
 		// The reference refuses a url whose host is a U-label, in these words,
 		// on every route that takes one (#614). A URI cannot hold a non-ASCII
@@ -673,7 +673,7 @@ func parseMCPServers(raw json.RawMessage, prefix, urlPrefix string, capName func
 		// percent-encoded host must still decode to a valid endpoint.
 		// Session policy also checks the spelling on the wire.
 		if hasNonASCII(probe.URL) {
-			return nil, errInvalid("%smcp_servers.%d.url: must be a valid URI", urlPrefix, i)
+			return nil, uncachedError(errInvalid("%smcp_servers.%d.url: must be a valid URI", urlPrefix, i))
 		}
 		if _, err := declaredMCPHost(probe.URL, urlPrefix, i); err != nil {
 			return nil, err
