@@ -24,6 +24,11 @@ a long release name would otherwise render an invalid > 63-char Service name.
 {{- end -}}
 {{- end -}}
 
+{{/* The cipher in an external Secret is known only at startup. */}}
+{{- define "map.kmsEntrypointSuffix" -}}
+{{- if or .Values.existingSecret .Values.gcpKMS.keyName -}}-kms-v2{{- end -}}
+{{- end -}}
+
 {{- define "map.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
 {{- end -}}

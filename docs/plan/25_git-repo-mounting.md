@@ -182,10 +182,8 @@ it ("is not echoed in API responses").
    write-only-token guarantee — the grammar is what keeps the token sweep meaningful.
    `authorization_token` must be non-empty (required per schema; the empty string's
    fate is unrecorded — we 400, INFERRED) and at most **8 KiB** (400 above it,
-   INFERRED — real PATs are under a hundred bytes, and the cap keeps every
-   `secrets.Cipher` backend inside its plaintext ceiling: gcpkms wraps
-   `ErrPlaintextTooLarge` at 64 KiB, 8 KiB on HSM keys, so an oversized token can
-   never degrade into a backend-dependent 500); `checkout` is parsed
+   INFERRED). The 8 KiB token limit remains an API rule after the
+   [Cloud KMS change](./20_gcp-deployment.md) in #242. `checkout` is parsed
    strictly (unknown `type` or unknown keys 400 via the `rejectUnknownKeys` precedent;
    `branch.name` non-empty; `commit.sha` exactly 40 hex — "full commit SHA", INFERRED);
    `mount_path` rides its own **absolute**-path, bound and storable checks plus per-session

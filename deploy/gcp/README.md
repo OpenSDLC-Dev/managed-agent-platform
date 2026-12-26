@@ -662,6 +662,12 @@ After an approved cluster rebuild, the owner restores these prerequisites before
 
 ## Continuous delivery
 
+Before the first Cloud KMS v2 deployment, pause automatic deploys and follow
+the [Helm cutover](../helm/managed-agent-platform/README.md#google-cloud-kms-gcpkmskeyname).
+CD checks the release's saved revision and live readers before replacing its
+Secret. An operator must also drain any other release using the same database.
+Do not restart a v1-only image after the first v2 write.
+
 Everything above is the manual path, and it stays the manual path. What
 [`.github/workflows/deploy.yml`](../../.github/workflows/deploy.yml) automates is only the
 last two lines of it — the build and the install — against **one** staging environment, in

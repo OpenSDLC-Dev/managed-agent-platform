@@ -158,9 +158,8 @@ resources deleted and the sweep verified empty afterwards.
   `secretstest` contract 6/6, including the 64 KiB round-trip. The raw API's plaintext
   ceiling is exactly 65536 bytes (65537 is rejected, `max_expected_size:65536`) — the
   contract's largest case with zero margin, and a limit OpenBao transit does not have.
-  Decision 3 accepts that ceiling rather than engineering around it. Ciphertext is
-  randomized and authenticated (fresh-encryptions-differ and tamper-detection both
-  pass); overhead ≈85 bytes.
+  Those measurements describe the original direct cipher. Decision 3 now
+  uses envelope encryption (#242).
 - **Cloud SQL for PostgreSQL 16.** The repo's 15 migrations apply in order. The event
   log's exact LISTEN/NOTIFY pattern (dedicated pooled connection holding LISTEN, NOTIFY
   inside the writer's transaction) works: nothing is delivered before commit, delivery
@@ -693,14 +692,10 @@ Each slice is one PR unless noted; TDD per CLAUDE.md (the failing test first).
   backend two configuration paths. Authentication is ADC, so no credential accompanies
   it. Docs for the Workload Identity binding. Hermetic contract + live tier as above.
 
-  Two things land in this same PR rather than being batched later,
-  because they are what makes the accepted limit honest: the **docs/DIVERGENCES.md
-  entry** recording that this backend cannot serve every input the API accepts, and the
-  **API-level boundary test** — a vault-credential create that succeeds under the local
-  cipher and is refused under gcpkms at the boundary **with a 4xx whose message names
-  the limit**, rather than a unit test of the cipher in isolation that never proves the
-  API surfaces the refusal usefully. A test that accepted a 500 here would certify the
-  defect.
+  [TestKMSVaultEnvelope](../../internal/api/vaultcredentiallimit_test.go)
+  checks a full 4 MiB request, the API size rejection one byte above it,
+  credential updates and refreshed OAuth tokens.
+
 - **Slice 4 — staging environment + mode-1 acceptance on GKE.** `deploy/gcp/` Terraform
   and its Make targets (Decision 9), in the two configurations that decision requires:
   **`foundation/`** — the KMS key ring and crypto key, the Secret Manager secrets, and
