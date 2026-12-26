@@ -6,4 +6,4 @@ The native Console workspace overview uses the [private report contract](./docs/
 
 The [Messages stream regression](./internal/provider/anthropic/stream_retry_test.go) replays the upstream error from #1119.
 
-#1115 tracks add/delete resource probes on an unarchived terminal session.
+#1115 still needs a reference recording for the [local add and delete checks after termination](./acceptance/terminal_failure_test.go).
