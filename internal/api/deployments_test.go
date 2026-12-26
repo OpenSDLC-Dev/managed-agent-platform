@@ -236,6 +236,32 @@ func TestDeploymentBudgetTemplate(t *testing.T) {
 	}
 }
 
+// September 5 batch3 rows 2–5 include two identical user messages.
+func TestDeploymentAdjacentMessages(t *testing.T) {
+	s := newTestServer(t)
+	agent, env := fixture(t, s)
+	first, second := userMessage("first"), userMessage("second")
+	for name, want := range map[string][]any{
+		"pair":      {first, second},
+		"three":     {first, second, userMessage("third")},
+		"identical": {first, first},
+		"single":    {first},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := deploymentBody(agent, env)
+			body["initial_events"] = want
+			created := createDeployment(t, s, body)
+			if got := created["initial_events"]; !reflect.DeepEqual(got, want) {
+				t.Fatalf("create returned %v, want %v", got, want)
+			}
+			status, saved := s.do(http.MethodGet, "/v1/deployments/"+created["id"].(string), nil)
+			if got := saved["initial_events"]; status != http.StatusOK || !reflect.DeepEqual(got, want) {
+				t.Fatalf("get returned %d and %v, want 200 and %v", status, got, want)
+			}
+		})
+	}
+}
+
 // A deployment admits system.message where a session does not — the one arm
 // by which the two schemas differ.
 func TestDeploymentInitialEventsAdmitSystemMessageAndSessionsDoNot(t *testing.T) {

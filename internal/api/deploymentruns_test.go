@@ -419,12 +419,12 @@ func TestSessionsListFiltersByDeployment(t *testing.T) {
 	status, res := s.do(http.MethodGet, "/v1/sessions?deployment_id=bogus", nil)
 	wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
 
-	// The one way a session gets its reference is POST /run: the create
-	// surface has no deployment field and refuses the key.
+	// September 2 batch2 entry 439 uses an existing deployment ID.
 	status, res = s.do(http.MethodPost, "/v1/sessions", map[string]any{
 		"agent": agentID, "environment_id": envID, "deployment_id": deplA,
 	})
-	wantErr(t, status, res, http.StatusBadRequest, "invalid_request_error")
+	wantErrMsg(t, status, res, http.StatusBadRequest, "invalid_request_error",
+		`Failed to parse request body: unknown field "deployment_id"`)
 }
 
 // Deleting a fired session must not unsettle its run (#520): the run keeps
