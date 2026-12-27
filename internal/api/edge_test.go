@@ -219,7 +219,7 @@ func TestMetadataRejectsNUL(t *testing.T) {
 // the wire error an unknown or absent id already gets — a 404 on a path id (or
 // work item), a 400 on an id-shaped query filter, the page cursor, or the
 // free-form types[] filter (#135). Where the reference answers a malformed id
-// apart from an absent one, it is that 400 in its words instead (#841): an
+// apart from an absent one, it is that 400 in its words instead (#841):
 // agent paths and the three session management paths below (#78).
 // TestThreadsPrimaryOnEverySession sweeps thread IDs.
 func TestPathAndQueryRejectNUL(t *testing.T) {
@@ -425,6 +425,40 @@ func TestStringFieldsRejectNUL(t *testing.T) {
 			t.Errorf("%s: message = %q, want it to name %q and U+0000", name, msg, tc.field)
 		}
 	}
+}
+
+// The JSON spelling of an escaped backslash can contain the same six bytes
+// as a NUL escape. Check the decoded key and value across a database read.
+func TestSessionNULAndLiteralEscape(t *testing.T) {
+	s := newTestServer(t)
+	agentID, envID := fixture(t, s)
+	const literal = `a\u0000b`
+	session := createSession(t, s, map[string]any{
+		"agent": agentID, "environment_id": envID,
+		"title": literal, "metadata": map[string]string{literal: literal},
+	})
+	path := "/v1/sessions/" + session["id"].(string)
+	check := func(body map[string]any) {
+		t.Helper()
+		meta, _ := body["metadata"].(map[string]any)
+		if body["title"] != literal || len(meta) != 1 || meta[literal] != literal {
+			t.Fatalf("literal escape changed: title %q, metadata %v", body["title"], meta)
+		}
+	}
+	check(session)
+	// A printable escape in the same object must not mask a decoded NUL.
+	for _, metadata := range []map[string]string{
+		{literal: "a\x00b"},
+		{"a\x00b": literal},
+	} {
+		status, body := s.do(http.MethodPost, path, map[string]any{"metadata": metadata})
+		wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
+	}
+	status, body := s.do(http.MethodGet, path, nil)
+	if status != http.StatusOK {
+		t.Fatalf("read session: %d %v", status, body)
+	}
+	check(body)
 }
 
 // TestNULGuardKeepsOutOfRangeNumbers pins the one way this guard could have made
