@@ -644,6 +644,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 
 	query := `SELECT version, name, spec, created_at FROM agent_versions WHERE agent_id = $1`
 	args := []any{id}
+	var before time.Time
 	if page.cur != nil {
 		if page.cur.list != cursorAgentVersions || !page.cur.versioned || page.cur.dir != dirNext {
 			return nil, foreignCursorError(cursorAgentVersions, page.cur, "invalid page cursor")
@@ -651,11 +652,17 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 		// Versions are local to an agent. Across agents only the snapshot
 		// time transfers. Never use the cursor's source to fetch rows.
 		if page.cur.id != "" && page.cur.id != id {
-			args = append(args, page.cur.t)
-			query += ` AND created_at < $2`
+			before = page.cur.t
 		} else {
 			args = append(args, page.cur.version)
 			query += ` AND version < $2`
+			before = page.cur.versionBefore
+		}
+		// Historical timestamps can be out of version order after lock
+		// waits. Preserve the selection across every page of this walk.
+		if !before.IsZero() {
+			args = append(args, before)
+			query += fmt.Sprintf(` AND created_at < $%d`, len(args))
 		}
 	}
 	args = append(args, page.limit+1)
@@ -700,7 +707,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 		out.Data = []any{}
 	}
 	if fetched > page.limit {
-		c := encodeVersionCursor(page.space, id, lastVersion, lastTime)
+		c := encodeVersionCursor(page.space, id, lastVersion, lastTime, before)
 		out.NextPage = &c
 	}
 	return out, nil

@@ -910,10 +910,24 @@ func TestAgentVersionCursorPositions(t *testing.T) {
 	page(b, pa, 2, false, 1)
 	page(a, page(b, "", 2, true, 3, 2), 3, false, 1)
 
+	// A blocked writer in a historical database could have started
+	// before a lower version was written and retain its older timestamp.
+	setTimes(a, [3]int{1, 3, 4})
+	setTimes(b, [3]int{1, 6, 3})
+	page(b, pa, 3, false, 3, 1)
+	pShort := page(b, pa, 1, true, 3)
+	page(b, pShort, 2, false, 1)
+	// A fresh transfer uses B3's own time (3), not A3's cutoff (4).
+	page(a, pShort, 3, false, 1)
+	page(b, "", 3, false, 3, 2, 1)
+	page(b, legacy, 2, false, 2, 1)
+
 	other := secondWorkspace(t, s)
 	target := createAgent(t, other, map[string]any{"name": "other", "model": "m1"})["id"].(string)
-	if st, _ := other.do(http.MethodGet, "/v1/agents/"+target+"/versions?page="+pa, nil); st != http.StatusBadRequest {
-		t.Errorf("other workspace accepted the cursor, HTTP %d", st)
+	for _, token := range []string{pa, pShort, legacy} {
+		if st, _ := other.do(http.MethodGet, "/v1/agents/"+target+"/versions?page="+token, nil); st != http.StatusBadRequest {
+			t.Errorf("other workspace accepted the cursor, HTTP %d", st)
+		}
 	}
 }
 

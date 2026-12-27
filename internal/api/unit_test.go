@@ -39,9 +39,14 @@ func TestCursorRoundTrip(t *testing.T) {
 		}
 	}
 	agent := string(domain.NewID(domain.PrefixAgent))
-	c, err := decodeCursor(encodeVersionCursor("default", agent, 7, ts))
-	if err != nil || c.list != cursorAgentVersions || !c.versioned || c.version != 7 || c.dir != dirNext || c.id != agent || !c.t.Equal(ts) {
+	c, err := decodeCursor(encodeVersionCursor("default", agent, 7, ts, time.Time{}))
+	if err != nil || c.list != cursorAgentVersions || !c.versioned || c.version != 7 || c.dir != dirNext || c.id != agent || !c.t.Equal(ts) || !c.versionBefore.IsZero() {
 		t.Errorf("version cursor round-trip: %+v, err %v", c, err)
+	}
+	before := ts.Add(time.Microsecond)
+	c, err = decodeCursor(encodeVersionCursor("default", agent, 7, ts, before))
+	if err != nil || !c.versionBefore.Equal(before) || !c.t.Equal(ts) || c.version != 7 || c.id != agent {
+		t.Errorf("transferred version cursor: %+v, err %v", c, err)
 	}
 	// The path cursor keys the memories list at depth=1. Its key rides
 	// base64url'd INSIDE the token, which is what lets a path carry the
@@ -72,6 +77,9 @@ func TestCursorRoundTrip(t *testing.T) {
 		"missing id":           base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|t|5|")),
 		"non-numeric time":     base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|t|abc|id")),
 		"version overflow":     base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|2147483648")),
+		"cutoff malformed":     base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|3|42|" + agent + "|bad")),
+		"cutoff at version":    base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|3|42|" + agent + "|42")),
+		"earlier cutoff":       base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|3|42|" + agent + "|41")),
 		"version time":         base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|3|bad|" + agent)),
 		"version agent":        base64.RawURLEncoding.EncodeToString([]byte("k3|default|agent_versions|n|v|3|42|bad")),
 		"version list":         base64.RawURLEncoding.EncodeToString([]byte("k3|default|agents|n|v|3|42|" + agent)),

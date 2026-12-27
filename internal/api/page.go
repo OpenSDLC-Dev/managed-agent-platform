@@ -114,8 +114,9 @@ type cursor struct {
 	t  time.Time
 	id string
 	// version-keyed position (agent versions); used when versioned is true
-	versioned bool
-	version   int64
+	versioned     bool
+	version       int64
+	versionBefore time.Time // selection inherited from a cross-agent cursor
 	// seq-keyed position (session events); binds the sort direction so a
 	// follow-up request that omits ?order= cannot flip the walk around.
 	seqKeyed bool
@@ -186,8 +187,11 @@ func encodeTimeCursor(space string, list cursorList, dir string, t time.Time, id
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
-func encodeVersionCursor(space, id string, version int64, at time.Time) string {
+func encodeVersionCursor(space, id string, version int64, at, before time.Time) string {
 	raw := fmt.Sprintf("k3|%s|%s|%s|v|%d|%d|%s", space, cursorAgentVersions, dirNext, version, at.UnixNano(), id)
+	if !before.IsZero() {
+		raw += "|" + strconv.FormatInt(before.UnixNano(), 10)
+	}
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
@@ -238,12 +242,19 @@ func decodeCursor(s string) (*cursor, error) {
 	case "v":
 		switch len(key) {
 		case 1: // Older cursors carry only the version number.
-		case 3:
+		case 3, 4:
 			nanos, err := strconv.ParseInt(key[1], 10, 64)
 			if err != nil || list != cursorAgentVersions || !domain.WellFormedID(key[2], domain.PrefixAgent) {
 				return nil, errPageDecode
 			}
 			c.t, c.id = time.Unix(0, nanos).UTC(), key[2]
+			if len(key) == 4 {
+				before, err := strconv.ParseInt(key[3], 10, 64)
+				if err != nil || before <= nanos {
+					return nil, errPageDecode
+				}
+				c.versionBefore = time.Unix(0, before).UTC()
+			}
 		default:
 			return nil, errPageDecode
 		}
