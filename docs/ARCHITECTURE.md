@@ -52,6 +52,8 @@ When upgrading or rolling back across migration 0084, stop accepting manual depl
 
 Migration 0090 keeps existing checkpoints readable. After a session publishes its first versioned object, the database rejects any attempt to switch back to a reusable key. The old reaper leaves the sandbox intact. Keep an upgraded executor available for capture during rollout and rollback. Finish the rollout to protect against disconnected replicas. Session deletion queues the versioned object even from an older control plane. If a recovered Pod has a retired Gate, configure working checkpoint storage before retrying. Without it, the executor preserves the Pod and refuses to run sandbox tools. [Upgrade test](../internal/store/checkpoint_upgrade_test.go) · [handoff test](../internal/executor/checkpoint_fence_test.go)
 
+Migration 0092 indexes Agent versions in place. Reads can continue while the index builds. Writes to `agent_versions` wait for the migration transaction to finish. Older API replicas can use the updated schema, but return 400 for new version cursors even on the same Agent. An SDK iterator or CLI command can report this error after returning some records.
+
 ## Wire-compatibility model
 
 The public API follows the Managed Agents wire contract. Interpret request fields and protocol features independently of SDK and CLI release strings. Prefer a shared response that preserves existing fields when clients add new ones. [Reference sources and client matrix](./REFERENCE_PROJECTS.md) · [Protocol differences](./DIVERGENCES.md)

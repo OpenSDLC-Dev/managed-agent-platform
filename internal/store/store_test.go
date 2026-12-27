@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 91
+const wantMigrations = 92
 
 func TestSessionNetworkingUpgrade(t *testing.T) {
 	ctx := t.Context()
@@ -979,6 +979,54 @@ func TestDeploymentsAgentLiveIndexExists(t *testing.T) {
 	if !plain {
 		t.Errorf("no valid non-partial btree leading on deployments(agent_id); " +
 			"the agent-filtered include_archived listing has nothing to seek on")
+	}
+}
+
+func TestAgentVersionCursorIndex(t *testing.T) {
+	ctx := t.Context()
+	pool := open(t, pgtest.FreshDB(t))
+	// Use full-length Agent IDs and nontrivial specs. On tiny rows the
+	// planner can prefer the primary key and filter after fetching specs.
+	// The first page returns version 3000. Only 3 and 1 remain eligible.
+	if _, err := pool.Exec(ctx, `
+		WITH owners AS (
+			INSERT INTO agents (id, name, spec, version)
+			SELECT 'agent_' || lpad(i::text, 24, '0'), i::text,
+			       jsonb_build_object('model', 'm1', 'system', repeat('x', 1024)), 4000
+			FROM generate_series(1, 2) i
+			RETURNING id, name, spec, version
+		)
+		INSERT INTO agent_versions (agent_id, version, name, spec, created_at)
+		SELECT id, n, name, spec,
+		       CASE WHEN name = '2' OR n IN (1, 3, 3000)
+		            THEN '2025-01-01'::timestamptz ELSE '2025-01-03'::timestamptz END
+		FROM owners CROSS JOIN generate_series(1, version) n
+		ORDER BY n, id;
+		ANALYZE agent_versions`); err != nil {
+		t.Fatal(err)
+	}
+
+	// listAgentVersions uses a time bound alone on transfer and both
+	// bounds on subsequent pages. Check that the index rejects snapshots
+	// before fetching their specs and preserves the requested order.
+	for _, continuation := range []string{"", " AND version < 3000"} {
+		var plan string
+		err := pool.QueryRow(ctx, `EXPLAIN (FORMAT JSON)
+			SELECT version, name, spec, created_at FROM agent_versions
+			WHERE agent_id = 'agent_000000000000000000000001' AND created_at < '2025-01-02'`+
+			continuation+` ORDER BY version DESC LIMIT 2`).Scan(&plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var indexed bool
+		for line := range strings.Lines(plan) {
+			if strings.Contains(line, `"Index Cond":`) && strings.Contains(line, "created_at") {
+				indexed = true
+			}
+		}
+		if !indexed || strings.Contains(plan, `"Sort Key":`) {
+			t.Errorf("expected an ordered index scan with the timestamp in the index condition:\n%s", plan)
+		}
 	}
 }
 
