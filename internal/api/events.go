@@ -972,6 +972,8 @@ func sendCheckError(err error) error {
 	switch {
 	case errors.As(err, &noThread):
 		return errNotFound("%s", noThread)
+	case errors.Is(err, events.ErrThreadNotWaiting):
+		return uncachedError(errInvalid("%s", err))
 	case errors.As(err, &refusal), errors.As(err, &noPending):
 		return errInvalid("%s", err)
 	}

@@ -36,6 +36,10 @@ func refuse(format string, args ...any) error {
 	return &Refusal{fmt.Sprintf(format, args...)}
 }
 
+// ErrThreadNotWaiting distinguishes a known child that cannot accept a
+// recovery message from a missing thread or a failure reading its state.
+var ErrThreadNotWaiting = refuse("not waiting for a recovery message")
+
 // RouteInbound resolves the thread each inbound event addresses (plan 35
 // decision 9), after the batch has passed ValidateToolResults and
 // ValidateToolConfirmations (so every reference names a tool use in this
@@ -130,7 +134,7 @@ func RouteInbound(ctx context.Context, q Querier, sessionID domain.ID, evs []New
 				return nil, refuse("events[%d]: thread %s is terminated", i, claim)
 			}
 			if ev.Type == domain.EventUserMessage && (!awaiting || status != string(domain.SessionIdle)) {
-				return nil, refuse("events[%d]: thread %s is not waiting for a recovery message", i, claim)
+				return nil, fmt.Errorf("events[%d]: thread %s is %w", i, claim, ErrThreadNotWaiting)
 			}
 			ev.CrossPosted = true
 		}
