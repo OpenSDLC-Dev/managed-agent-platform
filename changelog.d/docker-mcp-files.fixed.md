@@ -1,0 +1,1 @@
+- Docker sessions keep the inline MCP result and omit the temporary file link if the sandbox Gate has stopped, disappeared or been replaced. Archived sessions can still collect workspace files. (#595)

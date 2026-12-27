@@ -838,19 +838,18 @@ func adoptable(info containerInfo, spec sandbox.Spec, workdir, gateID string) er
 	return nil
 }
 
-// attach builds the sandbox handle. gateID is the session's egress-gate
-// container when the sandbox is half of a pair, "" otherwise; Destroy uses it to
-// tear the gate down alongside the sandbox.
-// Attach is Provision's read-only half: the session's running container, or
-// ErrNotFound. It inspects and nothing else — a stopped container is a miss
-// rather than something to start, a stale gate pairing is not rebuilt, and no
-// image is pulled — so a caller holding a handle for a write cannot cost the
-// session the container it is working in.
-//
-// The handle's workdir and gate come from the container itself rather than from
-// a spec, because there is no spec here: both are fixed at create, which is what
-// makes reading them back sound.
+// Attach reads the running container's workdir and Gate pairing without
+// starting or replacing either container. A stopped or mismatched Gate
+// would force Provision to replace this workspace before its next tool.
 func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.Sandbox, error) {
+	return p.attachExisting(ctx, sessionID, false)
+}
+
+func (p *Provider) AttachLocal(ctx context.Context, sessionID domain.ID) (sandbox.Sandbox, error) {
+	return p.attachExisting(ctx, sessionID, true)
+}
+
+func (p *Provider) attachExisting(ctx context.Context, sessionID domain.ID, local bool) (sandbox.Sandbox, error) {
 	if sessionID.IsZero() {
 		return nil, errors.New("docker: attach needs a session id")
 	}
@@ -907,11 +906,13 @@ func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.San
 	if info.State.Health.Status != healthStatusHealthy {
 		return nil, fmt.Errorf("docker: gated sandbox %s is waiting for UID admission", info.ID)
 	}
+	// Provision replaces this pair before the next tool can read /tmp.
+	// Archive and checkpoint readers still need the original workspace.
+	if !local && (gateID == "" || !gate.State.Running) {
+		return nil, fmt.Errorf("docker: sandbox %s needs a replacement gate: %w (%w)",
+			info.ID, sandbox.ErrGateShapeMismatch, sandbox.ErrSpecMismatch)
+	}
 	return p.attachInfo(info, info.Config.WorkingDir, gateID, volume), nil
-}
-
-func (p *Provider) AttachLocal(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
-	return p.Attach(ctx, sid)
 }
 
 func (p *Provider) attachInfo(info containerInfo, workdir, gateID, volume string) *container {
@@ -924,6 +925,9 @@ func (p *Provider) attachInfo(info containerInfo, workdir, gateID, volume string
 	return c
 }
 
+// attach builds the sandbox handle. gateID is the session's egress-gate
+// container when the sandbox is half of a pair, "" otherwise; Destroy uses it to
+// tear the gate down alongside the sandbox.
 func (p *Provider) attach(id, workdir, gateID string) *container {
 	return &container{
 		api: p.api, id: id, workdir: workdir, gateID: gateID,

@@ -748,7 +748,7 @@ func TestMCPSpillRechecksGateWithinPass(t *testing.T) {
 }
 
 func TestMCPSpillChecksReplacementBeforeNotice(t *testing.T) {
-	for _, reason := range []string{"retired", "checkpoint", "new instance"} {
+	for _, reason := range []string{"retired", "checkpoint", "checkpoint unavailable", "new instance"} {
 		t.Run(reason, func(t *testing.T) {
 			h := mcpHarnessWith(t, Config{GateImage: "gate", ControlplaneURL: "http://control.invalid"})
 			h.hasSandbox()
@@ -763,6 +763,8 @@ func TestMCPSpillChecksReplacementBeforeNotice(t *testing.T) {
 					h.prov.gateAttachErr = sandbox.ErrGateShapeMismatch
 				case "checkpoint":
 					setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/file": "keep"}))
+				case "checkpoint unavailable":
+					h.pool.Close()
 				case "new instance":
 					h.prov.sb = &fakeSandbox{instance: "replacement"}
 				}
