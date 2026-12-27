@@ -52,7 +52,11 @@ When upgrading or rolling back across migration 0084, stop accepting manual depl
 
 Migration 0090 keeps existing checkpoints readable. After a session publishes its first versioned object, the database rejects any attempt to switch back to a reusable key. The old reaper leaves the sandbox intact. Keep an upgraded executor available for capture during rollout and rollback. Finish the rollout to protect against disconnected replicas. Session deletion queues the versioned object even from an older control plane. If a recovered Pod has a retired Gate, configure working checkpoint storage before retrying. Without it, the executor preserves the Pod and refuses to run sandbox tools. [Upgrade test](../internal/store/checkpoint_upgrade_test.go) · [handoff test](../internal/executor/checkpoint_fence_test.go)
 
-Migration 0092 indexes Agent versions in place. Reads can continue while the index builds. Writes to `agent_versions` wait for the migration transaction to finish. Older API replicas can use the updated schema, but return 400 for new version cursors even on the same Agent. An SDK iterator or CLI command can report this error after returning some records.
+Migration 0092 builds an index on `agent_versions`. Reads can continue. Writes to this table wait for the migration transaction to finish. The two-second timeout applies only to acquiring the lock.
+
+When upgrading or rolling back across the Agent version cursor change, pause `GET /v1/agents/{id}/versions` and its Console proxy. Drain in-flight requests and switch all API replicas together. Resume these routes only after every serving replica runs the target version. A rolling update can otherwise send successive pages to different versions.
+
+New replicas accept older cursors. Older replicas return 400 for new cursors even on the same Agent. Check the SDK iterator error or CLI exit status before using the results. After a rollback, discard partial output and restart from the first page without `page`. This loses any cross-Agent time cutoff, so recheck the selected versions.
 
 ## Wire-compatibility model
 
