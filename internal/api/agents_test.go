@@ -1047,16 +1047,13 @@ func TestAgentDeleteIsTheReferencesNotFound(t *testing.T) {
 	wantErrMsg(t, status, body, http.StatusNotFound, "not_found_error", "not found")
 }
 
-// Archiving an agent is refused while a live deployment pins it — where the
-// reference archives those deployments in the same operation (plan 37
-// decision 7). The cascade is what this platform cannot afford: nothing
-// unarchives a deployment and there is no DELETE /v1/deployments, so one
-// mistaken agent archive would destroy every schedule pinning it, past
-// recovery. A refusal is recoverable by retrying in the right order.
+// Plan 37 decision 7 protects live deployments from an irreversible archive.
 func TestAgentArchiveRefusedWhileADeploymentPinsIt(t *testing.T) {
 	s := newTestServer(t)
 	agentID, envID := fixture(t, s)
-	d := createDeployment(t, s, deploymentBody(agentID, envID))
+	req := deploymentBody(agentID, envID)
+	req["schedule"] = map[string]any{"type": "cron", "expression": "0 9 * * *", "timezone": "UTC"}
+	d := createDeployment(t, s, req)
 	deploymentID := d["id"].(string)
 
 	status, body := s.do(http.MethodPost, "/v1/agents/"+agentID+"/archive", nil)
@@ -1071,6 +1068,22 @@ func TestAgentArchiveRefusedWhileADeploymentPinsIt(t *testing.T) {
 	status, got := s.do(http.MethodGet, "/v1/agents/"+agentID, nil)
 	if status != http.StatusOK || got["archived_at"] != nil {
 		t.Errorf("after a refused archive: %d, archived_at %v — want the agent untouched", status, got["archived_at"])
+	}
+
+	// The recorded cascade left status active even after it cleared all five occurrences.
+	status, after := s.do(http.MethodGet, "/v1/deployments/"+deploymentID, nil)
+	if status != http.StatusOK || after["status"] != "active" || after["archived_at"] != nil || after["updated_at"] != d["updated_at"] {
+		t.Fatalf("deployment changed after refused archive: %d %v", status, after)
+	}
+	schedule, _ := after["schedule"].(map[string]any)
+	upcoming, _ := schedule["upcoming_runs_at"].([]any)
+	if schedule["type"] != "cron" || schedule["expression"] != "0 9 * * *" || schedule["timezone"] != "UTC" || len(upcoming) != 5 {
+		t.Errorf("schedule after refused archive = %v, want daily at 09:00 UTC with five occurrences", schedule)
+	}
+	run := runDeployment(t, s, deploymentID)
+	sessionID, _ := run["session_id"].(string)
+	if run["error"] != nil || !strings.HasPrefix(sessionID, "sesn_") {
+		t.Errorf("manual run after refused archive = %v, want a session", run)
 	}
 
 	// The refusal is about *this* agent, not about a deployment existing
