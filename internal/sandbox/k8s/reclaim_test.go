@@ -91,6 +91,89 @@ func TestRefusedPodCompletesDuringReclaim(t *testing.T) {
 	}
 }
 
+// Reclaim has already confirmed the original version and retired the
+// Gate when the final sidecar transitions race with the guarded DELETE.
+func TestRefusedPodCompletesAtDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+		change   func(*corev1.Pod)
+		remove   bool
+	}{
+		{"finished", 1, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }, true},
+		{"multiple status changes", 2, nil, true},
+		{"continuous changes", 5, nil, false},
+		{"replaced", 1, func(p *corev1.Pod) { p.UID = "replacement" }, false},
+		{"new owner", 1, func(p *corev1.Pod) { delete(p.Labels, sessionLabel) }, false},
+		{"missing version", 1, func(p *corev1.Pod) { p.ResourceVersion = "" }, false},
+		{"same version", 1, func(p *corev1.Pod) { p.ResourceVersion = "1" }, false},
+		{"could restart", 1, func(p *corev1.Pod) { p.Spec.RestartPolicy = corev1.RestartPolicyOnFailure }, false},
+		{"running", 1, func(p *corev1.Pod) {
+			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		}, false},
+		{"status missing", 1, func(p *corev1.Pod) { p.Status.ContainerStatuses = nil }, false},
+		{"different exit", 1, func(p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.ExitCode = 1 }, false},
+		{"recovered", 2, func(p *corev1.Pod) { p.Status.ContainerStatuses[0].Ready = true }, false},
+		{"missing guard", 1, func(p *corev1.Pod) { p.Spec.Volumes = nil }, false},
+		{"changed token", 1, func(p *corev1.Pod) {
+			for i := range p.Spec.InitContainers {
+				for j := range p.Spec.InitContainers[i].Env {
+					e := &p.Spec.InitContainers[i].Env[j]
+					if e.Name == "GATE_TOKEN" {
+						e.Value = "gtk_other"
+					}
+				}
+			}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, m, spec, pod := refusedPodFixture(t)
+			ctx := t.Context()
+			client := p.client.cs.(*fake.Clientset)
+			pods := client.CoreV1().Pods("default")
+			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			deletes := 0
+			conflict := apierrors.NewConflict(corev1.Resource("pods"), pod.Name, errors.New("version changed"))
+			client.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				guard := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+				if guard == nil || guard.UID == nil || *guard.UID != pod.UID || guard.ResourceVersion == nil || *guard.ResourceVersion != strconv.Itoa(deletes) {
+					t.Fatal("delete must pin the last observed version and UID")
+				}
+				if deletes > tc.failures {
+					return false, nil, nil
+				}
+				next := pod.DeepCopy()
+				next.ResourceVersion = strconv.Itoa(deletes + 1)
+				if deletes == tc.failures && tc.change != nil {
+					tc.change(next)
+				}
+				if err := client.Tracker().Update(a.GetResource(), next, a.GetNamespace()); err != nil {
+					t.Fatal(err)
+				}
+				return true, nil, conflict
+			})
+			sb, err := p.Provision(ctx, spec)
+			if sb != nil || err == nil || !strings.Contains(err.Error(), "reserved gate UID") {
+				t.Fatalf("expected identity refusal, got %v", err)
+			}
+			if !slices.Equal(m.retired, []string{"gtk_refused"}) {
+				t.Fatal("must retire only the original credential, once")
+			}
+			_, getErr := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+			if tc.remove {
+				if !apierrors.IsNotFound(getErr) || deletes != tc.failures+1 || errors.Is(err, conflict) {
+					t.Fatalf("incomplete cleanup: get=%v deletes=%d err=%v", getErr, deletes, err)
+				}
+			} else if getErr != nil || deletes != tc.failures || !errors.Is(err, conflict) {
+				t.Fatalf("expected unresolved conflict: get=%v deletes=%d err=%v", getErr, deletes, err)
+			}
+		})
+	}
+}
+
 func refusedPodFixture(t *testing.T) (*Provider, *mintRecorder, sandbox.Spec, *corev1.Pod) {
 	t.Helper()
 	p := fakeProvider()
