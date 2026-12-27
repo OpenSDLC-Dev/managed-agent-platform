@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func (b *interruptedUpload) Put(ctx context.Context, key string, r io.Reader, n 
 // consumes a checkpoint before the interrupted operation returns. The fake
 // keeps the same instance ID so identity checks alone cannot pass this test.
 func TestGateMigrationFencesLostLock(t *testing.T) {
-	for _, stage := range []string{"upload", "reap"} {
+	for _, stage := range []string{"upload", "reap", "restore"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(fixtureWorkspace(t.Context()), 20*time.Second)
 			defer cancel()
@@ -63,6 +64,7 @@ func TestGateMigrationFencesLostLock(t *testing.T) {
 			export("old")
 			var lock *pgxpool.Conn
 			var token, winner, late string
+			var adopt func()
 			h.prov.provisionHook = func(spec sandbox.Spec) (sandbox.Sandbox, error) {
 				minter := spec.Gate.TokenMinter.(gateTokenMinter)
 				if len(h.prov.reapedSnapshot()) == 0 {
@@ -70,6 +72,12 @@ func TestGateMigrationFencesLostLock(t *testing.T) {
 						lock = minter.locked
 					}
 					return nil, sandbox.ErrGateShapeMismatch
+				}
+				// A provider can reuse an already healthy container without
+				// issuing a new credential or consulting the lock holder.
+				if f := adopt; f != nil {
+					adopt = nil
+					f()
 				}
 				if token == "" {
 					token = minter.Generate()
@@ -97,14 +105,24 @@ func TestGateMigrationFencesLostLock(t *testing.T) {
 					t.Fatalf("successor marker = %q", state)
 				}
 				winner = key
+				// The fake records the extraction command without running its rm.
+				path, _ := h.prov.sb.restoreArchive()
+				delete(h.prov.sb.files, path)
 				if err := sb.WriteFile(ctx, "/workspace/file", []byte("new")); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if stage == "upload" {
+			wantReaps := 1
+			switch stage {
+			case "upload":
 				b.before = func(key string) { late = key; takeover() }
-			} else {
+			case "reap":
 				p.before = takeover
+			case "restore":
+				// The first holder finished teardown. Its successor also
+				// reaps before restoring from the ready marker.
+				wantReaps = 2
+				adopt = takeover
 			}
 			if sb, err := provision(); err == nil || sb != nil || winner == "" || ctx.Err() != nil {
 				t.Fatalf("stale provision returned a handle or missed the handoff: %v", err)
@@ -125,7 +143,10 @@ func TestGateMigrationFencesLostLock(t *testing.T) {
 			if _, err := provision(); err != nil {
 				t.Fatal(err)
 			}
-			if len(h.prov.reapedSnapshot()) != 1 || h.prov.sb.files["/workspace/file"] != "new" {
+			if path, _ := h.prov.sb.restoreArchive(); path != "" {
+				t.Fatal("stale restore shipped a checkpoint into the replacement")
+			}
+			if len(h.prov.reapedSnapshot()) != wantReaps || h.prov.sb.files["/workspace/file"] != "new" {
 				t.Fatal("delayed reap removed or rewound the replacement")
 			}
 		})
@@ -199,5 +220,105 @@ func TestCheckpointPublicationConditions(t *testing.T) {
 			}
 			assertCheckpointDebt(t, h, key, true)
 		})
+	}
+}
+
+// Either the marker or the lock can change during download. Check both
+// before the first write, even when no successor has consumed the marker.
+func TestRestoreChecksMarkerBeforeTransfer(t *testing.T) {
+	for _, change := range []string{"consumed", "replaced", "disconnected"} {
+		t.Run(change, func(t *testing.T) {
+			sb := &fakeSandbox{}
+			h := newHarness(t, sb)
+			ctx := fixtureWorkspace(t.Context())
+			key := checkpointBlob(t, h, map[string]string{"workspace/file": "old"})
+			setMarker(t, h, "ready", key)
+			conn, err := h.exec.lockSandbox(ctx, h.sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Release()
+			defer unlockSession(conn, h.sid)
+			state, current := "consumed", key
+			if change == "disconnected" {
+				state = "ready"
+			} else if change == "replaced" {
+				state, current = "ready", blob.NewSessionCheckpointKey(h.sid.String())
+			}
+			changed := false
+			err = h.exec.restoreCheckpoint(ctx, conn, h.sid, key, sb, func() {
+				if changed {
+					return
+				}
+				changed = true
+				if change == "disconnected" {
+					if err := conn.Conn().Close(ctx); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				setMarker(t, h, state, current)
+			})
+			if err == nil || !changed {
+				t.Fatalf("restore after %s marker: %v", change, err)
+			}
+			if path, _ := sb.restoreArchive(); path != "" || len(sb.cmds) != 0 {
+				t.Fatal("invalidated checkpoint touched the sandbox")
+			}
+			if s, k := markerState(t, h); s != state || k != current {
+				t.Fatal("invalidated restore changed the new marker")
+			}
+		})
+	}
+}
+
+func TestRestoreHandoffAfterShipment(t *testing.T) {
+	ctx := fixtureWorkspace(t.Context())
+	sb := &fakeSandbox{}
+	h := newHarness(t, sb)
+	key := checkpointBlob(t, h, map[string]string{"workspace/file": "old"})
+	setMarker(t, h, "ready", key)
+	lock := func() *pgxpool.Conn {
+		t.Helper()
+		conn, err := h.exec.lockSandbox(ctx, h.sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			unlockSession(conn, h.sid)
+			conn.Release()
+		})
+		return conn
+	}
+	old := lock()
+	var first string
+	err := h.exec.restoreCheckpoint(ctx, old, h.sid, key, sb, func() {
+		if first != "" {
+			return
+		}
+		first, _ = sb.restoreArchive()
+		if first == "" {
+			return
+		}
+		if err := old.Conn().Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Kubernetes addresses exec by pod name. Simulate two attempts
+		// reaching a common target, retaining both uploads for inspection.
+		if err := h.exec.restoreCheckpoint(ctx, lock(), h.sid, key, sb, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err == nil || first == "" {
+		t.Fatalf("restore missed the handoff after upload: %v", err)
+	}
+	if len(sb.files) != 2 {
+		t.Errorf("the two restores shared an archive path")
+	}
+	if len(sb.cmds) != 1 || strings.Contains(sb.cmds[0], first) {
+		t.Errorf("expected only the successor to extract its own archive, commands = %v", sb.cmds)
+	}
+	if state, current := markerState(t, h); state != "consumed" || current != key {
+		t.Fatal("lost the successor's marker")
 	}
 }

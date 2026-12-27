@@ -236,9 +236,9 @@ func TestProvisionMigratesExistingUngatedSandboxWithCheckpoint(t *testing.T) {
 	// Verify the shipped restore tar carries the captured workspace, shell state,
 	// and deliverables, with materialization sentinels stripped so files/skills
 	// re-materialize cleanly into the gated sandbox.
-	rawTar, ok := sb.files[restoreTarPath]
-	if !ok {
-		t.Fatalf("restore tar was not shipped to %s", restoreTarPath)
+	path, rawTar := sb.restoreArchive()
+	if path == "" {
+		t.Fatal("restore tar was not shipped")
 	}
 	members := map[string]string{}
 	tr := tar.NewReader(bytes.NewReader([]byte(rawTar)))

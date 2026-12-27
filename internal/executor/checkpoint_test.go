@@ -661,6 +661,15 @@ func checkpointBlob(t *testing.T, h *harness, files map[string]string) string {
 	return key
 }
 
+func (f *fakeSandbox) restoreArchive() (string, string) {
+	for path, data := range f.files {
+		if strings.HasPrefix(path, "/tmp/.map-restore.tar") {
+			return path, data
+		}
+	}
+	return "", ""
+}
+
 // TestProvisionRestoresAReadyCheckpoint: a ready marker makes provision
 // replace whatever exists (reap before provision), ship the tar in, extract
 // it in-sandbox, and flip the marker consumed — the full D6 path.
@@ -681,8 +690,8 @@ func TestProvisionRestoresAReadyCheckpoint(t *testing.T) {
 	if i, j := indexOf(h.prov.calls, "reap"), indexOf(h.prov.calls, "provision"); i < 0 || j < 0 || i > j {
 		t.Errorf("call order = %v, want reap before provision", h.prov.calls)
 	}
-	shipped, ok := sb.files[restoreTarPath]
-	if !ok {
+	path, shipped := sb.restoreArchive()
+	if path == "" {
 		t.Fatal("no tar shipped to the sandbox")
 	}
 	tr := tar.NewReader(strings.NewReader(shipped))
@@ -692,7 +701,7 @@ func TestProvisionRestoresAReadyCheckpoint(t *testing.T) {
 	}
 	var extracted bool
 	for _, cmd := range sb.cmds {
-		if strings.Contains(cmd, "tar -xf "+restoreTarPath) && strings.Contains(cmd, "-C /") {
+		if strings.Contains(cmd, "tar -xf "+path+" -C / && rm -f "+path) {
 			extracted = true
 		}
 	}
@@ -730,7 +739,7 @@ func TestProvisionWithoutAReadyMarkerRestoresNothing(t *testing.T) {
 		if len(h.prov.reapedSnapshot()) != 0 {
 			t.Errorf("provision (%s) reaped without a ready marker", seed)
 		}
-		if _, ok := sb.files[restoreTarPath]; ok {
+		if path, _ := sb.restoreArchive(); path != "" {
 			t.Errorf("provision (%s) shipped a restore tar", seed)
 		}
 	}
@@ -777,7 +786,7 @@ func TestRestoreRejectsATamperedBlob(t *testing.T) {
 			sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 			t.Fatalf("%s: tampered blob restored", name)
 		}
-		if _, ok := sb.files[restoreTarPath]; ok {
+		if path, _ := sb.restoreArchive(); path != "" {
 			t.Errorf("%s: tampered tar reached the sandbox", name)
 		}
 	}
@@ -803,7 +812,7 @@ func TestRestoreRejectsATamperedBlob(t *testing.T) {
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 		t.Fatal("fifo member restored")
 	}
-	if _, ok := sb.files[restoreTarPath]; ok {
+	if path, _ := sb.restoreArchive(); path != "" {
 		t.Error("fifo tar reached the sandbox")
 	}
 }
@@ -822,7 +831,7 @@ func TestRestoreOverBudgetFails(t *testing.T) {
 	if !errors.Is(err, ErrCheckpointTooLarge) {
 		t.Fatalf("restore over budget: %v, want ErrCheckpointTooLarge", err)
 	}
-	if _, ok := sb.files[restoreTarPath]; ok {
+	if path, _ := sb.restoreArchive(); path != "" {
 		t.Error("over-budget tar reached the sandbox")
 	}
 }
@@ -865,7 +874,7 @@ func TestRestoreReportsBetweenItsSteps(t *testing.T) {
 // and leaves `ready` standing. Read as the extraction's own, that 0 consumed
 // the marker with nothing restored (#942).
 func TestRestoreTheStartupEndedLeavesTheMarkerReady(t *testing.T) {
-	sb := &fakeSandbox{startupEnds: map[string]int{"tar -xf " + restoreTarPath: 0}}
+	sb := &fakeSandbox{startupEnds: map[string]int{"tar -xf /tmp/.map-restore.tar": 0}}
 	h := newHarness(t, sb)
 	setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/prev.txt": "x"}))
 

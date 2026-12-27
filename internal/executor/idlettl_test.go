@@ -304,8 +304,8 @@ func TestIdleReapThenProvisionRestores(t *testing.T) {
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err != nil {
 		t.Fatalf("provision after idle reap: %v", err)
 	}
-	shipped, ok := sb.files[restoreTarPath]
-	if !ok {
+	path, shipped := sb.restoreArchive()
+	if path == "" {
 		t.Fatal("no restore tar shipped after an idle reap")
 	}
 	if !containsTarMember(t, shipped, "workspace/notes.txt", "keep") {

@@ -15,6 +15,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +25,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -65,11 +65,6 @@ var errCaptureDegradable = errors.New("sandbox unreadable")
 // deleting transaction already swept the marker, and a marker written now
 // would resurrect it against a dead session); the reap itself may proceed.
 var errCaptureSessionDeleted = errors.New("session deleted during capture")
-
-// restoreTarPath is where the checkpoint tar lands inside the sandbox before
-// the in-sandbox extraction; /tmp is writable in every hardening shape and is
-// deliberately not part of the checkpoint itself.
-const restoreTarPath = "/tmp/.map-restore.tar"
 
 // checkpointRoots are the roots plan 24 D5 preserves: the workdir, the
 // persistent shell's per-session state (cwd/env survive a resume), and the
@@ -427,12 +422,6 @@ func checkpointMarker(ctx context.Context, q rowQueryer, sid domain.ID) (state, 
 	return state, key, err
 }
 
-// execer is the one statement shape the marker flip needs, satisfied by both
-// the pool and the provision lock's pinned connection.
-type execer interface {
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-}
-
 // restoreCheckpoint replays a ready checkpoint into a fresh sandbox: download,
 // decompress under the same byte budget capture enforced, re-validate the
 // walk (a blob is storage, not memory — defense against anything that touched
@@ -441,7 +430,7 @@ type execer interface {
 // marker consumed — a crash mid-restore leaves `ready` standing and the next
 // provision replaces the half-restored tree (plan 24 D6). The caller holds
 // the session's advisory lock and hands in the lock's connection.
-func (e *Executor) restoreCheckpoint(ctx context.Context, q execer, sid domain.ID, key string, sb sandbox.Sandbox, progress func()) (err error) {
+func (e *Executor) restoreCheckpoint(ctx context.Context, conn *pgxpool.Conn, sid domain.ID, key string, sb sandbox.Sandbox, progress func()) (err error) {
 	start := time.Now()
 	defer func() { recordRestore(ctx, err, time.Since(start)) }()
 
@@ -492,10 +481,32 @@ func (e *Executor) restoreCheckpoint(ctx context.Context, q execer, sid domain.I
 		return err
 	}
 
+	// Provision may have adopted a successor's container while the
+	// original lock connection was down. Check that connection after
+	// binding the handle and again after the potentially long upload.
+	check := func() error {
+		state, current, err := checkpointMarker(ctx, conn, sid)
+		if err != nil {
+			return fmt.Errorf("check checkpoint before restore: %w", err)
+		}
+		if state != "ready" || current != key {
+			return errors.New("checkpoint changed before restore")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	// Kubernetes exec targets a reusable pod name. Concurrent attempts
+	// must never share a staging path, even when restoring the same key.
+	restoreTarPath := "/tmp/.map-restore.tar." + rand.Text()
 	if err := sb.WriteFileStream(ctx, restoreTarPath, spool, n); err != nil {
 		return fmt.Errorf("ship checkpoint: %w", err)
 	}
 	progress()
+	if err := check(); err != nil {
+		return err
+	}
 	// The extraction's status is its answer, read only where its frame
 	// arrived (sandbox.ExecStatus): a 0 an image's startup chose would mark
 	// the checkpoint consumed with nothing extracted (#942). The startup's
@@ -518,7 +529,7 @@ func (e *Executor) restoreCheckpoint(ctx context.Context, q execer, sid domain.I
 
 	// Commit the restored identity with the marker. A crash must never leave a
 	// consumed checkpoint pointing at the replaced instance.
-	tag, err := q.Exec(ctx, `WITH restored AS (
+	tag, err := conn.Exec(ctx, `WITH restored AS (
   UPDATE session_checkpoints SET state='consumed'
   WHERE session_id=$1 AND blob_key=$2 AND state='ready' RETURNING session_id
  ) INSERT INTO session_sandbox_instances(session_id,instance_id,workspace_id)
