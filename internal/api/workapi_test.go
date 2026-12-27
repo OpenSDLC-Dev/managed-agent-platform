@@ -737,6 +737,55 @@ func TestWorkAckTransitionsToStarting(t *testing.T) {
 	}
 }
 
+// A lost ACK response can make a stock client retry. Only the first
+// acknowledgement starts the lease. An active worker must still be able
+// to renew with its original heartbeat after a late duplicate (#541).
+func TestWorkAckRetryKeepsLease(t *testing.T) {
+	l := dispatchFixture(t)
+	l.reserve(t)
+	ack := func() map[string]any {
+		t.Helper()
+		res, item, _ := l.s.workReq(t, http.MethodPost, l.path()+"/ack", l.key, nil)
+		if res.StatusCode != http.StatusOK || item["id"] != l.id {
+			t.Fatalf("ack: %d %v", res.StatusCode, item)
+		}
+		return item
+	}
+	expiry := func() time.Time {
+		t.Helper()
+		var when time.Time
+		if err := l.s.pool.QueryRow(t.Context(), `SELECT lease_expires_at FROM work_items WHERE id = $1`, l.id).Scan(&when); err != nil {
+			t.Fatal(err)
+		}
+		return when
+	}
+	retry := func(want map[string]any) {
+		t.Helper()
+		before := expiry()
+		if got := ack(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("retry: %v, want %v", got, want)
+		}
+		if after := expiry(); !after.Equal(before) {
+			t.Fatalf("%v ack moved lease expiry from %v to %v", want["state"], before, after)
+		}
+	}
+	item := ack()
+	retry(item)
+	heartbeat := func(previous string) string {
+		t.Helper()
+		res, body, _ := l.s.workReq(t, http.MethodPost, l.path()+"/heartbeat?expected_last_heartbeat="+url.QueryEscape(previous), l.key, nil)
+		stamp, _ := body["last_heartbeat"].(string)
+		if res.StatusCode != http.StatusOK || body["state"] != "active" || body["lease_extended"] != true || stamp == "" {
+			t.Fatalf("heartbeat: %d %v", res.StatusCode, body)
+		}
+		return stamp
+	}
+	last := heartbeat("NO_HEARTBEAT")
+	item["state"], item["latest_heartbeat_at"] = "active", last
+	retry(item)
+	heartbeat(last)
+}
+
 // TestWorkHeartbeatClaimsLeaseAndExtends pins POST .../work/{work_id}/heartbeat:
 // the wire heartbeat response shape, the NO_HEARTBEAT claim (→ active), the
 // echo-to-extend round trip with desired_ttl_seconds clamping, a missing
