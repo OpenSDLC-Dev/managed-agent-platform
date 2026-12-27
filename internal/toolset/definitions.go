@@ -503,6 +503,9 @@ func rejectUnknownToolsetKeys(kind string, raw json.RawMessage) error {
 	return nil
 }
 
+// ErrUnknownConfigField identifies an unsupported option inside a tool configuration.
+var ErrUnknownConfigField = errors.New("unknown field")
+
 // A negative index selects default_config. Only configs[] admit name,
 // and only built-in configs admit the matching type discriminator.
 func rejectConfigKeys(kind string, raw json.RawMessage, index int) error {
@@ -535,7 +538,7 @@ func rejectConfigKeys(kind string, raw json.RawMessage, index int) error {
 		if !extra {
 			break
 		}
-		ours := fmt.Errorf("%s: unknown field %q in %s", kind, k, path)
+		ours := fmt.Errorf("%s: %w %q in %s", kind, ErrUnknownConfigField, k, path)
 		if slices.Contains(webToolFields[name], k) {
 			if _, set := present(obj[k]); set {
 				if err := webOptionError(obj, index, name, k, ours); err != nil {

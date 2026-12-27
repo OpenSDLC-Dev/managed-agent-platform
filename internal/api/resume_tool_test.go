@@ -66,9 +66,17 @@ func TestUnknownToolRequiresMessageToItsOwnThread(t *testing.T) {
 			t.Fatalf("want atomic %d, got %d: %v", want, status, body)
 		}
 	}
-	reject(400, target(b))
+	rejectRecovery := func(id string) {
+		t.Helper()
+		before := s.eventTypes(sid)
+		checkPostRefusal(t, s, path, map[string]any{"events": []any{target(id)}}, "", "no-store")
+		if !slices.Equal(s.eventTypes(sid), before) {
+			t.Fatal("a rejected message changed the session")
+		}
+	}
+	rejectRecovery(b)
 	reject(400, target(primary))
-	reject(400, target(exhausted))
+	rejectRecovery(exhausted)
 	reject(404, target(foreign))
 	reject(400, confirm(use, "allow", nil))
 	reject(400, target(a), target(b))
@@ -90,7 +98,7 @@ func TestUnknownToolRequiresMessageToItsOwnThread(t *testing.T) {
 	if s.threadStatus(t, a) != "running" || s.threadStatus(t, b) != "running" || !slices.Equal(s.liveTurns(t, sid), []string{"", a}) {
 		t.Fatalf("turns %v", s.liveTurns(t, sid))
 	}
-	reject(400, target(a))
+	rejectRecovery(a)
 	var raw []byte
 	if err := s.pool.QueryRow(t.Context(), `SELECT payload FROM events WHERE session_id=$1 AND type='session.error' AND cross_posted AND thread_id=$2`, sid, a).Scan(&raw); err != nil {
 		t.Fatal(err)

@@ -565,7 +565,7 @@ func TestAgentUpdateValidatesResultingSpec(t *testing.T) {
 }
 
 // The Console recordings for tool names (2026-10-24), server names
-// (2026-10-22) and Unicode hosts (2026-11-07) carry no-store. Apply
+// (2026-10-22), Unicode hosts and MCP config fields (2026-11-07) carry no-store. Apply
 // that policy to these fields through both Agent and session handlers.
 func TestToolRefusalHeaders(t *testing.T) {
 	s := newTestServer(t)
@@ -581,6 +581,11 @@ func TestToolRefusalHeaders(t *testing.T) {
 	mcp := func(name, url string) map[string]any {
 		return map[string]any{"mcp_servers": []any{map[string]any{"type": "url", "name": name, "url": url}}}
 	}
+	mcpConfig := func(key string, value any) map[string]any {
+		fields := tools(map[string]any{"type": "mcp_toolset", "mcp_server_name": "srv", key: value})
+		fields["mcp_servers"] = []any{mcpServer("srv")}
+		return fields
+	}
 	for label, fields := range map[string]map[string]any{
 		"long tool":       tools(customTool(strings.Repeat("x", 129))),
 		"empty tool":      tools(customTool("")),
@@ -588,6 +593,12 @@ func TestToolRefusalHeaders(t *testing.T) {
 		"reserved prefix": tools(customTool("mcp__marker")),
 		"long server":     mcp(strings.Repeat("x", 256), "https://example.com/mcp"),
 		"Unicode URL":     mcp("unicode", "https://bücher.example/mcp"),
+		"unknown MCP config field": mcpConfig("default_config", map[string]any{
+			"enabled": true, "approval_policy": "always_allow",
+		}),
+		"unknown MCP per-tool field": mcpConfig("configs", []any{
+			map[string]any{"name": "query", "defer_loading": true},
+		}),
 	} {
 		t.Run(label, func(t *testing.T) {
 			check(t, "/v1/agents", agentBody(fields), "no-store")
@@ -603,4 +614,8 @@ func TestToolRefusalHeaders(t *testing.T) {
 	// The required fields are checked separately, before these bounds.
 	check(t, "/v1/agents", agentBody(tools(map[string]any{"type": "custom", "name": "bad.name"})), "")
 	check(t, "/v1/agents", agentBody(mcp("", "https://bücher.example/mcp")), "")
+	// A known option with an invalid policy has a separate validation path.
+	check(t, "/v1/agents", agentBody(mcpConfig("default_config", map[string]any{
+		"permission_policy": map[string]any{"type": "always_deny"},
+	})), "")
 }

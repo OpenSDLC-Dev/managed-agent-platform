@@ -590,7 +590,11 @@ func parseToolsWith(raw json.RawMessage, agentRoute bool, prefix string) ([]json
 			// toolset's default — and this toolset's default is the one that
 			// gates on human confirmation (issue #26, extended to the MCP arm).
 			if err := toolset.ValidateMCPToolset(item); err != nil {
-				return nil, errInvalid("%s", err)
+				invalid := errInvalid("%s", err)
+				if errors.Is(err, toolset.ErrUnknownConfigField) {
+					return nil, uncachedError(invalid)
+				}
+				return nil, invalid
 			}
 		default:
 			return nil, errInvalid("unknown tool type %q", probe.Type)
