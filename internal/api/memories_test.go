@@ -376,12 +376,19 @@ func TestMemoryRejectsInvalidUTF8(t *testing.T) {
 // Occupancy in all four directions (decision 4): a path is taken when a memory
 // sits at it, at an ancestor of it, or at a descendant of it — /a and /a/b
 // cannot both be files — on create and on rename alike.
+func memoryRefusal(t *testing.T, s *tserver, method, path string, body any, retry string) (int, map[string]any) {
+	t.Helper()
+	r := s.doRaw(method, path, body, map[string]string{"x-api-key": s.managementKey()})
+	checkResponseHeader(t, r, "X-Should-Retry", retry)
+	return s.decode(r)
+}
+
 func TestMemoryPathOccupancy(t *testing.T) {
 	s := newTestServer(t)
 
 	conflict := func(t *testing.T, store, path string, body map[string]any, wantID, wantPath, wantMsg string) {
 		t.Helper()
-		status, resp := s.do(http.MethodPost, "/v1/memory_stores/"+store+path, body)
+		status, resp := memoryRefusal(t, s, http.MethodPost, "/v1/memory_stores/"+store+path, body, "false")
 		wantErrMsg(t, status, resp, http.StatusConflict, "memory_path_conflict_error", wantMsg)
 		inner, _ := resp["error"].(map[string]any)
 		if inner["conflicting_memory_id"] != wantID || inner["conflicting_path"] != wantPath {
@@ -489,9 +496,9 @@ func TestMemoryUpdateSemantics(t *testing.T) {
 	// `memory.update.precondition-wrong-sha`; #540), which name neither digest:
 	// the log keeps both.
 	logs := captureLogs(t, slog.LevelInfo)
-	status, resp := s.do(http.MethodPost, "/v1/memory_stores/"+store+"/memories/"+id, map[string]any{
+	status, resp := memoryRefusal(t, s, http.MethodPost, "/v1/memory_stores/"+store+"/memories/"+id, map[string]any{
 		"content": "changed", "precondition": map[string]any{"type": "content_sha256", "content_sha256": digest("stale")},
-	})
+	}, "false")
 	wantErrMsg(t, status, resp, http.StatusConflict, "memory_precondition_failed_error",
 		"precondition content_sha256 failed: content has changed")
 	wantStaleContentLog(t, logs(), "memory update refused: stale content_sha256", resp,
@@ -625,7 +632,7 @@ func TestMemoryDeletePrecondition(t *testing.T) {
 		strings.Repeat("a", 63): ours, strings.Repeat("a", 65): ours, "ABC": ours,
 		strings.Repeat("g", 64): ours, strings.ToUpper(digest("bytes")): ours,
 	} {
-		status, resp := s.do(http.MethodDelete, path+"?expected_content_sha256="+bad, nil)
+		status, resp := memoryRefusal(t, s, http.MethodDelete, path+"?expected_content_sha256="+bad, nil, "")
 		wantErrMsg(t, status, resp, http.StatusBadRequest, "invalid_request_error", msg)
 	}
 	// A query string that does not parse is refused whole: url.Values drops a
@@ -645,7 +652,7 @@ func TestMemoryDeletePrecondition(t *testing.T) {
 	// answers a well-formed wrong digest with (2026-09-02 free_batch1 idx 26
 	// `mem.delete.wrong-sha`; #540), the digests in the log.
 	logs := captureLogs(t, slog.LevelInfo)
-	status, resp := s.do(http.MethodDelete, path+"?expected_content_sha256="+digest("other"), nil)
+	status, resp := memoryRefusal(t, s, http.MethodDelete, path+"?expected_content_sha256="+digest("other"), nil, "false")
 	wantErrMsg(t, status, resp, http.StatusConflict, "memory_precondition_failed_error",
 		"precondition content_sha256 failed: content has changed")
 	wantStaleContentLog(t, logs(), "memory delete refused: stale content_sha256", resp,
