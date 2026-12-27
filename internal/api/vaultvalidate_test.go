@@ -33,6 +33,9 @@ type oauthMCPFixture struct {
 	// observed requests
 	lastRefreshToken string
 	lastAuthz        string
+	lastPostClient   string
+	lastPostSecret   string
+	refreshCalls     int
 	lastBearer       string
 }
 
@@ -45,6 +48,9 @@ func newOAuthMCPFixture(t *testing.T) *oauthMCPFixture {
 		_ = r.ParseForm()
 		f.lastRefreshToken = r.PostFormValue("refresh_token")
 		f.lastAuthz = r.Header.Get("Authorization")
+		f.lastPostClient = r.PostForm.Get("client_id")
+		f.lastPostSecret = r.PostForm.Get("client_secret")
+		f.refreshCalls++
 		if f.refreshStatus != 0 {
 			w.WriteHeader(f.refreshStatus)
 			fmt.Fprintf(w, `{"error":"invalid_grant","echo":%q}`, f.lastRefreshToken)
@@ -89,6 +95,87 @@ func (f *oauthMCPFixture) createCredential(t *testing.T, s *tserver, vaultID str
 
 func validatePath(vaultID, credID string) string {
 	return "/v1/vaults/" + vaultID + "/credentials/" + credID + "/mcp_oauth_validate"
+}
+
+// 2026-09-03 batch1 #45–48 and #51 show Basic even after requesting
+// Post. Check the local update policy against an actual refresh as well as
+// the returned selector. The recording does not show the exchange.
+func TestCredentialRefreshMethod(t *testing.T) {
+	s := newTestServer(t)
+	f := newOAuthMCPFixture(t)
+	vid := createVault(t, s, "selector")
+	cid := f.createCredential(t, s, vid, true)
+	path := "/v1/vaults/" + vid + "/credentials/" + cid
+	const basic, post = "client_secret_basic", "client_secret_post"
+
+	read := func() map[string]any {
+		t.Helper()
+		status, body := s.do(http.MethodGet, path, nil)
+		wantNoOAuthFixtureValues(t, body)
+		if status != http.StatusOK {
+			t.Fatalf("read credential: status %d", status)
+		}
+		return body
+	}
+	check := func(body map[string]any, want string) {
+		t.Helper()
+		refresh := body["auth"].(map[string]any)["refresh"].(map[string]any)
+		selector := refresh["token_endpoint_auth"].(map[string]any)
+		if len(selector) != 1 || selector["type"] != want {
+			t.Fatalf("want only type %q in token_endpoint_auth", want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, method, secret, want string
+		status                     int
+	}{
+		{"switch without secret", post, "", basic, http.StatusBadRequest},
+		{"retain basic", basic, "", basic, http.StatusOK},
+		{"switch with new secret", post, "cs-new", post, http.StatusOK},
+		{"retain post", post, "", post, http.StatusOK},
+		{"switch back without secret", basic, "", post, http.StatusBadRequest},
+	} {
+		t.Log(tc.name)
+		before := wantTime(t, read(), "updated_at")
+		selector := map[string]string{"type": tc.method}
+		if tc.secret != "" {
+			selector["client_secret"] = tc.secret
+		}
+		status, body := s.do(http.MethodPost, path, map[string]any{
+			"auth": map[string]any{"type": "mcp_oauth", "refresh": map[string]any{"token_endpoint_auth": selector}},
+		})
+		wantNoOAuthFixtureValues(t, body)
+		if status != tc.status {
+			t.Fatalf("update status %d, want %d", status, tc.status)
+		}
+		stored := read()
+		check(stored, tc.want)
+		after := wantTime(t, stored, "updated_at")
+		if status == http.StatusBadRequest {
+			if !after.Equal(before) {
+				t.Fatal("rejected update changed updated_at")
+			}
+			continue
+		}
+		check(body, tc.want)
+		if !after.After(before) || !after.Equal(wantTime(t, body, "updated_at")) {
+			t.Fatal("successful update must advance updated_at and agree with GET")
+		}
+		calls := f.refreshCalls
+		status, result := s.do(http.MethodPost, validatePath(vid, cid), nil)
+		wantNoOAuthFixtureValues(t, result)
+		if status != http.StatusOK || result["status"] != "valid" || f.refreshCalls != calls+1 {
+			t.Fatalf("validate: status %d, want a successful refresh", status)
+		}
+		if tc.want == basic {
+			if f.lastAuthz != "Basic "+base64.StdEncoding.EncodeToString([]byte("client-1:cs-secret")) || f.lastPostClient != "" || f.lastPostSecret != "" {
+				t.Fatal("expected original Basic credentials only in the header")
+			}
+		} else if f.lastAuthz != "" || f.lastPostClient != "client-1" || f.lastPostSecret != "cs-new" {
+			t.Fatal("expected replacement credentials only in the form")
+		}
+	}
 }
 
 func TestValidateRefreshAndProbeSucceed(t *testing.T) {
@@ -140,11 +227,15 @@ func TestValidateRefreshAndProbeSucceed(t *testing.T) {
 	if cred["auth"].(map[string]any)["expires_at"] == nil {
 		t.Fatal("expires_at not persisted from expires_in")
 	}
-	// No secret value reaches the validation body or the stored row.
+	wantNoOAuthFixtureValues(t, body)
+}
+
+func wantNoOAuthFixtureValues(t *testing.T, body map[string]any) {
+	t.Helper()
 	rendered := fmt.Sprint(body)
-	for _, secret := range []string{"at-original", "at-new", "rt-original", "rt-new", "cs-secret"} {
+	for _, secret := range []string{"at-original", "at-new", "rt-original", "rt-new", "cs-secret", "cs-new"} {
 		if strings.Contains(rendered, secret) {
-			t.Fatalf("validation echoed secret %q: %s", secret, rendered)
+			t.Fatal("OAuth response echoed a write-only value")
 		}
 	}
 }
