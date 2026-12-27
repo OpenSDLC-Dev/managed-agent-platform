@@ -212,8 +212,8 @@ const (
 )
 
 // parseResourceInputs is the deployment routes' resources[], on create and
-// update; parseSessionResourceInputs is session create's. Both are
-// parseResources, differing only in the words a refusal takes.
+// update. Session creation has its own repository URL normalization
+// and validation messages.
 func parseResourceInputs(obj map[string]json.RawMessage) ([]resourceInput, error) {
 	return parseResources(obj, resourceForDeployment)
 }
@@ -511,6 +511,12 @@ func parseRepoResource(obj map[string]json.RawMessage, f resourceFlavor, i int) 
 	rawURL, err := requiredString(obj, "url")
 	if err != nil {
 		return resourceInput{}, err
+	}
+	// Session creation accepts one literal trailing slash (2026-09-03,
+	// batch1 #80). Keep the deployment grammar and validate the rest
+	// before the URL can reach storage or a response.
+	if f == resourceForSession {
+		rawURL = strings.TrimSuffix(rawURL, "/")
 	}
 	repoName, err := parseGitHubRepoURL(rawURL)
 	if err != nil {

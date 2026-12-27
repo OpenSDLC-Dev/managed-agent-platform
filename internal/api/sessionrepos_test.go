@@ -368,12 +368,17 @@ func TestSessionRepoCreateValidation(t *testing.T) {
 		// reference's words)
 		"token above 8KiB": {repoBody(strings.Repeat("t", 8193), nil)},
 		// w-bad-url
-		"http scheme":     {repoBody("g", map[string]any{"url": "http://github.com/o/r"})},
-		"non-github host": {repoBody("g", map[string]any{"url": "https://gitlab.com/o/r"})},
-		"owner only":      {repoBody("g", map[string]any{"url": "https://github.com/onlyowner"})},
-		"garbage url":     {repoBody("g", map[string]any{"url": "not a url"})},
-		"fragment url":    {repoBody("g", map[string]any{"url": repoTestURL + "#frag"})},
-		"trailing slash":  {repoBody("g", map[string]any{"url": repoTestURL + "/"})},
+		"http scheme":            {repoBody("g", map[string]any{"url": "http://github.com/o/r"})},
+		"non-github host":        {repoBody("g", map[string]any{"url": "https://gitlab.com/o/r"})},
+		"owner only":             {repoBody("g", map[string]any{"url": "https://github.com/onlyowner"})},
+		"garbage url":            {repoBody("g", map[string]any{"url": "not a url"})},
+		"fragment url":           {repoBody("g", map[string]any{"url": repoTestURL + "#frag"})},
+		"double trailing slash":  {repoBody("g", map[string]any{"url": repoTestURL + "//"})},
+		"encoded trailing slash": {repoBody("g", map[string]any{"url": repoTestURL + "%2F"})},
+		"slash after query":      {repoBody("g", map[string]any{"url": repoTestURL + "?/"})},
+		"slash after fragment":   {repoBody("g", map[string]any{"url": repoTestURL + "#/"})},
+		"slash after empty name": {repoBody("g", map[string]any{"url": "https://github.com/example-org//"})},
+		"long sha":               {repoBody("g", map[string]any{"checkout": map[string]any{"type": "commit", "sha": sha + "a"}})},
 		// The derived default mount is /workspace/<repo-name>; a repo segment
 		// that would make it unclean, unstorable, or oversized must be
 		// refused at the URL grammar, not stored (verifier findings, 2026-08-07:
@@ -725,6 +730,8 @@ func TestDeploymentRepoResourceWording(t *testing.T) {
 		"absent token": {map[string]any{"type": "github_repository", "url": repoTestURL},
 			"resources.1.authorization_token: Field required"},
 		// 2026-09-05 batch3 `rec84.repo.bad-url`.
+		"trailing slash": {repoBody("g", map[string]any{"url": repoTestURL + "/"}),
+			"validate deployment resources: invalid GitHub repository URL: repo URL must be https://github.com/{owner}/{repo}"},
 		"bad url": {repoBody("g", map[string]any{"url": "not-a-url"}),
 			"validate deployment resources: invalid GitHub repository URL: repo URL must be https://github.com/{owner}/{repo}"},
 		"empty token": {repoBody("", nil), "authorization_token is required"},
@@ -806,5 +813,37 @@ func TestSessionRepoCreateWithoutCipher(t *testing.T) {
 		"resources": []any{map[string]any{"type": "file", "file_id": fileID}}})
 	if sess["id"] == nil {
 		t.Fatalf("file-only create failed on the cipher-less server: %v", sess)
+	}
+}
+
+// 2026-09-03 batch1 #80 accepted the trailing slash. Keep the local
+// .git spelling in the stored URL and drop it only for the default mount.
+func TestSessionRepoTrailingSlash(t *testing.T) {
+	s := newTestServer(t)
+	for name, suffix := range map[string]string{"plain": "", "git": ".git"} {
+		t.Run(name, func(t *testing.T) {
+			url := repoTestURL + suffix
+			session := createRepoSession(t, s, repoBody("write-only", map[string]any{"url": url + "/"}))
+			path := "/v1/sessions/" + session["id"].(string)
+			status, read := s.do(http.MethodGet, path, nil)
+			if status != http.StatusOK {
+				t.Fatalf("read session: %d", status)
+			}
+			status, list := s.do(http.MethodGet, path+"/resources", nil)
+			if status != http.StatusOK {
+				t.Fatalf("list mounts: %d", status)
+			}
+			for _, rows := range [][]map[string]any{resourcesOf(t, session), resourcesOf(t, read), listData(t, list)} {
+				if len(rows) != 1 {
+					t.Fatalf("got %d mounts, want one", len(rows))
+				}
+				r := rows[0]
+				wantRepoResourceFields(t, r)
+				wantNoFields(t, r, "authorization_token")
+				if r["url"] != url || r["mount_path"] != "/workspace/example-repo" {
+					t.Errorf("mount %v URL %v, want %s", r["mount_path"], r["url"], url)
+				}
+			}
+		})
 	}
 }
