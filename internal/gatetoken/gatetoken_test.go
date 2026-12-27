@@ -16,6 +16,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gatetoken"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 func TestMain(m *testing.M) {
@@ -433,37 +434,39 @@ func waitForABlockedBackend(t *testing.T, pool *pgxpool.Pool, result <-chan erro
 // original grant must belong to this active session with no live successor.
 func TestStateDistinguishesRetirementFromUncertainty(t *testing.T) {
 	pool := pgtest.NewPool(t)
-	ctx := t.Context()
+	ctx := workspace.WithID(t.Context(), workspace.Default)
 	sid, _ := pgtest.NewSession(t, pool, "cloud")
 	other, _ := pgtest.NewSession(t, pool, "cloud")
 	prior, next := gatetoken.Mint(), gatetoken.Mint()
-	check := func(label, sess, token string, want domain.GateTokenState, failed bool) {
+	check := func(bound context.Context, label, sess, token string, want domain.GateTokenState, failed bool) {
 		t.Helper()
-		current, err := gatetoken.State(ctx, pool, sess, token)
+		current, err := gatetoken.State(bound, pool, sess, token)
 		if current != want || (err != nil) != failed || (err != nil && strings.Contains(err.Error(), token)) {
 			t.Errorf("%s: state=%v failure=%t", label, current, err != nil)
 		}
 	}
-	check("pending", sid.String(), prior, domain.GateTokenUnpersisted, false)
+	check(ctx, "pending", sid.String(), prior, domain.GateTokenUnpersisted, false)
 	if err := gatetoken.Ensure(ctx, pool, sid.String(), prior); err != nil {
 		t.Fatal(err)
 	}
-	check("live", sid.String(), prior, domain.GateTokenActive, false)
-	check("other active credential", sid.String(), gatetoken.Mint(), domain.GateTokenUnknown, true)
-	check("wrong session", other.String(), prior, domain.GateTokenUnknown, true)
+	check(ctx, "live", sid.String(), prior, domain.GateTokenActive, false)
+	check(t.Context(), "unbound", sid.String(), prior, domain.GateTokenUnknown, true)
+	check(ctx, "other active credential", sid.String(), gatetoken.Mint(), domain.GateTokenUnknown, true)
+	check(ctx, "wrong session", other.String(), prior, domain.GateTokenUnknown, true)
 	if err := gatetoken.RevokeIfCurrent(ctx, pool, sid.String(), prior); err != nil {
 		t.Fatal(err)
 	}
-	check("retired", sid.String(), prior, domain.GateTokenRetired, false)
+	check(ctx, "retired", sid.String(), prior, domain.GateTokenRetired, false)
+	check(workspace.WithID(ctx, "another"), "foreign retired", sid.String(), prior, domain.GateTokenUnknown, true)
 	if err := gatetoken.Ensure(ctx, pool, sid.String(), next); err != nil {
 		t.Fatal(err)
 	}
-	check("superseded", sid.String(), prior, domain.GateTokenUnknown, true)
-	check("successor", sid.String(), next, domain.GateTokenActive, false)
+	check(ctx, "superseded", sid.String(), prior, domain.GateTokenUnknown, true)
+	check(ctx, "successor", sid.String(), next, domain.GateTokenActive, false)
 	if _, err := pool.Exec(ctx, `UPDATE sessions SET archived_at=clock_timestamp() WHERE id=$1`, sid); err != nil {
 		t.Fatal(err)
 	}
-	check("archived", sid.String(), next, domain.GateTokenUnknown, true)
+	check(ctx, "archived", sid.String(), next, domain.GateTokenUnknown, true)
 	// The Default workspace cannot be archived.
 	if _, err := pool.Exec(ctx, `
         INSERT INTO workspaces (id,public_id,name) VALUES ('research','wrkspc_00000000000000000000000002','Research');
@@ -478,9 +481,11 @@ func TestStateDistinguishesRetirementFromUncertainty(t *testing.T) {
 	if err := gatetoken.Ensure(ctx, pool, "sesn_research", token); err != nil {
 		t.Fatal(err)
 	}
-	check("active workspace", "sesn_research", token, domain.GateTokenActive, false)
+	check(ctx, "other workspace", "sesn_research", token, domain.GateTokenUnknown, true)
+	research := workspace.WithID(t.Context(), "research")
+	check(research, "active workspace", "sesn_research", token, domain.GateTokenActive, false)
 	if _, err := pool.Exec(ctx, `UPDATE workspaces SET archived_at=clock_timestamp() WHERE id='research'`); err != nil {
 		t.Fatal(err)
 	}
-	check("archived workspace", "sesn_research", token, domain.GateTokenUnknown, true)
+	check(research, "archived workspace", "sesn_research", token, domain.GateTokenUnknown, true)
 }

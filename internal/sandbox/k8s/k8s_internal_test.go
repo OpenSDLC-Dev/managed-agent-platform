@@ -2517,14 +2517,15 @@ func TestDestroySurfacesError(t *testing.T) {
 // mintRecorder records the mint-on-create and revoke-on-dismantle seams' calls
 // for the gated tests.
 type mintRecorder struct {
-	generated   int
-	persisted   []string // tokens handed to Persist
-	persistErr  error
-	retired     []string
-	retireErr   error
-	checkErr    error
-	unpersisted bool
-	revoked     []domain.ID // sessions handed to Revoke
+	generated    int
+	persisted    []string // tokens handed to Persist
+	persistErr   error
+	retired      []string
+	retireErr    error
+	checkErr     error
+	checkContext func(context.Context)
+	unpersisted  bool
+	revoked      []domain.ID // sessions handed to Revoke
 }
 
 func (m *mintRecorder) RevokeIfCurrent(_ context.Context, _ domain.ID, token string) error {
@@ -2532,7 +2533,10 @@ func (m *mintRecorder) RevokeIfCurrent(_ context.Context, _ domain.ID, token str
 	return m.retireErr
 }
 
-func (m *mintRecorder) GateTokenState(_ context.Context, _ domain.ID, token string) (domain.GateTokenState, error) {
+func (m *mintRecorder) GateTokenState(ctx context.Context, _ domain.ID, token string) (domain.GateTokenState, error) {
+	if m.checkContext != nil {
+		m.checkContext(ctx)
+	}
 	if m.checkErr != nil {
 		return domain.GateTokenUnknown, m.checkErr
 	}

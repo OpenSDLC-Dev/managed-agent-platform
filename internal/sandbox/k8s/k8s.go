@@ -205,7 +205,7 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 					// (The Docker twin rebuilds a stopped gate instead; a native
 					// sidecar never presents as stopped.) Reclaim checks readiness
 					// again and deletes only the unready version it observed.
-					return nil, errors.Join(err, p.reclaimUnready(existing, spec, history))
+					return nil, errors.Join(err, p.reclaimUnready(ctx, existing, spec, history))
 				}
 				return nil, err
 			}
@@ -306,7 +306,7 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 			// the wedged pod. reclaimUnready deletes only the exact pod we created
 			// and only while it is still not ready, so it cannot delete a
 			// same-named replacement or one another executor has since adopted.
-			return nil, errors.Join(err, p.reclaimUnready(created, spec, history))
+			return nil, errors.Join(err, p.reclaimUnready(ctx, created, spec, history))
 		}
 		return nil, err
 	}
@@ -724,18 +724,18 @@ func (p *Provider) checkLocalActivity(ctx context.Context, existing *corev1.Pod)
 // that has since crashed) — so a retry of the session is not poisoned by
 // re-adopting a wedged pod. It guards three ways against deleting the wrong
 // thing:
-//   - its own short, detached context, so a cancelled caller still triggers the
-//     cleanup rather than stranding the wedged pod;
+//   - a fresh timeout that preserves the caller's workspace even when the
+//     readiness wait ended in cancellation;
 //   - a re-Get that skips a name now holding a different pod (UID mismatch) or
 //     one that has since become ready (another executor may be using it);
 //   - UID and resource version preconditions on DELETE. Even the same pod
 //     can become ready after the final check, including during token retirement.
-func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, history refusalHistory) error {
+func (p *Provider) reclaimUnready(parent context.Context, initial *corev1.Pod, spec sandbox.Spec, history refusalHistory) error {
 	name, uid := initial.Name, initial.UID
 	if uid == "" {
 		return nil // no identity to guard the delete with; leave it for an operator
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), reclaimTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), reclaimTimeout)
 	defer cancel()
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
 	pod, err := pods.Get(ctx, name, metav1.GetOptions{})

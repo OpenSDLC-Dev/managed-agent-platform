@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun/uidguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 // The Gate can finish between two cleanup reads of a refused sandbox.
@@ -492,7 +494,7 @@ func TestReclaimRequiresAnObservedVersion(t *testing.T) {
 				}
 				return true, current, nil
 			})
-			if err := p.reclaimUnready(pod, spec, refusalHistory{}); err != nil {
+			if err := p.reclaimUnready(t.Context(), pod, spec, refusalHistory{}); err != nil {
 				t.Fatal(err)
 			}
 			if reads != missingAt || len(m.retired) != 0 {
@@ -529,7 +531,7 @@ func TestUngatedReclaimReturnsWhenDeletionIsAccepted(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	if err := p.reclaimUnready(instance, spec, refusalHistory{}); err != nil || !accepted {
+	if err := p.reclaimUnready(t.Context(), instance, spec, refusalHistory{}); err != nil || !accepted {
 		t.Fatalf("accepted=%t, cleanup=%v", accepted, err)
 	}
 }
@@ -550,14 +552,22 @@ func TestRetiredGateSurvivesLossOfReadiness(t *testing.T) {
 	if _, err := pods.Create(t.Context(), resource, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.reclaimUnready(resource, spec, refusalHistory{}); !errors.Is(err, sandbox.ErrGateShapeMismatch) {
+	ctx := workspace.WithID(t.Context(), "research")
+	m.checkContext = func(bound context.Context) {
+		if workspace.ID(bound) != "research" || bound.Err() != nil {
+			t.Fatal("gate check needs the original workspace and a live context")
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := p.reclaimUnready(canceled, resource, spec, refusalHistory{}); !errors.Is(err, sandbox.ErrGateShapeMismatch) {
 		t.Fatalf("cleanup: %v", err)
 	}
-	if got, err := p.Provision(t.Context(), spec); got != nil || !errors.Is(err, sandbox.ErrGateShapeMismatch) {
+	if got, err := p.Provision(ctx, spec); got != nil || !errors.Is(err, sandbox.ErrGateShapeMismatch) {
 		t.Fatalf("adoption: %v", err)
 	}
 	spec.Image = "different"
-	if got, err := p.Provision(t.Context(), spec); got != nil || !errors.Is(err, sandbox.ErrSpecMismatch) || errors.Is(err, sandbox.ErrGateShapeMismatch) {
+	if got, err := p.Provision(ctx, spec); got != nil || !errors.Is(err, sandbox.ErrSpecMismatch) || errors.Is(err, sandbox.ErrGateShapeMismatch) {
 		t.Fatalf("migration of incompatible workspace: %v", err)
 	}
 	if got, err := pods.Get(t.Context(), resource.Name, metav1.GetOptions{}); err != nil || got.UID != resource.UID || len(m.retired) != 1 || m.generated != 0 {
