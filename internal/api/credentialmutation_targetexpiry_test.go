@@ -192,10 +192,12 @@ func waitCredentialTargetRowExpiry(t *testing.T, ctx context.Context, observer *
 		var pid int
 		var started, at time.Time
 		var matchesExpiry bool
+		// The pending transaction lock and its blocker persist even when
+		// pg_stat_activity briefly reports no wait event.
 		err := observer.QueryRow(ctx, `SELECT a.pid,a.xact_start,clock_timestamp(),
 			EXISTS (SELECT 1 FROM api_keys WHERE id=$3 AND expires_at IS NOT DISTINCT FROM $4::timestamptz)
 			FROM pg_stat_activity a
-			WHERE a.datname=current_database() AND a.state='active' AND a.wait_event_type='Lock'
+			WHERE a.datname=current_database() AND a.state='active'
 			AND a.query ILIKE '%FROM api_keys%FOR UPDATE%'
 			AND $1::integer=ANY(pg_blocking_pids(a.pid)) AND ($2::integer=0 OR a.pid=$2)
 			AND EXISTS (SELECT 1 FROM pg_locks waiting JOIN pg_locks held

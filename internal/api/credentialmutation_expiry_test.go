@@ -250,10 +250,12 @@ func waitCredentialTargetExpiry(t *testing.T, ctx context.Context, observer *pgx
 		var pid int
 		var started, at time.Time
 		var matchesExpiry bool
+		// The pending relation lock and its blocker persist even when
+		// pg_stat_activity briefly reports no wait event.
 		err := observer.QueryRow(ctx, `SELECT a.pid,a.xact_start,clock_timestamp(),
 			($3::text='' OR EXISTS (SELECT 1 FROM api_keys WHERE id=$3 AND expires_at IS NOT DISTINCT FROM $4::timestamptz))
 			FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid
-			WHERE a.datname=current_database() AND a.state='active' AND a.wait_event_type='Lock'
+			WHERE a.datname=current_database() AND a.state='active'
 			AND a.query='LOCK TABLE principals IN SHARE ROW EXCLUSIVE MODE'
 			AND l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
 			AND l.relation='principals'::regclass AND l.mode='ShareRowExclusiveLock' AND NOT l.granted
