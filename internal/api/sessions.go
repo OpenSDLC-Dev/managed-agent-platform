@@ -26,11 +26,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// sessionAgentJSON is the resolved-agent snapshot embedded in a session
-// (BetaManagedAgentsSessionAgent) — the domain wire shape, stored verbatim in
-// sessions.resolved_agent. Rendering it is a passthrough except for tools[]
-// — its own and each multiagent member's — whose toolset configuration
-// renderSession resolves for the echo.
 type sessionAgentJSON = domain.ResolvedAgent
 
 type statsJSON struct {
