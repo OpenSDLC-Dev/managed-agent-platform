@@ -70,12 +70,17 @@ func blocksOf(t *testing.T, res map[string]any) []map[string]any {
 	return out
 }
 
-// TestMCPCallIsAnsweredWithItsOutput is the driver's second job, and the one the
-// session waits on: an unanswered agent.mcp_tool_use is dialled, called, and
-// answered with an agent.mcp_tool_result carrying the server's own blocks.
+// The self-hosted fixture has no worker. The event following the call in
+// 2026-09-24-mcp-sse-selfhosted/api-operations.json [7] carries the same
+// result fields as the Cloud success in [13].
 func TestMCPCallIsAnsweredWithItsOutput(t *testing.T) {
+	t.Run("cloud", func(t *testing.T) { checkMCPAnswer(t, mcpHarness(t)) })
+	t.Run("self_hosted", func(t *testing.T) { checkMCPAnswer(t, selfHostedMCPHarness(t)) })
+}
+
+func checkMCPAnswer(t *testing.T, h *harness) {
+	t.Helper()
 	url := mcptest.Server(t, mcptest.Tool{Name: "search", Result: "the answer"})
-	h := mcpHarness(t)
 	h.declareListedMCPServers(t, [2]string{"docs", url})
 	useID := h.appendMCPToolUse(t, "docs", "search", `{"q":"x"}`)
 	h.enqueueMCP(t)
@@ -89,12 +94,18 @@ func TestMCPCallIsAnsweredWithItsOutput(t *testing.T) {
 	if results[0]["mcp_tool_use_id"] != useID {
 		t.Errorf("mcp_tool_use_id = %v, want %s", results[0]["mcp_tool_use_id"], useID)
 	}
-	if results[0]["is_error"] == true {
-		t.Errorf("is_error = true, want the call to have succeeded: %v", results[0])
+	if results[0]["is_error"] != false {
+		t.Errorf("want an explicit is_error=false in %v", results[0])
 	}
 	blocks := blocksOf(t, results[0])
 	if len(blocks) != 1 || blocks[0]["type"] != "text" || blocks[0]["text"] != "the answer" {
 		t.Errorf("content = %v, want the server's text block", blocks)
+	}
+	if n := h.liveOf(t, queue.ToolExec); n != 0 {
+		t.Errorf("live tool_exec = %d, want no sandbox work", n)
+	}
+	if n := h.liveOf(t, queue.ModelTurn); n != 1 {
+		t.Errorf("live model_turn = %d, want one continuation", n)
 	}
 }
 

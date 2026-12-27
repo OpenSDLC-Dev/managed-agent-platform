@@ -430,12 +430,7 @@ func TestASelfHostedEnvironmentNamingAPolicyIsHeldToIt(t *testing.T) {
 // write — carries no networking block, and nothing is applied to it.
 func TestASelfHostedEnvironmentWithNoPolicyIsStillUnconstrained(t *testing.T) {
 	url := mcptest.Server(t, mcptest.Tool{Name: "ok_tool"})
-	h := mcpHarness(t)
-	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE environments SET kind = 'self_hosted', config = '{"type":"self_hosted"}'::jsonb WHERE id = $1`,
-		h.envID.String()); err != nil {
-		t.Fatalf("write the config: %v", err)
-	}
+	h := selfHostedMCPHarness(t)
 	h.declareMCPServers(t, [2]string{"github", url})
 	h.enqueueMCP(t)
 
