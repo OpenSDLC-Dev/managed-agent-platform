@@ -125,6 +125,7 @@ test: ripgrep
 # require Docker, Postgres, or a Kubernetes cluster. Not a substitute for
 # `make verify` — run this while iterating, then `make verify` before pushing.
 test-fast:
+	go test $(HARNESS_GO_TEST_FLAGS) -count=1 internal/api/scopematrix_test.go
 	@set -euo pipefail; \
 	pkgs="$$(go list -f '{{.ImportPath}} {{.Imports}} {{.TestImports}} {{.XTestImports}}' ./... \
 		| grep -vE 'pgtest|dockertest|sandboxtest|sandbox/docker|sandbox/k8s|blobtest|secretstest|gcstest|cmd/gate|acceptance|evals|internal/toolset' \
