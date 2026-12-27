@@ -1839,6 +1839,19 @@ jobs:
             err=$("${reader[@]}" get --raw "$path" 2>&1) && exit 1
             grep -qi forbidden <<<"$err"
           done
+      # The acceptance test waits two minutes. A failed pull would
+      # leave the work leased for five. Retry only the image download.
+      - name: prepare the sandbox image for acceptance
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          image=debian:stable-slim
+          docker image inspect "$image" >/dev/null 2>&1 && exit 0
+          for delay in 2 4; do
+            docker pull --quiet "$image" && exit 0
+            sleep "$delay"
+          done
+          docker pull --quiet "$image"
       # Both steps live in the Makefile — the single executable source of the
       # gate (denominator exclusions and the exact-percentage awk documented
       # there); the verifier runs the same targets via `make verify`.
