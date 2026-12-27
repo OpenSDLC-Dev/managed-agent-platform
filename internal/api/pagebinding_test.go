@@ -251,6 +251,10 @@ func TestPageTokensBindToTheirList(t *testing.T) {
 		for _, target := range []string{"memories", "memoryStores"} {
 			checkRefusal(t, target, query("k3|other|agents|n|t|1|agent_other"), invalidToken, pageHeaders{})
 		}
+		agentID := lists["agentVersions"][0].first["id"].(string)
+		checkRefusal(t, "agentVersions", query("k3|default|agent_versions|p|v|3|42|"+agentID), invalidCursor, pageHeaders{})
+		checkRefusal(t, "agentVersions", query("k3|default|agent_versions|n|v|3|nan|"+agentID), invalidCursor, recorded("agentVersions"))
+		checkRefusal(t, "agentVersions", query("k3|default|agent_versions|n|v|2147483648"), invalidCursor, recorded("agentVersions"))
 		checkRefusal(t, "memories", query("k3|default|memories|n|v|1"), mismatch, pageHeaders{})
 		checkRefusal(t, "memories", query("k3|default|memories|p|t|1|memory_x"), mismatch, pageHeaders{})
 		checkRefusal(t, "sessions", "page="+url.QueryEscape(lists["events"][0].token), otherEndpoint, pageHeaders{})

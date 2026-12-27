@@ -52,6 +52,14 @@ When upgrading or rolling back across migration 0084, stop accepting manual depl
 
 Migration 0090 keeps existing checkpoints readable. After a session publishes its first versioned object, the database rejects any attempt to switch back to a reusable key. The old reaper leaves the sandbox intact. Keep an upgraded executor available for capture during rollout and rollback. Finish the rollout to protect against disconnected replicas. Session deletion queues the versioned object even from an older control plane. If a recovered Pod has a retired Gate, configure working checkpoint storage before retrying. Without it, the executor preserves the Pod and refuses to run sandbox tools. [Upgrade test](../internal/store/checkpoint_upgrade_test.go) · [handoff test](../internal/executor/checkpoint_fence_test.go)
 
+Before any upgraded service opens the database for migration 0092, pause Agent creation and updates through the API and Console. Drain in-flight writes and pause Dream starts until the migration commits. Draining traffic and stopping all old control planes before the upgrade also stops their Dream runners.
+
+The index build on `agent_versions` allows reads but blocks writes. An update waiting to write a version can hold the Agent row lock, delaying deployment creation or causing reassignment to time out. A Dream can spend a start attempt waiting to write its internal Agent. The two-second migration timeout limits lock acquisition only.
+
+When upgrading or rolling back across the Agent version cursor change, pause `GET /v1/agents/{id}/versions` and its Console proxy. Drain in-flight requests and switch all API replicas together. Resume these routes only after every serving replica runs the target version. A rolling update can otherwise send successive pages to different versions.
+
+New replicas accept older cursors. Older replicas return 400 for new cursors even on the same Agent. Check the SDK iterator error or CLI exit status before using the results. After a rollback, discard partial output and restart from the first page without `page`. This loses any cross-Agent time cutoff, so recheck the selected versions.
+
 ## Wire-compatibility model
 
 The public API follows the Managed Agents wire contract. Interpret request fields and protocol features independently of SDK and CLI release strings. Prefer a shared response that preserves existing fields when clients add new ones. [Reference sources and client matrix](./REFERENCE_PROJECTS.md) · [Protocol differences](./DIVERGENCES.md)

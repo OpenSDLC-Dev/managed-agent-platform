@@ -191,8 +191,8 @@ func (s *server) createAgent(r *http.Request) (any, error) {
 // The handler passes the id it just minted and internal=false. The dream runner
 // passes its fixed id, internal=true and the request body of plan 41 §4.3, so
 // its hidden agent is normalized by the handler's own code and no plan text has
-// to spell out a stored row (§4.2 step 3). Both inserts are ON CONFLICT DO
-// NOTHING for that caller: the first dream on a fresh platform writes the rows
+// to spell out a stored row (§4.2 step 3). An existing ID leaves both rows
+// unchanged for that caller: the first dream on a fresh platform writes the rows
 // and every later one finds them. inserted is false when the id already
 // existed, and the rows are then whatever the first writer left.
 func (s *server) insertAgentInTx(ctx context.Context, tx pgx.Tx, body json.RawMessage,
@@ -246,17 +246,19 @@ func (s *server) insertAgentInTx(ctx context.Context, tx pgx.Tx, body json.RawMe
 		return false, err
 	}
 
+	// A cross-agent cursor uses the snapshot time. Stamp it after
+	// the roster locks, once for both the Agent and its first version.
 	tag, err := tx.Exec(ctx,
-		`INSERT INTO agents (workspace_id, id, name, version, spec, metadata, internal)
-		 VALUES ($6, $1, $2, 1, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		`WITH inserted AS (
+			INSERT INTO agents (workspace_id, id, name, version, spec, metadata, internal, created_at, updated_at)
+			VALUES ($6, $1, $2, 1, $3, $4, $5, statement_timestamp(), statement_timestamp())
+			ON CONFLICT DO NOTHING
+			RETURNING id, version, name, spec, created_at
+		 )
+		 INSERT INTO agent_versions (agent_id, version, name, spec, created_at)
+		 SELECT id, version, name, spec, created_at FROM inserted`,
 		id, name, specJSON, metadata, internal, workspace.ID(ctx))
 	if err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO agent_versions (agent_id, version, name, spec) VALUES ($1, 1, $2, $3)
-		 ON CONFLICT DO NOTHING`,
-		id, name, specJSON); err != nil {
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
@@ -498,15 +500,18 @@ func (s *server) updateAgent(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The transaction can predate a lock wait. Return the same write
+	// time on this response, version reads and cross-agent cursors.
 	if err := tx.QueryRow(ctx,
-		`UPDATE agents SET name = $2, version = $3, spec = $4, metadata = $5, updated_at = now()
-		 WHERE agents.workspace_id = $6 AND id = $1 RETURNING updated_at`,
+		`WITH changed AS (
+			UPDATE agents SET name = $2, version = $3, spec = $4, metadata = $5, updated_at = clock_timestamp()
+			WHERE agents.workspace_id = $6 AND id = $1
+			RETURNING id, version, name, spec, updated_at
+		 )
+		 INSERT INTO agent_versions (agent_id, version, name, spec, created_at)
+		 SELECT id, version, name, spec, updated_at FROM changed
+		 RETURNING created_at`,
 		id, name, newVersion, newSpecJSON, metadata, workspace.ID(ctx)).Scan(&updatedAt); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO agent_versions (agent_id, version, name, spec) VALUES ($1, $2, $3, $4)`,
-		id, newVersion, name, newSpecJSON); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -614,7 +619,11 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 	if err := checkAgentPathID(id); err != nil {
 		return nil, err
 	}
-	page, err := parsePage(workspace.ID(r.Context()), r.URL.Query())
+	q, err := queryValues(r)
+	if err != nil {
+		return nil, err
+	}
+	page, err := parsePage(workspace.ID(ctx), q)
 	if err != nil {
 		return nil, pageParseError(err)
 	}
@@ -640,13 +649,26 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 
 	query := `SELECT version, name, spec, created_at FROM agent_versions WHERE agent_id = $1`
 	args := []any{id}
+	var before time.Time
 	if page.cur != nil {
-		// Version lists paginate on the version number itself.
 		if page.cur.list != cursorAgentVersions || !page.cur.versioned || page.cur.dir != dirNext {
 			return nil, foreignCursorError(cursorAgentVersions, page.cur, "invalid page cursor")
 		}
-		args = append(args, page.cur.version)
-		query += fmt.Sprintf(` AND version < $%d`, len(args))
+		// Versions are local to an agent. Across agents only the snapshot
+		// time transfers. Never use the cursor's source to fetch rows.
+		if page.cur.id != "" && page.cur.id != id {
+			before = page.cur.t
+		} else {
+			args = append(args, page.cur.version)
+			query += ` AND version < $2`
+			before = page.cur.versionBefore
+		}
+		// Historical timestamps can be out of version order after lock
+		// waits. Preserve the selection across every page of this walk.
+		if !before.IsZero() {
+			args = append(args, before)
+			query += fmt.Sprintf(` AND created_at < $%d`, len(args))
+		}
 	}
 	args = append(args, page.limit+1)
 	query += fmt.Sprintf(` ORDER BY version DESC LIMIT $%d`, len(args))
@@ -659,6 +681,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 
 	var data []any
 	var lastVersion int64
+	var lastTime time.Time
 	fetched := 0
 	for rows.Next() {
 		fetched++
@@ -679,7 +702,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 			return nil, err
 		}
 		data = append(data, renderAgent(id, name, version, spec, metadata, createdAt, vAt, archivedAt))
-		lastVersion = version
+		lastVersion, lastTime = version, vAt
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -689,7 +712,7 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 		out.Data = []any{}
 	}
 	if fetched > page.limit {
-		c := encodeVersionCursor(page.space, lastVersion)
+		c := encodeVersionCursor(page.space, id, lastVersion, lastTime, before)
 		out.NextPage = &c
 	}
 	return out, nil
@@ -800,12 +823,12 @@ func (s *server) archiveAgent(r *http.Request) (any, error) {
 		specJSON, metaJSON   []byte
 		createdAt, updatedAt time.Time
 	)
-	// Idempotent: the first archive stamps archived_at; later calls change
-	// nothing (all SET expressions read the pre-update row).
+	// An earlier update can finish while this transaction waits for the agent.
+	// Stamp both fields in this statement and keep the first archive time.
 	err = tx.QueryRow(ctx,
 		`UPDATE agents SET
-		   updated_at  = CASE WHEN archived_at IS NULL THEN now() ELSE updated_at END,
-		   archived_at = COALESCE(archived_at, now())
+		   updated_at  = CASE WHEN archived_at IS NULL THEN statement_timestamp() ELSE updated_at END,
+		   archived_at = COALESCE(archived_at, statement_timestamp())
 		 WHERE agents.workspace_id = $2 AND id = $1
 		 RETURNING name, version, spec, metadata, created_at, updated_at, archived_at`, id, workspace.ID(ctx)).
 		Scan(&name, &version, &specJSON, &metaJSON, &createdAt, &updatedAt, &archivedAt)
