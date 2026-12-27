@@ -1220,6 +1220,44 @@ func TestEnvironmentDeleteRefusesASelfHostedQueueUnlessForced(t *testing.T) {
 	}
 }
 
+func TestEnvironmentDeleteQueueBeforeDeployment(t *testing.T) {
+	s := newTestServer(t)
+	envID, sessionID, _ := selfHostedWorker(t, s, "queue-and-deployment")
+	deploymentID := createDeployment(t, s, deploymentBody(member(t, s, "scheduled"), envID))["id"].(string)
+	enqueueOn(t, s, envID, sessionID)
+	path := "/v1/environments/" + envID
+
+	check := func() {
+		t.Helper()
+		status, body := s.do(http.MethodDelete, path, nil)
+		wantErr(t, status, body, http.StatusConflict, "invalid_request_error")
+		if msg := body["error"].(map[string]any)["message"].(string); !strings.Contains(msg, "work in the queue") {
+			t.Errorf("expected the queue refusal first, got %q", msg)
+		}
+
+		status, body = s.do(http.MethodDelete, path+"?force=true", nil)
+		wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
+		msg := body["error"].(map[string]any)["message"].(string)
+		if !strings.Contains(msg, deploymentID) || !strings.Contains(msg, "1 session") {
+			t.Errorf("forced delete should identify both references, got %q", msg)
+		}
+		var queued int
+		err := s.pool.QueryRow(t.Context(),
+			`SELECT count(*) FROM work_items WHERE environment_id=$1 AND session_id=$2 AND kind='tool_exec' AND state='queued'`,
+			envID, sessionID).Scan(&queued)
+		if err != nil || queued != 1 {
+			t.Fatalf("queued work after refused deletes: %d, err %v", queued, err)
+		}
+	}
+
+	check()
+	status, res := s.do(http.MethodPost, "/v1/deployments/"+deploymentID+"/archive", nil)
+	if status != http.StatusOK || res["archived_at"] == nil {
+		t.Fatalf("archive deployment: %d %v", status, res)
+	}
+	check()
+}
+
 // The refusal reaches exactly what the reference's sentence names, and each of
 // the three predicates that decide it gets its own arm — a narrowed one would
 // otherwise pass on the case above, which enqueues a queued tool_exec on a

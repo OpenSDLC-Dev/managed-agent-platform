@@ -42,6 +42,7 @@ func renderAgent(id, name string, version int64, spec agentSpec, metadata map[st
 	// than at write, so the store keeps the client's own bytes — see
 	// toolset.Materialize.
 	spec.Tools = toolset.MaterializeTools(spec.Tools)
+	spec.Model = renderAgentModel(spec.Model)
 	if metadata == nil {
 		metadata = map[string]string{}
 	}

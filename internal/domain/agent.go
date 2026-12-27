@@ -191,10 +191,8 @@ type Agent struct {
 
 // ResolvedAgent is the agent config actually applied to a session, after any
 // per-session overrides (BetaManagedAgentsSessionAgent). ID/Version still
-// reference the base agent. Stored verbatim in sessions.resolved_agent;
-// rendering is a passthrough except for the toolset configuration inside
-// tools[] — the agent's own and each multiagent member's — which the API
-// resolves for the echo.
+// reference the base agent. The API applies response defaults without
+// changing the execution snapshot in sessions.resolved_agent.
 type ResolvedAgent struct {
 	Type    string `json:"type"` // "agent"
 	ID      ID     `json:"id"`

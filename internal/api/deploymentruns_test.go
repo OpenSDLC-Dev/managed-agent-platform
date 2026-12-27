@@ -132,6 +132,40 @@ func TestDeploymentRunCreatesASessionAndRendersTheRun(t *testing.T) {
 	wantErr(t, status, res, http.StatusNotFound, "not_found_error")
 }
 
+// A deployment pins the coordinator. Its roster already pins the member's version.
+func TestDeploymentRunKeepsPinnedMemberAfterArchive(t *testing.T) {
+	s := newTestServer(t)
+	worker := member(t, s, "worker")
+	coordinator := createAgent(t, s, map[string]any{
+		"name": "coordinator", "model": "m",
+		"multiagent": map[string]any{"type": "coordinator", "agents": []any{worker}},
+	})["id"].(string)
+	envID := createEnvironment(t, s, map[string]any{"name": "env"})["id"].(string)
+	id := createDeployment(t, s, deploymentBody(coordinator, envID))["id"].(string)
+
+	path := "/v1/agents/" + worker
+	if status, updated := s.do(http.MethodPost, path, map[string]any{"system": "new instructions"}); status != http.StatusOK || updated["version"] != float64(2) {
+		t.Fatalf("update member: %d %v", status, updated)
+	}
+	if status, archived := s.do(http.MethodPost, path+"/archive", nil); status != http.StatusOK || archived["archived_at"] == nil {
+		t.Fatalf("archive member: %d %v", status, archived)
+	}
+	run := runDeployment(t, s, id)
+	sid, _ := run["session_id"].(string)
+	if run["error"] != nil || sid == "" {
+		t.Fatalf("run after member archive: %v", run)
+	}
+	status, session := s.do(http.MethodGet, "/v1/sessions/"+sid, nil)
+	agent, _ := session["agent"].(map[string]any)
+	if status != http.StatusOK || session["deployment_id"] != id || agent["id"] != coordinator {
+		t.Fatalf("read session: %d, deployment %v, agent %v", status, session["deployment_id"], agent)
+	}
+	roster := rosterOf(t, agent)
+	if len(roster) != 1 || roster[0]["id"] != worker || roster[0]["version"] != float64(1) || roster[0]["system"] != "worker system" {
+		t.Errorf("session roster = %v, want the original member definition", roster)
+	}
+}
+
 // Archive is terminal for /run (400, §8.1 entry 11); pause is explicitly not
 // ("manual runs through the run endpoint are still allowed while paused").
 func TestDeploymentRunArchivedRefusesAndPausedAllows(t *testing.T) {

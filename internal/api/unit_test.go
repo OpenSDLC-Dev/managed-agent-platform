@@ -445,3 +445,20 @@ func TestWebFetchPublicUsageForOldSessionsAndEvents(t *testing.T) {
 		t.Errorf("non-usage event: %s, %v", wire, err)
 	}
 }
+
+func TestMaterializeAgentModel(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`"example"`, `{"id":"example","speed":"standard"}`},
+		{`{"id":"example","extra":9007199254740993}`, `{"extra":9007199254740993,"id":"example","speed":"standard"}`},
+		{`{"id":"example","speed":"fast"}`, `{"id":"example","speed":"fast"}`},
+		{`{"extra":"value"}`, `{"extra":"value"}`},
+		{`null`, `null`},
+		{`17`, `17`},
+	} {
+		agent := map[string]json.RawMessage{"model": json.RawMessage(tc.input)}
+		materializeAgentModel(agent)
+		if string(agent["model"]) != tc.want {
+			t.Errorf("model %s rendered as %s, want %s", tc.input, agent["model"], tc.want)
+		}
+	}
+}

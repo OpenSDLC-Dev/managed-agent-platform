@@ -138,6 +138,33 @@ func TestImagePackages(t *testing.T) {
 	}
 }
 
+func TestPackageImageNPMAliases(t *testing.T) {
+	aliases := []string{
+		"alias@npm:target@^1.0", "@scope/pkg@npm:other@latest",
+		"@owner/registry@npm:@other/alias@*", "foo@npm:@scope/pkg",
+		"alias.v2@npm:target@>=1 <2", "lib@NPM:other@1.0.0-rc.1+build",
+	}
+	if got, ok := imagePackages(map[string][]string{"npm": aliases}); !ok || !reflect.DeepEqual(got["npm"], aliases) {
+		t.Error("registry aliases must keep their names, selectors and order")
+	}
+	for _, other := range []string{
+		"alias@npm:owner/repo", "alias@npm:owner/repo#main", "alias@npm:gist:abc",
+		"alias@npm:git@example.org:repo", "@org/lib@npm:git+ssh://example.org/pkg",
+		"alias@npm:target@https://example.org/pkg.tgz", "alias@npm:target@owner/repo",
+		"alias@npm:file:relative", "alias@npm:../target", "alias@npm:archive.tgz",
+		"alias@npm:target@bundle.tar.gz", "bundle.tar@npm:target",
+		"alias@npm:nested@npm:target", "alias@npm:target#main", "alias@npm:target?key=value",
+		"person@example.org:repo", "https://user@npm:secret@example.org/pkg",
+	} {
+		if _, ok := imagePackages(map[string][]string{"npm": {aliases[0], other}}); ok {
+			t.Errorf("unexpected alias eligibility for %q", other)
+		}
+	}
+	if _, ok := imagePackages(map[string][]string{"pip": {aliases[0]}}); ok {
+		t.Fatal("alias syntax must be specific to npm")
+	}
+}
+
 func TestPackageImageKey(t *testing.T) {
 	id := domain.NewID(domain.PrefixEnvironment)
 	cfg := domain.EnvironmentConfig{
@@ -232,6 +259,7 @@ func TestPackageImageQualifiedPackages(t *testing.T) {
 	h, sb := packageImageHarnessWith(t, map[string][]string{
 		"apt": {"git:arm64=1:2.39.0", "ssh:amd64"},
 		"gem": {"http:5.2.0", "git:~> 2.2"},
+		"npm": {"@scope/pkg@npm:other@latest", "foo@npm:@scope/pkg"},
 	})
 	h.suspend(t, writeUse("first.txt", "saved"))
 	h.stepOnce(t)
