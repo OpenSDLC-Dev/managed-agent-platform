@@ -281,6 +281,7 @@ func TestOpenMigratesFreshDatabase(t *testing.T) {
 		"skills", "skill_versions", "files", "vaults", "vault_credentials",
 		"session_gate_tokens", "principals", "mcp_catalogs", "session_threads",
 		"session_package_images",
+		"session_package_image_intents",
 	} {
 		if !slices.Contains(tables, want) {
 			t.Errorf("table %q missing after migration; have %v", want, tables)

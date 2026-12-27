@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -85,9 +87,9 @@ func TestPackageSetupBoundToClaim(t *testing.T) {
 
 func TestImagePackages(t *testing.T) {
 	all := map[string][]string{
-		"apt":   {"jq:amd64", "less", "jq:amd64", "git:arm64", "libmetadata:amd64", "ssh:amd64", "git:arm64=1:2.39.0", "http:arm64=2:3.4-1"},
+		"apt":   {"jq:amd64", "less", "jq:amd64", "git:arm64", "libmetadata:amd64", "ssh:amd64", "gist:arm64", "git:arm64=1:2.39.0", "http:arm64=2:3.4-1"},
 		"cargo": {"ripgrep"},
-		"gem":   {"rails:7.0", "git:2.2.0", "metadata:1.0.0", "http:5.2.0", "git:~> 2.2", "ssh:>=1.2.0-beta"},
+		"gem":   {"rails:7.0", "git:2.2.0", "gist:1.0", "metadata:1.0.0", "http:5.2.0", "git:~> 2.2", "ssh:>=1.2.0-beta"},
 		"go":    {"example.org/cli@latest"},
 		"npm":   {"@example/pkg@1.0.0"},
 		"pip":   {"requests==2.32.0"},
@@ -111,6 +113,11 @@ func TestImagePackages(t *testing.T) {
 		"ssh":               {"npm": {"git@example.org:pkg"}},
 		"opaque":            {"npm": {"pkg@DATA:application/gzip;base64,AA=="}},
 		"repository":        {"npm": {"lib@github:org/repo"}},
+		"gist":              {"npm": {"gist:0123456789abcdef0123456789abcdef"}},
+		"github shorthand":  {"npm": {"owner/repo"}},
+		"named shorthand":   {"npm": {"lib@owner/repo"}},
+		"scoped shorthand":  {"npm": {"@owner/lib@org/repo#tag"}},
+		"named gist":        {"npm": {"lib@gist:0123456789abcdef0123456789abcdef"}},
 		"git source":        {"npm": {"git:arm64"}},
 		"qualified URL":     {"gem": {"git://example.org/repo"}},
 		"nested scheme":     {"pip": {"lib @ git+ssh:user@example.org:repo"}},
@@ -177,10 +184,12 @@ func TestPackageImageKey(t *testing.T) {
 
 type packageImageSandbox struct {
 	*fakeSandbox
-	image string
+	image  string
+	intent string
 }
 
-func (s *packageImageSandbox) Image() string { return s.image }
+func (s *packageImageSandbox) PackageImageIntent() string { return s.intent }
+func (s *packageImageSandbox) Image() string              { return s.image }
 
 func packageImageHarness(t *testing.T) (*harness, *packageImageSandbox) {
 	t.Helper()
@@ -205,8 +214,13 @@ func packageImageHarnessWith(t *testing.T, packages map[string][]string) (*harne
 	}
 	h.prov.provisionHook = func(spec sandbox.Spec) (sandbox.Sandbox, error) {
 		if sb.image == "" {
+			labels := map[string]string{}
+			if err := spec.LabelPackageImage(t.Context(), labels); err != nil {
+				return nil, err
+			}
+			sb.intent = labels[sandbox.PackageImageLabel]
 			sb.image = spec.CreationImage()
-		} else if !spec.AcceptsImage(sb.image, sb.InstanceID()) {
+		} else if !spec.CanAdoptImage(sb.image, sb.InstanceID(), sb.intent) {
 			return nil, sandbox.ErrSpecMismatch
 		}
 		return sb, nil
@@ -332,5 +346,151 @@ func TestPackageImageHarvest(t *testing.T) {
 	h.stepOnce(t)
 	if sb.image != preparedImage || probes(sb.fakeSandbox) != 0 || len(installCmds(sb.fakeSandbox)) != 0 {
 		t.Fatal("harvest lost its environment or ran the installer")
+	}
+}
+
+func provisionPackageImage(t *testing.T, h *harness, pkg string) error {
+	t.Helper()
+	cfg := domain.EnvironmentConfig{
+		Type:       domain.EnvCloud,
+		Networking: domain.Networking{Type: domain.NetLimited, AllowPackageManagers: true},
+		Packages:   map[string][]string{"apt": {pkg}},
+	}
+	_, err := h.exec.provisionSandbox(fixtureWorkspace(t.Context()), h.sid, sessionRun{
+		envID: h.envID, envConfig: cfg, networking: cfg.Networking, packages: cfg.Packages,
+	}, func() {})
+	return err
+}
+
+func TestPackageImageInterruptedBinding(t *testing.T) {
+	for _, fault := range []string{"lost reply", "failed binding"} {
+		for _, change := range []string{"withdraw", "replace", "packages"} {
+			t.Run(fault+"/"+change, func(t *testing.T) {
+				h, sb := packageImageHarness(t)
+				create := h.prov.provisionHook
+				if fault == "lost reply" {
+					h.prov.provisionHook = func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+						if _, err := create(spec); err != nil {
+							return nil, err
+						}
+						return nil, context.Canceled
+					}
+				} else if _, err := h.pool.Exec(t.Context(), `ALTER TABLE session_package_images ADD CONSTRAINT test_no_bind CHECK(instance_id IS NULL)`); err != nil {
+					t.Fatal(err)
+				}
+				err := provisionPackageImage(t, h, "jq")
+				if err == nil || sb.image != preparedImage || len(installCmds(sb.fakeSandbox)) != 0 {
+					t.Fatalf("expected interruption after create, image=%q err=%v", sb.image, err)
+				}
+				if fault == "lost reply" {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatal(err)
+					}
+					h.prov.provisionHook = create
+				} else if _, err := h.pool.Exec(t.Context(), `ALTER TABLE session_package_images DROP CONSTRAINT test_no_bind`); err != nil {
+					t.Fatal(err)
+				}
+				mappings := PackageImages{}
+				pkg := "jq"
+				switch change {
+				case "replace":
+					mappings = h.exec.cfg.PackageImages
+					for key := range mappings.byKey {
+						mappings.byKey[key] = "registry.example.org/rebuild@sha256:" + strings.Repeat("c", 64)
+					}
+				case "packages":
+					pkg = "less"
+				}
+				h.exec = New(h.pool, h.log, h.queue, h.prov, h.blobs, h.cipher, Config{Image: packageBaseImage, PackageImages: mappings})
+				if err := provisionPackageImage(t, h, pkg); err != nil {
+					t.Fatal(err)
+				}
+				if err := provisionPackageImage(t, h, "jq"); err != nil {
+					t.Fatal(err)
+				}
+				cmds := installCmds(sb.fakeSandbox)
+				if change == "packages" {
+					if len(cmds) != 2 || !strings.Contains(cmds[0], "less") || !strings.Contains(cmds[1], "jq") {
+						t.Fatalf("expected both installs: %q", cmds)
+					}
+				} else if len(cmds) != 0 {
+					t.Fatalf("reinstalled after restart: %q", cmds)
+				}
+				h.exec.cfg.PackageImages = PackageImages{}
+				sb.instance = "replacement"
+				if err := provisionPackageImage(t, h, "jq"); !errors.Is(err, sandbox.ErrSpecMismatch) {
+					t.Fatalf("retired image accepted on another instance: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestPackageImageIntent(t *testing.T) {
+	t.Run("selection failure precedes creation", func(t *testing.T) {
+		h, sb := packageImageHarness(t)
+		if _, err := h.pool.Exec(t.Context(), `ALTER TABLE session_package_image_intents ADD CONSTRAINT test_no_intent CHECK(false)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := provisionPackageImage(t, h, "jq"); err == nil || !strings.Contains(err.Error(), "test_no_intent") || sb.image != "" {
+			t.Fatalf("created without durable selection: %q %v", sb.image, err)
+		}
+	})
+	t.Run("intent cannot select a new layer", func(t *testing.T) {
+		h, sb := packageImageHarness(t)
+		create := h.prov.provisionHook
+		h.prov.provisionHook = func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+			if err := spec.LabelPackageImage(t.Context(), map[string]string{}); err != nil {
+				return nil, err
+			}
+			return nil, context.Canceled
+		}
+		if err := provisionPackageImage(t, h, "jq"); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		h.exec.cfg.PackageImages = PackageImages{}
+		h.prov.provisionHook = create
+		if err := provisionPackageImage(t, h, "jq"); err != nil || sb.image != packageBaseImage || len(installCmds(sb.fakeSandbox)) != 1 {
+			t.Fatalf("expected ordinary installation: %q %v", sb.image, err)
+		}
+		assertNoPackageIntents(t, h)
+	})
+	t.Run("label and image must agree", func(t *testing.T) {
+		h, sb := packageImageHarness(t)
+		create := h.prov.provisionHook
+		h.prov.provisionHook = func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+			if _, err := create(spec); err != nil {
+				return nil, err
+			}
+			return nil, context.Canceled
+		}
+		if err := provisionPackageImage(t, h, "jq"); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		h.prov.provisionHook = create
+		label := sb.intent
+		sb.intent = "unrecognized"
+		if err := provisionPackageImage(t, h, "jq"); !errors.Is(err, sandbox.ErrSpecMismatch) {
+			t.Fatalf("wrong label: %v", err)
+		}
+		sb.intent = label
+		h.exec.cfg.PackageImages = PackageImages{}
+		sb.image = "different"
+		if err := provisionPackageImage(t, h, "jq"); !errors.Is(err, sandbox.ErrSpecMismatch) {
+			t.Fatalf("wrong image: %v", err)
+		}
+		sb.image = preparedImage
+		if err := provisionPackageImage(t, h, "jq"); err != nil {
+			t.Fatal(err)
+		}
+		assertNoPackageIntents(t, h)
+	})
+}
+
+func assertNoPackageIntents(t *testing.T, h *harness) {
+	t.Helper()
+	var pending int
+	if err := h.pool.QueryRow(t.Context(), `SELECT count(*) FROM session_package_image_intents WHERE session_id=$1`, h.sid.String()).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("outstanding package image selections: %d, %v", pending, err)
 	}
 }

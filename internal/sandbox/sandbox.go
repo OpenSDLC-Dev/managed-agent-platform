@@ -201,6 +201,11 @@ type Spec struct {
 	// sandbox. The executor checks the actual Image before skipping installs.
 	PackageImage         string
 	PreviousPackageImage InstanceImage
+	// StartPackageImage records a selection under the session lock just
+	// before creating a prepared layer. Existing layers only consult the
+	// durable selections left by interrupted creates.
+	StartPackageImage    func(context.Context) (string, error)
+	PendingPackageImages map[string]string
 	// Workdir is where commands run and where the toolset's relative paths
 	// resolve. Empty means DefaultWorkdir, resolved by the provider before the
 	// adoption comparison, so an empty spec and an explicit "/workspace" are
@@ -275,6 +280,42 @@ func (s Spec) CreationImage() string {
 		return s.PackageImage
 	}
 	return s.Image
+}
+
+// PackageImageLabel links an interrupted create to its durable selection.
+// It grants no access and is ignored after the instance ID has been bound.
+const PackageImageLabel = "dev.opensdlc.managed-agent-platform.package-image-id"
+
+// PreparedInstance reports the provider's observed label, including on
+// adoption or a create conflict. A sandbox using the base needs no label.
+type PreparedInstance interface {
+	PackageImageIntent() string
+}
+
+// LabelPackageImage must run after the absence check and before create.
+// The provider may retry the same request with the same label.
+func (s Spec) LabelPackageImage(ctx context.Context, labels map[string]string) error {
+	if s.PackageImage == "" || s.StartPackageImage == nil {
+		return nil
+	}
+	intent, err := s.StartPackageImage(ctx)
+	if err != nil {
+		return fmt.Errorf("record package image selection: %w", err)
+	}
+	if intent == "" {
+		return errors.New("empty package image selection")
+	}
+	labels[PackageImageLabel] = intent
+	return nil
+}
+
+// CanAdoptImage also recognizes an interrupted create. A pending image
+// never changes CreationImage or relaxes an already-bound identity.
+func (s Spec) CanAdoptImage(actual, instance, intent string) bool {
+	if s.AcceptsImage(actual, instance) {
+		return true
+	}
+	return instance != "" && actual != "" && intent != "" && s.PendingPackageImages[intent] == actual
 }
 
 // AcceptsImage applies to existing instances and the winner of a create race.

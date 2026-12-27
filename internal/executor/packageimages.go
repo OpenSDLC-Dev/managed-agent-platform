@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -70,12 +71,15 @@ func ParsePackageImages(base, raw string) (PackageImages, error) {
 
 // Recognize schemes at a token boundary, including after a VCS prefix.
 // A package name such as metadata must not match the data: scheme.
-var packageSource = regexp.MustCompile(`(?i)//|:/|(?:^|[^a-z0-9._-])(?:https?|file|data|ftp|ssh|git|github|gitlab|bitbucket|sftp):|[^@\s]+@[^/\s:]+:`)
+var packageSource = regexp.MustCompile(`(?i)//|:/|(?:^|[^a-z0-9._-])(?:https?|file|data|ftp|ssh|git|gist|github|gitlab|bitbucket|sftp):|[^@\s]+@[^/\s:]+:`)
 
 // A package can share its name with a URI scheme. Only disambiguate a
 // complete manager argument, never a substring of a source or credentials.
 // Unknown architectures and unrecognized requirements keep the installer.
 var (
+	// npm resolves owner/repo and name@owner/repo through GitHub. A
+	// scoped registry package such as @owner/name remains eligible.
+	npmRepository  = regexp.MustCompile(`^(?:(?:@[^/@:\s]+/)?[^/@:\s]+@)?[^./@:#\s][^/@:#\s]*/[^/@:#\s]+(?:#.*)?$`)
 	aptPackageArch = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]+:` +
 		`(?:all|any|native|amd64|arm64|armel|armhf|i386|loong64|mipsel|mips64el|ppc64el|riscv64|s390x)` +
 		`(?:=(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*)?$`)
@@ -84,6 +88,9 @@ var (
 )
 
 func hasPackageSource(manager, entry string) bool {
+	if manager == "npm" && npmRepository.MatchString(strings.TrimSpace(entry)) {
+		return true
+	}
 	if !packageSource.MatchString(entry) {
 		return false
 	}
@@ -164,23 +171,58 @@ func (e *Executor) selectPackageImage(ctx context.Context, conn *pgxpool.Conn, s
 	if p.baseDigest == "" {
 		return p, nil
 	}
-	var prior sandbox.InstanceImage
-	err := conn.QueryRow(ctx, `SELECT instance_id, image, COALESCE(package_key,'')
-		FROM session_package_images
-		WHERE workspace_id=$1 AND session_id=$2 AND base_digest=$3`,
-		workspace.ID(ctx), spec.SessionID.String(), p.baseDigest).Scan(&prior.InstanceID, &prior.Image, &p.previousKey)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	ws, sid := workspace.ID(ctx), spec.SessionID.String()
+	rows, err := conn.Query(ctx, `SELECT instance_id, image, COALESCE(package_key,''), '' AS intent_id
+		FROM session_package_images WHERE workspace_id=$1 AND session_id=$2 AND base_digest=$3
+		UNION ALL
+		SELECT '', image, '', intent_id FROM session_package_image_intents
+		WHERE workspace_id=$1 AND session_id=$2 AND base_digest=$3`, ws, sid, p.baseDigest)
+	if err != nil {
 		return p, err
 	}
-	spec.PreviousPackageImage = prior
-	if len(e.cfg.PackageImages.byKey) == 0 && prior.InstanceID == "" {
+	defer rows.Close()
+	for rows.Next() {
+		var prior sandbox.InstanceImage
+		var key, intent string
+		if err := rows.Scan(&prior.InstanceID, &prior.Image, &key, &intent); err != nil {
+			return p, err
+		}
+		if intent == "" {
+			spec.PreviousPackageImage, p.previousKey = prior, key
+		} else {
+			if spec.PendingPackageImages == nil {
+				spec.PendingPackageImages = make(map[string]string)
+			}
+			spec.PendingPackageImages[intent] = prior.Image
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return p, err
+	}
+	if len(e.cfg.PackageImages.byKey) == 0 && spec.PreviousPackageImage.InstanceID == "" && len(spec.PendingPackageImages) == 0 {
 		return p, nil
 	}
 	// Harvest clears the install list. The environment still identifies
 	// which image to use if the checkpoint needs a fresh sandbox.
 	p.key, err = PackageImageKey(spec.Image, sess.envID, sess.envConfig)
-	if err == nil {
-		spec.PackageImage = e.cfg.PackageImages.byKey[p.key]
+	if err != nil {
+		return p, nil
+	}
+	image := e.cfg.PackageImages.byKey[p.key]
+	if image != "" {
+		spec.PackageImage = image
+		// Both providers call this only after checking for an existing
+		// instance. Reuse a pending selection when a create reply was lost.
+		spec.StartPackageImage = func(ctx context.Context) (string, error) {
+			var intent string
+			err := conn.QueryRow(ctx, `INSERT INTO session_package_image_intents
+				(workspace_id,session_id,intent_id,base_digest,image,package_key)
+				VALUES ($1,$2,$3,$4,$5,$6)
+				ON CONFLICT (workspace_id,session_id,package_key,image)
+				DO UPDATE SET image=excluded.image RETURNING intent_id`,
+				ws, sid, rand.Text(), p.baseDigest, image, p.key).Scan(&intent)
+			return intent, err
+		}
 	}
 	return p, nil
 }
@@ -188,18 +230,23 @@ func (e *Executor) selectPackageImage(ctx context.Context, conn *pgxpool.Conn, s
 // A hit is established by the provider's actual image. Either backend can
 // fall back to the base image, including after an image pull failure.
 func (p packageSelection) bind(ctx context.Context, conn *pgxpool.Conn, spec sandbox.Spec, sb sandbox.Sandbox) (bool, error) {
-	if spec.PackageImage == "" && spec.PreviousPackageImage.InstanceID == "" {
+	if spec.PackageImage == "" && spec.PreviousPackageImage.InstanceID == "" && len(spec.PendingPackageImages) == 0 {
 		return false, nil
-	}
-	actual := sb.Image()
-	if actual == "" || actual == spec.Image {
-		return false, nil
-	}
-	id := sb.InstanceID()
-	if id == "" || !spec.AcceptsImage(actual, id) {
-		return false, sandbox.ErrSpecMismatch
 	}
 	ws, sid := workspace.ID(ctx), spec.SessionID.String()
+	actual, id := sb.Image(), sb.InstanceID()
+	if actual == "" || id == "" {
+		return false, sandbox.ErrSpecMismatch
+	}
+	if actual == spec.Image {
+		// A confirmed base-image fallback cannot claim a prepared layer.
+		if len(spec.PendingPackageImages) != 0 || spec.PackageImage != "" {
+			_, err := conn.Exec(ctx, `DELETE FROM session_package_image_intents
+				WHERE workspace_id=$1 AND session_id=$2`, ws, sid)
+			return false, err
+		}
+		return false, nil
+	}
 	if spec.PreviousPackageImage.InstanceID == id {
 		if spec.PreviousPackageImage.Image != actual {
 			return false, sandbox.ErrSpecMismatch
@@ -222,11 +269,35 @@ func (p packageSelection) bind(ctx context.Context, conn *pgxpool.Conn, spec san
 		}
 		return false, nil
 	}
-	_, err := conn.Exec(ctx, `INSERT INTO session_package_images
-		(workspace_id,session_id,instance_id,base_digest,image,package_key)
-		VALUES ($1,$2,$3,$4,$5,$6)
-		ON CONFLICT (workspace_id,session_id) DO UPDATE SET
-		instance_id=excluded.instance_id,base_digest=excluded.base_digest,
-		image=excluded.image,package_key=excluded.package_key`, ws, sid, id, p.baseDigest, actual, p.key)
-	return err == nil, err
+	prepared, ok := sb.(sandbox.PreparedInstance)
+	if !ok || prepared.PackageImageIntent() == "" {
+		return false, sandbox.ErrSpecMismatch
+	}
+	// The observed label and image must identify the same durable create.
+	// Consume all outstanding selections atomically with pinning the winner
+	// by instance ID. A failed write leaves the original selection usable.
+	var hit bool
+	err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `INSERT INTO session_package_images
+			(workspace_id,session_id,instance_id,base_digest,image,package_key)
+			SELECT workspace_id,session_id,$3,base_digest,image,
+				CASE WHEN package_key=$7 THEN package_key END
+			FROM session_package_image_intents
+			WHERE workspace_id=$1 AND session_id=$2 AND base_digest=$4 AND image=$5 AND intent_id=$6
+			ON CONFLICT (workspace_id,session_id) DO UPDATE SET
+			instance_id=excluded.instance_id,base_digest=excluded.base_digest,
+			image=excluded.image,package_key=excluded.package_key
+			RETURNING package_key IS NOT NULL`,
+			ws, sid, id, p.baseDigest, actual, prepared.PackageImageIntent(), p.key).Scan(&hit)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sandbox.ErrSpecMismatch
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM session_package_image_intents
+			WHERE workspace_id=$1 AND session_id=$2`, ws, sid)
+		return err
+	})
+	return hit && err == nil, err
 }

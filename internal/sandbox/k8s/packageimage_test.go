@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -33,6 +34,7 @@ func TestPackageImageProvision(t *testing.T) {
 			p := fakeProvider()
 			m := &mintRecorder{}
 			spec := sandbox.Spec{SessionID: domain.NewID(domain.PrefixSession), Image: "base", PackageImage: "prepared", Networking: domain.Networking{Type: domain.NetLimited}}
+			spec.StartPackageImage = func(context.Context) (string, error) { return "pending", nil }
 			block := errors.New("blocked")
 			if tc.gate {
 				spec.Gate = gateSpecFixture(m)
@@ -45,6 +47,9 @@ func TestPackageImageProvision(t *testing.T) {
 			cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				pod := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
 				image := sandboxContainer(pod).Image
+				if got := pod.Labels[sandbox.PackageImageLabel]; (image == "prepared") != (got == "pending") {
+					t.Fatalf("incorrect intent %q for %s", got, image)
+				}
 				images = append(images, image)
 				if hasNetSetup(pod) != !tc.gate || hasGateSidecar(pod) != tc.gate {
 					t.Fatal("lost the sandbox network policy")
@@ -87,6 +92,9 @@ func TestPackageImageProvision(t *testing.T) {
 			}
 			if err != nil || sb.Image() != tc.want[len(tc.want)-1] {
 				t.Fatalf("wrong provisioned image: %v", err)
+			}
+			if got := sb.(sandbox.PreparedInstance).PackageImageIntent(); (sb.Image() == "prepared") != (got == "pending") {
+				t.Fatalf("incorrect observed intent %q for %s", got, sb.Image())
 			}
 			again, err := p.Provision(t.Context(), spec)
 			if err != nil || again.Image() != sb.Image() || again.InstanceID() != sb.InstanceID() || !slices.Equal(images, tc.want) {
@@ -253,5 +261,22 @@ func TestPackageImageRetiredPod(t *testing.T) {
 	s.PreviousPackageImage.InstanceID = "k8s:other"
 	if _, err := p.Provision(t.Context(), s); !errors.Is(err, sandbox.ErrSpecMismatch) {
 		t.Fatalf("wrong pod UID: %v", err)
+	}
+}
+
+func TestPackageImagePending(t *testing.T) {
+	s := sandbox.Spec{SessionID: domain.NewID(domain.PrefixSession), Image: "base", PackageImage: "retired"}
+	pod := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, s)
+	pod.Labels[sandbox.PackageImageLabel] = "first"
+	p := fakeProvider(pod)
+	s.PackageImage = ""
+	s.PendingPackageImages = map[string]string{"first": "retired"}
+	sb, err := p.Provision(t.Context(), s)
+	if err != nil || sb.InstanceID() != "k8s:"+string(pod.UID) || sb.(sandbox.PreparedInstance).PackageImageIntent() != "first" {
+		t.Fatalf("matching selection: %v", err)
+	}
+	s.PendingPackageImages = map[string]string{"other": "retired"}
+	if _, err := p.Provision(t.Context(), s); !errors.Is(err, sandbox.ErrSpecMismatch) {
+		t.Fatalf("mismatched selection: %v", err)
 	}
 }

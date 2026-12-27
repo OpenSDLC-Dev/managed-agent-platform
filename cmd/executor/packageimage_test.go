@@ -69,6 +69,7 @@ func TestPackageImageKeyCommand(t *testing.T) {
 		"unpinned":  {nil, "base:latest", env},
 		"URL":       {nil, base, strings.Replace(env, "jq", "https://private-marker@example.com/pkg", 1)},
 		"mixed URL": {nil, base, strings.Replace(qualified, "git:~> 2.2", "git+https://private-marker@example.com/repo", 1)},
+		"gist":      {nil, base, strings.Replace(env, `"apt":["jq","less"]`, `"npm":["gist:0123456789abcdef0123456789abcdef"]`, 1)},
 		"bad JSON":  {nil, base, "private-marker"},
 	} {
 		out.Reset()

@@ -519,6 +519,9 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 	}
 
 	cfg := sandboxConfig(spec, workdir, gateID, volume, p.clampCPU(ctx, spec.Hardening.CPUMillis))
+	if err := spec.LabelPackageImage(ctx, cfg.Labels); err != nil {
+		return nil, err
+	}
 	id, cerr := p.api.createContainer(ctx, name, cfg)
 	if statusIs(cerr, 404) && cfg.Image != spec.Image {
 		// Only a confirmed miss allows fallback. A create conflict or
@@ -531,6 +534,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 				return nil, err
 			}
 			cfg.Image = spec.Image
+			delete(cfg.Labels, sandbox.PackageImageLabel)
 			id, cerr = p.api.createContainer(ctx, name, cfg)
 		}
 	}
@@ -559,6 +563,7 @@ func (p *Provider) Provision(ctx context.Context, spec sandbox.Spec) (sb sandbox
 	if createdSandbox {
 		info = containerInfo{ID: id}
 		info.Config.Image = cfg.Image
+		info.Config.Labels = cfg.Labels
 		if gateID != "" {
 			// Inspect the actual mounts before starting any image code: an
 			// image may itself declare a volume below the guard directory.
@@ -827,7 +832,7 @@ func adoptable(info containerInfo, spec sandbox.Spec, workdir, gateID string) er
 				info.ID, info.HostConfig.NetworkMode, spec.SessionID, want, sandbox.ErrSpecMismatch)
 		}
 	}
-	if !spec.AcceptsImage(info.Config.Image, "docker:"+info.ID) {
+	if !spec.CanAdoptImage(info.Config.Image, "docker:"+info.ID, info.Config.Labels[sandbox.PackageImageLabel]) {
 		return fmt.Errorf("docker: container %s was created from image %q where session %s asked for %q: %w",
 			info.ID, info.Config.Image, spec.SessionID, spec.Image, sandbox.ErrSpecMismatch)
 	}
@@ -918,6 +923,7 @@ func (p *Provider) attachExisting(ctx context.Context, sessionID domain.ID, loca
 func (p *Provider) attachInfo(info containerInfo, workdir, gateID, volume string) *container {
 	c := p.attach(info.ID, workdir, gateID)
 	c.image = info.Config.Image
+	c.intent = info.Config.Labels[sandbox.PackageImageLabel]
 	if volume != "" {
 		c.sessionID = domain.ID(info.Config.Labels[sessionLabel])
 		c.guardVolume = volume
@@ -966,6 +972,7 @@ func envSlice(env map[string]string) []string {
 
 type container struct {
 	image       string
+	intent      string
 	api         *apiClient
 	id          string
 	workdir     string
@@ -978,9 +985,10 @@ type container struct {
 	probeLead   time.Duration
 }
 
-func (c *container) Image() string      { return c.image }
-func (c *container) ID() string         { return c.id }
-func (c *container) InstanceID() string { return "docker:" + c.id }
+func (c *container) PackageImageIntent() string { return c.intent }
+func (c *container) Image() string              { return c.image }
+func (c *container) ID() string                 { return c.id }
+func (c *container) InstanceID() string         { return "docker:" + c.id }
 
 // verdict is what the sandbox saw of a command's life from outside the
 // container, at the only two instants that decide a timeout.

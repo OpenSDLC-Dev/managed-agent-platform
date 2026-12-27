@@ -430,8 +430,8 @@ pushes images and never shares a session's writable layer.
 
 The key covers the environment ID, the session's network policy, the base
 digest and the six ordered package lists. Recompute it after a change.
-An older session can retain its original policy. URL sources always use
-ordinary installation. A missing mapping or unavailable package image also
+An older session can retain its original policy. URL sources, including
+npm Git shortcuts such as `gist:` and `owner/repo`, use ordinary installation. A missing mapping or unavailable package image also
 uses the base and its normal installer. That path needs the package managers,
 a root user and a writable root filesystem.
 
@@ -440,10 +440,15 @@ workspaces keep their files and use the regular installer for changed package
 lists. New sandboxes, including checkpoint restores, select from the current
 mappings.
 
-Before downgrading to an executor without package image support, remove
-the mappings and let active work finish. Use the current executor to
-checkpoint and reap any remaining sandboxes running prepared images.
-Older executors cannot adopt those instances, even after mapping removal.
+Older executors cannot adopt prepared sandboxes after a downgrade. Remove
+the mappings and finish those sessions on the current version. To keep an
+active workspace, back it up before idle reaping. Checkpoint recovery
+requires object storage, a positive `EXECUTOR_SANDBOX_IDLE_TTL` and readable
+files within `EXECUTOR_CHECKPOINT_MAX_BYTES`. A sandbox can disappear
+without a checkpoint if files are unreadable or over budget. Before
+downgrading, verify a `ready` entry in `session_checkpoints` and a readable
+checkpoint object for each workspace to restore. Otherwise keep the current
+executor until the affected sessions have finished.
 
 ### 2. Non-root execution
 

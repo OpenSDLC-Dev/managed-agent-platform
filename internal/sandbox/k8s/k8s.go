@@ -238,6 +238,9 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 	if err := checkGuard(requested); err != nil {
 		return nil, err
 	}
+	if err := createSpec.LabelPackageImage(ctx, requested.Labels); err != nil {
+		return nil, err
+	}
 	created, createErr := pods.Create(ctx, requested, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(createErr) { // another executor created it first
 		existing, gerr := pods.Get(ctx, name, metav1.GetOptions{})
@@ -431,7 +434,7 @@ func adoptable(pod *corev1.Pod, spec sandbox.Spec, workdir string) error {
 	if sb == nil {
 		return fmt.Errorf("k8s: pod %s carries no %s container: %w", pod.Name, containerName, sandbox.ErrSpecMismatch)
 	}
-	if !spec.AcceptsImage(sb.Image, podInstanceID(pod.UID)) {
+	if !spec.CanAdoptImage(sb.Image, podInstanceID(pod.UID), pod.Labels[sandbox.PackageImageLabel]) {
 		// Verbatim: the API server stores the image string exactly as created.
 		// A mutating admission webhook that rewrites image references would
 		// make every adoption mismatch here; the platform does not
@@ -1619,6 +1622,7 @@ func (p *Provider) attachPod(observed *corev1.Pod, workdir string) *pod {
 	pd := p.attach(observed.Name, workdir, hasGateSidecar(observed), observed.UID)
 	if c := sandboxContainer(observed); c != nil {
 		pd.image = c.Image
+		pd.intent = observed.Labels[sandbox.PackageImageLabel]
 	}
 	return pd
 }
@@ -1633,6 +1637,7 @@ func (p *Provider) attach(name, workdir string, gated bool, uid types.UID) *pod 
 // The client also checks this UID on every exec connection.
 type pod struct {
 	image       string
+	intent      string
 	uid         types.UID
 	client      *client
 	name        string
@@ -1642,9 +1647,10 @@ type pod struct {
 	probeLead   time.Duration
 }
 
-func (pd *pod) Image() string      { return pd.image }
-func (pd *pod) ID() string         { return pd.name }
-func (pd *pod) InstanceID() string { return podInstanceID(pd.uid) }
+func (pd *pod) PackageImageIntent() string { return pd.intent }
+func (pd *pod) Image() string              { return pd.image }
+func (pd *pod) ID() string                 { return pd.name }
+func (pd *pod) InstanceID() string         { return podInstanceID(pd.uid) }
 
 func podInstanceID(uid types.UID) string {
 	if uid == "" {
