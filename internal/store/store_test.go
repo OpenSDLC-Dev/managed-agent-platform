@@ -34,7 +34,7 @@ const (
 
 // wantMigrations tracks the number of embedded migration files; bump it when
 // a migration is added.
-const wantMigrations = 90
+const wantMigrations = 91
 
 func TestSessionNetworkingUpgrade(t *testing.T) {
 	ctx := t.Context()
@@ -280,6 +280,8 @@ func TestOpenMigratesFreshDatabase(t *testing.T) {
 		"sessions", "events", "work_items", "api_keys", "environment_keys",
 		"skills", "skill_versions", "files", "vaults", "vault_credentials",
 		"session_gate_tokens", "principals", "mcp_catalogs", "session_threads",
+		"session_package_images",
+		"session_package_image_intents",
 	} {
 		if !slices.Contains(tables, want) {
 			t.Errorf("table %q missing after migration; have %v", want, tables)

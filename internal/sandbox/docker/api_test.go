@@ -599,6 +599,13 @@ func TestPackageImageCreation(t *testing.T) {
 					if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 						t.Error(err)
 					}
+					want := ""
+					if cfg.Image == candidate {
+						want = "pending"
+					}
+					if cfg.Labels[sandbox.PackageImageLabel] != want {
+						t.Errorf("intent for %s: want %q", cfg.Image, want)
+					}
 					steps = append(steps, cfg.Image)
 					if len(steps) == 1 && tc.first != 200 {
 						w.WriteHeader(tc.first)
@@ -621,6 +628,7 @@ func TestPackageImageCreation(t *testing.T) {
 			})
 			s := spec()
 			s.PackageImage = candidate
+			s.StartPackageImage = func(context.Context) (string, error) { return "pending", nil }
 			sb, err := p.Provision(t.Context(), s)
 			if !slices.Equal(steps, tc.want) {
 				t.Fatalf("calls %v, want %v", steps, tc.want)
@@ -633,6 +641,9 @@ func TestPackageImageCreation(t *testing.T) {
 			}
 			if err != nil || sb.Image() != tc.result {
 				t.Fatalf("provision did not report %q: %v", tc.result, err)
+			}
+			if got := sb.(sandbox.PreparedInstance).PackageImageIntent(); (tc.result == candidate) != (got == "pending") {
+				t.Fatalf("incorrect intent %q for %s", got, tc.result)
 			}
 		})
 	}
@@ -1964,5 +1975,49 @@ func TestPackageImageFallbackRace(t *testing.T) {
 				t.Fatalf("wrong race winner: %v", err)
 			}
 		})
+	}
+}
+
+func TestPackageImageRetiredContainer(t *testing.T) {
+	created := spec()
+	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/json") {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			return
+		}
+		io.WriteString(w, inspectJSON("abc", created, true))
+	})
+	requested := created
+	requested.Image = "base"
+	requested.PreviousPackageImage = sandbox.InstanceImage{InstanceID: "docker:abc", Image: created.Image}
+	sb, err := p.Provision(t.Context(), requested)
+	if err != nil || sb.InstanceID() != "docker:abc" || sb.Image() != created.Image {
+		t.Fatalf("adopting a retired mapping: %v", err)
+	}
+	requested.PreviousPackageImage.InstanceID = "docker:other"
+	if _, err := p.Provision(t.Context(), requested); !errors.Is(err, sandbox.ErrSpecMismatch) {
+		t.Fatalf("wrong container ID: %v", err)
+	}
+}
+
+func TestPackageImagePending(t *testing.T) {
+	created := spec()
+	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/json") {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			return
+		}
+		io.WriteString(w, strings.Replace(inspectJSON("abc", created, true), `"Labels":{`, `"Labels":{"`+sandbox.PackageImageLabel+`":"first",`, 1))
+	})
+	requested := created
+	requested.Image = "base"
+	requested.PendingPackageImages = map[string]string{"first": created.Image}
+	sb, err := p.Provision(t.Context(), requested)
+	if err != nil || sb.InstanceID() != "docker:abc" || sb.(sandbox.PreparedInstance).PackageImageIntent() != "first" {
+		t.Fatalf("matching selection: %v", err)
+	}
+	requested.PendingPackageImages = map[string]string{"other": created.Image}
+	if _, err := p.Provision(t.Context(), requested); !errors.Is(err, sandbox.ErrSpecMismatch) {
+		t.Fatalf("mismatched selection: %v", err)
 	}
 }

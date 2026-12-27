@@ -84,6 +84,27 @@ func TestExecutorRequiresGate(t *testing.T) {
 	}
 }
 
+func TestExecutorPackageImageSettings(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://%")
+	t.Setenv("EXECUTOR_GATE_IMAGE", "registry.example/gate:1")
+	t.Setenv("CONTROLPLANE_URL", "http://controlplane:8080")
+	key := strings.Repeat("a", 64)
+	base := "acme/base@sha256:" + strings.Repeat("b", 64)
+	image := "acme/ready@sha256:" + strings.Repeat("c", 64)
+	for _, tc := range []struct{ base, images, want string }{
+		{"debian:stable-slim", "", "parse dsn"},
+		{"debian:stable-slim", key + "=" + image, "EXECUTOR_IMAGE"},
+		{base, key + "=acme/ready:latest", "EXECUTOR_PACKAGE_IMAGES"},
+		{base, key + "=" + image, "parse dsn"},
+	} {
+		t.Setenv("EXECUTOR_IMAGE", tc.base)
+		t.Setenv("EXECUTOR_PACKAGE_IMAGES", tc.images)
+		if err := run(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("startup = %v, want %s", err, tc.want)
+		}
+	}
+}
+
 func TestExecutorGateNetworkSettings(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

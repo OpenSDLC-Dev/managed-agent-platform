@@ -12,6 +12,9 @@
 //	                         connections plus two dedicated sessions for
 //	                         the reap listener and backend lock per executor.
 //	EXECUTOR_IMAGE           sandbox base image (default "debian:stable-slim")
+//	EXECUTOR_PACKAGE_IMAGES  optional comma-separated package key=image bindings
+//	                         for prebuilt Cloud sandbox images. Requires digest
+//	                         references for all images, including EXECUTOR_IMAGE.
 //	EXECUTOR_WORKDIR         working directory inside the sandbox (default
 //	                         "/workspace")
 //	EXECUTOR_LEASE_TTL       work-item lease, Go duration (default "15m") —
@@ -181,6 +184,14 @@ func splitDomains(s string) ([]string, error) {
 }
 
 func main() {
+	// Key derivation must work offline, before telemetry or daemon startup.
+	if len(os.Args) > 1 && os.Args[1] == "package-image-key" {
+		if err := packageImageKey(os.Args[2:], os.Getenv("EXECUTOR_IMAGE"), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -295,6 +306,9 @@ func run(ctx context.Context) error {
 		return errors.New("CONTROLPLANE_URL is required")
 	}
 	var err error
+	if cfg.PackageImages, err = executor.ParsePackageImages(cfg.Image, os.Getenv("EXECUTOR_PACKAGE_IMAGES")); err != nil {
+		return err
+	}
 	if cfg.WebAllowedDomains, err = splitDomains(os.Getenv("WEBTOOL_ALLOWED_DOMAINS")); err != nil {
 		return err
 	}

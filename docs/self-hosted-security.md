@@ -307,8 +307,8 @@ a manager the image does not carry is a `session.error` with reason
 `manager_missing` rather than an install. The `debian:stable-slim` default
 carries `apt-get` and none of the other five.
 
-Budget installation time and registry access for each new sandbox, including
-restores. Sessions in one environment can have different network policies.
+Unless a [prebuilt image](#prebuilt-package-images) matches, budget installation
+time and registry access for each new sandbox, including restores. Sessions in one environment can have different network policies.
 Each sandbox tracks its own installs and retries. A successful install is
 reused while that sandbox and the manager's package list stay unchanged.
 Changing a registry credential makes the executor try the new list again.
@@ -407,6 +407,49 @@ package manager left in the final layer, and a patch cadence you control. The
 platform will pull and run exactly what you specify — its security is your
 responsibility.
 
+#### Prebuilt package images
+
+To reuse a Cloud environment's packages across sessions, build a dedicated
+image from your pinned sandbox base. Install every package in each nonempty list.
+Keep credentials, logs, workspace files and package sentinels out of every
+layer. The executor trusts the contents of the image. It never builds or
+pushes images and never shares a session's writable layer.
+
+1. Upgrade all executors before enabling this option. Pin `EXECUTOR_IMAGE`
+   to the base image by digest. Changing the base uses the usual
+   [image rollout procedure](#rolling-out-a-change-to-any-of-this).
+2. Save the active environment's GET response as `environment.json`.
+   Treat it as sensitive. Using the same base as the executor, run
+   `EXECUTOR_IMAGE="$BASE" /executor package-image-key < environment.json`
+   in the platform image. The command reads stdin offline and prints one key.
+3. Set `EXECUTOR_PACKAGE_IMAGES` on every executor to
+   `$KEY=$PREBUILT`, substituting the printed key and a pullable image
+   reference such as `registry.example.org/team/tools@sha256:<digest>`.
+   Separate additional pairs with commas. Each image must have a different
+   digest from the base. Leave the setting empty to disable new selections.
+
+The key covers the environment ID, the session's network policy, the base
+digest and the six ordered package lists. Recompute it after a change.
+An older session can retain its original policy. URL sources, including
+npm Git shortcuts such as `gist:` and `owner/repo`, use ordinary installation. A missing mapping or unavailable package image also
+uses the base and its normal installer. That path needs the package managers,
+a root user and a writable root filesystem.
+
+Keep the same pinned base when removing or replacing a mapping. Existing
+workspaces keep their files and use the regular installer for changed package
+lists. New sandboxes, including checkpoint restores, select from the current
+mappings.
+
+Older executors cannot adopt prepared sandboxes after a downgrade. Remove
+the mappings and finish those sessions on the current version. To keep an
+active workspace, back it up before idle reaping. Checkpoint recovery
+requires object storage, a positive `EXECUTOR_SANDBOX_IDLE_TTL` and readable
+files within `EXECUTOR_CHECKPOINT_MAX_BYTES`. A sandbox can disappear
+without a checkpoint if files are unreadable or over budget. Before
+downgrading, verify a `ready` entry in `session_checkpoints` and a readable
+checkpoint object for each workspace to restore. Otherwise keep the current
+executor until the affected sessions have finished.
+
 ### 2. Non-root execution
 
 The sandbox runs as **your image's default user** unless you name a uid:
@@ -415,12 +458,12 @@ Kubernetes' `securityContext.runAsUser`). It is numeric because that is all both
 backends can express — a Kubernetes securityContext takes no user name.
 `debian:stable-slim` defaults to root; a hardened image does not have to.
 
-One platform feature is incompatible with a non-root uid, and says so rather than
-failing six times over: a cloud environment's `config.packages` cannot be
-installed, because every manager writes under `/usr` or `/var`. The executor
-probes the sandbox before the first manager runs and, finding it non-root,
-records a `session.error` with reason `sandbox_not_root` and runs no manager at
-all (an invalid entry, if the config also has one, adds its own `invalid` error). The session itself runs on, without the packages.
+A [prebuilt package image](#prebuilt-package-images) can supply packages to
+a non-root sandbox. Make the workspace and other writable directories
+accessible to the configured uid. If the executor needs to install packages
+at runtime, it records `session.error` with reason `sandbox_not_root` and
+skips all managers. The session continues. Invalid entries also report
+`invalid`.
 
 Docker and Kubernetes stage files, rename them and clean up with the configured
 sandbox user's credentials. Directory permissions apply when the bytes are first
@@ -602,9 +645,10 @@ in the code (`sandbox.WritablePaths`) precisely so neither backend can forget on
 Kubernetes mounts an `emptyDir` over each; Docker an anonymous volume, which its
 existing container removal takes away with the container.
 
-A cloud environment's `config.packages` is refused under this knob for the reason
-§2 gives for the other one: the same probe finds `/usr` and `/var` unwritable,
-records one `session.error` with reason `rootfs_read_only`, and runs no manager.
+A [prebuilt package image](#prebuilt-package-images) works with a read-only
+root. If runtime installation is needed, the probe finds `/usr` and `/var`
+unwritable and reports `session.error` with reason `rootfs_read_only`.
+No manager runs.
 
 The kernel enforces the read-only root and the writable mounts for single files
 and batches. A batch can span multiple writable mounts in one exec.

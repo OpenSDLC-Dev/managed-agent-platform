@@ -117,6 +117,35 @@ class GateDefaultTest(unittest.TestCase):
                     self.assertEqual(result.stdout.count(f"- name: {key}\n"), 1)
                     self.assertRegex(result.stdout, rf'(?m)- name: {key}\n\s+value: "{re.escape(value)}"$')
 
+    def test_package_images_only_select_pinned_images(self):
+        base = "registry.example.org/sandbox@sha256:" + "a" * 64
+        image = "registry.example.org/prepared@sha256:" + "b" * 64
+        second = "registry.example.org/prepared@sha256:" + "c" * 64
+        key, other = "1" * 64, "f" * 64
+
+        def render(images, **values):
+            cfg = {"sandboxImage": base, "packageImages": images, **values}
+            return self.render("-f", "-", values=json.dumps({"executor": cfg}))
+
+        default = self.render()
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertNotIn("EXECUTOR_PACKAGE_IMAGES", default.stdout)
+        configured = render({other: second, key: image})
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        self.assertIn(f'EXECUTOR_PACKAGE_IMAGES\n              value: "{key}={image},{other}={second}"', configured.stdout)
+        for bad in [render({key: image}, sandboxImage="debian:latest"),
+                    render({key: "https://" + image}), render({key: image}, sandboxImage="https://" + base),
+                    render({key: base.replace("sandbox", "copy")}),
+                    render({"bad": image}), render({key: "latest"}),
+                    render({key: "private-marker," + image}), render({key: True}), render([image])]:
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("executor.packageImages", bad.stderr)
+            self.assertNotIn("private-marker", bad.stderr)
+        for name in ["EXECUTOR_IMAGE", "EXECUTOR_PACKAGE_IMAGES"]:
+            override = render({key: image}, extraEnv=[{"name": name, "value": "override"}])
+            self.assertNotEqual(override.returncode, 0)
+            self.assertIn(f"cannot override {name}", override.stderr)
+
     def test_gate_cannot_be_disabled(self):
         result = self.render("--set", "executor.gateImage=")
         self.assertNotEqual(result.returncode, 0)
