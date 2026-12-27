@@ -14,6 +14,7 @@ import (
 	"encoding/base32"
 	"encoding/hex"
 	"errors"
+	"fmt"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
@@ -156,6 +157,10 @@ func RevokeIfCurrent(ctx context.Context, pool *pgxpool.Pool, sessionID, token s
 	return tx.Commit(ctx)
 }
 
+// ErrStateUnavailable distinguishes a failed lookup from an ownership
+// refusal. Neither authorizes running a tool or migrating a sandbox.
+var ErrStateUnavailable = errors.New("gate credential state unavailable")
+
 // State checks a credential in the caller's workspace. It distinguishes a
 // crashed creator from a retired Gate that still owns files. A live successor,
 // a different session or an archived owner prevents both forms of recovery.
@@ -176,7 +181,7 @@ func State(ctx context.Context, db interface {
 		return domain.GateTokenUnknown, errors.New("gate credential does not match the active session")
 	}
 	if err != nil {
-		return domain.GateTokenUnknown, err
+		return domain.GateTokenUnknown, fmt.Errorf("%w: %w", ErrStateUnavailable, err)
 	}
 	if !recorded {
 		return domain.GateTokenUnpersisted, nil

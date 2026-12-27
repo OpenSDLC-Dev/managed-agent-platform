@@ -133,7 +133,7 @@ type pendingSpillFile struct {
 	entered chan struct{}
 }
 
-func (p pendingSpill) AttachLocal(context.Context, domain.ID) (sandbox.Sandbox, error) {
+func (p pendingSpill) Attach(context.Context, domain.ID) (sandbox.Sandbox, error) {
 	return pendingSpillFile{p.sb, p.entered}, nil
 }
 func (s pendingSpillFile) WriteFile(ctx context.Context, _ string, _ []byte) error {

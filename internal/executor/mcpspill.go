@@ -2,12 +2,14 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gatetoken"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
@@ -23,29 +25,9 @@ import (
 // answer's text, not "the full output") or the trigger (an MCP answer can lose
 // blocks while its own text is small; see write).
 //
-// The remote call has finished. The spill only needs guarded file access,
-// even when the Gate lookup is unavailable. AttachLocal creates
-// nothing, starts nothing, replaces nothing and restores nothing — which is what
-// this caller needs and Provision cannot promise. Provision heals, and healing
-// is destructive by design: it rebuilds a container whose gate pairing went
-// stale, and it reclaims a gated pod that misses its readiness window. Both are
-// right for a caller about to run the model's tools in a sandbox and wrong for
-// one writing a file it could equally skip — a spill has no business costing a
-// session the container it is working in, or bringing a container into being for
-// a session that never had one. So a session with no running sandbox truncates
-// exactly as it did before the spill existed. So does a self_hosted session: its
-// tools run in the customer's own sandbox, which this process reaches only
-// through the work API, and that API has no MCP surface and no way to hand a
-// file to a container it does not own. That last is a deliberate divergence
-// (docs/DIVERGENCES.md): the reference's behaviour on a BYOC session is
-// unobserved.
-//
-// One bound it shares with the sandbox tools' spill and does not fix: the file
-// lives under /tmp, which checkpointRoots does not preserve, so a session idle
-// long enough to be reaped comes back without it while the notice naming it
-// stays on the append-only log. Moving the directory would move it for both
-// callers, which is a decision about the built-in spill (#226) rather than about
-// this one.
+// The remote call has finished. Spilling never provisions, migrates or
+// repeats it. Self-hosted workers have no channel for receiving this file.
+// Like built-in spills, it stays under /tmp and expires on idle reap (#226).
 type mcpSpiller struct {
 	exec *Executor
 	sid  domain.ID
@@ -61,14 +43,8 @@ type mcpSpiller struct {
 	failed bool
 }
 
-// spillTimeout bounds each attach and each write. It is deliberately short and
-// deliberately not a provisioning budget: AttachLocal is one inspect, and the write
-// is one file. The spill happens after the tool has run, so a lease lost between
-// the call and the append hands the item back with the call unanswered and the
-// reclaim runs it again — the executor's documented at-most-once caveat, which a
-// tool with a side effect pays for either way. That window existed before this
-// file (rendering the blocks sits in it too); what this bound does is keep the
-// spill from widening it.
+// Bound the optional write and both checks together. A slow spill delays
+// settlement of the already completed remote call.
 const spillTimeout = 30 * time.Second
 
 // write spills the answer and returns the notice naming the file, or "" when
@@ -111,9 +87,18 @@ func (s *mcpSpiller) write(ctx context.Context, id domain.ID, content []mcp.Cont
 			return ""
 		}
 	}
-	sb := s.sandbox(ctx)
+	sb, err := attachIdle(ctx, s.sid, s.spillTarget)
+	if err != nil {
+		slog.WarnContext(ctx, "mcp answer not spilled: sandbox unavailable",
+			"session_id", s.sid.String(), "error", err)
+		return ""
+	}
 	if sb == nil {
 		return ""
+	}
+	// A Gate may be retired between answers, even within a single pass.
+	if s.exec.cfg.GateImage == "" {
+		s.sb = sb
 	}
 	path, err := toolset.SpillFile(ctx, sb, id, mcpAnswerText(content))
 	if err != nil {
@@ -122,6 +107,11 @@ func (s *mcpSpiller) write(ctx context.Context, id domain.ID, content []mcp.Cont
 		slog.WarnContext(ctx, "mcp answer not spilled: write failed",
 			"session_id", s.sid.String(), "error", err)
 		s.failed = true
+		return ""
+	}
+	// An idle check or upload can outlast the original attachment.
+	current, err := s.spillTarget(ctx, s.sid)
+	if err != nil || current == nil || current.InstanceID() != sb.InstanceID() {
 		return ""
 	}
 	// Not toolset's own sentence, which promises the "full output": this file
@@ -170,29 +160,26 @@ func spillableText(content []mcp.Content) bool {
 	return false
 }
 
-// sandbox is the session's sandbox if it has a running one on this endpoint, and
-// nil if it has not.
-//
-// A miss is the ordinary case and is not
-// cached: a pass of several oversized answers pays that inspect each time rather
-// than carrying a stale "no" past a sandbox that appeared. A hit is cached
-// because the handle is reusable and a second inspect would say nothing new.
-//
-// An unavailable or busy sandbox skips the spill. The call has
-// an answer, and losing the whole pass over the file it could have spilled into
-// would cost more than the truncation does.
-func (s *mcpSpiller) sandbox(ctx context.Context) sandbox.Sandbox {
-	if s.sb != nil {
-		return s.sb
-	}
-	sb, err := attachIdle(ctx, s.sid, s.exec.provider.AttachLocal)
+// A pending restore or a retired Gate means the next tool has to
+// replace this sandbox before it can read anything under /tmp.
+func (s *mcpSpiller) spillTarget(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+	state, _, err := checkpointMarker(ctx, s.exec.pool, sid)
 	if err != nil {
-		slog.WarnContext(ctx, "mcp answer not spilled: sandbox unavailable",
-			"session_id", s.sid.String(), "error", err)
-		return nil
+		return nil, err
 	}
-	s.sb = sb
-	return sb
+	if state == "ready" {
+		return nil, sandbox.ErrNotFound
+	}
+	if s.sb != nil {
+		return s.sb, nil
+	}
+	sb, err := s.exec.provider.Attach(ctx, sid)
+	if errors.Is(err, gatetoken.ErrStateUnavailable) && ctx.Err() == nil {
+		// Only a failed lookup permits a guarded local write. Retirement
+		// and ownership refusals still suppress the link.
+		return s.exec.provider.AttachLocal(ctx, sid)
+	}
+	return sb, err
 }
 
 // mcpAnswerText is what the spill file holds: the answer as the model would have

@@ -441,9 +441,20 @@ func TestStateDistinguishesRetirementFromUncertainty(t *testing.T) {
 	check := func(bound context.Context, label, sess, token string, want domain.GateTokenState, failed bool) {
 		t.Helper()
 		current, err := gatetoken.State(bound, pool, sess, token)
-		if current != want || (err != nil) != failed || (err != nil && strings.Contains(err.Error(), token)) {
+		if current != want || (err != nil) != failed || errors.Is(err, gatetoken.ErrStateUnavailable) || (err != nil && strings.Contains(err.Error(), token)) {
 			t.Errorf("%s: state=%v failure=%t", label, current, err != nil)
 		}
+	}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if err := conn.Conn().Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := gatetoken.State(ctx, conn, sid.String(), prior); state != domain.GateTokenUnknown || !errors.Is(err, gatetoken.ErrStateUnavailable) || strings.Contains(err.Error(), prior) {
+		t.Fatal("a failed query must be distinct from an ownership refusal")
 	}
 	check(ctx, "pending", sid.String(), prior, domain.GateTokenUnpersisted, false)
 	if err := gatetoken.Ensure(ctx, pool, sid.String(), prior); err != nil {

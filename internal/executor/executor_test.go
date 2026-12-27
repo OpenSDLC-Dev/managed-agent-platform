@@ -47,6 +47,7 @@ func TestMain(m *testing.M) {
 // tools, which use the file primitives directly (no shell template), so a
 // minimal store is enough; bash is covered by the real-container test below.
 type fakeSandbox struct {
+	instance    string
 	onIdleCheck func()
 	idleErr     error
 	files       map[string]string
@@ -146,9 +147,14 @@ type fakeSandbox struct {
 	unscripted sandboxtest.ExecLedger
 }
 
-func (f *fakeSandbox) ID() string         { return "fake" }
-func (f *fakeSandbox) Image() string      { return "" }
-func (f *fakeSandbox) InstanceID() string { return f.ID() }
+func (f *fakeSandbox) ID() string    { return "fake" }
+func (f *fakeSandbox) Image() string { return "" }
+func (f *fakeSandbox) InstanceID() string {
+	if f.instance != "" {
+		return f.instance
+	}
+	return f.ID()
+}
 
 // Exec answers a framed platform script (sandbox.ExecFramed) as its script —
 // recorded, hooked and answered bare — and frames the answer as the script's
