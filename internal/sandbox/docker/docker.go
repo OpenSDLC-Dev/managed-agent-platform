@@ -878,6 +878,10 @@ func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.San
 	return p.attachInfo(info, info.Config.WorkingDir, gateID, volume), nil
 }
 
+func (p *Provider) AttachLocal(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+	return p.Attach(ctx, sid)
+}
+
 func (p *Provider) attachInfo(info containerInfo, workdir, gateID, volume string) *container {
 	c := p.attach(info.ID, workdir, gateID)
 	c.image = info.Config.Image

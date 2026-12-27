@@ -196,7 +196,7 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 	var instance string
 	if tier != tierDeleted {
 		ctx = workspace.WithID(ctx, workspaceID)
-		sb, err := e.attachIdle(ctx, sid)
+		sb, err := attachIdle(ctx, sid, e.provider.AttachLocal)
 		if err != nil {
 			return fmt.Errorf("check sandbox before reap: %w", err)
 		}

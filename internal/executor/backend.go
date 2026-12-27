@@ -103,6 +103,13 @@ func (b *boundBackend) Attach(ctx context.Context, sid domain.ID) (sandbox.Sandb
 	return b.target.Attach(ctx, sid)
 }
 
+func (b *boundBackend) AttachLocal(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+	if _, err := b.BackendID(ctx); err != nil {
+		return nil, err
+	}
+	return b.target.AttachLocal(ctx, sid)
+}
+
 func (b *boundBackend) Reap(ctx context.Context, sid domain.ID) error {
 	if _, err := b.BackendID(ctx); err != nil {
 		return err

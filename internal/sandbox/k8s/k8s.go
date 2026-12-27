@@ -189,6 +189,10 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 				if err := p.checkLocalActivity(ctx, existing); err != nil {
 					return nil, err
 				}
+				// A retired Gate cannot recover by waiting for its probe.
+				if err := checkWorkspaceGate(ctx, existing, spec); err != nil {
+					return nil, err
+				}
 			}
 			ready, err := p.waitReady(ctx, name, gated, existing.UID, &history, "")
 			if err != nil {
@@ -205,16 +209,9 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 				}
 				return nil, err
 			}
-			// After the readiness wait, deliberately: a spec check ahead of it
-			// would return before the gated reclaim above could remove a pod
-			// that is wedged *and* mismatched — permanently, since a mismatch
-			// deletes nothing and the platform has no other automatic teardown
-			// — un-doing the #198 recovery. Only a guarded activity probe
-			// may run before this check, never a tool or setup action.
-			if aerr := adoptable(ready, spec, workdir); aerr != nil {
-				return nil, aerr
-			}
-			return p.attachPod(ready, workdir), nil
+			// A gate wedged before the sandbox starts still needs the
+			// guarded reclaim above, even for a mismatched spec (#198).
+			return p.admit(ctx, ready, spec, workdir)
 		}
 		// The pod's gate shape no longer matches the session's (a pre-gate pod
 		// for a now-gated session, or the reverse) — refuse intact rather than
@@ -278,6 +275,13 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 		if err := adoptable(created, spec, workdir); err != nil {
 			return nil, err
 		}
+		token, err := podGateToken(created)
+		if err != nil {
+			return nil, err
+		}
+		if token != gateToken {
+			return nil, fmt.Errorf("k8s: admitted pod %s changed its gate credential: %w", name, sandbox.ErrSpecMismatch)
+		}
 		if perr := spec.Gate.TokenMinter.Persist(ctx, spec.SessionID, gateToken); perr != nil {
 			// A lost commit reply leaves persistence uncertain. Retire this
 			// exact token before dropping the pod that makes it discoverable.
@@ -306,8 +310,19 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 		}
 		return nil, err
 	}
-	if aerr := adoptable(ready, spec, workdir); aerr != nil {
-		return nil, aerr
+	return p.admit(ctx, ready, spec, workdir)
+}
+
+// A sidecar can still report Ready after a failed cleanup retired its
+// token. Check the actual Pod, including after losing a create race.
+func (p *Provider) admit(ctx context.Context, ready *corev1.Pod, spec sandbox.Spec, workdir string) (sandbox.Sandbox, error) {
+	if err := adoptable(ready, spec, workdir); err != nil {
+		return nil, err
+	}
+	if spec.Gate != nil {
+		if err := checkGateToken(ctx, ready, spec.SessionID, spec.Gate.TokenMinter); err != nil {
+			return nil, err
+		}
 	}
 	return p.attachPod(ready, workdir), nil
 }
@@ -610,7 +625,7 @@ func (p *Provider) deleteAndWaitGone(ctx context.Context, name string, uid types
 	return p.deletePodVersion(ctx, name, uid, nil)
 }
 
-func (p *Provider) deletePodVersion(ctx context.Context, name string, uid types.UID, version *string) error {
+func (p *Provider) requestDelete(ctx context.Context, name string, uid types.UID, version *string) error {
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
 	zero := int64(0)
 	err := pods.Delete(ctx, name, metav1.DeleteOptions{
@@ -620,6 +635,14 @@ func (p *Provider) deletePodVersion(ctx context.Context, name string, uid types.
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("k8s: remove pod %s: %w", name, err)
 	}
+	return nil
+}
+
+func (p *Provider) deletePodVersion(ctx context.Context, name string, uid types.UID, version *string) error {
+	if err := p.requestDelete(ctx, name, uid, version); err != nil {
+		return err
+	}
+	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
 	ctx, cancel := context.WithTimeout(ctx, reclaimTimeout)
 	defer cancel()
 	for {
@@ -749,23 +772,94 @@ func (p *Provider) reclaimUnready(initial *corev1.Pod, spec sandbox.Spec, histor
 			}
 			pod = current
 		}
+		if podReady(pod, false) {
+			// The Gate may have lost readiness during the wait. A running
+			// workspace paired to a retired Gate needs a checkpoint.
+			if err := checkWorkspaceGate(ctx, pod, spec); err != nil {
+				return err
+			}
+		}
 		return p.discardPodGate(ctx, pod, spec, &pod.ResourceVersion)
 	}
-	return p.deletePodVersion(ctx, name, uid, &pod.ResourceVersion)
+	// No immediate recreation on this path. Do not wait for finalizers.
+	return p.requestDelete(ctx, name, uid, &pod.ResourceVersion)
 }
 
 func (p *Provider) discardPodGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec, version *string) error {
+	token, err := podGateToken(pod)
+	if err != nil {
+		return err
+	}
+	return p.discardFailedGate(ctx, pod.Name, pod.UID, version, spec, token)
+}
+
+func podGateToken(pod *corev1.Pod) (string, error) {
+	var token string
 	for _, c := range pod.Spec.InitContainers {
 		if c.Name != gateContainerName {
 			continue
 		}
 		for _, e := range c.Env {
-			if e.Name == "GATE_TOKEN" {
-				return p.discardFailedGate(ctx, pod.Name, pod.UID, version, spec, e.Value)
+			if e.Name != "GATE_TOKEN" {
+				continue
 			}
+			if e.Value == "" || e.ValueFrom != nil || token != "" {
+				return "", fmt.Errorf("k8s: ambiguous gate credential on pod %s: %w", pod.Name, sandbox.ErrSpecMismatch)
+			}
+			token = e.Value
 		}
 	}
-	return fmt.Errorf("k8s: refused pod %s has no gate token to retire", pod.Name)
+	if token == "" {
+		return "", fmt.Errorf("k8s: pod %s has no gate token: %w", pod.Name, sandbox.ErrSpecMismatch)
+	}
+	return token, nil
+}
+
+var errGateUnpersisted = errors.New("k8s: gate token has not been persisted")
+
+// A crashed creator's unpersisted Gate must still time out and be
+// reclaimed, even after a change of image. Only a verified retirement
+// allows a checkpoint migration. Check its workspace before requesting it.
+func checkWorkspaceGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec) error {
+	err := checkGateToken(ctx, pod, spec.SessionID, spec.Gate.TokenMinter)
+	if errors.Is(err, errGateUnpersisted) {
+		return nil
+	}
+	if !errors.Is(err, sandbox.ErrGateShapeMismatch) {
+		return err
+	}
+	workdir, dirErr := spec.EffectiveWorkdir()
+	if dirErr != nil {
+		return dirErr
+	}
+	if mismatch := adoptable(pod, spec, workdir); mismatch != nil {
+		return mismatch
+	}
+	return err
+}
+
+func checkGateToken(ctx context.Context, pod *corev1.Pod, sid domain.ID, checker sandbox.GateTokenChecker) error {
+	token, err := podGateToken(pod)
+	if err != nil {
+		return err
+	}
+	if checker == nil {
+		return fmt.Errorf("k8s: cannot verify gate for pod %s", pod.Name)
+	}
+	state, err := checker.GateTokenState(ctx, sid, token)
+	if err != nil {
+		return fmt.Errorf("k8s: check gate for pod %s: %w", pod.Name, err)
+	}
+	switch state {
+	case domain.GateTokenActive:
+		return nil
+	case domain.GateTokenUnpersisted:
+		return errGateUnpersisted
+	case domain.GateTokenRetired:
+		return fmt.Errorf("k8s: retired gate on pod %s: %w (%w)", pod.Name, sandbox.ErrGateShapeMismatch, sandbox.ErrSpecMismatch)
+	default:
+		return fmt.Errorf("k8s: unknown gate status for pod %s", pod.Name)
+	}
 }
 
 type refusalHistory struct {
@@ -1375,17 +1469,18 @@ func (p *Provider) waitReady(ctx context.Context, name string, gated bool, uid t
 	}
 }
 
-// Attach is Provision's read-only half: the session's running pod, or
-// ErrNotFound. It Gets and nothing else — a pod that is not ready is a miss
-// rather than something to wait on, and a wait is exactly what must not happen
-// here: Provision's readiness wait ends in reclaimUnready for a gated pod, so a
-// caller giving it a deadline shorter than readyTimeout would have a merely slow
-// pod deleted out from under a running turn.
-//
-// The handle's workdir comes from the pod itself rather than from a spec,
-// because there is no spec here: a pod spec is immutable, which is what makes
-// reading it back sound.
+// Attach checks the current credential without waiting, creating or
+// reclaiming a Pod. Archive and checkpoint readers use AttachLocal because
+// the Gate may have been retired before their last file read.
 func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.Sandbox, error) {
+	return p.attachExisting(ctx, sessionID, false)
+}
+
+func (p *Provider) AttachLocal(ctx context.Context, sessionID domain.ID) (sandbox.Sandbox, error) {
+	return p.attachExisting(ctx, sessionID, true)
+}
+
+func (p *Provider) attachExisting(ctx context.Context, sessionID domain.ID, local bool) (sandbox.Sandbox, error) {
 	if sessionID.IsZero() {
 		return nil, errors.New("k8s: attach needs a session id")
 	}
@@ -1400,7 +1495,17 @@ func (p *Provider) Attach(ctx context.Context, sessionID domain.ID) (sandbox.San
 	if aerr := ours(existing, sessionID); aerr != nil {
 		return nil, aerr
 	}
-	return p.localSandbox(existing)
+	sb, err := p.localSandbox(existing)
+	if err != nil {
+		return nil, err
+	}
+	if !local && hasGateSidecar(existing) {
+		checker, _ := p.revoker.(sandbox.GateTokenChecker)
+		if err := checkGateToken(ctx, existing, sessionID, checker); err != nil {
+			return nil, err
+		}
+	}
+	return sb, nil
 }
 
 func (p *Provider) localSandbox(existing *corev1.Pod) (sandbox.Sandbox, error) {

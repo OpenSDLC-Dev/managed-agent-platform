@@ -89,7 +89,9 @@ type Config struct {
 	// session's pod, so a gate token never outlives its gate (#197). On the
 	// provider — not a Spec — because Reap has no Spec: the reaper works from
 	// a session id alone. The executor supplies its pool-backed
-	// implementation; the BYOC worker has no database and leaves it nil.
+	// implementation. Normal attachment to a gated Pod requires the
+	// revoker to implement sandbox.GateTokenChecker as well. The BYOC
+	// worker has no database and leaves it nil.
 	GateTokenRevoker sandbox.GateTokenRevoker
 	// StallTimeout bounds how long a single Kubernetes API or SPDY exec call
 	// may move zero bytes before failing with sandbox.ErrStalled (#395). Zero

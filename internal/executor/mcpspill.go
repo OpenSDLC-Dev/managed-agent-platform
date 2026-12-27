@@ -185,7 +185,7 @@ func (s *mcpSpiller) sandbox(ctx context.Context) sandbox.Sandbox {
 	if s.sb != nil {
 		return s.sb
 	}
-	sb, err := s.exec.attachIdle(ctx, s.sid)
+	sb, err := attachIdle(ctx, s.sid, s.exec.provider.Attach)
 	if err != nil {
 		slog.WarnContext(ctx, "mcp answer not spilled: sandbox unavailable",
 			"session_id", s.sid.String(), "error", err)

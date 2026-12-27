@@ -174,7 +174,7 @@ func StartGateStubAt(t testing.TB, hostAddr string, mode domain.NetworkingType) 
 	}
 	s := &GateStub{
 		Addr:        net.JoinHostPort(hostAddr, strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)),
-		Token:       "gtk_sandboxtest",
+		Token:       stubToken,
 		Placeholder: "vltph_sandboxtest",
 		Secret:      "sandboxtest-secret-value",
 	}
@@ -216,8 +216,20 @@ func StartGateStubAt(t testing.TB, hostAddr string, mode domain.NetworkingType) 
 // a no-op — the stub itself is the token's verifier.
 func (s *GateStub) Minter() sandbox.GateTokenMinter { return stubMinter{token: s.Token} }
 
+const stubToken = "gtk_sandboxtest"
+
+// GateStubRevoker uses the same fixed token as the contract server.
+func GateStubRevoker() sandbox.GateTokenRevoker              { return stubMinter{token: stubToken} }
+func (m stubMinter) Revoke(context.Context, domain.ID) error { return nil }
+
 type stubMinter struct{ token string }
 
+func (m stubMinter) GateTokenState(_ context.Context, _ domain.ID, token string) (domain.GateTokenState, error) {
+	if token == m.token {
+		return domain.GateTokenActive, nil
+	}
+	return domain.GateTokenUnpersisted, nil
+}
 func (m stubMinter) Generate() string                                         { return m.token }
 func (m stubMinter) Persist(context.Context, domain.ID, string) error         { return nil }
 func (m stubMinter) RevokeIfCurrent(context.Context, domain.ID, string) error { return nil }

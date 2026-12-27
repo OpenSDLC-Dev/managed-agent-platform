@@ -329,7 +329,7 @@ func TestArchiveCanAttachToAdmittedWorkspaceAfterGateStops(t *testing.T) {
 	resource := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, spec)
 	resource.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName,
 		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}}}
-	got, err := fakeProvider(resource).Attach(t.Context(), spec.SessionID)
+	got, err := fakeProvider(resource).AttachLocal(t.Context(), spec.SessionID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +386,7 @@ func TestFailedAdmissionRetiresOnlyThePodsTokenBeforeDeletion(t *testing.T) {
 // forever, since a mismatch deletes nothing and the platform has no other
 // automatic teardown.
 func TestProvisionGatedAdoptWedgedMismatchStillReclaims(t *testing.T) {
-	m := &mintRecorder{}
+	m := &mintRecorder{unpersisted: true}
 	sid := domain.ID("sesn_wedgedmis")
 	p := gateRecoveryProvider(t, func() string { return "idle" })
 	created := sandbox.Spec{SessionID: sid, Image: "img:1",
@@ -2517,12 +2517,14 @@ func TestDestroySurfacesError(t *testing.T) {
 // mintRecorder records the mint-on-create and revoke-on-dismantle seams' calls
 // for the gated tests.
 type mintRecorder struct {
-	generated  int
-	persisted  []string // tokens handed to Persist
-	persistErr error
-	retired    []string
-	retireErr  error
-	revoked    []domain.ID // sessions handed to Revoke
+	generated   int
+	persisted   []string // tokens handed to Persist
+	persistErr  error
+	retired     []string
+	retireErr   error
+	checkErr    error
+	unpersisted bool
+	revoked     []domain.ID // sessions handed to Revoke
 }
 
 func (m *mintRecorder) RevokeIfCurrent(_ context.Context, _ domain.ID, token string) error {
@@ -2530,7 +2532,25 @@ func (m *mintRecorder) RevokeIfCurrent(_ context.Context, _ domain.ID, token str
 	return m.retireErr
 }
 
-func (m *mintRecorder) Generate() string { m.generated++; return "gtk_unit_test_token" }
+func (m *mintRecorder) GateTokenState(_ context.Context, _ domain.ID, token string) (domain.GateTokenState, error) {
+	if m.checkErr != nil {
+		return domain.GateTokenUnknown, m.checkErr
+	}
+	if slices.Contains(m.retired, token) && m.retireErr == nil {
+		return domain.GateTokenRetired, nil
+	}
+	if m.unpersisted {
+		return domain.GateTokenUnpersisted, nil
+	}
+	return domain.GateTokenActive, nil
+}
+func (m *mintRecorder) Generate() string {
+	m.generated++
+	if m.generated == 1 {
+		return "gtk_unit_test_token"
+	}
+	return "gtk_unit_test_token_" + strconv.Itoa(m.generated)
+}
 
 func (m *mintRecorder) Persist(_ context.Context, _ domain.ID, token string) error {
 	if m.persistErr != nil {
@@ -2911,7 +2931,7 @@ func TestProvisionGatedPersistFailureCleansUp(t *testing.T) {
 // forever (the Docker twin recovers by rebuilding a stopped gate; a native
 // sidecar never presents as stopped).
 func TestProvisionGatedAdoptUnreadyReclaims(t *testing.T) {
-	m := &mintRecorder{}
+	m := &mintRecorder{unpersisted: true}
 	sid := domain.ID("sesn_wedged")
 	p := gateRecoveryProvider(t, func() string { return "idle" })
 	spec := sandbox.Spec{SessionID: sid, Image: "img",
@@ -2993,6 +3013,28 @@ func TestProvisionGatedCreateRaceAdoptsWinner(t *testing.T) {
 	if len(m.persisted) != 0 {
 		t.Errorf("race loser persisted %v — that would revoke the winner's live token", m.persisted)
 	}
+	// The loser must check the winner's token, never its own discarded one.
+	first = true
+	m.retired = []string{"gtk_winners_token"}
+	if got, err := p.Provision(t.Context(), spec); got != nil || !errors.Is(err, sandbox.ErrGateShapeMismatch) || len(m.persisted) != 0 || m.generated != 2 {
+		t.Fatalf("retired race winner: %v", err)
+	}
+	m.checkErr = errors.New("gate store unavailable")
+	p.revoker = m
+	if got, err := p.Attach(t.Context(), sid); got != nil || !errors.Is(err, m.checkErr) || errors.Is(err, sandbox.ErrGateShapeMismatch) {
+		t.Fatalf("attach with unknown token state: %v", err)
+	}
+	if got, err := p.Provision(t.Context(), spec); got != nil || !errors.Is(err, m.checkErr) || errors.Is(err, sandbox.ErrGateShapeMismatch) {
+		t.Fatalf("provision with unknown token state: %v", err)
+	}
+	if got, err := p.AttachLocal(t.Context(), sid); err != nil || got.InstanceID() != "k8s:"+string(winner.UID) || !got.(*pod).client.guarded {
+		t.Fatalf("guarded checkpoint access lost: %v", err)
+	}
+	p.revoker = nil
+	if got, err := p.Attach(t.Context(), sid); got != nil || err == nil || errors.Is(err, sandbox.ErrGateShapeMismatch) {
+		t.Fatalf("admission without a token checker: %v", err)
+	}
+
 }
 
 // TestProvisionGatedCreateRaceMismatchFailsClosed: losing the create race to a

@@ -787,9 +787,9 @@ func (e *Executor) lockSandbox(ctx context.Context, sid domain.ID) (*pgxpool.Con
 }
 
 // A stopped container has no active writers but can still be exported.
-// Only Attach can establish that there is no running sandbox.
-func (e *Executor) attachIdle(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
-	sb, err := e.provider.Attach(ctx, sid)
+// A missing attachment is the only evidence of no running sandbox.
+func attachIdle(ctx context.Context, sid domain.ID, attach func(context.Context, domain.ID) (sandbox.Sandbox, error)) (sandbox.Sandbox, error) {
+	sb, err := attach(ctx, sid)
 	if errors.Is(err, sandbox.ErrNotFound) {
 		return nil, nil
 	}
@@ -849,7 +849,7 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		}
 	}
 	if restore {
-		if _, err := e.attachIdle(ctx, sessionID); err != nil {
+		if _, err := attachIdle(ctx, sessionID, e.provider.AttachLocal); err != nil {
 			return nil, fmt.Errorf("check sandbox before restore: %w", err)
 		}
 		progress()
@@ -923,7 +923,7 @@ func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, ses
 	if e.blobs == nil {
 		return nil, "", false, fmt.Errorf("cannot migrate existing sandbox gate shape without an object store configured: %w", sandbox.ErrGateShapeMismatch)
 	}
-	existing, err := e.attachIdle(ctx, sessionID)
+	existing, err := attachIdle(ctx, sessionID, e.provider.AttachLocal)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("check sandbox before gate-shape migration: %w", err)
 	}
@@ -1028,6 +1028,8 @@ type gateTokenMinter struct {
 }
 type gateTokenRevoker struct{ pool *pgxpool.Pool }
 
+var _ sandbox.GateTokenChecker = gateTokenRevoker{}
+
 func (m gateTokenMinter) Generate() string { return gatetoken.Mint() }
 
 func (m gateTokenMinter) Persist(ctx context.Context, sessionID domain.ID, token string) error {
@@ -1035,6 +1037,19 @@ func (m gateTokenMinter) Persist(ctx context.Context, sessionID domain.ID, token
 		return errors.New("missing sandbox lock connection")
 	}
 	return gatetoken.Ensure(ctx, m.locked, sessionID.String(), token)
+}
+
+// Check on the lock holder, just like Persist. A failed connection
+// cannot authorize adoption or a checkpoint migration.
+func (m gateTokenMinter) GateTokenState(ctx context.Context, sessionID domain.ID, token string) (domain.GateTokenState, error) {
+	if m.locked == nil {
+		return domain.GateTokenUnknown, errors.New("missing sandbox lock connection")
+	}
+	return gatetoken.State(ctx, m.locked, sessionID.String(), token)
+}
+
+func (m gateTokenRevoker) GateTokenState(ctx context.Context, sessionID domain.ID, token string) (domain.GateTokenState, error) {
+	return gatetoken.State(ctx, m.pool, sessionID.String(), token)
 }
 
 func (m gateTokenRevoker) RevokeIfCurrent(ctx context.Context, sessionID domain.ID, token string) error {

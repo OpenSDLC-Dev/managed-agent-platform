@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
+	"errors"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/jackc/pgx/v5"
@@ -149,6 +150,36 @@ func RevokeIfCurrent(ctx context.Context, pool *pgxpool.Pool, sessionID, token s
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// State distinguishes a crashed creator that never persisted its token
+// from a retired Gate that may still own workspace files. A live successor,
+// a different session or an archived owner prevents both forms of recovery.
+func State(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, sessionID, token string) (domain.GateTokenState, error) {
+	var recorded, retired bool
+	err := db.QueryRow(ctx, `SELECT t.id IS NOT NULL,t.revoked_at IS NOT NULL
+        FROM sessions s
+        JOIN workspaces w ON w.id=s.workspace_id AND w.archived_at IS NULL
+        LEFT JOIN session_gate_tokens t ON t.token_hash=$2
+        WHERE s.id=$1 AND s.archived_at IS NULL AND (t.id IS NULL OR t.session_id=s.id)
+          AND NOT EXISTS (SELECT 1 FROM session_gate_tokens live
+              WHERE live.session_id=s.id AND live.revoked_at IS NULL AND live.token_hash<>$2)`,
+		sessionID, HashToken(token)).Scan(&recorded, &retired)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.GateTokenUnknown, errors.New("gate credential does not match the active session")
+	}
+	if err != nil {
+		return domain.GateTokenUnknown, err
+	}
+	if !recorded {
+		return domain.GateTokenUnpersisted, nil
+	}
+	if retired {
+		return domain.GateTokenRetired, nil
+	}
+	return domain.GateTokenActive, nil
 }
 
 // Authenticate resolves a gate token to the session it is scoped to, or "" if

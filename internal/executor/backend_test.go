@@ -196,7 +196,7 @@ func TestBackendChangesDuringClaim(t *testing.T) {
 func TestBoundBackendRejectsReplacement(t *testing.T) {
 	h := newHarness(t, &fakeSandbox{})
 	h.suspend(t, writeUse("placement", "blocked"))
-	for _, op := range []string{"poll", "list", "identify", "attach", "provision", "export", "reap"} {
+	for _, op := range []string{"poll", "list", "identify", "attach", "attach-local", "provision", "export", "reap"} {
 		t.Run(op, func(t *testing.T) {
 			ctx, stop := context.WithCancelCause(t.Context())
 			defer stop(nil)
@@ -212,6 +212,8 @@ func TestBoundBackendRejectsReplacement(t *testing.T) {
 				_, err = b.ExistingInstanceID(ctx, h.sid)
 			case "attach":
 				_, err = b.Attach(ctx, h.sid)
+			case "attach-local":
+				_, err = b.AttachLocal(ctx, h.sid)
 			case "provision":
 				_, err = b.Provision(ctx, sandbox.Spec{SessionID: h.sid})
 			case "export":

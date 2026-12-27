@@ -544,6 +544,10 @@ func (p *fakeProvider) Attach(_ context.Context, sid domain.ID) (sandbox.Sandbox
 	return p.sb, nil
 }
 
+func (p *fakeProvider) AttachLocal(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+	return p.Attach(ctx, sid)
+}
+
 // attachCount is how many times Attach was asked about any session, under the
 // lock the reaper goroutine shares.
 func (p *fakeProvider) attachCount() int {

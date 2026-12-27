@@ -368,6 +368,12 @@ type GateTokenMinter interface {
 	// calls it only after creating the gate container with that token.
 	Persist(ctx context.Context, sessionID domain.ID, token string) error
 	GateTokenRetirer
+	GateTokenChecker
+}
+
+// GateTokenChecker verifies one exact credential for a session.
+type GateTokenChecker interface {
+	GateTokenState(ctx context.Context, sessionID domain.ID, token string) (domain.GateTokenState, error)
 }
 
 // GateTokenRetirer invalidates one credential. A replacement Gate may
@@ -835,6 +841,10 @@ type Provider interface {
 	// the session's name without its ownership label is an error, not a miss —
 	// the same refusal every adoption path makes.
 	Attach(ctx context.Context, sessionID domain.ID) (Sandbox, error)
+	// AttachLocal is only for guarded file access, checkpoints and activity
+	// checks. The Gate may already be retired, as it is during archive.
+	// Never use this handle to run an agent's tools.
+	AttachLocal(ctx context.Context, sessionID domain.ID) (Sandbox, error)
 	// Owned lists the distinct session ids from labels on this endpoint's
 	// sandbox assets. Docker includes running and stopped containers and any
 	// unused guard volume. Kubernetes lists the pods in one namespace.

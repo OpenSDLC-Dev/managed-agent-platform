@@ -1,1 +1,1 @@
-- Kubernetes sandbox cleanup now preserves a Pod that becomes ready after the last readiness check and reports the conflict. (#595)
+- Kubernetes cleanup preserves a sandbox that recovers during deletion. If its Gate credential was retired, the executor checkpoints the workspace before replacing the Pod. (#595)
