@@ -376,9 +376,6 @@ func TestMemoryRejectsInvalidUTF8(t *testing.T) {
 	}
 }
 
-// Occupancy in all four directions (decision 4): a path is taken when a memory
-// sits at it, at an ancestor of it, or at a descendant of it — /a and /a/b
-// cannot both be files — on create and on rename alike.
 func memoryRefusal(t *testing.T, s *tserver, method, path string, body any, retry string) (int, map[string]any) {
 	t.Helper()
 	r := s.doRaw(method, path, body, map[string]string{"x-api-key": s.managementKey()})
@@ -386,6 +383,9 @@ func memoryRefusal(t *testing.T, s *tserver, method, path string, body any, retr
 	return s.decode(r)
 }
 
+// Occupancy in all four directions (decision 4): a path is taken when a memory
+// sits at it, at an ancestor of it, or at a descendant of it — /a and /a/b
+// cannot both be files — on create and on rename alike.
 func TestMemoryPathOccupancy(t *testing.T) {
 	s := newTestServer(t)
 
