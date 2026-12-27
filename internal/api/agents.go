@@ -618,7 +618,11 @@ func (s *server) listAgentVersions(r *http.Request) (any, error) {
 	if err := checkAgentPathID(id); err != nil {
 		return nil, err
 	}
-	page, err := parsePage(workspace.ID(r.Context()), r.URL.Query())
+	q, err := queryValues(r)
+	if err != nil {
+		return nil, err
+	}
+	page, err := parsePage(workspace.ID(ctx), q)
 	if err != nil {
 		return nil, pageParseError(err)
 	}
@@ -818,12 +822,12 @@ func (s *server) archiveAgent(r *http.Request) (any, error) {
 		specJSON, metaJSON   []byte
 		createdAt, updatedAt time.Time
 	)
-	// Idempotent: the first archive stamps archived_at; later calls change
-	// nothing (all SET expressions read the pre-update row).
+	// An earlier update can finish while this transaction waits for the agent.
+	// Stamp both fields in this statement and keep the first archive time.
 	err = tx.QueryRow(ctx,
 		`UPDATE agents SET
-		   updated_at  = CASE WHEN archived_at IS NULL THEN now() ELSE updated_at END,
-		   archived_at = COALESCE(archived_at, now())
+		   updated_at  = CASE WHEN archived_at IS NULL THEN statement_timestamp() ELSE updated_at END,
+		   archived_at = COALESCE(archived_at, statement_timestamp())
 		 WHERE agents.workspace_id = $2 AND id = $1
 		 RETURNING name, version, spec, metadata, created_at, updated_at, archived_at`, id, workspace.ID(ctx)).
 		Scan(&name, &version, &specJSON, &metaJSON, &createdAt, &updatedAt, &archivedAt)

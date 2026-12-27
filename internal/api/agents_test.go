@@ -922,6 +922,25 @@ func TestAgentVersionCursorPositions(t *testing.T) {
 	page(b, "", 3, false, 3, 2, 1)
 	page(b, legacy, 2, false, 2, 1)
 
+	// Dropping the cursor would include B2 despite the time bound from A.
+	pinQueryCeiling(t)
+	path := "/v1/agents/" + b + "/versions"
+	st, filtered := s.doQuery(http.MethodGet, path, "page="+pa+strings.Repeat("&x=1", queryCeiling-1))
+	if st != http.StatusOK {
+		t.Fatalf("valid query at the pair limit: %d", st)
+	}
+	if rows := listData(t, filtered); len(rows) != 2 || rows[0]["version"] != float64(3) || rows[1]["version"] != float64(1) {
+		t.Fatal("valid query at the pair limit lost the cursor")
+	}
+	for name, raw := range malformedQueries("page", pa) {
+		st, body := s.doQuery(http.MethodGet, path, raw)
+		if st != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", name, st)
+			continue
+		}
+		wantMalformedQuery(t, name, st, body)
+	}
+
 	other := secondWorkspace(t, s)
 	target := createAgent(t, other, map[string]any{"name": "other", "model": "m1"})["id"].(string)
 	for _, token := range []string{pa, pShort, legacy} {
@@ -1005,6 +1024,74 @@ func TestAgentVersionCursorAfterLockWait(t *testing.T) {
 				t.Fatalf("got versions %v, want only the %d written before the source snapshot", rows, want)
 			}
 		})
+	}
+}
+
+func TestAgentArchiveAfterWaitingForRosterUpdate(t *testing.T) {
+	s := newTestServer(t)
+	ctx := t.Context()
+	id := member(t, s, "coordinator")
+	worker := member(t, s, "worker")
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var pid int
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid() FROM agents WHERE id=$1 FOR UPDATE`, worker).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the member while the roster update holds the coordinator.
+	// Start the archive only once the update is waiting for that member.
+	headers := map[string]string{"x-api-key": s.managementKey()}
+	path := "/v1/agents/" + id
+	update := s.sendAsync(http.MethodPost, path, map[string]any{
+		"multiagent": map[string]any{"type": "coordinator", "agents": []any{worker}},
+	}, headers)
+	updater := waitUntilBlockedOnALock(t, s.pool, pid, update)
+	archive := s.sendAsync(http.MethodPost, path+"/archive", nil, headers)
+	waitUntilBlockedOnALock(t, s.pool, updater, archive)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(done <-chan reply) map[string]any {
+		t.Helper()
+		r := awaitReply(t, done)
+		if r.err != nil || r.code != http.StatusOK {
+			t.Fatalf("agent write: %d %v", r.code, r.err)
+		}
+		var agent map[string]any
+		if err := json.Unmarshal([]byte(r.body), &agent); err != nil {
+			t.Fatal(err)
+		}
+		if agent["version"] != float64(2) || agent["id"] != id {
+			t.Fatalf("unexpected version: %v", agent["version"])
+		}
+		return agent
+	}
+	updated, archived := read(update), read(archive)
+	written := wantTime(t, updated, "updated_at")
+	at := wantTime(t, archived, "archived_at")
+	if at.Before(written) || !wantTime(t, archived, "updated_at").Equal(at) {
+		t.Errorf("archive %v updated %v, latest write %v", at, archived["updated_at"], written)
+	}
+	status, current := s.do(http.MethodGet, path, nil)
+	if status != http.StatusOK || current["updated_at"] != archived["updated_at"] || current["archived_at"] != archived["archived_at"] {
+		t.Error("agent read disagrees with archive")
+	}
+	status, history := s.do(http.MethodGet, path+"/versions", nil)
+	if status != http.StatusOK {
+		t.Fatalf("read versions: %d", status)
+	}
+	rows := listData(t, history)
+	if len(rows) != 2 || rows[0]["version"] != float64(2) || rows[0]["updated_at"] != updated["updated_at"] || rows[0]["archived_at"] != archived["archived_at"] {
+		t.Error("latest version lost its write or archive time")
+	}
+	status, again := s.do(http.MethodPost, path+"/archive", nil)
+	if status != http.StatusOK || again["archived_at"] != archived["archived_at"] || again["updated_at"] != archived["updated_at"] {
+		t.Error("repeated archive changed timestamps")
 	}
 }
 
