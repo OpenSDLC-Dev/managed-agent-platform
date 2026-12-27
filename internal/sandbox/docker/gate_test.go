@@ -360,6 +360,7 @@ func TestAttachHarvestsLocalOutputAfterGateExit(t *testing.T) {
 		running, legacy, foreignVolume bool
 		want                           error
 	}{
+		{name: "healthy pair", status: 200, gateID: "gate1", gateHealth: "healthy", running: true},
 		{name: "revoked gate stopped", status: 200, gateID: "gate1"},
 		{name: "gate starting", status: 200, gateID: "gate1", gateHealth: "starting", running: true},
 		{name: "missing gate", status: 404},
@@ -413,15 +414,26 @@ func TestAttachHarvestsLocalOutputAfterGateExit(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 				}
 			})
-			sb, err := p.Attach(t.Context(), s.SessionID)
 			if tc.want != nil || tc.status == 503 {
-				if sb != nil || tc.want != nil && !errors.Is(err, tc.want) || tc.status == 503 && !statusIs(err, tc.status) {
-					t.Fatalf("attach = %v, %v", sb, err)
+				for _, attach := range []func(context.Context, domain.ID) (sandbox.Sandbox, error){p.Attach, p.AttachLocal} {
+					sb, err := attach(t.Context(), s.SessionID)
+					if sb != nil || tc.want != nil && !errors.Is(err, tc.want) || tc.status == 503 && !statusIs(err, tc.status) {
+						t.Fatalf("attach = %v, %v", sb, err)
+					}
 				}
 				return
 			}
+			sb, err := p.AttachLocal(t.Context(), s.SessionID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			ordinary, err := p.Attach(t.Context(), s.SessionID)
+			if tc.gateID != "gate1" || !tc.running {
+				if ordinary != nil || !errors.Is(err, sandbox.ErrGateShapeMismatch) || !errors.Is(err, sandbox.ErrSpecMismatch) {
+					t.Errorf("ordinary attachment to stale pair = %v, %v", ordinary, err)
+				}
+			} else if err != nil || ordinary == nil {
+				t.Errorf("ordinary attachment to live pair = %v, %v", ordinary, err)
 			}
 			found, err := sb.Exec(t.Context(), sandbox.ExecRequest{Command: "ls /workspace/answer.txt"})
 			if err != nil || found.Stdout != "answer.txt" || found.ExitCode != 0 {

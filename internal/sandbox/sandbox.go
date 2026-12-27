@@ -849,16 +849,10 @@ type Provider interface {
 	// running. Concurrent executors provisioning the same session converge on
 	// one sandbox rather than racing to create two.
 	Provision(ctx context.Context, spec Spec) (Sandbox, error)
-	// Attach returns a handle to the session's sandbox when this endpoint is
-	// already running one, and ErrNotFound when it is not. It is Provision's
-	// read-only half: it creates nothing, starts nothing, replaces nothing and
-	// restores nothing, so a caller that wants the sandbox a session has —
-	// rather than the sandbox it is about to use — cannot heal, reclaim or
-	// rebuild one as a side effect. A sandbox that exists but is not running is
-	// ErrNotFound: "running" is what a handle can be used against, and starting
-	// it would be the healing this is here to avoid. A container or pod holding
-	// the session's name without its ownership label is an error, not a miss —
-	// the same refusal every adoption path makes.
+	// Attach inspects the session's running sandbox without starting,
+	// replacing or restoring it. Absent and stopped sandboxes return
+	// ErrNotFound. Ownership failures and a Gate known to need replacement
+	// return errors so callers can avoid promising access to temporary files.
 	Attach(ctx context.Context, sessionID domain.ID) (Sandbox, error)
 	// AttachLocal is only for guarded file access, checkpoints and activity
 	// checks. The Gate may already be retired, as it is during archive.
