@@ -96,6 +96,7 @@ func renderThread(r threadRow) (threadJSON, error) {
 	// The same echo rule as every agent surface: toolset configuration
 	// resolved for the response.
 	agent.Tools = toolset.MaterializeTools(agent.Tools)
+	agent.Model = renderAgentModel(agent.Model)
 	if agent.Tools == nil {
 		agent.Tools = []json.RawMessage{}
 	}

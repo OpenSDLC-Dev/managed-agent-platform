@@ -121,26 +121,15 @@ func scanSession(row pgx.Row) (sessionRow, error) {
 	return r, err
 }
 
-// materializedAgentSnapshot resolves the toolset configuration inside a stored
-// resolved-agent snapshot, for the one place that ships that snapshot without
-// going through renderSession: the `agent` field of a `session.updated` event,
-// which the reference types as the same resolved session-agent object the
-// session response carries (checked against anthropic-sdk-go v1.70.1 —
-// betasession.go BetaManagedAgentsSessionUpdatedEvent.Agent). Without it the
-// same update answers twice in two shapes — a resolved agent in the HTTP
-// response and a sparse one in the event stream.
-//
-// It rewrites only the `tools` key (and the members' tools inside a
-// coordinator's `multiagent` roster) and leaves every other byte of the
-// snapshot alone, and it never fails: a snapshot it cannot decode ships as
-// stored, because an event recording that the agent changed must be appended
-// either way. The store is untouched — the caller passes the bytes it already
-// wrote.
+// A new session.updated event carries the response defaults for the agent
+// and its roster. Preserve unknown fields, fall back to the stored snapshot
+// if decoding fails and leave the session and prior events unchanged.
 func materializedAgentSnapshot(stored []byte) json.RawMessage {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(stored, &obj); err != nil || obj == nil {
 		return json.RawMessage(stored)
 	}
+	materializeAgentModel(obj)
 	if roster, ok := obj["multiagent"]; ok {
 		obj["multiagent"] = materializeRoster(roster)
 	}
@@ -178,6 +167,7 @@ func renderSession(r sessionRow) (sessionJSON, error) {
 	// The resolved-agent snapshot echoes resolved toolset configuration, the
 	// same rule renderAgent applies to the agent resource itself.
 	agent.Tools = toolset.MaterializeTools(agent.Tools)
+	agent.Model = renderAgentModel(agent.Model)
 	agent.Multiagent = materializeRoster(agent.Multiagent)
 	if agent.MCPServers == nil {
 		agent.MCPServers = []json.RawMessage{}

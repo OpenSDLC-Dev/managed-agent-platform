@@ -414,7 +414,12 @@ func TestRosterSessionSnapshot(t *testing.T) {
 	ua, _ := upd["agent"].(map[string]any)
 	checkPatched := func(where string, agent map[string]any) {
 		t.Helper()
-		self := rosterOf(t, agent)[1]
+		wantModelSpeed(t, agent, "standard")
+		members := rosterOf(t, agent)
+		for _, member := range members {
+			wantModelSpeed(t, member, "standard")
+		}
+		self := members[1]
 		tools, _ := self["tools"].([]any)
 		servers, _ := self["mcp_servers"].([]any)
 		if len(tools) != 1 || len(servers) != 1 {
