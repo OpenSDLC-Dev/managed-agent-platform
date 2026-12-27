@@ -411,6 +411,9 @@ func assertDelegatedUsage(t *testing.T, rows []mgstore.Usage, sessionID string) 
 // executor -> real Docker sandbox paired with the real egress-gate container
 // fetching its policy from controlplane.
 func TestFullTopologyCloudGatedWithModelGateway(t *testing.T) {
+	// A cold Gate image build can outlast the topology exercise itself.
+	// Build it before opening a database or starting the runtime deadline.
+	gateImage := sandboxtest.BuildGateImage(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -420,7 +423,6 @@ func TestFullTopologyCloudGatedWithModelGateway(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build local cipher: %v", err)
 	}
-	gateImage := sandboxtest.BuildGateImage(t)
 	hostAddr := sandboxtest.DockerHostAddr(t)
 
 	// Control plane bound on all interfaces so the gate container can fetch
