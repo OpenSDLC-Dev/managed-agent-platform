@@ -73,6 +73,17 @@ func ParsePackageImages(base, raw string) (PackageImages, error) {
 // A package name such as metadata must not match the data: scheme.
 var packageSource = regexp.MustCompile(`(?i)//|:/|(?:^|[^a-z0-9._-])(?:https?|file|data|ftp|ssh|git|gist|github|gitlab|bitbucket|sftp):|[^@\s]+@[^/\s:]+:`)
 
+// npm registry aliases use name@npm:target. Either name may be scoped.
+// Match the entire argument so the exception cannot hide a URL, path,
+// second alias or Git source. npm treats tarball names as file specs.
+const npmName = `(?:@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*`
+
+var (
+	npmRegistryAlias = regexp.MustCompile(`^` + npmName + `@(?i:npm):` + npmName +
+		`(?:@[A-Za-z0-9*^~<>=][A-Za-z0-9._*^~<>=+| \t-]*)?$`)
+	npmTarball = regexp.MustCompile(`(?i)\.(?:tgz|tar(?:\.gz)?)(?:@|$)`)
+)
+
 // A package can share its name with a URI scheme. Only disambiguate a
 // complete manager argument, never a substring of a source or credentials.
 // Unknown architectures and unrecognized requirements keep the installer.
@@ -95,6 +106,8 @@ func hasPackageSource(manager, entry string) bool {
 		return false
 	}
 	switch manager {
+	case "npm":
+		return !npmRegistryAlias.MatchString(entry) || npmTarball.MatchString(entry)
 	case "apt":
 		return !aptPackageArch.MatchString(entry)
 	case "gem":

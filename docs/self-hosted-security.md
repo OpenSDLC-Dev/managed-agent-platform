@@ -430,8 +430,10 @@ pushes images and never shares a session's writable layer.
 
 The key covers the environment ID, the session's network policy, the base
 digest and the six ordered package lists. Recompute it after a change.
-An older session can retain its original policy. URL sources, including
-npm Git shortcuts such as `gist:` and `owner/repo`, use ordinary installation. A missing mapping or unavailable package image also
+An older session can retain its original policy. npm registry aliases such as
+`cli@npm:@org/tool@^2` count as written, including the alias and selector.
+URL sources and npm Git shortcuts such as `gist:` and `owner/repo` use
+ordinary installation. A missing mapping or unavailable package image also
 uses the base and its normal installer. That path needs the package managers,
 a root user and a writable root filesystem.
 
