@@ -46,9 +46,7 @@ func TestAgentEffortUpdatesAndVersions(t *testing.T) {
 			t.Fatalf("update: %d %v", status, got)
 		}
 		wantEffort(t, got, "high")
-		if _, present := got["model"].(map[string]any)["speed"]; present {
-			t.Fatal("speed should still be replaced")
-		}
+		wantModelSpeed(t, got, "standard")
 	}
 	status, got := s.do(http.MethodPost, "/v1/agents/"+id, map[string]any{"model": "other-model"})
 	if status != http.StatusOK {

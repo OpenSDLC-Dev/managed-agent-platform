@@ -386,8 +386,8 @@ func TestAgentCreateMinimal(t *testing.T) {
 	if model == nil || model["id"] != "claude-opus-4-8" {
 		t.Errorf("model = %v, want object with id", res["model"])
 	}
-	if _, hasSpeed := model["speed"]; hasSpeed {
-		t.Errorf("model.speed should be omitted when unset: %v", model)
+	if model["speed"] != "standard" {
+		t.Errorf("model.speed should default to standard: %v", model)
 	}
 	if res["system"] != "" || res["description"] != "" {
 		t.Errorf("system/description should default to empty strings: %v / %v", res["system"], res["description"])

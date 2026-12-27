@@ -579,7 +579,7 @@ func patchSelfMember(stored json.RawMessage, self sessionAgentJSON) (json.RawMes
 	})
 }
 
-// materializeRoster resolves the toolset configuration inside every member of
+// materializeRoster resolves model and tool defaults inside every member of
 // a session-side roster, the rule renderSession applies to the coordinator's
 // own tools[]. It never fails: a roster it cannot decode ships as stored.
 func materializeRoster(stored json.RawMessage) json.RawMessage {
@@ -591,6 +591,7 @@ func materializeRoster(stored json.RawMessage) json.RawMessage {
 		if raw, ok := m["tools"]; !ok || json.Unmarshal(raw, &tools) != nil {
 			return nil, nil
 		}
+		materializeAgentModel(m)
 		m["tools"] = mustJSON(toolset.MaterializeTools(tools))
 		return m, nil
 	})

@@ -457,6 +457,33 @@ func validateAgentMetadataCaps(md map[string]string) error {
 	return validateMetadataCaps(md)
 }
 
+// Only agent responses default the speed. Keep the request, execution
+// snapshots and Dream model unchanged.
+func renderAgentModel(m domain.Model) domain.Model {
+	if m.ID != "" && m.Speed == "" {
+		m.Speed = "standard"
+	}
+	return m
+}
+
+// Raw roster members and new session.updated events may contain fields
+// unknown to this binary. Patch just the missing speed on object models.
+func materializeAgentModel(agent map[string]json.RawMessage) {
+	raw := agent["model"]
+	var m domain.Model
+	if json.Unmarshal(raw, &m) != nil || m.ID == "" || m.Speed != "" {
+		return
+	}
+	var fields map[string]json.RawMessage
+	m = renderAgentModel(m)
+	if json.Unmarshal(raw, &fields) != nil { // legacy model ID string
+		agent["model"] = mustJSON(m)
+		return
+	}
+	fields["speed"] = mustJSON(m.Speed)
+	agent["model"] = mustJSON(fields)
+}
+
 // parseModel parses the wire's string-or-object model form and validates it.
 func parseModel(raw json.RawMessage) (domain.Model, error) {
 	var m domain.Model
