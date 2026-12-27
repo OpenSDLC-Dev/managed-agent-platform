@@ -356,6 +356,7 @@ func TestSessionRepoCreateValidation(t *testing.T) {
 	s := newTestServer(t)
 	agentID, envID := fixture(t, s)
 	sha := strings.Repeat("ab", 20)
+	tokenAtLimit := strings.Repeat("é", 4096) // 8192 bytes in UTF-8
 
 	nineRepos := make([]any, 9)
 	for i := range nineRepos {
@@ -366,7 +367,8 @@ func TestSessionRepoCreateValidation(t *testing.T) {
 	for name, resources := range map[string][]any{
 		// w-no-token (the absent and empty token are below, in the
 		// reference's words)
-		"token above 8KiB": {repoBody(strings.Repeat("t", 8193), nil)},
+		"token above 8KiB":           {repoBody(strings.Repeat("t", 8193), nil)},
+		"multibyte token above 8KiB": {repoBody(tokenAtLimit+"t", nil)},
 		// w-bad-url
 		"http scheme":            {repoBody("g", map[string]any{"url": "http://github.com/o/r"})},
 		"non-github host":        {repoBody("g", map[string]any{"url": "https://gitlab.com/o/r"})},
@@ -483,13 +485,15 @@ func TestSessionRepoCreateValidation(t *testing.T) {
 
 	// The caps are inclusive at the limit: a token of exactly 8 KiB and
 	// exactly eight repos are accepted.
-	status, body := s.do(http.MethodPost, "/v1/sessions", map[string]any{
-		"agent": agentID, "environment_id": envID,
-		"resources": []any{repoBody(strings.Repeat("t", 8192), nil)}})
-	if status != http.StatusOK {
-		t.Errorf("token at 8 KiB: status %d, want 200 (%v)", status, body)
+	for _, token := range []string{strings.Repeat("t", 8192), tokenAtLimit} {
+		status, body := s.do(http.MethodPost, "/v1/sessions", map[string]any{
+			"agent": agentID, "environment_id": envID,
+			"resources": []any{repoBody(token, nil)}})
+		if status != http.StatusOK {
+			t.Errorf("token at 8 KiB: status %d, want 200 (%v)", status, body)
+		}
 	}
-	status, body = s.do(http.MethodPost, "/v1/sessions", map[string]any{
+	status, body := s.do(http.MethodPost, "/v1/sessions", map[string]any{
 		"agent": agentID, "environment_id": envID, "resources": nineRepos[:8]})
 	if status != http.StatusOK {
 		t.Errorf("eight repos: status %d, want 200 (%v)", status, body)
@@ -550,8 +554,9 @@ func TestSessionRepoRotation(t *testing.T) {
 		}
 	}
 
+	rotated := strings.Repeat("é", 4096)
 	status, res := s.do(http.MethodPost, "/v1/sessions/"+sid+"/resources/"+repoRID,
-		map[string]any{"authorization_token": "ghp_rotated"})
+		map[string]any{"authorization_token": rotated})
 	if status != http.StatusOK {
 		t.Fatalf("rotate: status %d (%v)", status, res)
 	}
@@ -577,8 +582,8 @@ func TestSessionRepoRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decrypt rotated token: %v", err)
 	}
-	if string(plain) != "ghp_rotated" {
-		t.Errorf("rotated token round-trips to %q, want ghp_rotated", plain)
+	if string(plain) != rotated {
+		t.Error("rotated token did not round-trip at the 8 KiB limit")
 	}
 
 	// w-rotate-bad: unknown body key / empty token / a file resource's rid
@@ -588,11 +593,12 @@ func TestSessionRepoRotation(t *testing.T) {
 		body       any
 		wantStatus int
 	}{
-		"unknown body key": {repoRID, map[string]any{"authorization_token": "t", "bogus": 1}, 400},
-		"empty token":      {repoRID, map[string]any{"authorization_token": ""}, 400},
-		"oversized token":  {repoRID, map[string]any{"authorization_token": strings.Repeat("t", 8193)}, 400},
-		"file resource":    {fileRID, map[string]any{"authorization_token": "t"}, 400},
-		"unknown rid":      {"sesrsc_0000000000000000000000gk", map[string]any{"authorization_token": "t"}, 404},
+		"unknown body key":          {repoRID, map[string]any{"authorization_token": "t", "bogus": 1}, 400},
+		"empty token":               {repoRID, map[string]any{"authorization_token": ""}, 400},
+		"oversized token":           {repoRID, map[string]any{"authorization_token": strings.Repeat("t", 8193)}, 400},
+		"oversized multibyte token": {repoRID, map[string]any{"authorization_token": rotated + "t"}, 400},
+		"file resource":             {fileRID, map[string]any{"authorization_token": "t"}, 400},
+		"unknown rid":               {"sesrsc_0000000000000000000000gk", map[string]any{"authorization_token": "t"}, 404},
 	} {
 		status, body := s.do(http.MethodPost, "/v1/sessions/"+sid+"/resources/"+tc.rid, tc.body)
 		wantType := "invalid_request_error"
