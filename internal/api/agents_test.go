@@ -1051,15 +1051,11 @@ func TestAgentDeleteIsTheReferencesNotFound(t *testing.T) {
 func TestAgentArchiveRefusedWhileADeploymentPinsIt(t *testing.T) {
 	s := newTestServer(t)
 	agentID, envID := fixture(t, s)
-	req := deploymentBody(agentID, envID)
-	req["schedule"] = map[string]any{"type": "cron", "expression": "0 9 * * *", "timezone": "UTC"}
-	d := createDeployment(t, s, req)
+	d := createDeployment(t, s, scheduledBody(agentID, envID, "0 9 * * *", "UTC"))
 	deploymentID := d["id"].(string)
 
 	status, body := s.do(http.MethodPost, "/v1/agents/"+agentID+"/archive", nil)
 	wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
-	// The message names the deployment, because "archive those first" is
-	// useless advice without saying which.
 	if msg, _ := body["error"].(map[string]any)["message"].(string); !strings.Contains(msg, deploymentID) {
 		t.Errorf("refusal message %q does not name the blocking deployment %s", msg, deploymentID)
 	}
@@ -1070,21 +1066,7 @@ func TestAgentArchiveRefusedWhileADeploymentPinsIt(t *testing.T) {
 		t.Errorf("after a refused archive: %d, archived_at %v — want the agent untouched", status, got["archived_at"])
 	}
 
-	// The recorded cascade left status active even after it cleared all five occurrences.
-	status, after := s.do(http.MethodGet, "/v1/deployments/"+deploymentID, nil)
-	if status != http.StatusOK || after["status"] != "active" || after["archived_at"] != nil || after["updated_at"] != d["updated_at"] {
-		t.Fatalf("deployment changed after refused archive: %d %v", status, after)
-	}
-	schedule, _ := after["schedule"].(map[string]any)
-	upcoming, _ := schedule["upcoming_runs_at"].([]any)
-	if schedule["type"] != "cron" || schedule["expression"] != "0 9 * * *" || schedule["timezone"] != "UTC" || len(upcoming) != 5 {
-		t.Errorf("schedule after refused archive = %v, want daily at 09:00 UTC with five occurrences", schedule)
-	}
-	run := runDeployment(t, s, deploymentID)
-	sessionID, _ := run["session_id"].(string)
-	if run["error"] != nil || !strings.HasPrefix(sessionID, "sesn_") {
-		t.Errorf("manual run after refused archive = %v, want a session", run)
-	}
+	checkScheduledDeploymentAfterRefusal(t, s, d, agentID)
 
 	// The refusal is about *this* agent, not about a deployment existing
 	// somewhere. Without this, dropping `agent_id = $1` from the query — which
@@ -1110,7 +1092,53 @@ func TestAgentArchiveRefusedWhileADeploymentPinsIt(t *testing.T) {
 	}
 }
 
-// The refusal names what an operator has to archive, and stops naming at five.
+func TestAgentArchiveAfterRepointingDeployment(t *testing.T) {
+	s := newTestServer(t)
+	original, envID := fixture(t, s)
+	replacement := createAgent(t, s, map[string]any{"name": "replacement", "model": "m"})["id"].(string)
+	d := createDeployment(t, s, scheduledBody(original, envID, "0 9 * * *", "UTC"))
+	id := d["id"].(string)
+
+	// Moving the pin frees the original agent without retiring the schedule.
+	status, updated := s.do(http.MethodPost, "/v1/deployments/"+id, map[string]any{"agent": replacement})
+	if status != http.StatusOK {
+		t.Fatalf("repoint deployment: %d %v", status, updated)
+	}
+	status, archived := s.do(http.MethodPost, "/v1/agents/"+original+"/archive", nil)
+	if status != http.StatusOK || archived["archived_at"] == nil {
+		t.Fatalf("archive previous agent: %d %v", status, archived)
+	}
+	status, refusal := s.do(http.MethodPost, "/v1/agents/"+replacement+"/archive", nil)
+	wantErr(t, status, refusal, http.StatusBadRequest, "invalid_request_error")
+	checkScheduledDeploymentAfterRefusal(t, s, updated, replacement)
+}
+
+func checkScheduledDeploymentAfterRefusal(t *testing.T, s *tserver, d map[string]any, agentID string) {
+	t.Helper()
+	id := d["id"].(string)
+	status, after := s.do(http.MethodGet, "/v1/deployments/"+id, nil)
+	if status != http.StatusOK || after["status"] != "active" || after["archived_at"] != nil || after["updated_at"] != d["updated_at"] {
+		t.Fatalf("deployment changed after refused archive: %d %v", status, after)
+	}
+	// The recorded cascade left status active even after it cleared all five occurrences.
+	schedule, _ := after["schedule"].(map[string]any)
+	upcoming, _ := schedule["upcoming_runs_at"].([]any)
+	if schedule["type"] != "cron" || schedule["expression"] != "0 9 * * *" || schedule["timezone"] != "UTC" || len(upcoming) != 5 {
+		t.Errorf("schedule after refused archive = %v, want daily at 09:00 UTC with five occurrences", schedule)
+	}
+	run := runDeployment(t, s, id)
+	sessionID, _ := run["session_id"].(string)
+	if run["error"] != nil || sessionID == "" {
+		t.Fatalf("manual run after refused archive = %v, want a session", run)
+	}
+	status, session := s.do(http.MethodGet, "/v1/sessions/"+sessionID, nil)
+	agent, _ := session["agent"].(map[string]any)
+	if status != http.StatusOK || session["deployment_id"] != id || agent["id"] != agentID {
+		t.Errorf("session after refused archive: status %d, deployment %v, agent %v", status, session["deployment_id"], agent)
+	}
+}
+
+// The refusal names up to five deployments that pin the agent.
 // An agent with no deployment cap on it could be pinned by hundreds, and a
 // message that spelled them all out would be unreadable in a terminal — so the
 // count carries the size and the names carry the starting point.
