@@ -499,10 +499,33 @@ func (p *Provider) Reap(ctx context.Context, sessionID domain.ID) error {
 			return fmt.Errorf("k8s: revoke gate token for session %s: %w", sessionID, err)
 		}
 	}
+	return p.reap(ctx, sessionID, nil)
+}
+
+func (p *Provider) ReapLocked(ctx context.Context, sessionID domain.ID, guard sandbox.ReapGuard) error {
+	return p.reap(ctx, sessionID, &guard)
+}
+
+func (p *Provider) reap(ctx context.Context, sessionID domain.ID, guard *sandbox.ReapGuard) error {
 	pods, err := p.client.cs.CoreV1().Pods(p.client.namespace).List(ctx,
 		metav1.ListOptions{LabelSelector: sessionLabel + "=" + string(sessionID)})
 	if err != nil {
 		return fmt.Errorf("k8s: list session %s pods: %w", sessionID, err)
+	}
+	if guard != nil {
+		var instance string
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.UID == "" {
+				return errors.New("k8s: missing Pod identity during teardown")
+			}
+			if pod.Name == podName(sessionID) {
+				instance = "k8s:" + string(pod.UID)
+			}
+		}
+		if err := guard.Authorize(ctx, instance); err != nil {
+			return fmt.Errorf("k8s: authorize sandbox teardown: %w", err)
+		}
 	}
 	var errs error
 	for i := range pods.Items {

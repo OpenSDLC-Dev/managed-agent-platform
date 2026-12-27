@@ -196,7 +196,7 @@ func TestBackendChangesDuringClaim(t *testing.T) {
 func TestBoundBackendRejectsReplacement(t *testing.T) {
 	h := newHarness(t, &fakeSandbox{})
 	h.suspend(t, writeUse("placement", "blocked"))
-	for _, op := range []string{"poll", "list", "identify", "attach", "attach-local", "provision", "export", "reap"} {
+	for _, op := range []string{"poll", "list", "identify", "attach", "attach-local", "provision", "export", "reap", "locked-reap"} {
 		t.Run(op, func(t *testing.T) {
 			ctx, stop := context.WithCancelCause(t.Context())
 			defer stop(nil)
@@ -220,6 +220,8 @@ func TestBoundBackendRejectsReplacement(t *testing.T) {
 				_, err = b.Export(ctx, h.sid, "fake", "/workspace")
 			case "reap":
 				err = b.Reap(ctx, h.sid)
+			case "locked-reap":
+				err = b.ReapLocked(ctx, h.sid, sandbox.ReapGuard{})
 			}
 			if !errors.Is(err, errDifferentBackend) || !errors.Is(context.Cause(ctx), errDifferentBackend) {
 				t.Fatalf("operation: %v, executor: %v", err, context.Cause(ctx))

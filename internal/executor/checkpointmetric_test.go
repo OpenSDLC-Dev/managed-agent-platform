@@ -37,7 +37,7 @@ func TestCheckpointAndRestoreMetrics(t *testing.T) {
 	h.prov.exports = map[string][]byte{
 		"/workspace": exportTar(t, map[string]string{"workspace/f.txt": "x"}, nil),
 	}
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("capture: %v", err)
 	}
 	if _, err := h.exec.provisionSandbox(fixtureWorkspace(context.Background()), h.sid,
@@ -53,7 +53,7 @@ func TestCheckpointAndRestoreMetrics(t *testing.T) {
 	tiny.prov.exports = map[string][]byte{
 		"/workspace": exportTar(t, map[string]string{"workspace/big.bin": "far more than eight bytes"}, nil),
 	}
-	if err := tiny.exec.captureCheckpoint(context.Background(), tiny.sid, tiny.prov.sb.InstanceID()); !errors.Is(err, ErrCheckpointTooLarge) {
+	if err := captureLocked(t, tiny.exec, tiny.sid, tiny.prov.sb.InstanceID()); !errors.Is(err, ErrCheckpointTooLarge) {
 		t.Fatalf("over-budget capture: %v, want ErrCheckpointTooLarge", err)
 	}
 

@@ -50,6 +50,8 @@ For migration 0080, drain in-flight calls and stop all old writers before migrat
 
 When upgrading or rolling back across migration 0084, stop accepting manual deployment runs and deployment archive requests, including through the console proxy. Let both operations drain. Resume traffic for these routes once all control-plane replicas run the same version. An older replica can finish archiving while a newer replica is still creating a session. Only upgraded replicas charge the shared limits.
 
+Migration 0090 preserves existing checkpoint keys. New executors publish a separate object per capture. A database trigger queues superseded versions even when an older control plane deletes the session. Finish rolling out all executors before relying on protection against a disconnected replica. [Upgrade test](../internal/store/checkpoint_upgrade_test.go) · [handoff test](../internal/executor/checkpoint_fence_test.go)
+
 ## Wire-compatibility model
 
 The public API follows the Managed Agents wire contract. Interpret request fields and protocol features independently of SDK and CLI release strings. Prefer a shared response that preserves existing fields when clients add new ones. [Reference sources and client matrix](./REFERENCE_PROJECTS.md) · [Protocol differences](./DIVERGENCES.md)

@@ -849,11 +849,16 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		}
 	}
 	if restore {
-		if _, err := attachIdle(ctx, sessionID, e.provider.AttachLocal); err != nil {
+		prior, err := attachIdle(ctx, sessionID, e.provider.AttachLocal)
+		if err != nil {
 			return nil, fmt.Errorf("check sandbox before restore: %w", err)
 		}
+		var instance string
+		if prior != nil {
+			instance = prior.InstanceID()
+		}
 		progress()
-		if err := e.provider.Reap(ctx, sessionID); err != nil {
+		if err := e.reapLocked(ctx, conn, sessionID, instance); err != nil {
 			return nil, fmt.Errorf("replace pre-restore sandbox: %w", err)
 		}
 		progress()
@@ -943,7 +948,7 @@ func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, ses
 		}
 		progress()
 	}
-	if err := e.captureCheckpoint(ctx, sessionID, current); err != nil {
+	if err := e.captureCheckpoint(ctx, conn, sessionID, current); err != nil {
 		return nil, "", false, fmt.Errorf("checkpoint sandbox before gate-shape migration: %w", err)
 	}
 	progress()
@@ -954,7 +959,7 @@ func (e *Executor) migrateGateShape(ctx context.Context, conn *pgxpool.Conn, ses
 	if marker != "ready" {
 		return nil, "", false, fmt.Errorf("migration checkpoint marker = %q, want ready", marker)
 	}
-	if err := e.provider.Reap(ctx, sessionID); err != nil {
+	if err := e.reapLocked(ctx, conn, sessionID, current); err != nil {
 		return nil, "", false, fmt.Errorf("reap sandbox for gate-shape migration: %w", err)
 	}
 	progress()

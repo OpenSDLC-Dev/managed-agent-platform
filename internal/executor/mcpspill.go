@@ -23,8 +23,8 @@ import (
 // answer's text, not "the full output") or the trigger (an MCP answer can lose
 // blocks while its own text is small; see write).
 //
-// It writes into the sandbox the session already has, through Provider.Attach,
-// and that is the whole of its dealings with the sandbox layer. Attach creates
+// The remote call has finished. The spill only needs guarded file access,
+// even when the Gate lookup is unavailable. AttachLocal creates
 // nothing, starts nothing, replaces nothing and restores nothing — which is what
 // this caller needs and Provision cannot promise. Provision heals, and healing
 // is destructive by design: it rebuilds a container whose gate pairing went
@@ -62,7 +62,7 @@ type mcpSpiller struct {
 }
 
 // spillTimeout bounds each attach and each write. It is deliberately short and
-// deliberately not a provisioning budget: Attach is one inspect, and the write
+// deliberately not a provisioning budget: AttachLocal is one inspect, and the write
 // is one file. The spill happens after the tool has run, so a lease lost between
 // the call and the append hands the item back with the call unanswered and the
 // reclaim runs it again — the executor's documented at-most-once caveat, which a
@@ -185,7 +185,7 @@ func (s *mcpSpiller) sandbox(ctx context.Context) sandbox.Sandbox {
 	if s.sb != nil {
 		return s.sb
 	}
-	sb, err := attachIdle(ctx, s.sid, s.exec.provider.Attach)
+	sb, err := attachIdle(ctx, s.sid, s.exec.provider.AttachLocal)
 	if err != nil {
 		slog.WarnContext(ctx, "mcp answer not spilled: sandbox unavailable",
 			"session_id", s.sid.String(), "error", err)

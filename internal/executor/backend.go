@@ -117,6 +117,13 @@ func (b *boundBackend) Reap(ctx context.Context, sid domain.ID) error {
 	return b.target.Reap(ctx, sid)
 }
 
+func (b *boundBackend) ReapLocked(ctx context.Context, sid domain.ID, guard sandbox.ReapGuard) error {
+	if _, err := b.BackendID(ctx); err != nil {
+		return err
+	}
+	return b.target.ReapLocked(ctx, sid, guard)
+}
+
 func (b *boundBackend) Export(ctx context.Context, sid domain.ID, instanceID, root string) (io.ReadCloser, error) {
 	if _, err := b.BackendID(ctx); err != nil {
 		return nil, err

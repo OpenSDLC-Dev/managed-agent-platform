@@ -412,3 +412,66 @@ func TestReapSurfacesForeignConflict(t *testing.T) {
 		t.Fatal("reap = nil error on a non-removal 409")
 	}
 }
+
+func TestReapLockedContainerSnapshot(t *testing.T) {
+	for _, tc := range []string{"success", "lost lock", "replacement", "missing authority", "missing container ID"} {
+		t.Run(tc, func(t *testing.T) {
+			sid := domain.NewID("sesn")
+			id := "prior"
+			if tc == "replacement" {
+				id = "successor"
+			}
+			if tc == "missing container ID" {
+				id = ""
+			}
+			var order []string
+			p := fakeDaemonWithRevoker(t, revokerFunc(func(context.Context, domain.ID) error {
+				t.Error("used the standalone revoker")
+				return nil
+			}), func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/containers/json":
+					order = append(order, "snapshot")
+					fmt.Fprintf(w, "[%s,%s]", summaryJSON("sidecar", gateName(sid), sid), summaryJSON(id, containerName(sid), sid))
+				case "/volumes":
+					var filters map[string][]string
+					if json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filters) != nil || !slices.Equal(filters["label"], []string{guardSessionLabel + "=" + sid.String()}) || len(filters["dangling"]) > 0 {
+						t.Error("expected all guards for this session")
+					}
+					order = append(order, "guards")
+					io.WriteString(w, `{"Volumes":[]}`)
+				case "/containers/prior", "/containers/sidecar":
+					if r.Method != http.MethodDelete {
+						t.Errorf("method %s", r.Method)
+					}
+					order = append(order, r.URL.Path)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			})
+			g := sandbox.ReapGuard{InstanceID: "docker:prior", Retire: func(context.Context) error {
+				order = append(order, "retire")
+				if tc == "lost lock" {
+					return errors.New("connection closed")
+				}
+				return nil
+			}}
+			if tc == "missing authority" {
+				g.Retire = nil
+			}
+			err := p.ReapLocked(t.Context(), sid, g)
+			expected := []string{"snapshot", "guards"}
+			if tc == "success" || tc == "lost lock" {
+				expected = append(expected, "retire")
+			}
+			if tc == "success" {
+				expected = append(expected, "/containers/prior", "/containers/sidecar")
+			}
+			if (err == nil) != (tc == "success") || !slices.Equal(order, expected) {
+				t.Fatalf("order=%v, want %v, err=%v", order, expected, err)
+			}
+		})
+	}
+}

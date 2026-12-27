@@ -280,10 +280,13 @@ func (c *apiClient) checkNoGuards(ctx context.Context) error {
 	return nil
 }
 
-func (c *apiClient) listUnusedGuards(ctx context.Context, label string) ([]volumeInfo, error) {
+func (c *apiClient) listGuards(ctx context.Context, label string, unusedOnly bool) ([]volumeInfo, error) {
+	filters := map[string][]string{"label": {label}}
+	if unusedOnly {
+		filters["dangling"] = []string{"true"}
+	}
 	var out struct{ Volumes []volumeInfo }
-	err := c.filteredList(ctx, "/volumes", url.Values{},
-		map[string][]string{"label": {label}, "dangling": {"true"}}, &out)
+	err := c.filteredList(ctx, "/volumes", url.Values{}, filters, &out)
 	return out.Volumes, err
 }
 

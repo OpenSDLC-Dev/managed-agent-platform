@@ -243,6 +243,10 @@ func TestSessionDeleteEnqueuesItsObjectsRatherThanDeletingThem(t *testing.T) {
 		"agent": agentID, "environment_id": envID})["id"].(string)
 	first := seedDeliverable(t, s, sid, "one.md")
 	second := seedDeliverable(t, s, sid, "two.md")
+	version := blob.NewSessionCheckpointKey(sid)
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO session_checkpoints(session_id,blob_key,state) VALUES($1,$2,'ready')`, sid, version); err != nil {
+		t.Fatal(err)
+	}
 
 	if status, res := s.do(http.MethodDelete, "/v1/sessions/"+sid, nil); status != http.StatusOK {
 		t.Fatalf("delete: %d %v", status, res)
@@ -254,11 +258,11 @@ func TestSessionDeleteEnqueuesItsObjectsRatherThanDeletingThem(t *testing.T) {
 	// The checkpoint key rides with the deliverables (#320): its old remover was
 	// the reaper's deleted tier, which never revisits a session whose sandbox
 	// the idle tier already destroyed.
-	want := []string{blob.FilesKey(first), blob.FilesKey(second), blob.SessionCheckpointKey(sid)}
+	want := []string{blob.FilesKey(first), blob.FilesKey(second), blob.SessionCheckpointKey(sid), version}
 	got := pendingKeys(t, s.pool)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
-		t.Fatalf("the delete enqueued %v, want the two deliverables and the checkpoint %v", got, want)
+		t.Fatalf("the delete enqueued %v, want both deliverables and both checkpoint keys %v", got, want)
 	}
 }
 

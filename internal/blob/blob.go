@@ -9,6 +9,7 @@ package blob
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 )
@@ -29,12 +30,14 @@ var ErrNotFound = errors.New("blob: object not found")
 // which spells this same layout in SQL for every row that owns its object.
 func FilesKey(id string) string { return "files/" + id }
 
-// SessionCheckpointKey is the object-storage key for a session's workspace
-// checkpoint — the `workspace/{session_id}/checkpoint.tar.gz` layout plan 24
-// fixes. It lives here for FilesKey's reason: the executor writes it (the
-// idle-TTL capture), the executor's reaper and the API's session delete both
-// remove it, and one definition keeps the writer and its removers from
-// drifting.
+// NewSessionCheckpointKey allocates one immutable upload. The marker names
+// the winning version. Migration 0090 retires superseded versions.
+func NewSessionCheckpointKey(sessionID string) string {
+	return "workspace/" + sessionID + "/checkpoints/" + rand.Text() + ".tar.gz"
+}
+
+// SessionCheckpointKey names the legacy reusable object. Session deletion
+// continues to sweep this key, including uploads made by older executors.
 func SessionCheckpointKey(sessionID string) string {
 	return "workspace/" + sessionID + "/checkpoint.tar.gz"
 }

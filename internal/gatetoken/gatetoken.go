@@ -18,6 +18,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -129,8 +130,10 @@ func Ensure(ctx context.Context, db transactionStarter, sessionID, token string)
 // for good and Ensure's revoke-on-re-mint will never run (#197). Idempotent: a
 // session with no live token is a no-op, so a provider that revokes before
 // tearing the pair down can safely retry both if the teardown fails partway.
-func Revoke(ctx context.Context, pool *pgxpool.Pool, sessionID string) error {
-	_, err := pool.Exec(ctx, revokeSQL, sessionID)
+func Revoke(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, sessionID string) error {
+	_, err := db.Exec(ctx, revokeSQL, sessionID)
 	return err
 }
 

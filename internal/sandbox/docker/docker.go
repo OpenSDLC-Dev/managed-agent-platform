@@ -278,7 +278,7 @@ func (p *Provider) Owned(ctx context.Context) ([]domain.ID, error) {
 	if err != nil {
 		return nil, err
 	}
-	volumes, err := p.api.listUnusedGuards(ctx, guardSessionLabel)
+	volumes, err := p.api.listGuards(ctx, guardSessionLabel, true)
 	if err != nil {
 		return nil, err
 	}
@@ -319,11 +319,41 @@ func (p *Provider) Reap(ctx context.Context, sessionID domain.ID) error {
 			return fmt.Errorf("docker: revoke gate token for session %s: %w", sessionID, err)
 		}
 	}
+	return p.reap(ctx, sessionID, nil)
+}
+
+func (p *Provider) ReapLocked(ctx context.Context, sessionID domain.ID, guard sandbox.ReapGuard) error {
+	return p.reap(ctx, sessionID, &guard)
+}
+
+func (p *Provider) reap(ctx context.Context, sessionID domain.ID, guard *sandbox.ReapGuard) error {
 	list, err := p.api.listContainers(ctx, sessionLabel+"="+string(sessionID))
 	if err != nil {
 		return err
 	}
 	gate := "/" + gateName(sessionID)
+	var volumes []volumeInfo
+	label := guardSessionLabel + "=" + string(sessionID)
+	if guard != nil {
+		// A borrower can leave a guard behind on removal. Capture attached
+		// guards too, without ever listing the successor's volumes later.
+		volumes, err = p.api.listGuards(ctx, label, false)
+		if err != nil {
+			return err
+		}
+		var instance string
+		for _, c := range list {
+			if c.ID == "" {
+				return errors.New("docker: missing container identity during teardown")
+			}
+			if slices.Contains(c.Names, "/"+containerName(sessionID)) {
+				instance = "docker:" + c.ID
+			}
+		}
+		if err := guard.Authorize(ctx, instance); err != nil {
+			return fmt.Errorf("docker: authorize sandbox teardown: %w", err)
+		}
+	}
 	var errs error
 	for pass := 0; pass < 2; pass++ {
 		for _, c := range list {
@@ -333,9 +363,11 @@ func (p *Provider) Reap(ctx context.Context, sessionID domain.ID) error {
 			errs = errors.Join(errs, removeWaitingGone(ctx, p.api, c.ID))
 		}
 	}
-	volumes, err := p.api.listUnusedGuards(ctx, guardSessionLabel+"="+string(sessionID))
-	if err != nil {
-		return errors.Join(errs, err)
+	if guard == nil {
+		volumes, err = p.api.listGuards(ctx, label, true)
+		if err != nil {
+			return errors.Join(errs, err)
+		}
 	}
 	for _, v := range volumes {
 		errs = errors.Join(errs, p.api.releaseGuard(ctx, sessionID, v.Name))

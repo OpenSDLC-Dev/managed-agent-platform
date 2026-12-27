@@ -62,6 +62,8 @@ func TestMCPOversizedAnswerSpillsToTheSandbox(t *testing.T) {
 	url := mcptest.Server(t, mcptest.Tool{Name: "search", Result: huge})
 	h := mcpHarness(t)
 	h.hasSandbox()
+	// Saving an answer uses the idle local filesystem even during a Gate outage.
+	h.prov.gateAttachErr = errors.New("Gate lookup unavailable")
 	h.declareListedMCPServers(t, [2]string{"docs", url})
 	useID := h.appendMCPToolUse(t, "docs", "search", `{}`)
 	h.enqueueMCP(t)
