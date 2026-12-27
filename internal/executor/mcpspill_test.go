@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -372,13 +371,8 @@ func TestMCPSecondSpillOfAPassReusesTheSandbox(t *testing.T) {
 func TestMCPSelfHostedOversizedAnswerTruncatesWithoutSpilling(t *testing.T) {
 	huge := strings.Repeat("a", toolset.MaxOutputBytes+5_000)
 	url := mcptest.Server(t, mcptest.Tool{Name: "search", Result: huge})
-	h := mcpHarness(t)
+	h := selfHostedMCPHarness(t)
 	h.hasSandbox()
-	if _, err := h.pool.Exec(context.Background(),
-		`UPDATE environments SET kind = 'self_hosted', config = '{"type":"self_hosted"}'::jsonb WHERE id = $1`,
-		h.envID.String()); err != nil {
-		t.Fatal(err)
-	}
 	h.declareListedMCPServers(t, [2]string{"docs", url})
 	useID := h.appendMCPToolUse(t, "docs", "search", `{}`)
 	h.enqueueMCP(t)
