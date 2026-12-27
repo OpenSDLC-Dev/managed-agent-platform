@@ -41,10 +41,9 @@ const (
 	MaxPathBytes    = 1024
 	MaxContentBytes = 102400
 
-	// MaxMemoriesPerStore is the documented cap: 2,000 memories per store,
-	// past which "writes to new memories fail … Existing memories remain
-	// readable and editable" (the memory guide). The API's create and the
-	// sync's create push both hold it.
+	// MaxMemoriesPerStore bounds new memories in the API and sync paths.
+	// The changed-file limit also uses this value. See docs/DIVERGENCES.md
+	// for the listing size constraint before raising either limit.
 	MaxMemoriesPerStore = 2000
 )
 
