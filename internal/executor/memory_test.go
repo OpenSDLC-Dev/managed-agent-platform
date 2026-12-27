@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -59,6 +60,16 @@ func (h *harness) seedMemory(t *testing.T, storeID, path, content string) string
 		t.Fatalf("seed memory: %v", err)
 	}
 	return memoryID
+}
+
+func (h *harness) seedEmptyMemories(t *testing.T, count int) {
+	t.Helper()
+	if _, err := h.pool.Exec(t.Context(),
+		`INSERT INTO memories (id, memory_store_id, path, content, content_sha256, content_size_bytes, memory_version_id)
+		 SELECT 'mem_' || lpad(i::text, 26, '0'), $1, '/m/' || i, '', $2, 0, 'memver_' || lpad(i::text, 26, '0')
+		   FROM generate_series(1, $3) AS i`, memStoreID, sha256hex(nil), count); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // refMemory points the session's resources[] at one store, the id-less element
@@ -742,6 +753,86 @@ func TestMemorySyncStoreWinsAPrefixConflict(t *testing.T) {
 	}
 }
 
+func TestMemorySyncLastSlot(t *testing.T) {
+	first, second := &fakeSandbox{}, &fakeSandbox{}
+	h := newHarness(t, first)
+	t.Cleanup(func() { second.unscripted.Report(t) })
+	h.seedMemoryStore(t, memStoreID, "Shared")
+	h.seedEmptyMemories(t, memsync.MaxMemoriesPerStore-1)
+	writers := []struct {
+		run  *harness
+		sb   *fakeSandbox
+		path string
+	}{
+		{h, first, "/first.md"},
+		{otherSession(t, h), second, "/second.md"},
+	}
+	for _, w := range writers {
+		w.run.refMemory(t, memStoreID, memMount, "read_write")
+		if err := h.exec.syncMemoryStandalone(t.Context(), h.pool, w.sb, w.run.sid); err != nil {
+			t.Fatal(err)
+		}
+		w.sb.files[memMount+w.path] = "pending"
+	}
+
+	// Both sessions have seen one free slot. Block inserts so a missing
+	// store lock lets both settlements count that slot before either writes.
+	var group sync.WaitGroup
+	defer group.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE memories IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range writers {
+		group.Go(func() {
+			if err := h.exec.syncMemoryStandalone(ctx, h.pool, w.sb, w.run.sid); err != nil {
+				t.Errorf("sync %s: %v", w.path, err)
+			}
+		})
+	}
+	waitFor(t, func() bool {
+		var waiting int
+		if err := h.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		return waiting == len(writers)
+	})
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	group.Wait()
+
+	var saved int
+	for _, w := range writers {
+		content, exists := h.memoryContent(t, memStoreID, w.path)
+		_, synced := baselineOf(t, w.sb, memStoreID).Synced[w.path]
+		if synced != exists || w.sb.files[memMount+w.path] != "pending" {
+			t.Errorf("%s: stored=%t synced=%t local=%q", w.path, exists, synced, w.sb.files[memMount+w.path])
+		}
+		var want []string
+		if exists {
+			saved++
+			want = []string{"created/session_actor"}
+			if content != "pending" {
+				t.Errorf("%s: stored %q", w.path, content)
+			}
+		}
+		if got := w.run.versionsOf(t, memStoreID, w.path); !slices.Equal(got, want) {
+			t.Errorf("%s: versions %v, want %v", w.path, got, want)
+		}
+	}
+	if saved != 1 {
+		t.Fatalf("%d new memories saved for one free slot", saved)
+	}
+}
+
 // TestMemorySyncCapRefusesTheCreate: the 2,001st memory is the API's own
 // refusal, so the sync's create push holds it too — but the store's fullness
 // is not remembered against the file, and a deletion in the same settlement
@@ -750,12 +841,7 @@ func TestMemorySyncCapRefusesTheCreate(t *testing.T) {
 	sb := &fakeSandbox{}
 	h := newHarness(t, sb)
 	h.seedMemoryStore(t, memStoreID, "Full")
-	if _, err := h.pool.Exec(context.Background(),
-		`INSERT INTO memories (id, memory_store_id, path, content, content_sha256, content_size_bytes, memory_version_id)
-		 SELECT 'mem_' || lpad(i::text, 26, '0'), $1, '/m/' || i, '', $2, 0, 'memver_' || lpad(i::text, 26, '0')
-		   FROM generate_series(1, $3) AS i`, memStoreID, sha256hex(nil), memsync.MaxMemoriesPerStore); err != nil {
-		t.Fatal(err)
-	}
+	h.seedEmptyMemories(t, memsync.MaxMemoriesPerStore)
 	h.refMemory(t, memStoreID, memMount, "read_write")
 	h.step(t)
 	if !slices.Contains(sb.bulkSizes, 2*memsync.MaxMemoriesPerStore+1) {
@@ -1244,12 +1330,7 @@ func TestMemoryShadowingTheMarkerIsSkipped(t *testing.T) {
 		sb := &fakeSandbox{}
 		h := newHarness(t, sb)
 		h.seedMemoryStore(t, memStoreID, "Full")
-		if _, err := h.pool.Exec(context.Background(),
-			`INSERT INTO memories (id, memory_store_id, path, content, content_sha256, content_size_bytes, memory_version_id)
-			 SELECT 'mem_' || lpad(i::text, 26, '0'), $1, '/m/' || i, '', $2, 0, 'memver_' || lpad(i::text, 26, '0')
-			   FROM generate_series(1, $3) AS i`, memStoreID, sha256hex(nil), memsync.MaxMemoriesPerStore-1); err != nil {
-			t.Fatal(err)
-		}
+		h.seedEmptyMemories(t, memsync.MaxMemoriesPerStore-1)
 		h.seedMemory(t, memStoreID, markerMemory, "m")
 		h.refMemory(t, memStoreID, memMount, "read_write")
 		h.step(t)

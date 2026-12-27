@@ -3,6 +3,7 @@ package api_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
 )
 
 // The memory wire surface (plan 36 slice 2, #52): shapes per the SDK's
@@ -373,9 +376,6 @@ func TestMemoryRejectsInvalidUTF8(t *testing.T) {
 	}
 }
 
-// Occupancy in all four directions (decision 4): a path is taken when a memory
-// sits at it, at an ancestor of it, or at a descendant of it — /a and /a/b
-// cannot both be files — on create and on rename alike.
 func memoryRefusal(t *testing.T, s *tserver, method, path string, body any, retry string) (int, map[string]any) {
 	t.Helper()
 	r := s.doRaw(method, path, body, map[string]string{"x-api-key": s.managementKey()})
@@ -383,6 +383,9 @@ func memoryRefusal(t *testing.T, s *tserver, method, path string, body any, retr
 	return s.decode(r)
 }
 
+// Occupancy in all four directions (decision 4): a path is taken when a memory
+// sits at it, at an ancestor of it, or at a descendant of it — /a and /a/b
+// cannot both be files — on create and on rename alike.
 func TestMemoryPathOccupancy(t *testing.T) {
 	s := newTestServer(t)
 
@@ -1066,21 +1069,83 @@ func TestMemoryListBreaksATieOnID(t *testing.T) {
 	}
 }
 
-// The documented per-store cap: at 2,000 memories "writes to new memories fail
-// … Existing memories remain readable and editable". The 2,000 rows are
-// planted in SQL — 2,000 round trips through the API would be the same
-// assertion at a hundred times the cost.
-func TestMemoryStoreCapacity(t *testing.T) {
-	s := newTestServer(t)
-	store := createMemoryStore(t, s, "full")
+// Plant close to the limit without thousands of HTTP requests.
+func seedMemories(t *testing.T, s *tserver, store string, n int) {
+	t.Helper()
 	if _, err := s.pool.Exec(t.Context(),
 		`INSERT INTO memories (id, memory_store_id, path, content, content_sha256,
 		                       content_size_bytes, memory_version_id)
 		 SELECT 'mem_' || lpad(i::text, 24, '0'), $1, '/bulk/' || i, '', $2, 0,
 		        'memver_' || lpad(i::text, 24, '0')
-		   FROM generate_series(1, 2000) i`, store, digest("")); err != nil {
-		t.Fatalf("plant 2000 memories: %v", err)
+		   FROM generate_series(1, $3::int) i`, store, digest(""), n); err != nil {
+		t.Fatalf("plant %d memories: %v", n, err)
 	}
+}
+
+func TestMemoryStoreLastSlot(t *testing.T) {
+	s := newTestServer(t)
+	store := createMemoryStore(t, s, "last-slot")
+	seedMemories(t, s, store, memsync.MaxMemoriesPerStore-1)
+
+	// Let both requests read but hold back the first INSERT. Without
+	// serialization on the store row both would count the same free slot.
+	ctx := t.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE memories IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"/first.md", "/second.md"}
+	var pending []<-chan reply
+	for _, path := range paths {
+		pending = append(pending, s.sendAsync(http.MethodPost, "/v1/memory_stores/"+store+"/memories",
+			map[string]any{"path": path, "content": "x"},
+			map[string]string{"x-api-key": testKey, "content-type": "application/json"}))
+	}
+	awaitLockWaiters(t, s.pool, len(pending))
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var winner string
+	for i, done := range pending {
+		r := awaitReply(t, done)
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(r.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		if r.code == http.StatusOK {
+			if winner != "" || body["path"] != paths[i] {
+				t.Fatalf("unexpected success for %s after %q: %s", paths[i], winner, r.body)
+			}
+			winner = paths[i]
+			continue
+		}
+		wantErr(t, r.code, body, http.StatusBadRequest, "invalid_request_error")
+		if !strings.Contains(r.body, fmt.Sprintf("holds %d memories", memsync.MaxMemoriesPerStore)) {
+			t.Errorf("unexpected refusal: %s", r.body)
+		}
+	}
+	var total, matched int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE path = $2)
+		FROM memories WHERE memory_store_id = $1`, store, winner).Scan(&total, &matched); err != nil {
+		t.Fatal(err)
+	}
+	if winner == "" || total != memsync.MaxMemoriesPerStore || matched != 1 {
+		t.Fatalf("winner %q, %d memories, %d matching", winner, total, matched)
+	}
+}
+
+func TestMemoryStoreCapacity(t *testing.T) {
+	s := newTestServer(t)
+	store := createMemoryStore(t, s, "full")
+	seedMemories(t, s, store, 2000)
 	status, body := s.do(http.MethodPost, "/v1/memory_stores/"+store+"/memories",
 		map[string]any{"path": "/one-more.md", "content": "x"})
 	wantErr(t, status, body, http.StatusBadRequest, "invalid_request_error")
