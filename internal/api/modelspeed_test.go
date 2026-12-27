@@ -47,9 +47,18 @@ func TestDefaultSpeedIsResponseOnly(t *testing.T) {
 			t.Errorf("stored model changed: %v", stored)
 		}
 	}
+	wantSpeedAfterToolsUpdate(t, s, sid, "standard")
+	var model map[string]any
+	if err := s.pool.QueryRow(t.Context(), `SELECT resolved_agent->'model' FROM sessions WHERE id=$1`, sid).Scan(&model); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := model["speed"]; exists || model["id"] != "custom" {
+		t.Errorf("tools-only update changed the stored model: %v", model)
+	}
+
 	// Historical event payloads are immutable even when a fresh read
 	// of the same agent projects a default.
-	eventID := appendEvent(t, s, sid, "session.updated", `{"agent":{"model":{"id":"custom"}}}`)
+	eventID := appendEvent(t, s, sid, "session.updated", `{"agent":{"model":{"id":"custom"},"tools":[]}}`)
 	_, events := s.do(http.MethodGet, "/v1/sessions/"+sid+"/events", nil)
 	for _, ev := range listData(t, events) {
 		if ev["id"] == eventID {
@@ -72,15 +81,20 @@ func TestSessionSpeedOverride(t *testing.T) {
 	sid := session["id"].(string)
 	wantModelSpeed(t, session["agent"].(map[string]any), "fast")
 	wantModelSpeed(t, listThreads(t, s, sid)[0]["agent"].(map[string]any), "fast")
+	wantSpeedAfterToolsUpdate(t, s, sid, "fast")
+}
+
+func wantSpeedAfterToolsUpdate(t *testing.T, s *tserver, sid, want string) {
+	t.Helper()
 	status, updated := s.do(http.MethodPost, "/v1/sessions/"+sid, map[string]any{"agent": map[string]any{"tools": []any{map[string]any{"type": "agent_toolset_20260401"}}}})
 	if status != http.StatusOK {
 		t.Fatalf("session update: %d %v", status, updated)
 	}
-	wantModelSpeed(t, updated["agent"].(map[string]any), "fast")
+	wantModelSpeed(t, updated["agent"].(map[string]any), want)
 	_, events := s.do(http.MethodGet, "/v1/sessions/"+sid+"/events", nil)
 	for _, ev := range listData(t, events) {
 		if ev["type"] == "session.updated" {
-			wantModelSpeed(t, ev["agent"].(map[string]any), "fast")
+			wantModelSpeed(t, ev["agent"].(map[string]any), want)
 			return
 		}
 	}
