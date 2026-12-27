@@ -111,6 +111,7 @@ func TestCredentialRefreshMethod(t *testing.T) {
 	read := func() map[string]any {
 		t.Helper()
 		status, body := s.do(http.MethodGet, path, nil)
+		wantNoOAuthFixtureValues(t, body)
 		if status != http.StatusOK {
 			t.Fatalf("read credential: status %d", status)
 		}
@@ -144,6 +145,7 @@ func TestCredentialRefreshMethod(t *testing.T) {
 		status, body := s.do(http.MethodPost, path, map[string]any{
 			"auth": map[string]any{"type": "mcp_oauth", "refresh": map[string]any{"token_endpoint_auth": selector}},
 		})
+		wantNoOAuthFixtureValues(t, body)
 		if status != tc.status {
 			t.Fatalf("update status %d, want %d", status, tc.status)
 		}
@@ -162,6 +164,7 @@ func TestCredentialRefreshMethod(t *testing.T) {
 		}
 		calls := f.refreshCalls
 		status, result := s.do(http.MethodPost, validatePath(vid, cid), nil)
+		wantNoOAuthFixtureValues(t, result)
 		if status != http.StatusOK || result["status"] != "valid" || f.refreshCalls != calls+1 {
 			t.Fatalf("validate: status %d, want a successful refresh", status)
 		}
@@ -224,11 +227,15 @@ func TestValidateRefreshAndProbeSucceed(t *testing.T) {
 	if cred["auth"].(map[string]any)["expires_at"] == nil {
 		t.Fatal("expires_at not persisted from expires_in")
 	}
-	// No secret value reaches the validation body or the stored row.
+	wantNoOAuthFixtureValues(t, body)
+}
+
+func wantNoOAuthFixtureValues(t *testing.T, body map[string]any) {
+	t.Helper()
 	rendered := fmt.Sprint(body)
-	for _, secret := range []string{"at-original", "at-new", "rt-original", "rt-new", "cs-secret"} {
+	for _, secret := range []string{"at-original", "at-new", "rt-original", "rt-new", "cs-secret", "cs-new"} {
 		if strings.Contains(rendered, secret) {
-			t.Fatalf("validation echoed secret %q: %s", secret, rendered)
+			t.Fatal("OAuth response echoed a write-only value")
 		}
 	}
 }
