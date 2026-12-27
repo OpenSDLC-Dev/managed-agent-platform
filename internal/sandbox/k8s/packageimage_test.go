@@ -239,3 +239,19 @@ func TestPackagePodAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageImageRetiredPod(t *testing.T) {
+	s := sandbox.Spec{SessionID: domain.NewID(domain.PrefixSession), Image: "base", PackageImage: "retired"}
+	pod := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, s)
+	p := fakeProvider(pod)
+	s.PreviousPackageImage = sandbox.InstanceImage{InstanceID: "k8s:" + string(pod.UID), Image: s.PackageImage}
+	s.PackageImage = "replacement"
+	sb, err := p.Provision(t.Context(), s)
+	if err != nil || sb.InstanceID() != s.PreviousPackageImage.InstanceID || sb.Image() != "retired" {
+		t.Fatalf("adopting a retired mapping: %v", err)
+	}
+	s.PreviousPackageImage.InstanceID = "k8s:other"
+	if _, err := p.Provision(t.Context(), s); !errors.Is(err, sandbox.ErrSpecMismatch) {
+		t.Fatalf("wrong pod UID: %v", err)
+	}
+}

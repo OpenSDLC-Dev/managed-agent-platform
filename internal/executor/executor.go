@@ -92,10 +92,11 @@ const tracerName = "github.com/OpenSDLC-Dev/managed-agent-platform/internal/exec
 // but the TTL is also the window a crashed executor's work waits before another
 // reclaims it.
 type Config struct {
-	Image        string
-	Workdir      string
-	LeaseTTL     time.Duration
-	PollInterval time.Duration
+	Image         string
+	PackageImages PackageImages
+	Workdir       string
+	LeaseTTL      time.Duration
+	PollInterval  time.Duration
 	// StallTimeout bounds how long a claimed item may make no progress before
 	// the lease keeper gives up on it — cancelling the work and leaving the
 	// lease to lapse, so another executor reclaims it (#383). Progress is a
@@ -873,6 +874,10 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		Gate:             e.gateSpec(sess, conn),
 		GateTokenRetirer: gateTokenRevoker{pool: e.pool},
 	}
+	images, err := e.selectPackageImage(ctx, conn, sess, &spec)
+	if err != nil {
+		return nil, fmt.Errorf("select package image: %w", err)
+	}
 	sb, err := e.provider.Provision(ctx, spec)
 	if errors.Is(err, sandbox.ErrGateShapeMismatch) && !restore {
 		sb, blobKey, restore, err = e.migrateGateShape(ctx, conn, sessionID, sess, spec, progress)
@@ -886,6 +891,11 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 		return nil, fmt.Errorf("check sandbox before setup: %w", err)
 	}
 	progress()
+	// Bind before consuming a checkpoint or running anything from the session.
+	prepared, err := images.bind(ctx, conn, spec, sb)
+	if err != nil {
+		return nil, fmt.Errorf("record package image: %w", err)
+	}
 	if restore {
 		// Failure surfaces rather than consuming the marker: the tool run
 		// errors, the lease reclaims it, and the next provision replaces the
@@ -896,6 +906,9 @@ func (e *Executor) provisionSandbox(ctx context.Context, sessionID domain.ID, se
 	}
 	if err := observeInstance(ctx, conn, sessionID, sb.InstanceID()); err != nil {
 		return nil, err
+	}
+	if prepared {
+		return sb, nil
 	}
 	// Install after restoration, still holding the session lock. The
 	// lock serializes live holders. WaitIdle above also checks for a
@@ -1218,6 +1231,7 @@ func toolResultEvent(useID domain.ID, res toolset.Result) (events.NewEvent, erro
 // lock: the egress policy, the snapshot's skills and file mounts, and the
 // attached vault ids that drive credential resolution.
 type sessionRun struct {
+	envID domain.ID
 	// envConfig is the environment's whole config, not only its networking
 	// block: a policy decision that must distinguish a cloud environment from a
 	// self_hosted one needs the kind, which lives on the config (mcpwork.go).
@@ -1266,9 +1280,10 @@ func (e *Executor) sessionForRun(ctx context.Context, item *queue.Item) (session
 		`SELECT s.status, s.archived_at, session_environment_config(e.config, s.networking),
                 s.resolved_agent, s.resources, s.vault_ids,
 		        s.repo_skills
-		   FROM sessions s JOIN environments e ON e.id = s.environment_id
-		  WHERE s.id = $1 FOR UPDATE OF s`,
-		item.SessionID.String()).Scan(&status, &archivedAt, &configJSON, &agentJSON, &resourcesJSON, &vaultIDs,
+		   FROM sessions s JOIN environments e ON e.id = s.environment_id AND e.workspace_id = s.workspace_id
+		  WHERE s.id = $1 AND s.workspace_id = $2 AND s.environment_id = $3 FOR UPDATE OF s`,
+		item.SessionID.String(), item.WorkspaceID, item.EnvironmentID.String()).Scan(
+		&status, &archivedAt, &configJSON, &agentJSON, &resourcesJSON, &vaultIDs,
 		&repoSkillsJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sessionRun{}, false, nil
@@ -1392,6 +1407,7 @@ func (e *Executor) sessionForRun(ctx context.Context, item *queue.Item) (session
 		return sessionRun{}, false, err
 	}
 	return sessionRun{
+		envID:      item.EnvironmentID,
 		envConfig:  cfg,
 		networking: cfg.Networking,
 		packages:   cfg.Packages,

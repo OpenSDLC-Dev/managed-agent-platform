@@ -205,6 +205,15 @@ pull Secrets there separately. The gate reaches the control plane through
 the Service in the release namespace.
 `sandboxImagePullSecrets: null` inherits only the names.
 
+### Prebuilt package images
+
+To reuse packages, pin `executor.sandboxImage` by digest and follow the
+[image and key setup](../../../docs/self-hosted-security.md#prebuilt-package-images).
+Set `executor.packageImages` to a map from each quoted 64-character key to
+its prebuilt image reference, also pinned by digest. Make both images
+pullable in the sandbox namespace. The default empty map uses the ordinary
+per-sandbox installer.
+
 ### First upgrade across migration 0086
 
 Save work and drain sessions. Before starting **any** upgraded service,

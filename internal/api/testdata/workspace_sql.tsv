@@ -136,7 +136,7 @@ internal/events/toolflow.go.unconfirmedAskEvents	de55cbc3bfb96280	Internal event
 internal/events/usage.go.writeSessionClock	acb74d4f3cc3f6ac	Internal event-log operation for the authorized session or its locked worker claim.
 internal/executor/backend_switch.go.SwitchBackend	35e05987c82225e4	An offline installation switch under the exclusive backend lock invalidates only Cloud instances joined by workspace and session without a ready checkpoint.
 internal/executor/drain.go.settleDrain	c33104a1158159c6	The executor claim fixes the session and environment for its output, events and resource credentials.
-internal/executor/executor.go.sessionForRun	15429254c2597fdc b1fc66d84793ef49 bbe4455f6d75de33	The executor claim fixes the session and environment for its output, events and resource credentials.
+internal/executor/executor.go.sessionForRun	15429254c2597fdc bbe4455f6d75de33	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.announcedServers	908c86618eb77c2f	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.readyEndpoints	4d1e7bbeec979650	The executor claim fixes the session and environment for its output, events and resource credentials.
 internal/executor/mcpwork.go.settleMCP	370b6b39630f2448	The executor claim fixes the session and environment for its output, events and resource credentials.

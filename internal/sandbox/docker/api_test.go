@@ -1966,3 +1966,25 @@ func TestPackageImageFallbackRace(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageImageRetiredContainer(t *testing.T) {
+	created := spec()
+	p := fakeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/json") {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			return
+		}
+		io.WriteString(w, inspectJSON("abc", created, true))
+	})
+	requested := created
+	requested.Image = "base"
+	requested.PreviousPackageImage = sandbox.InstanceImage{InstanceID: "docker:abc", Image: created.Image}
+	sb, err := p.Provision(t.Context(), requested)
+	if err != nil || sb.InstanceID() != "docker:abc" || sb.Image() != created.Image {
+		t.Fatalf("adopting a retired mapping: %v", err)
+	}
+	requested.PreviousPackageImage.InstanceID = "docker:other"
+	if _, err := p.Provision(t.Context(), requested); !errors.Is(err, sandbox.ErrSpecMismatch) {
+		t.Fatalf("wrong container ID: %v", err)
+	}
+}

@@ -50,6 +50,24 @@ spec:
               value: {{ include "map.sandboxNamespace" . | quote }}
             - name: EXECUTOR_IMAGE
               value: {{ .Values.executor.sandboxImage | quote }}
+            {{- with .Values.executor.packageImages }}
+            {{- $pin := "^[^@,=[:space:]]+@sha256:[a-f0-9]{64}$" }}
+            {{- if not (and (kindIs "map" .) (regexMatch $pin $.Values.executor.sandboxImage) (not (contains "://" $.Values.executor.sandboxImage))) }}
+            {{- fail "executor.packageImages requires a map and a digest-pinned executor.sandboxImage" }}
+            {{- end }}
+            {{- $bindings := list }}
+            {{- range $key, $image := . }}
+            {{- if not (and (regexMatch "^[0-9a-f]{64}$" $key) (kindIs "string" $image) (regexMatch $pin $image) (not (contains "://" $image))) }}
+            {{- fail "executor.packageImages requires lowercase SHA256 keys and digest-pinned image references" }}
+            {{- end }}
+            {{- if eq (last (splitList "@" $image)) (last (splitList "@" $.Values.executor.sandboxImage)) }}
+            {{- fail "executor.packageImages requires a different digest from the base image" }}
+            {{- end }}
+            {{- $bindings = append $bindings (printf "%s=%s" $key $image) }}
+            {{- end }}
+            - name: EXECUTOR_PACKAGE_IMAGES
+              value: {{ join "," $bindings | quote }}
+            {{- end }}
             - name: EXECUTOR_WORKDIR
               value: {{ .Values.executor.sandboxWorkdir | quote }}
             {{- with .Values.sandboxRuntimeClass.name }}
@@ -206,6 +224,9 @@ spec:
             {{- include "map.secretsEnv" . | nindent 12 }}
             {{- with .Values.executor.extraEnv }}
             {{- range . }}
+            {{- if and $.Values.executor.packageImages (has .name (list "EXECUTOR_IMAGE" "EXECUTOR_PACKAGE_IMAGES")) }}
+            {{- fail (printf "executor.extraEnv cannot override %s when packageImages is configured" .name) }}
+            {{- end }}
             {{- if has .name (list "EXECUTOR_GATE_IMAGE" "CONTROLPLANE_URL" "SANDBOX_K8S_NAMESPACE" "DATABASE_URL" "DATABASE_HELM_RELEASE" "DATABASE_HELM_SHARED_ID") }}
             {{- fail (printf "executor.extraEnv cannot override %s" .name) }}
             {{- end }}

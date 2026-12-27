@@ -11,10 +11,26 @@ ROOT = Path(__file__).resolve().parent
 
 
 class ComposeConfig(unittest.TestCase):
-    def render(self, *args):
+    def render(self, *args, **settings):
         env = {key: os.environ[key] for key in ["PATH", "HOME"] if key in os.environ}
+        env.update(settings)
         result = subprocess.run(["docker", "compose", "--env-file", "/dev/null", "-f", str(ROOT / "docker-compose.yml"), *args, "config", "--format", "json"], env=env, capture_output=True, text=True, check=True)
         return json.loads(result.stdout)["services"]
+
+    def test_only_executor_receives_package_images(self):
+        key = "EXECUTOR_PACKAGE_IMAGES"
+        base = "registry.example/base@sha256:" + "1" * 64
+        images = ",".join(k * 64 + "=registry.example:5000/prepared@sha256:" + d * 64
+                          for k, d in [("a", "2"), ("b", "3")])
+        default = self.render("--profile", "*")
+        self.assertFalse(default["executor"]["environment"].get(key))
+        configured = self.render("--profile", "*", EXECUTOR_IMAGE=base, EXECUTOR_PACKAGE_IMAGES=images)
+        self.assertEqual(configured["executor"]["environment"].get("EXECUTOR_IMAGE"), base)
+        self.assertEqual(configured["executor"]["environment"].get(key), images)
+        for name, service in configured.items():
+            if name != "executor":
+                self.assertNotIn(key, service.get("environment", {}), name)
+                self.assertNotIn(images, json.dumps(service), name)
 
     def test_default_install_uses_password_login_and_claim_tokens(self):
         services = self.render("--profile", "console")

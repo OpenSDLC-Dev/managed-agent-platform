@@ -431,7 +431,7 @@ func adoptable(pod *corev1.Pod, spec sandbox.Spec, workdir string) error {
 	if sb == nil {
 		return fmt.Errorf("k8s: pod %s carries no %s container: %w", pod.Name, containerName, sandbox.ErrSpecMismatch)
 	}
-	if !spec.AcceptsImage(sb.Image) {
+	if !spec.AcceptsImage(sb.Image, podInstanceID(pod.UID)) {
 		// Verbatim: the API server stores the image string exactly as created.
 		// A mutating admission webhook that rewrites image references would
 		// make every adoption mismatch here; the platform does not
@@ -1642,13 +1642,15 @@ type pod struct {
 	probeLead   time.Duration
 }
 
-func (pd *pod) Image() string { return pd.image }
-func (pd *pod) ID() string    { return pd.name }
-func (pd *pod) InstanceID() string {
-	if pd.uid == "" {
+func (pd *pod) Image() string      { return pd.image }
+func (pd *pod) ID() string         { return pd.name }
+func (pd *pod) InstanceID() string { return podInstanceID(pd.uid) }
+
+func podInstanceID(uid types.UID) string {
+	if uid == "" {
 		return ""
 	}
-	return "k8s:" + string(pd.uid)
+	return "k8s:" + string(uid)
 }
 
 // Destroy removes only this Pod. A same-named successor may already be

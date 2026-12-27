@@ -827,7 +827,7 @@ func adoptable(info containerInfo, spec sandbox.Spec, workdir, gateID string) er
 				info.ID, info.HostConfig.NetworkMode, spec.SessionID, want, sandbox.ErrSpecMismatch)
 		}
 	}
-	if !spec.AcceptsImage(info.Config.Image) {
+	if !spec.AcceptsImage(info.Config.Image, "docker:"+info.ID) {
 		return fmt.Errorf("docker: container %s was created from image %q where session %s asked for %q: %w",
 			info.ID, info.Config.Image, spec.SessionID, spec.Image, sandbox.ErrSpecMismatch)
 	}

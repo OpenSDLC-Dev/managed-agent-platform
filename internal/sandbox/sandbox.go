@@ -166,6 +166,13 @@ func (e *PathNotWritableError) Error() string {
 // Is makes errors.Is(err, ErrNotWritable) answer for the wrapped form.
 func (e *PathNotWritableError) Is(target error) bool { return target == ErrNotWritable }
 
+// InstanceImage permits adoption of one previously prepared writable layer.
+// It cannot select an image for a new container or Pod.
+type InstanceImage struct {
+	InstanceID string
+	Image      string
+}
+
 // Spec is what a session's sandbox is made of. Image is a platform deployment
 // choice (the wire's environment config has no image field); Networking comes
 // from the environment.
@@ -192,7 +199,8 @@ type Spec struct {
 	// PackageImage is an optional administrator-provided image containing
 	// the environment's packages. A failed pull can leave a normal base
 	// sandbox. The executor checks the actual Image before skipping installs.
-	PackageImage string
+	PackageImage         string
+	PreviousPackageImage InstanceImage
 	// Workdir is where commands run and where the toolset's relative paths
 	// resolve. Empty means DefaultWorkdir, resolved by the provider before the
 	// adoption comparison, so an empty spec and an explicit "/workspace" are
@@ -270,8 +278,9 @@ func (s Spec) CreationImage() string {
 }
 
 // AcceptsImage applies to existing instances and the winner of a create race.
-func (s Spec) AcceptsImage(actual string) bool {
-	return actual != "" && (actual == s.Image || actual == s.PackageImage)
+func (s Spec) AcceptsImage(actual, instance string) bool {
+	return actual != "" && (actual == s.Image || actual == s.PackageImage ||
+		(instance != "" && s.PreviousPackageImage == (InstanceImage{InstanceID: instance, Image: actual})))
 }
 
 // Default resource limits applied to every egress-gate sidecar container
