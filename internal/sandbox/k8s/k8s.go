@@ -288,7 +288,7 @@ func (p *Provider) provision(ctx context.Context, spec sandbox.Spec, packageImag
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reclaimTimeout)
 			defer cancel()
 			return nil, errors.Join(fmt.Errorf("k8s: persist gate token for %s: %w", name, perr),
-				p.discardFailedGate(cleanupCtx, name, created.UID, nil, spec, gateToken))
+				p.discardFailedGate(cleanupCtx, created, spec))
 		}
 	}
 	ready, err := p.waitReady(ctx, name, gated, created.UID, &history, packageImage)
@@ -665,6 +665,10 @@ func (p *Provider) deletePodVersion(ctx context.Context, name string, uid types.
 	if err := p.requestDelete(ctx, name, uid, version); err != nil {
 		return err
 	}
+	return p.waitGone(ctx, name, uid)
+}
+
+func (p *Provider) waitGone(ctx context.Context, name string, uid types.UID) error {
 	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
 	ctx, cancel := context.WithTimeout(ctx, reclaimTimeout)
 	defer cancel()
@@ -702,28 +706,39 @@ func (p *Provider) removeFinished(ctx context.Context, initial *corev1.Pod, spec
 		return err
 	}
 	if hasGateSidecar(pod) {
-		return p.discardPodGate(ctx, pod, spec, nil)
+		return p.discardFailedGate(ctx, pod, spec)
 	}
 	return p.deleteAndWaitGone(ctx, pod.Name, pod.UID)
 }
 
-// discardFailedGate retires only the credential of this pod. If the store
-// cannot confirm that, keep the pod visible to a retry and the session reaper.
-func (p *Provider) discardFailedGate(ctx context.Context, name string, uid types.UID, version *string, spec sandbox.Spec, token string) error {
-	if uid == "" || token == "" {
-		return fmt.Errorf("k8s: cannot identify the failed gate in pod %s", name)
+func (p *Provider) discardFailedGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec) error {
+	if _, err := retirePodGate(ctx, pod, spec); err != nil {
+		return err
+	}
+	return p.deleteAndWaitGone(ctx, pod.Name, pod.UID)
+}
+
+// Retire only this Pod's credential. Keep the Pod visible to a retry
+// and the session reaper if the store cannot confirm retirement.
+func retirePodGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec) (string, error) {
+	if pod.UID == "" {
+		return "", fmt.Errorf("k8s: cannot identify the failed gate in pod %s", pod.Name)
+	}
+	token, err := podGateToken(pod)
+	if err != nil {
+		return "", err
 	}
 	retirer := spec.GateTokenRetirer
 	if spec.Gate != nil {
 		retirer = spec.Gate.TokenMinter
 	}
 	if retirer == nil {
-		return fmt.Errorf("k8s: cannot retire gate token for pod %s", name)
+		return "", fmt.Errorf("k8s: cannot retire gate token for pod %s", pod.Name)
 	}
 	if err := retirer.RevokeIfCurrent(ctx, spec.SessionID, token); err != nil {
-		return fmt.Errorf("k8s: revoke failed gate for pod %s: %w", name, err)
+		return "", fmt.Errorf("k8s: revoke failed gate for pod %s: %w", pod.Name, err)
 	}
-	return p.deletePodVersion(ctx, name, uid, version)
+	return token, nil
 }
 
 // Use the same admission checks as Attach. A pod that never started
@@ -802,18 +817,58 @@ func (p *Provider) reclaimUnready(parent context.Context, initial *corev1.Pod, s
 				return err
 			}
 		}
-		return p.discardPodGate(ctx, pod, spec, &pod.ResourceVersion)
+		return p.discardUnreadyGate(ctx, pod, spec, history)
 	}
 	// No immediate recreation on this path. Do not wait for finalizers.
 	return p.requestDelete(ctx, name, uid, &pod.ResourceVersion)
 }
 
-func (p *Provider) discardPodGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec, version *string) error {
-	token, err := podGateToken(pod)
+func (p *Provider) discardUnreadyGate(ctx context.Context, pod *corev1.Pod, spec sandbox.Spec, history refusalHistory) error {
+	if err := ours(pod, spec.SessionID); err != nil {
+		return err
+	}
+	token, err := retirePodGate(ctx, pod, spec)
 	if err != nil {
 		return err
 	}
-	return p.discardFailedGate(ctx, pod.Name, pod.UID, version, spec, token)
+	// A refused sandbox and its sidecar can finish in separate status
+	// updates during retirement or DELETE. Follow only that same refusal
+	// under the original reclaim deadline. Never retry token retirement.
+	pods := p.client.cs.CoreV1().Pods(p.client.namespace)
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		err := p.requestDelete(ctx, pod.Name, pod.UID, &pod.ResourceVersion)
+		if err == nil {
+			return p.waitGone(ctx, pod.Name, pod.UID)
+		}
+		if attempt >= maxAttempts || !apierrors.IsConflict(err) || ctx.Err() != nil {
+			return err
+		}
+		if refused, keep := history.observe(pod); !refused || keep || podReady(pod, false) {
+			return err
+		}
+		next, readErr := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+		if readErr != nil {
+			return errors.Join(err, readErr)
+		}
+		if next.UID != pod.UID || next.ResourceVersion == "" || next.ResourceVersion == pod.ResourceVersion ||
+			podReady(next, false) || ours(next, spec.SessionID) != nil {
+			return err
+		}
+		if refused, keep := history.observe(next); !refused || keep {
+			return err
+		}
+		if current, tokenErr := podGateToken(next); tokenErr != nil || current != token {
+			return err
+		}
+		if activityErr := p.checkLocalActivity(ctx, next); activityErr != nil {
+			return errors.Join(err, activityErr)
+		}
+		if ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		pod = next
+	}
 }
 
 func podGateToken(pod *corev1.Pod) (string, error) {
