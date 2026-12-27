@@ -72,9 +72,30 @@ func ParsePackageImages(base, raw string) (PackageImages, error) {
 // A package name such as metadata must not match the data: scheme.
 var packageSource = regexp.MustCompile(`(?i)//|:/|(?:^|[^a-z0-9._-])(?:https?|file|data|ftp|ssh|git|github|gitlab|bitbucket|sftp):|[^@\s]+@[^/\s:]+:`)
 
-// A simple repository name with a qualifier is a package in apt and gem
-// (git:arm64, git:2.2.0). Other managers can treat it as a Git source.
-var qualifiedRepoName = regexp.MustCompile(`^(?:git|github|gitlab|bitbucket):[a-zA-Z0-9][a-zA-Z0-9.+~-]*$`)
+// A package can share its name with a URI scheme. Only disambiguate a
+// complete manager argument, never a substring of a source or credentials.
+// Unknown architectures and unrecognized requirements keep the installer.
+var (
+	aptPackageArch = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]+:` +
+		`(?:all|any|native|amd64|arm64|armel|armhf|i386|loong64|mipsel|mips64el|ppc64el|riscv64|s390x)` +
+		`(?:=(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*)?$`)
+	gemRequirement = regexp.MustCompile(`^[A-Za-z0-9._-]+:[ \t]*(?:=|!=|[<>]=?|~>)?[ \t]*` +
+		`[0-9]+(?:\.[0-9A-Za-z]+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?[ \t]*$`)
+)
+
+func hasPackageSource(manager, entry string) bool {
+	if !packageSource.MatchString(entry) {
+		return false
+	}
+	switch manager {
+	case "apt":
+		return !aptPackageArch.MatchString(entry)
+	case "gem":
+		return !gemRequirement.MatchString(entry)
+	default:
+		return true
+	}
+}
 
 // imagePackages drops empty manager lists. Preserve each manager's argument
 // order, including repeats. URL-based installs keep the normal credential path.
@@ -85,10 +106,7 @@ func imagePackages(src map[string][]string) (map[string][]string, bool) {
 			return nil, false
 		}
 		for _, entry := range entries {
-			if (name == "apt" || name == "gem") && qualifiedRepoName.MatchString(entry) {
-				continue
-			}
-			if packageSource.MatchString(entry) || strings.ContainsRune(entry, 0) {
+			if strings.ContainsRune(entry, 0) || hasPackageSource(name, entry) {
 				return nil, false
 			}
 		}

@@ -85,9 +85,9 @@ func TestPackageSetupBoundToClaim(t *testing.T) {
 
 func TestImagePackages(t *testing.T) {
 	all := map[string][]string{
-		"apt":   {"jq:amd64", "less", "jq:amd64", "git:arm64", "libmetadata:amd64"},
+		"apt":   {"jq:amd64", "less", "jq:amd64", "git:arm64", "libmetadata:amd64", "ssh:amd64", "git:arm64=1:2.39.0", "http:arm64=2:3.4-1"},
 		"cargo": {"ripgrep"},
-		"gem":   {"rails:7.0", "git:2.2.0", "metadata:1.0.0"},
+		"gem":   {"rails:7.0", "git:2.2.0", "metadata:1.0.0", "http:5.2.0", "git:~> 2.2", "ssh:>=1.2.0-beta"},
 		"go":    {"example.org/cli@latest"},
 		"npm":   {"@example/pkg@1.0.0"},
 		"pip":   {"requests==2.32.0"},
@@ -115,6 +115,13 @@ func TestImagePackages(t *testing.T) {
 		"qualified URL":     {"gem": {"git://example.org/repo"}},
 		"nested scheme":     {"pip": {"lib @ git+ssh:user@example.org:repo"}},
 		"file source":       {"apt": {"file:relative"}},
+		"gem file source":   {"gem": {"file:relative"}},
+		"gem opaque source": {"gem": {"git:refs/main"}},
+		"gem URL":           {"gem": {"http:5.2.0", "http://example.org/archive.gem"}},
+		"apt URL":           {"apt": {"ssh:amd64", "git:arm64=1:https://example.org/pkg"}},
+		"apt ssh source":    {"apt": {"ssh:repo.example.org"}},
+		"npm gem syntax":    {"npm": {"http:5.2.0"}},
+		"npm apt syntax":    {"npm": {"git:arm64=1:2.39.0"}},
 		"credentials":       {"pip": {"https://example:fixture@example.org/pkg"}},
 		"combined":          {"apt": {"jq"}, "pip": {"https://example.org/pkg"}},
 	} {
@@ -177,10 +184,14 @@ func (s *packageImageSandbox) Image() string { return s.image }
 
 func packageImageHarness(t *testing.T) (*harness, *packageImageSandbox) {
 	t.Helper()
+	return packageImageHarnessWith(t, map[string][]string{"apt": {"jq"}})
+}
+
+func packageImageHarnessWith(t *testing.T, packages map[string][]string) (*harness, *packageImageSandbox) {
+	t.Helper()
 	sb := &packageImageSandbox{fakeSandbox: &fakeSandbox{instance: "first"}}
 	h := newHarness(t, sb.fakeSandbox)
 	network := domain.Networking{Type: domain.NetLimited, AllowPackageManagers: true}
-	packages := map[string][]string{"apt": {"jq"}}
 	h.setNetworking(t, network)
 	h.setPackages(t, packages)
 	h.exec.cfg.Image = packageBaseImage
@@ -201,6 +212,18 @@ func packageImageHarness(t *testing.T) (*harness, *packageImageSandbox) {
 		return sb, nil
 	}
 	return h, sb
+}
+
+func TestPackageImageQualifiedPackages(t *testing.T) {
+	h, sb := packageImageHarnessWith(t, map[string][]string{
+		"apt": {"git:arm64=1:2.39.0", "ssh:amd64"},
+		"gem": {"http:5.2.0", "git:~> 2.2"},
+	})
+	h.suspend(t, writeUse("first.txt", "saved"))
+	h.stepOnce(t)
+	if sb.image != preparedImage || probes(sb.fakeSandbox) != 0 || len(installCmds(sb.fakeSandbox)) != 0 || sb.files["/workspace/first.txt"] != "saved" {
+		t.Fatal("qualified packages must use the matching image without running the installer")
+	}
 }
 
 func TestPackageImageAdoption(t *testing.T) {

@@ -56,6 +56,11 @@ func TestPackageImageKeyCommand(t *testing.T) {
 	if err := packageImageKey(nil, base, strings.NewReader(env), &out); err != nil || out.String() != "5542bfcd9e5438e08e43137216889f363f7cff2f3585d1b0fc5aa7fa0e3aa386\n" {
 		t.Fatalf("package-image-key: %q, %v", out.String(), err)
 	}
+	qualified := strings.Replace(env, `"apt":["jq","less"]`, `"apt":["git:arm64=1:2.39.0","ssh:amd64"],"gem":["http:5.2.0","git:~> 2.2"]`, 1)
+	out.Reset()
+	if err := packageImageKey(nil, base, strings.NewReader(qualified), &out); err != nil || out.String() != "2aae091a619e3707430c7e2a2d23c7482e87beaa81347620dfcfe322323f112c\n" {
+		t.Fatalf("qualified package key: %q, %v", out.String(), err)
+	}
 	for name, tc := range map[string]struct {
 		args       []string
 		base, body string
@@ -63,6 +68,7 @@ func TestPackageImageKeyCommand(t *testing.T) {
 		"arguments": {[]string{"private-marker"}, base, env},
 		"unpinned":  {nil, "base:latest", env},
 		"URL":       {nil, base, strings.Replace(env, "jq", "https://private-marker@example.com/pkg", 1)},
+		"mixed URL": {nil, base, strings.Replace(qualified, "git:~> 2.2", "git+https://private-marker@example.com/repo", 1)},
 		"bad JSON":  {nil, base, "private-marker"},
 	} {
 		out.Reset()

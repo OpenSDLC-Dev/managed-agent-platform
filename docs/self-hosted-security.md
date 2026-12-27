@@ -440,6 +440,11 @@ workspaces keep their files and use the regular installer for changed package
 lists. New sandboxes, including checkpoint restores, select from the current
 mappings.
 
+Before downgrading to an executor without package image support, remove
+the mappings and let active work finish. Use the current executor to
+checkpoint and reap any remaining sandboxes running prepared images.
+Older executors cannot adopt those instances, even after mapping removal.
+
 ### 2. Non-root execution
 
 The sandbox runs as **your image's default user** unless you name a uid:
