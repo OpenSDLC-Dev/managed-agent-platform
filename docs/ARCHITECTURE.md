@@ -50,6 +50,8 @@ For migration 0080, drain in-flight calls and stop all old writers before migrat
 
 When upgrading or rolling back across migration 0084, stop accepting manual deployment runs and deployment archive requests, including through the console proxy. Let both operations drain. Resume traffic for these routes once all control-plane replicas run the same version. An older replica can finish archiving while a newer replica is still creating a session. Only upgraded replicas charge the shared limits.
 
+Migration 0090 keeps existing checkpoints readable. After a session publishes its first versioned object, the database rejects any attempt to switch back to a reusable key. The old reaper leaves the sandbox intact. Keep an upgraded executor available for capture during rollout and rollback. Finish the rollout to protect against disconnected replicas. Session deletion queues the versioned object even from an older control plane. If a recovered Pod has a retired Gate, configure working checkpoint storage before retrying. Without it, the executor preserves the Pod and refuses to run sandbox tools. [Upgrade test](../internal/store/checkpoint_upgrade_test.go) · [handoff test](../internal/executor/checkpoint_fence_test.go)
+
 ## Wire-compatibility model
 
 The public API follows the Managed Agents wire contract. Interpret request fields and protocol features independently of SDK and CLI release strings. Prefer a shared response that preserves existing fields when clients add new ones. [Reference sources and client matrix](./REFERENCE_PROJECTS.md) · [Protocol differences](./DIVERGENCES.md)

@@ -32,8 +32,9 @@ const testImage = "debian:stable-slim"
 func TestK8sProviderContract(t *testing.T) {
 	sandboxtest.Run(t, func(t *testing.T) sandboxtest.Harness {
 		provider, err := k8s.New(k8s.Config{
-			Context:   os.Getenv("MAP_K8S_CONTEXT"),
-			Namespace: os.Getenv("MAP_K8S_NAMESPACE"),
+			GateTokenRevoker: sandboxtest.GateStubRevoker(),
+			Context:          os.Getenv("MAP_K8S_CONTEXT"),
+			Namespace:        os.Getenv("MAP_K8S_NAMESPACE"),
 		})
 		if err != nil {
 			t.Fatalf("contract tests require a Kubernetes cluster: %v", err)

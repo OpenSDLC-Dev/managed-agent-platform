@@ -47,6 +47,7 @@ func TestMain(m *testing.M) {
 // tools, which use the file primitives directly (no shell template), so a
 // minimal store is enough; bash is covered by the real-container test below.
 type fakeSandbox struct {
+	instance    string
 	onIdleCheck func()
 	idleErr     error
 	files       map[string]string
@@ -146,9 +147,14 @@ type fakeSandbox struct {
 	unscripted sandboxtest.ExecLedger
 }
 
-func (f *fakeSandbox) ID() string         { return "fake" }
-func (f *fakeSandbox) Image() string      { return "" }
-func (f *fakeSandbox) InstanceID() string { return f.ID() }
+func (f *fakeSandbox) ID() string    { return "fake" }
+func (f *fakeSandbox) Image() string { return "" }
+func (f *fakeSandbox) InstanceID() string {
+	if f.instance != "" {
+		return f.instance
+	}
+	return f.ID()
+}
 
 // Exec answers a framed platform script (sandbox.ExecFramed) as its script —
 // recorded, hooked and answered bare — and frames the answer as the script's
@@ -430,6 +436,7 @@ func (f *fakeSandbox) WaitIdle(context.Context) error {
 func (f *fakeSandbox) Destroy(context.Context) error { return nil }
 
 type fakeProvider struct {
+	gateAttachErr error
 	sb            *fakeSandbox
 	provisionErr  error
 	provisionHook func(sandbox.Spec) (sandbox.Sandbox, error)
@@ -451,7 +458,7 @@ type fakeProvider struct {
 	// ownedCalls counts reap passes: one Owned listing per pass, by
 	// construction.
 	ownedCalls int
-	// attached records every session Attach was asked about, and attachErr and
+	// attached records every local lookup, and attachErr and
 	// running drive its answer: running is the set this endpoint holds a live
 	// sandbox for, so a test can be a session that has one without provisioning.
 	attached    []domain.ID
@@ -531,7 +538,14 @@ func (p *fakeProvider) ownedCallsSnapshot() int {
 // Attach is Provision's read-only half: it creates nothing, so a session this
 // fixture was not told is running answers ErrNotFound however many times it is
 // asked.
-func (p *fakeProvider) Attach(_ context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+func (p *fakeProvider) Attach(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+	if p.gateAttachErr != nil {
+		return nil, p.gateAttachErr
+	}
+	return p.AttachLocal(ctx, sid)
+}
+
+func (p *fakeProvider) AttachLocal(_ context.Context, sid domain.ID) (sandbox.Sandbox, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.attached = append(p.attached, sid)
@@ -544,7 +558,7 @@ func (p *fakeProvider) Attach(_ context.Context, sid domain.ID) (sandbox.Sandbox
 	return p.sb, nil
 }
 
-// attachCount is how many times Attach was asked about any session, under the
+// attachCount counts local lookups for all sessions under the
 // lock the reaper goroutine shares.
 func (p *fakeProvider) attachCount() int {
 	p.mu.Lock()
@@ -562,6 +576,17 @@ func (p *fakeProvider) markRunning(sid domain.ID) {
 		p.running = map[domain.ID]bool{}
 	}
 	p.running[sid] = true
+}
+
+func (p *fakeProvider) ReapLocked(ctx context.Context, sid domain.ID, guard sandbox.ReapGuard) error {
+	var instance string
+	if p.sb != nil {
+		instance = p.sb.InstanceID()
+	}
+	if err := guard.Authorize(ctx, instance); err != nil {
+		return err
+	}
+	return p.Reap(ctx, sid)
 }
 
 func (p *fakeProvider) Reap(_ context.Context, sid domain.ID) error {

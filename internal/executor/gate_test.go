@@ -236,9 +236,9 @@ func TestProvisionMigratesExistingUngatedSandboxWithCheckpoint(t *testing.T) {
 	// Verify the shipped restore tar carries the captured workspace, shell state,
 	// and deliverables, with materialization sentinels stripped so files/skills
 	// re-materialize cleanly into the gated sandbox.
-	rawTar, ok := sb.files[restoreTarPath]
-	if !ok {
-		t.Fatalf("restore tar was not shipped to %s", restoreTarPath)
+	path, rawTar := sb.restoreArchive()
+	if path == "" {
+		t.Fatal("restore tar was not shipped")
 	}
 	members := map[string]string{}
 	tr := tar.NewReader(bytes.NewReader([]byte(rawTar)))
@@ -384,7 +384,13 @@ func TestLateGatePersistCannotReplaceSuccessor(t *testing.T) {
 		mint := spec.Gate.TokenMinter
 		if old != "" {
 			fresh = mint.Generate()
-			return sb, mint.Persist(ctx, h.sid, fresh)
+			if err := mint.Persist(ctx, h.sid, fresh); err != nil {
+				return nil, err
+			}
+			if state, err := mint.GateTokenState(ctx, h.sid, fresh); err != nil || state != domain.GateTokenActive {
+				t.Fatalf("successor cannot verify its own Gate: %v %v", state, err)
+			}
+			return sb, nil
 		}
 		old = mint.Generate()
 		// Drop only this test session's advisory-lock connection. A bigint
@@ -399,6 +405,10 @@ func TestLateGatePersistCannotReplaceSuccessor(t *testing.T) {
 		if err := provision(); err != nil {
 			t.Fatalf("successor failed: %v", err)
 		}
+		// Only the current lock holder can adopt the successor's Pod.
+		if state, err := mint.GateTokenState(ctx, h.sid, fresh); err == nil || state != domain.GateTokenUnknown {
+			t.Errorf("lost lock authorized a Gate check: %v %v", state, err)
+		}
 		late = mint.Persist(ctx, h.sid, old)
 		if late != nil {
 			if err := mint.RevokeIfCurrent(ctx, h.sid, old); err != nil {
@@ -410,6 +420,13 @@ func TestLateGatePersistCannotReplaceSuccessor(t *testing.T) {
 	}
 	if err := provision(); err == nil || late == nil || fresh == "" {
 		t.Errorf("late persistence accepted after lock loss: attempt=%v persist=%v", err, late)
+	}
+	checker := GateTokenRevoker(h.pool).(sandbox.GateTokenChecker)
+	if state, err := checker.GateTokenState(ctx, h.sid, old); err == nil || state != domain.GateTokenUnknown {
+		t.Errorf("attach accepted a superseded Gate: %v %v", state, err)
+	}
+	if state, err := checker.GateTokenState(ctx, h.sid, fresh); err != nil || state != domain.GateTokenActive {
+		t.Errorf("cannot attach the successor: %v %v", state, err)
 	}
 	for _, tc := range []struct{ token, want string }{{old, ""}, {fresh, h.sid.String()}} {
 		if got, err := gatetoken.Authenticate(ctx, h.pool, tc.token); err != nil || got != tc.want {

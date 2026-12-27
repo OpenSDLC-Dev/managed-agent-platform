@@ -192,6 +192,21 @@ func TestPackagePodAdmission(t *testing.T) {
 		{"gated other session", true, func(p *corev1.Pod) { p.Labels[sessionLabel] = "sesn_other" }, ""},
 		{"lost gate", true, func(p *corev1.Pod) { p.Spec.InitContainers = nil }, ""},
 		{"lost guard", true, func(p *corev1.Pod) { p.Spec.Volumes = nil }, ""},
+		{"lost credential", true, func(p *corev1.Pod) { p.Spec.InitContainers[0].Env = nil }, ""},
+		{"changed credential", true, func(p *corev1.Pod) {
+			p.Spec.InitContainers[0].Env = []corev1.EnvVar{{Name: "GATE_TOKEN", Value: "different"}}
+		}, ""},
+		{"duplicate credential", true, func(p *corev1.Pod) {
+			c := &p.Spec.InitContainers[0]
+			// Repeating the right value must still fail, independent of
+			// whether the first or last occurrence would otherwise win.
+			for _, env := range c.Env {
+				if env.Name == "GATE_TOKEN" {
+					c.Env = append(c.Env, env)
+					return
+				}
+			}
+		}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := fakeProvider()

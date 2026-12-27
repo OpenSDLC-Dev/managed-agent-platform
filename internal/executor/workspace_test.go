@@ -292,7 +292,8 @@ func TestLegacyWorkspaceAdoption(t *testing.T) {
 				wantWrites := 1
 				if mode == "checkpoint" {
 					wantWrites++ // The restore writes its archive before the tool runs.
-					if state, _ := markerState(t, h); state != "consumed" || sb.files[restoreTarPath] == "" {
+					_, shipped := sb.restoreArchive()
+					if state, _ := markerState(t, h); state != "consumed" || shipped == "" {
 						t.Fatalf("restored %q, files %v", state, sb.files)
 					}
 				}

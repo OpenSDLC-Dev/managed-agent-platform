@@ -15,6 +15,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +25,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -33,6 +34,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/skills"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/store"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
@@ -63,11 +65,6 @@ var errCaptureDegradable = errors.New("sandbox unreadable")
 // deleting transaction already swept the marker, and a marker written now
 // would resurrect it against a dead session); the reap itself may proceed.
 var errCaptureSessionDeleted = errors.New("session deleted during capture")
-
-// restoreTarPath is where the checkpoint tar lands inside the sandbox before
-// the in-sandbox extraction; /tmp is writable in every hardening shape and is
-// deliberately not part of the checkpoint itself.
-const restoreTarPath = "/tmp/.map-restore.tar"
 
 // checkpointRoots are the roots plan 24 D5 preserves: the workdir, the
 // persistent shell's per-session state (cwd/env survive a resume), and the
@@ -123,7 +120,7 @@ func ValidateWorkdir(workdir string) error {
 // never used are skipped; any other read failure aborts — a partial
 // checkpoint restored later would silently lose state. The caller holds the
 // session's advisory lock.
-func (e *Executor) captureCheckpoint(ctx context.Context, sid domain.ID, instance string) (err error) {
+func (e *Executor) captureCheckpoint(ctx context.Context, conn *pgxpool.Conn, sid domain.ID, instance string) (err error) {
 	start := time.Now()
 	defer func() { recordCheckpoint(ctx, err, time.Since(start)) }()
 	if e.blobs == nil {
@@ -191,42 +188,103 @@ func (e *Executor) captureCheckpoint(ctx context.Context, sid domain.ID, instanc
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	key := blob.SessionCheckpointKey(sid.String())
-	if err := e.blobs.Put(ctx, key, spool, size, "application/gzip"); err != nil {
+	// Every upload has its own key. Even if the advisory lock connection dies
+	// during Put, the late writer cannot overwrite the next holder's bytes.
+	key := blob.NewSessionCheckpointKey(sid.String())
+	// Reserve cleanup before sending bytes. The sweeper can collect an
+	// interrupted upload after its entire call budget plus a grace period.
+	// Publishing cancels that exact reservation in the marker transaction.
+	budget := max(e.cfg.StallTimeout, DefaultStallTimeout)
+	upload, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	due, err := reserveCheckpoint(upload, conn, key, budget+time.Hour)
+	if err != nil {
+		return fmt.Errorf("reserve checkpoint cleanup: %w", err)
+	}
+	if err := e.blobs.Put(upload, key, spool, size, "application/gzip"); err != nil {
 		return fmt.Errorf("upload checkpoint: %w", err)
 	}
-	// The marker is written only while the session row still exists, under a
-	// KEY SHARE lock on it: deleteSession's DELETE (which sweeps this marker
-	// in its own transaction, sessions row first) blocks the lock, so this
-	// statement either lands before the delete — whose later marker DELETE
-	// then sweeps it — or waits the delete out and inserts nothing. Without
-	// the guard, a delete committing between the reaper's re-classification
-	// and this write would be resurrected: the table carries no FK by design,
-	// so a plain upsert against a dead session succeeds and orphans both the
-	// row and the blob forever (no reap pass ever revisits the session).
-	tag, err := e.pool.Exec(ctx,
-		`INSERT INTO session_checkpoints (session_id, blob_key, state, taken_at)
-		 SELECT $1, $2, 'ready', now()
-		 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $1 FOR KEY SHARE)
-		 ON CONFLICT (session_id) DO UPDATE
-		 SET blob_key = EXCLUDED.blob_key, state = 'ready', taken_at = now()`,
-		sid.String(), key)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
+	err = publishCheckpoint(ctx, conn, sid, instance, key, due)
+	if errors.Is(err, errCaptureSessionDeleted) {
+		// Preserve synchronous withdrawal on a concurrent session delete.
+		// A failed withdrawal is also owed by the durable cleanup queue.
 		if derr := e.blobs.Delete(ctx, key); derr != nil {
-			// Deliberately NOT the sentinel: aborting keeps the sandbox
-			// owned, and the next pass classifies the tombstoned session
-			// into the deleted tier, which retries this very blob delete
-			// before reaping. The sentinel would reap now and orphan the
-			// blob forever — no marker references it, and a reaped session
-			// never reappears in Owned.
 			return fmt.Errorf("session deleted during capture; the orphaned blob could not be withdrawn: %w", derr)
 		}
-		return errCaptureSessionDeleted
 	}
-	return nil
+	return err
+}
+
+// Put runs outside the transaction. A crash at any point after reservation
+// leaves an ordinary cleanup job for the existing object sweeper.
+func reserveCheckpoint(ctx context.Context, conn *pgxpool.Conn, key string, hold time.Duration) (time.Time, error) {
+	var due time.Time
+	tx, err := store.BeginObjectDelete(ctx, conn)
+	if err != nil {
+		return due, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := store.EnqueueObjectDeletes(ctx, tx, []string{key}); err != nil {
+		return due, err
+	}
+	err = tx.QueryRow(ctx, `UPDATE pending_object_deletes
+          SET next_attempt_at=clock_timestamp()+make_interval(secs => $2)
+        WHERE object_key=$1 RETURNING next_attempt_at`, key, hold.Seconds()).Scan(&due)
+	if err != nil {
+		return due, err
+	}
+	return due, tx.Commit(ctx)
+}
+
+// Use the same connection that acquired the sandbox lock. An ambiguous
+// commit leaves either the new marker or its cleanup debt, never both.
+// The session lock here also orders publication against API deletion.
+func publishCheckpoint(ctx context.Context, conn *pgxpool.Conn, sid domain.ID, instance, key string, due time.Time) error {
+	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		var current bool
+		err := tx.QueryRow(ctx, `SELECT NOT COALESCE(i.reset_pending, false)
+           AND (i.instance_id IS NULL OR i.instance_id=$3)
+          FROM sessions s
+          LEFT JOIN session_sandbox_instances i ON i.workspace_id=s.workspace_id AND i.session_id=s.id
+         WHERE s.id=$1 AND s.workspace_id=$2 FOR KEY SHARE OF s`,
+			sid.String(), workspace.ID(ctx), instance).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) {
+			var deleted bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM deleted_sessions WHERE id=$1)`, sid.String()).Scan(&deleted); err != nil {
+				return err
+			}
+			if deleted {
+				return errCaptureSessionDeleted
+			}
+			return errors.New("missing checkpoint workspace")
+		}
+		if err != nil {
+			return err
+		}
+		if !current {
+			return errors.New("sandbox changed during checkpoint capture")
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM pending_object_deletes
+          WHERE object_key=$1 AND next_attempt_at=$2 AND next_attempt_at > clock_timestamp() AND attempts=0`, key, due)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("checkpoint upload reservation expired")
+		}
+		tag, err = tx.Exec(ctx, `INSERT INTO session_checkpoints (session_id, blob_key, state, taken_at)
+          VALUES ($1, $2, 'ready', clock_timestamp())
+          ON CONFLICT (session_id) DO UPDATE
+             SET blob_key=excluded.blob_key, state='ready', taken_at=excluded.taken_at
+           WHERE session_checkpoints.state='consumed'`, sid.String(), key)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("session already has a ready checkpoint")
+		}
+		return nil
+	})
 }
 
 // limitedWriter meters the capture's framed tar stream and refuses the byte
@@ -364,12 +422,6 @@ func checkpointMarker(ctx context.Context, q rowQueryer, sid domain.ID) (state, 
 	return state, key, err
 }
 
-// execer is the one statement shape the marker flip needs, satisfied by both
-// the pool and the provision lock's pinned connection.
-type execer interface {
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-}
-
 // restoreCheckpoint replays a ready checkpoint into a fresh sandbox: download,
 // decompress under the same byte budget capture enforced, re-validate the
 // walk (a blob is storage, not memory — defense against anything that touched
@@ -378,7 +430,7 @@ type execer interface {
 // marker consumed — a crash mid-restore leaves `ready` standing and the next
 // provision replaces the half-restored tree (plan 24 D6). The caller holds
 // the session's advisory lock and hands in the lock's connection.
-func (e *Executor) restoreCheckpoint(ctx context.Context, q execer, sid domain.ID, key string, sb sandbox.Sandbox, progress func()) (err error) {
+func (e *Executor) restoreCheckpoint(ctx context.Context, conn *pgxpool.Conn, sid domain.ID, key string, sb sandbox.Sandbox, progress func()) (err error) {
 	start := time.Now()
 	defer func() { recordRestore(ctx, err, time.Since(start)) }()
 
@@ -429,10 +481,32 @@ func (e *Executor) restoreCheckpoint(ctx context.Context, q execer, sid domain.I
 		return err
 	}
 
+	// Provision may have adopted a successor's container while the
+	// original lock connection was down. Check that connection after
+	// binding the handle and again after the potentially long upload.
+	check := func() error {
+		state, current, err := checkpointMarker(ctx, conn, sid)
+		if err != nil {
+			return fmt.Errorf("check checkpoint before restore: %w", err)
+		}
+		if state != "ready" || current != key {
+			return errors.New("checkpoint changed before restore")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	// Kubernetes exec targets a reusable pod name. Concurrent attempts
+	// must never share a staging path, even when restoring the same key.
+	restoreTarPath := "/tmp/.map-restore.tar." + rand.Text()
 	if err := sb.WriteFileStream(ctx, restoreTarPath, spool, n); err != nil {
 		return fmt.Errorf("ship checkpoint: %w", err)
 	}
 	progress()
+	if err := check(); err != nil {
+		return err
+	}
 	// The extraction's status is its answer, read only where its frame
 	// arrived (sandbox.ExecStatus): a 0 an image's startup chose would mark
 	// the checkpoint consumed with nothing extracted (#942). The startup's
@@ -455,7 +529,7 @@ func (e *Executor) restoreCheckpoint(ctx context.Context, q execer, sid domain.I
 
 	// Commit the restored identity with the marker. A crash must never leave a
 	// consumed checkpoint pointing at the replaced instance.
-	tag, err := q.Exec(ctx, `WITH restored AS (
+	tag, err := conn.Exec(ctx, `WITH restored AS (
   UPDATE session_checkpoints SET state='consumed'
   WHERE session_id=$1 AND blob_key=$2 AND state='ready' RETURNING session_id
  ) INSERT INTO session_sandbox_instances(session_id,instance_id,workspace_id)

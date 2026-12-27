@@ -318,9 +318,16 @@ func (p *fakeProvider) Attach(context.Context, domain.ID) (sandbox.Sandbox, erro
 	return nil, sandbox.ErrNotFound
 }
 
+func (p *fakeProvider) AttachLocal(ctx context.Context, sid domain.ID) (sandbox.Sandbox, error) {
+	return p.Attach(ctx, sid)
+}
+
 func (p *fakeProvider) Owned(context.Context) ([]domain.ID, error) { return nil, nil }
 
 func (p *fakeProvider) Reap(context.Context, domain.ID) error { return nil }
+func (p *fakeProvider) ReapLocked(context.Context, domain.ID, sandbox.ReapGuard) error {
+	panic("worker cannot reap a platform sandbox")
+}
 
 func (p *fakeProvider) Export(context.Context, domain.ID, string, string) (io.ReadCloser, error) {
 	return nil, sandbox.ErrNotFound

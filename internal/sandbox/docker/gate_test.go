@@ -33,6 +33,12 @@ type fakeMinter struct {
 	revokeErr     error
 }
 
+func (m *fakeMinter) GateTokenState(_ context.Context, _ domain.ID, token string) (domain.GateTokenState, error) {
+	if token == m.token {
+		return domain.GateTokenActive, nil
+	}
+	return domain.GateTokenUnpersisted, nil
+}
 func (m *fakeMinter) Generate() string { m.generated++; return m.token }
 
 func (m *fakeMinter) Persist(_ context.Context, _ domain.ID, token string) error {

@@ -13,8 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gatetoken"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 func TestMain(m *testing.M) {
@@ -426,4 +428,75 @@ func waitForABlockedBackend(t *testing.T, pool *pgxpool.Pool, result <-chan erro
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// A missing credential is not proof that a gate is safe to replace. The
+// original grant must belong to this active session with no live successor.
+func TestStateDistinguishesRetirementFromUncertainty(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	ctx := workspace.WithID(t.Context(), workspace.Default)
+	sid, _ := pgtest.NewSession(t, pool, "cloud")
+	other, _ := pgtest.NewSession(t, pool, "cloud")
+	prior, next := gatetoken.Mint(), gatetoken.Mint()
+	check := func(bound context.Context, label, sess, token string, want domain.GateTokenState, failed bool) {
+		t.Helper()
+		current, err := gatetoken.State(bound, pool, sess, token)
+		if current != want || (err != nil) != failed || errors.Is(err, gatetoken.ErrStateUnavailable) || (err != nil && strings.Contains(err.Error(), token)) {
+			t.Errorf("%s: state=%v failure=%t", label, current, err != nil)
+		}
+	}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if err := conn.Conn().Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := gatetoken.State(ctx, conn, sid.String(), prior); state != domain.GateTokenUnknown || !errors.Is(err, gatetoken.ErrStateUnavailable) || strings.Contains(err.Error(), prior) {
+		t.Fatal("a failed query must be distinct from an ownership refusal")
+	}
+	check(ctx, "pending", sid.String(), prior, domain.GateTokenUnpersisted, false)
+	if err := gatetoken.Ensure(ctx, pool, sid.String(), prior); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, "live", sid.String(), prior, domain.GateTokenActive, false)
+	check(t.Context(), "unbound", sid.String(), prior, domain.GateTokenUnknown, true)
+	check(ctx, "other active credential", sid.String(), gatetoken.Mint(), domain.GateTokenUnknown, true)
+	check(ctx, "wrong session", other.String(), prior, domain.GateTokenUnknown, true)
+	if err := gatetoken.RevokeIfCurrent(ctx, pool, sid.String(), prior); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, "retired", sid.String(), prior, domain.GateTokenRetired, false)
+	check(workspace.WithID(ctx, "another"), "foreign retired", sid.String(), prior, domain.GateTokenUnknown, true)
+	if err := gatetoken.Ensure(ctx, pool, sid.String(), next); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, "superseded", sid.String(), prior, domain.GateTokenUnknown, true)
+	check(ctx, "successor", sid.String(), next, domain.GateTokenActive, false)
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET archived_at=clock_timestamp() WHERE id=$1`, sid); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, "archived", sid.String(), next, domain.GateTokenUnknown, true)
+	// The Default workspace cannot be archived.
+	if _, err := pool.Exec(ctx, `
+        INSERT INTO workspaces (id,public_id,name) VALUES ('research','wrkspc_00000000000000000000000002','Research');
+        INSERT INTO agents (workspace_id,id,name,version,spec) VALUES ('research','agent_research','test',1,'{}');
+        INSERT INTO agent_versions (agent_id,version,name,spec) VALUES ('agent_research',1,'test','{}');
+        INSERT INTO environments (workspace_id,id,name,kind,config) VALUES ('research','env_research','test','cloud','{"type":"cloud"}');
+        INSERT INTO sessions (workspace_id,id,agent_id,agent_version,resolved_agent,environment_id,status)
+        VALUES ('research','sesn_research','agent_research',1,'{}','env_research','idle')`); err != nil {
+		t.Fatal(err)
+	}
+	token := gatetoken.Mint()
+	if err := gatetoken.Ensure(ctx, pool, "sesn_research", token); err != nil {
+		t.Fatal(err)
+	}
+	check(ctx, "other workspace", "sesn_research", token, domain.GateTokenUnknown, true)
+	research := workspace.WithID(t.Context(), "research")
+	check(research, "active workspace", "sesn_research", token, domain.GateTokenActive, false)
+	if _, err := pool.Exec(ctx, `UPDATE workspaces SET archived_at=clock_timestamp() WHERE id='research'`); err != nil {
+		t.Fatal(err)
+	}
+	check(research, "archived workspace", "sesn_research", token, domain.GateTokenUnknown, true)
 }

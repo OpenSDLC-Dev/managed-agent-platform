@@ -16,6 +16,17 @@ const (
 	EnvSelfHosted EnvironmentKind = "self_hosted"
 )
 
+// GateTokenState is the result of checking one sandbox credential for
+// its session. Only a persisted, active grant can authorize adoption.
+type GateTokenState uint8
+
+const (
+	GateTokenUnknown GateTokenState = iota
+	GateTokenUnpersisted
+	GateTokenActive
+	GateTokenRetired
+)
+
 // NetworkingType controls sandbox egress.
 type NetworkingType string
 

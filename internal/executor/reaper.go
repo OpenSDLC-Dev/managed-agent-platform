@@ -37,6 +37,8 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gatetoken"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
@@ -143,6 +145,18 @@ func (e *Executor) reapPass(ctx context.Context) error {
 	return errs
 }
 
+// Even an ungated session needs the final round trip on the lock holder.
+// A successor can both acquire the lock and finish restoring before a
+// disconnected executor sees its next database error.
+func (e *Executor) reapLocked(ctx context.Context, conn *pgxpool.Conn, sid domain.ID, instance string) error {
+	return e.provider.ReapLocked(ctx, sid, sandbox.ReapGuard{
+		InstanceID: instance,
+		Retire: func(ctx context.Context) error {
+			return gatetoken.Revoke(ctx, conn, sid.String())
+		},
+	})
+}
+
 // reapSession destroys one session's holding when its database lifecycle says
 // so: candidate classification → per-session advisory try-lock → the
 // authoritative re-classification under the lock (plan 24 D4 — the pre-lock
@@ -193,16 +207,20 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 	}
 	// Wait for writers even on an incomplete restore or replacement.
 	// Only the recorded workspace can publish memory or a checkpoint.
-	var instance string
+	var instance, target string
 	if tier != tierDeleted {
 		ctx = workspace.WithID(ctx, workspaceID)
-		sb, err := e.attachIdle(ctx, sid)
+		sb, err := attachIdle(ctx, sid, e.provider.AttachLocal)
 		if err != nil {
 			return fmt.Errorf("check sandbox before reap: %w", err)
 		}
 		instance, err = e.publishableInstance(ctx, conn, sid, sb)
 		if err != nil {
 			return fmt.Errorf("check workspace before reap: %w", err)
+		}
+		target = instance
+		if sb != nil {
+			target = sb.InstanceID()
 		}
 		if sb != nil && instance != "" {
 			if err := e.syncMemoryStandalone(ctx, conn, sb, sid); err != nil {
@@ -221,7 +239,7 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 		// exactly like the deleted tier's failed blob delete. The capture
 		// metric records the outcome; a failed capture writes no marker, so
 		// the next provision starts fresh.
-		switch err := e.captureCheckpoint(ctx, sid, instance); {
+		switch err := e.captureCheckpoint(ctx, conn, sid, instance); {
 		case err == nil:
 		case errors.Is(err, errCaptureSessionDeleted):
 			// A concurrent DELETE won the race past the re-classification;
@@ -236,7 +254,7 @@ func (e *Executor) reapSession(ctx context.Context, sid domain.ID) error {
 			return fmt.Errorf("capture checkpoint: %w", err)
 		}
 	}
-	if err := e.provider.Reap(ctx, sid); err != nil {
+	if err := e.reapLocked(ctx, conn, sid, target); err != nil {
 		return err
 	}
 	recordSessionReaped(ctx, tier)

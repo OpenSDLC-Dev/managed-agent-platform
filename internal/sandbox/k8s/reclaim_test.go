@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gaterun/uidguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
 // The Gate can finish between two cleanup reads of a refused sandbox.
@@ -372,5 +374,225 @@ func TestGateRecoveryAfterRefusal(t *testing.T) {
 				t.Fatalf("retired a possible writer: get=%v retired=%d", err, len(m.retired))
 			}
 		})
+	}
+}
+
+// A pending package pull can succeed between the last activity check and
+// DELETE. The pod then has the same UID but a different resource version.
+func TestReclaimPreservesAPodThatBecomesReadyAtDelete(t *testing.T) {
+	for _, mode := range []string{"gated", "ungated"} {
+		t.Run(mode, func(t *testing.T) {
+			spec := sandbox.Spec{SessionID: domain.NewID(domain.PrefixSession), Image: "base", PackageImage: "prepared"}
+			m := &mintRecorder{}
+			if mode == "gated" {
+				spec.Gate = gateSpecFixture(m)
+			}
+			p := fakeProvider()
+			cs := p.client.cs.(*fake.Clientset)
+			var pod *corev1.Pod
+			cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				created := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
+				created.UID, created.ResourceVersion = "same-pod", "1"
+				pod = created.DeepCopy()
+				return false, nil, nil
+			})
+			// The readiness read fails while the image is still being pulled.
+			// Reclaim must check the latest version, not the create response.
+			lost := errors.New("lost readiness read")
+			cs.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if pod == nil || pod.ResourceVersion != "1" {
+					return false, nil, nil
+				}
+				pod.ResourceVersion = "2"
+				pod.Status.Phase = corev1.PodPending
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  containerName,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
+				}}
+				if err := cs.Tracker().Update(a.GetResource(), pod, a.GetNamespace()); err != nil {
+					t.Fatal(err)
+				}
+				return true, nil, lost
+			})
+			deletes := 0
+			cs.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				if spec.Gate != nil && (len(m.persisted) != 1 || !slices.Equal(m.retired, m.persisted)) {
+					t.Fatal("delete before retiring the pod's gate token")
+				}
+				ready := pod.DeepCopy()
+				ready.ResourceVersion = "3"
+				ready.Status.Phase = corev1.PodRunning
+				ready.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: containerName, Ready: true}}
+				if spec.Gate != nil {
+					ready.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName, Ready: true}}
+				}
+				if err := cs.Tracker().Update(a.GetResource(), ready, a.GetNamespace()); err != nil {
+					t.Fatal(err)
+				}
+				// The fake client does not enforce delete preconditions.
+				guard := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+				if guard == nil || guard.UID == nil || *guard.UID != pod.UID {
+					t.Fatal("delete must name the observed pod")
+				}
+				if guard.ResourceVersion == nil {
+					return false, nil, nil
+				}
+				if *guard.ResourceVersion != pod.ResourceVersion {
+					t.Fatalf("expected last observed version %q, got %q", pod.ResourceVersion, *guard.ResourceVersion)
+				}
+				return true, nil, apierrors.NewConflict(corev1.Resource("pods"), pod.Name, errors.New("version changed"))
+			})
+			sb, err := p.Provision(t.Context(), spec)
+			if sb != nil || deletes != 1 || !errors.Is(err, lost) || !apierrors.IsConflict(err) {
+				t.Fatalf("deletes=%d, want one attempt and both failures, got %v", deletes, err)
+			}
+			got, err := cs.CoreV1().Pods("default").Get(t.Context(), pod.Name, metav1.GetOptions{})
+			if err != nil || got.UID != pod.UID || !podReady(got, spec.Gate != nil) {
+				t.Fatalf("lost the recovered pod: %v", err)
+			}
+			p.revoker = m
+			for _, op := range []string{"provision", "attach"} {
+				if op == "provision" {
+					sb, err = p.Provision(t.Context(), spec)
+				} else {
+					sb, err = p.Attach(t.Context(), spec.SessionID)
+				}
+				if spec.Gate != nil {
+					if sb != nil || !errors.Is(err, sandbox.ErrGateShapeMismatch) || !errors.Is(err, sandbox.ErrSpecMismatch) {
+						t.Errorf("%s accepted a retired Gate or missed checkpoint migration: %v", op, err)
+					}
+				} else if err != nil || sb == nil || sb.InstanceID() != "k8s:"+string(got.UID) {
+					t.Errorf("%s lost an ungated Pod: %v", op, err)
+				}
+			}
+			if sb, err := p.AttachLocal(t.Context(), spec.SessionID); err != nil || sb == nil || sb.InstanceID() != "k8s:"+string(got.UID) {
+				t.Fatalf("lost guarded file access after conflict: %v", err)
+			}
+			if deletes != 1 || m.generated != len(m.persisted) || len(m.persisted) > 1 || !slices.Equal(m.persisted, m.retired) {
+				t.Fatal("retry changed the Pod or its credentials")
+			}
+		})
+	}
+}
+
+// A missing version cannot authorize deletion or retiring a gate token.
+func TestReclaimRequiresAnObservedVersion(t *testing.T) {
+	for _, missingAt := range []int{1, 2} {
+		t.Run("read-"+strconv.Itoa(missingAt), func(t *testing.T) {
+			p, m, spec, pod := refusedPodFixture(t)
+			cs := p.client.cs.(*fake.Clientset)
+			reads := 0
+			cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				current := pod.DeepCopy()
+				if reads > missingAt {
+					t.Fatal("kept polling after an unversioned read")
+				}
+				if reads == missingAt {
+					current.ResourceVersion = ""
+				}
+				return true, current, nil
+			})
+			if err := p.reclaimUnready(t.Context(), pod, spec, refusalHistory{}); err != nil {
+				t.Fatal(err)
+			}
+			if reads != missingAt || len(m.retired) != 0 {
+				t.Fatalf("reads=%d retired=%d", reads, len(m.retired))
+			}
+			for _, action := range cs.Actions() {
+				if action.GetVerb() != "get" {
+					t.Fatalf("unexpected action %q", action.GetVerb())
+				}
+			}
+		})
+	}
+}
+
+func TestUngatedReclaimReturnsWhenDeletionIsAccepted(t *testing.T) {
+	spec := sandbox.Spec{SessionID: domain.NewID(domain.PrefixSession), Image: "img"}
+	instance := readyFromSpec(fakeProvider(), sandbox.DefaultWorkdir, spec)
+	instance.Status = corev1.PodStatus{Phase: corev1.PodPending}
+	instance.ResourceVersion = "final"
+	p := fakeProvider(instance)
+	cs := p.client.cs.(*fake.Clientset)
+	accepted := false
+	cs.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		guard := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+		if guard == nil || guard.UID == nil || *guard.UID != instance.UID || guard.ResourceVersion == nil || *guard.ResourceVersion != instance.ResourceVersion {
+			t.Fatal("missing conditional delete")
+		}
+		accepted = true
+		return true, nil, nil // a finalizer still holds the name
+	})
+	cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if accepted {
+			t.Fatal("waited for a finalizer after the server accepted deletion")
+		}
+		return false, nil, nil
+	})
+	if err := p.reclaimUnready(t.Context(), instance, spec, refusalHistory{}); err != nil || !accepted {
+		t.Fatalf("accepted=%t, cleanup=%v", accepted, err)
+	}
+}
+
+// A sidecar can stop passing its probe after the conflict. Neither this
+// transition nor a retry after a lost readiness response permits deletion
+// of a running workspace whose Gate was retired.
+func TestRetiredGateSurvivesLossOfReadiness(t *testing.T) {
+	m := &mintRecorder{retired: []string{"retired"}}
+	sid := domain.NewID(domain.PrefixSession)
+	spec := sandbox.Spec{SessionID: sid, Image: "base", Gate: gateSpecFixture(m)}
+	p := gateRecoveryProvider(t, func() string { return "idle" })
+	resource := p.podSpec(podName(sid), sandbox.DefaultWorkdir, spec, "retired")
+	resource.UID, resource.ResourceVersion = "original", "12"
+	resource.Status = readyPod(sid).Status
+	resource.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName, Ready: false}}
+	pods := p.client.cs.CoreV1().Pods("default")
+	if _, err := pods.Create(t.Context(), resource, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := workspace.WithID(t.Context(), "research")
+	m.checkContext = func(bound context.Context) {
+		if workspace.ID(bound) != "research" || bound.Err() != nil {
+			t.Fatal("gate check needs the original workspace and a live context")
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := p.reclaimUnready(canceled, resource, spec, refusalHistory{}); !errors.Is(err, sandbox.ErrGateShapeMismatch) {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if got, err := p.Provision(ctx, spec); got != nil || !errors.Is(err, sandbox.ErrGateShapeMismatch) {
+		t.Fatalf("adoption: %v", err)
+	}
+	spec.Image = "different"
+	if got, err := p.Provision(ctx, spec); got != nil || !errors.Is(err, sandbox.ErrSpecMismatch) || errors.Is(err, sandbox.ErrGateShapeMismatch) {
+		t.Fatalf("migration of incompatible workspace: %v", err)
+	}
+	if got, err := pods.Get(t.Context(), resource.Name, metav1.GetOptions{}); err != nil || got.UID != resource.UID || len(m.retired) != 1 || m.generated != 0 {
+		t.Fatalf("changed the retired workspace: %v", err)
+	}
+}
+
+func TestReadyPodWithoutAPersistedTokenCannotRun(t *testing.T) {
+	sid := domain.NewID(domain.PrefixSession)
+	m := &mintRecorder{unpersisted: true}
+	spec := sandbox.Spec{SessionID: sid, Image: "base", Gate: gateSpecFixture(m)}
+	resource := fakeProvider().podSpec(podName(sid), sandbox.DefaultWorkdir, spec, "pending")
+	resource.UID, resource.Namespace = "initial", "default"
+	resource.Status = readyPod(sid).Status
+	resource.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: gateContainerName, Ready: true}}
+	p := fakeProvider(resource)
+	p.revoker = m
+	if sb, err := p.Attach(t.Context(), sid); sb != nil || !errors.Is(err, errGateUnpersisted) {
+		t.Fatalf("attach: %v", err)
+	}
+	if sb, err := p.Provision(t.Context(), spec); sb != nil || !errors.Is(err, errGateUnpersisted) {
+		t.Fatalf("provision: %v", err)
+	}
+	m.unpersisted = false
+	if sb, err := p.Provision(t.Context(), spec); err != nil || sb.InstanceID() != "k8s:initial" || m.generated != 0 {
+		t.Fatalf("missed the winner's grant: %v", err)
 	}
 }

@@ -151,7 +151,7 @@ func (e *Executor) processHarvest(ctx context.Context, item *queue.Item) (err er
 	// harvest fences the next tool batch until lease expiry.
 	if !item.ChainGrading && runErr != nil && kctx.Err() == nil &&
 		!errors.Is(runErr, sandbox.ErrSandboxBusy) && !errors.Is(runErr, errOutputsUnreadable) {
-		if _, err := e.provider.Attach(kctx, item.SessionID); errors.Is(err, sandbox.ErrNotFound) {
+		if _, err := e.provider.AttachLocal(kctx, item.SessionID); errors.Is(err, sandbox.ErrNotFound) {
 			walk, runErr = false, nil
 		}
 	}
@@ -218,7 +218,7 @@ func (e *Executor) harvestSandbox(ctx context.Context, item *queue.Item, sess se
 		progress()
 		return sb, true, nil
 	}
-	sb, err := e.attachIdle(ctx, item.SessionID)
+	sb, err := attachIdle(ctx, item.SessionID, e.provider.AttachLocal)
 	if err != nil {
 		return nil, false, fmt.Errorf("attach session sandbox: %w", err)
 	}

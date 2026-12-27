@@ -52,11 +52,24 @@ func exportTar(t *testing.T, files map[string]string, links map[string]string) [
 	return buf.Bytes()
 }
 
+func captureLocked(t *testing.T, e *Executor, sid domain.ID, instance string) error {
+	t.Helper()
+	ctx := fixtureWorkspace(t.Context())
+	conn, err := e.lockSandbox(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	defer unlockSession(conn, sid)
+	return e.captureCheckpoint(ctx, conn, sid, instance)
+}
+
 // checkpointMembers downloads and walks the session's checkpoint blob:
 // member path → content ("" for dirs and links).
 func checkpointMembers(t *testing.T, h *harness) map[string]string {
 	t.Helper()
-	rc, _, err := h.blobs.Get(context.Background(), blob.SessionCheckpointKey(h.sid.String()))
+	_, key := markerState(t, h)
+	rc, _, err := h.blobs.Get(t.Context(), key)
 	if err != nil {
 		t.Fatalf("get checkpoint blob: %v", err)
 	}
@@ -139,7 +152,7 @@ func TestCaptureCombinesRootsStripsSentinelsMarksReady(t *testing.T) {
 		}, nil),
 	}
 
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("capture: %v", err)
 	}
 	got := checkpointMembers(t, h)
@@ -163,8 +176,8 @@ func TestCaptureCombinesRootsStripsSentinelsMarksReady(t *testing.T) {
 			t.Errorf("sentinel %q survived capture", stripped)
 		}
 	}
-	if state, key := markerState(t, h); state != "ready" || key != blob.SessionCheckpointKey(sid) {
-		t.Errorf("marker = (%q, %q), want (ready, canonical key)", state, key)
+	if state, key := markerState(t, h); state != "ready" || !strings.HasPrefix(key, "workspace/"+sid+"/checkpoints/") || !strings.HasSuffix(key, ".tar.gz") {
+		t.Errorf("marker = (%q, %q), want (ready, versioned key)", state, key)
 	}
 }
 
@@ -226,7 +239,7 @@ func TestCaptureKeepsTheRepositoryRoot(t *testing.T) {
 			for root, files := range tc.exports {
 				h.prov.exports[root] = exportTar(t, files, nil)
 			}
-			if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+			if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 				t.Fatalf("capture: %v", err)
 			}
 			got := checkpointMembers(t, h)
@@ -260,7 +273,7 @@ func TestCaptureSkipsRootsTheSessionNeverUsed(t *testing.T) {
 	h.prov.exports = map[string][]byte{
 		"/workspace": exportTar(t, map[string]string{"workspace/only.txt": "x"}, nil),
 	}
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("capture: %v", err)
 	}
 	got := checkpointMembers(t, h)
@@ -278,15 +291,15 @@ func TestCaptureOverBudgetFailsWithoutMarker(t *testing.T) {
 	h.prov.exports = map[string][]byte{
 		"/workspace": exportTar(t, map[string]string{"workspace/big.bin": "far more than eight bytes"}, nil),
 	}
-	err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID())
+	err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID())
 	if !errors.Is(err, ErrCheckpointTooLarge) {
 		t.Fatalf("capture over budget: %v, want ErrCheckpointTooLarge", err)
 	}
 	if state, _ := markerState(t, h); state != "" {
 		t.Errorf("marker written on a failed capture: %q", state)
 	}
-	if _, _, err := h.blobs.Get(context.Background(), blob.SessionCheckpointKey(h.sid.String())); !errors.Is(err, blob.ErrNotFound) {
-		t.Errorf("blob written on a failed capture: %v", err)
+	if h.blobs.Len() != 0 {
+		t.Error("blob written on a failed capture")
 	}
 }
 
@@ -303,7 +316,7 @@ func TestCaptureAndRestoreShareOneBudget(t *testing.T) {
 	over.prov.exports = map[string][]byte{
 		"/workspace": exportTar(t, map[string]string{"workspace/big.bin": strings.Repeat("A", 3600)}, nil),
 	}
-	if err := over.exec.captureCheckpoint(context.Background(), over.sid, over.prov.sb.InstanceID()); !errors.Is(err, ErrCheckpointTooLarge) {
+	if err := captureLocked(t, over.exec, over.sid, over.prov.sb.InstanceID()); !errors.Is(err, ErrCheckpointTooLarge) {
 		t.Fatalf("capture whose framing exceeds the budget: %v, want ErrCheckpointTooLarge", err)
 	}
 
@@ -316,7 +329,7 @@ func TestCaptureAndRestoreShareOneBudget(t *testing.T) {
 	fits.prov.exports = map[string][]byte{
 		"/workspace": exportTar(t, map[string]string{"workspace/f.txt": strings.Repeat("A", 100)}, nil),
 	}
-	if err := fits.exec.captureCheckpoint(context.Background(), fits.sid, fits.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, fits.exec, fits.sid, fits.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("capture within budget: %v", err)
 	}
 	if _, err := fits.exec.provisionSandbox(fixtureWorkspace(context.Background()), fits.sid,
@@ -340,7 +353,7 @@ func TestCaptureSurfacesAStreamErrorAfterTheArchive(t *testing.T) {
 		"/workspace": exportTar(t, map[string]string{"workspace/f.txt": "x"}, nil),
 	}
 	h.prov.exportTrailErr = errors.New("tar exited 1")
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err == nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err == nil {
 		t.Fatal("capture succeeded over an export stream that failed after its archive")
 	}
 	if state, _ := markerState(t, h); state != "" {
@@ -358,7 +371,7 @@ func TestRecaptureRearmsAConsumedMarker(t *testing.T) {
 	h.prov.exports = map[string][]byte{
 		"/workspace": exportTar(t, map[string]string{"workspace/new.txt": "fresh"}, nil),
 	}
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("re-capture: %v", err)
 	}
 	if state, _ := markerState(t, h); state != "ready" {
@@ -382,7 +395,7 @@ func TestCaptureAcceptsANonDirectoryRoot(t *testing.T) {
 	h.prov.exports = map[string][]byte{
 		outputsDir: exportTar(t, map[string]string{"outputs": "i am a file now"}, nil),
 	}
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("capture: %v", err)
 	}
 	got := checkpointMembers(t, h)
@@ -452,7 +465,7 @@ func TestCaptureCarriesAGNULongNameExport(t *testing.T) {
 	h.prov.exports = map[string][]byte{
 		outputsDir: gnuLongNameTar(t, longName, "deliverable"),
 	}
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("capture of a GNU long-name export: %v", err)
 	}
 	got := checkpointMembers(t, h)
@@ -490,7 +503,7 @@ func TestCaptureCarriesAUSTARDeepPathExport(t *testing.T) {
 	h := newHarness(t, &fakeSandbox{})
 	h.prov.owned = []domain.ID{h.sid}
 	h.prov.exports = map[string][]byte{outputsDir: buf.Bytes()}
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err != nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err != nil {
 		t.Fatalf("capture of a ustar deep-path export: %v", err)
 	}
 	got := checkpointMembers(t, h)
@@ -553,7 +566,7 @@ func TestCaptureRejectsAnEscapingMember(t *testing.T) {
 		"foreign-top": exportTar(t, map[string]string{"other/file": "x"}, nil),
 	} {
 		h.prov.exports = map[string][]byte{"/workspace": tarBytes}
-		if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err == nil {
+		if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err == nil {
 			t.Errorf("%s member accepted", name)
 		}
 		if state, _ := markerState(t, h); state != "" {
@@ -589,11 +602,11 @@ func TestCaptureStopsWhenTheInstanceChangesBetweenRoots(t *testing.T) {
 	}
 	p := &replacedBetweenRoots{fakeProvider: h.prov}
 	h.exec.provider = p
-	err := h.exec.captureCheckpoint(t.Context(), h.sid, "original")
+	err := captureLocked(t, h.exec, h.sid, "original")
 	if p.exports != 2 || !errors.Is(err, sandbox.ErrNotFound) {
 		t.Fatalf("exports=%d, err=%v", p.exports, err)
 	}
-	if state, _ := markerState(t, h); state != "" || hasCheckpoint(t, h) {
+	if state, _ := markerState(t, h); state != "" || h.blobs.Len() != 0 {
 		t.Fatalf("checkpoint after replacement: %q", state)
 	}
 }
@@ -605,7 +618,7 @@ func TestCaptureExportFailureAborts(t *testing.T) {
 	h := newHarness(t, &fakeSandbox{})
 	h.prov.owned = []domain.ID{h.sid}
 	h.prov.exportErr = errors.New("daemon hiccup")
-	if err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID()); err == nil {
+	if err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID()); err == nil {
 		t.Fatal("capture succeeded with a failing export")
 	}
 	if state, _ := markerState(t, h); state != "" {
@@ -648,6 +661,15 @@ func checkpointBlob(t *testing.T, h *harness, files map[string]string) string {
 	return key
 }
 
+func (f *fakeSandbox) restoreArchive() (string, string) {
+	for path, data := range f.files {
+		if strings.HasPrefix(path, "/tmp/.map-restore.tar") {
+			return path, data
+		}
+	}
+	return "", ""
+}
+
 // TestProvisionRestoresAReadyCheckpoint: a ready marker makes provision
 // replace whatever exists (reap before provision), ship the tar in, extract
 // it in-sandbox, and flip the marker consumed — the full D6 path.
@@ -668,8 +690,8 @@ func TestProvisionRestoresAReadyCheckpoint(t *testing.T) {
 	if i, j := indexOf(h.prov.calls, "reap"), indexOf(h.prov.calls, "provision"); i < 0 || j < 0 || i > j {
 		t.Errorf("call order = %v, want reap before provision", h.prov.calls)
 	}
-	shipped, ok := sb.files[restoreTarPath]
-	if !ok {
+	path, shipped := sb.restoreArchive()
+	if path == "" {
 		t.Fatal("no tar shipped to the sandbox")
 	}
 	tr := tar.NewReader(strings.NewReader(shipped))
@@ -679,7 +701,7 @@ func TestProvisionRestoresAReadyCheckpoint(t *testing.T) {
 	}
 	var extracted bool
 	for _, cmd := range sb.cmds {
-		if strings.Contains(cmd, "tar -xf "+restoreTarPath) && strings.Contains(cmd, "-C /") {
+		if strings.Contains(cmd, "tar -xf "+path+" -C / && rm -f "+path) {
 			extracted = true
 		}
 	}
@@ -717,7 +739,7 @@ func TestProvisionWithoutAReadyMarkerRestoresNothing(t *testing.T) {
 		if len(h.prov.reapedSnapshot()) != 0 {
 			t.Errorf("provision (%s) reaped without a ready marker", seed)
 		}
-		if _, ok := sb.files[restoreTarPath]; ok {
+		if path, _ := sb.restoreArchive(); path != "" {
 			t.Errorf("provision (%s) shipped a restore tar", seed)
 		}
 	}
@@ -764,7 +786,7 @@ func TestRestoreRejectsATamperedBlob(t *testing.T) {
 			sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 			t.Fatalf("%s: tampered blob restored", name)
 		}
-		if _, ok := sb.files[restoreTarPath]; ok {
+		if path, _ := sb.restoreArchive(); path != "" {
 			t.Errorf("%s: tampered tar reached the sandbox", name)
 		}
 	}
@@ -790,7 +812,7 @@ func TestRestoreRejectsATamperedBlob(t *testing.T) {
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err == nil {
 		t.Fatal("fifo member restored")
 	}
-	if _, ok := sb.files[restoreTarPath]; ok {
+	if path, _ := sb.restoreArchive(); path != "" {
 		t.Error("fifo tar reached the sandbox")
 	}
 }
@@ -809,7 +831,7 @@ func TestRestoreOverBudgetFails(t *testing.T) {
 	if !errors.Is(err, ErrCheckpointTooLarge) {
 		t.Fatalf("restore over budget: %v, want ErrCheckpointTooLarge", err)
 	}
-	if _, ok := sb.files[restoreTarPath]; ok {
+	if path, _ := sb.restoreArchive(); path != "" {
 		t.Error("over-budget tar reached the sandbox")
 	}
 }
@@ -852,7 +874,7 @@ func TestRestoreReportsBetweenItsSteps(t *testing.T) {
 // and leaves `ready` standing. Read as the extraction's own, that 0 consumed
 // the marker with nothing restored (#942).
 func TestRestoreTheStartupEndedLeavesTheMarkerReady(t *testing.T) {
-	sb := &fakeSandbox{startupEnds: map[string]int{"tar -xf " + restoreTarPath: 0}}
+	sb := &fakeSandbox{startupEnds: map[string]int{"tar -xf /tmp/.map-restore.tar": 0}}
 	h := newHarness(t, sb)
 	setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/prev.txt": "x"}))
 

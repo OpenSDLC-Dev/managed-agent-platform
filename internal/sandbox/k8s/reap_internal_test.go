@@ -14,6 +14,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 )
 
 // reapRevoker records revokes for the ordering assertions.
@@ -164,5 +165,63 @@ func TestOwnedListsDistinctSessionsFromLabels(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(owned, want) {
 		t.Errorf("owned = %v, want %v", owned, want)
+	}
+}
+
+// TestReapLockedPodSnapshot ensures a delayed executor can only delete the
+// UID it listed before retiring the Gate on the lock connection.
+func TestReapLockedPodSnapshot(t *testing.T) {
+	for _, tc := range []string{"success", "lost lock", "replacement", "missing authority", "missing UID"} {
+		t.Run(tc, func(t *testing.T) {
+			sid := domain.NewID("sesn")
+			old := ownedPod(podName(sid), sid)
+			want := "k8s:" + string(old.UID)
+			if tc == "missing UID" {
+				old.UID = ""
+			}
+			if tc == "replacement" {
+				old.UID = "successor"
+			}
+			p := fakeProvider(old)
+			var deletes int
+			standalone := &reapRevoker{deletes: &deletes}
+			p.revoker = standalone
+			client := p.client.cs.(*fake.Clientset)
+			var order []string
+			client.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				order = append(order, "snapshot")
+				return false, nil, nil
+			})
+			client.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				order = append(order, "delete")
+				cond := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+				if cond == nil || cond.UID == nil || *cond.UID != old.UID {
+					t.Error("lost the UID precondition")
+				}
+				return false, nil, nil
+			})
+			g := sandbox.ReapGuard{InstanceID: want, Retire: func(context.Context) error {
+				order = append(order, "retire")
+				if tc == "lost lock" {
+					return errors.New("connection closed")
+				}
+				return nil
+			}}
+			if tc == "missing authority" {
+				g.Retire = nil
+			}
+			err := p.ReapLocked(t.Context(), sid, g)
+			expected := []string{"snapshot"}
+			if tc == "success" || tc == "lost lock" {
+				expected = append(expected, "retire")
+			}
+			if tc == "success" {
+				expected = append(expected, "delete")
+			}
+			if (err == nil) != (tc == "success") || len(standalone.revoked) != 0 || !slices.Equal(order, expected) {
+				t.Fatalf("order=%v standalone=%v err=%v", order, standalone.revoked, err)
+			}
+		})
 	}
 }

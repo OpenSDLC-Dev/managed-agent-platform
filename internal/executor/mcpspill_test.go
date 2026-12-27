@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/gatetoken"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/mcp/mcptest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 )
@@ -62,6 +64,8 @@ func TestMCPOversizedAnswerSpillsToTheSandbox(t *testing.T) {
 	url := mcptest.Server(t, mcptest.Tool{Name: "search", Result: huge})
 	h := mcpHarness(t)
 	h.hasSandbox()
+	// Saving an answer uses the idle local filesystem even during a Gate outage.
+	h.prov.gateAttachErr = fmt.Errorf("gate lookup: %w", gatetoken.ErrStateUnavailable)
 	h.declareListedMCPServers(t, [2]string{"docs", url})
 	useID := h.appendMCPToolUse(t, "docs", "search", `{}`)
 	h.enqueueMCP(t)
@@ -690,5 +694,83 @@ func TestMCPSkipsBusySandboxSpill(t *testing.T) {
 	results := h.mcpResults(t)
 	if _, wrote := h.prov.sb.files["/tmp/tool_outputs/"+use+".txt"]; wrote || len(results) != 1 || !strings.Contains(blockText(t, results[0]), "[output truncated]") {
 		t.Fatalf("busy spill wrote=%v, results=%d", wrote, len(results))
+	}
+}
+
+func TestMCPSpillSkipsKnownReplacement(t *testing.T) {
+	for _, reason := range []string{"retired", "owner mismatch", "checkpoint"} {
+		t.Run(reason, func(t *testing.T) {
+			huge := strings.Repeat("a", toolset.MaxOutputBytes+5000)
+			url := mcptest.Server(t, mcptest.Tool{Name: "search", Result: huge})
+			h := mcpHarnessWith(t, Config{GateImage: "gate", ControlplaneURL: "http://control.invalid"})
+			h.hasSandbox()
+			if reason == "retired" {
+				h.prov.gateAttachErr = sandbox.ErrGateShapeMismatch
+			} else if reason == "owner mismatch" {
+				h.prov.gateAttachErr = errors.New("gate credential does not match the active session")
+			} else {
+				setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/still-here": "keep"}))
+			}
+			h.declareListedMCPServers(t, [2]string{"docs", url})
+			h.appendMCPToolUse(t, "docs", "search", `{}`)
+			h.enqueueMCP(t)
+			h.stepOnce(t)
+			results := h.mcpResults(t)
+			if len(results) != 1 || results[0]["is_error"] == true {
+				t.Fatalf("missing completed result or failed call: count=%d", len(results))
+			}
+			text := blockText(t, results[0])
+			if !strings.Contains(text, "[output truncated]") || strings.Contains(text, "/tmp/tool_outputs/") {
+				t.Fatal("expected plain truncation without an unusable file path")
+			}
+			if h.prov.sb.writes != 0 || h.prov.provisions != 0 || len(h.prov.reapedSnapshot()) != 0 || h.liveOf(t, queue.MCPExec) != 0 {
+				t.Fatal("an optional file write changed the workspace or retried the call")
+			}
+		})
+	}
+}
+
+func TestMCPSpillRechecksGateWithinPass(t *testing.T) {
+	h := mcpHarnessWith(t, Config{GateImage: "gate", ControlplaneURL: "http://control.invalid"})
+	h.hasSandbox()
+	w := &mcpSpiller{exec: h.exec, sid: h.sid}
+	w.sess.envConfig.Type = domain.EnvCloud
+	write := func(id string) string {
+		return w.write(fixtureWorkspace(t.Context()), domain.ID(id), []mcp.Content{{Type: "text", Text: "answer"}}, true)
+	}
+	if write("first") == "" {
+		t.Fatal("active Gate lost its notice")
+	}
+	h.prov.gateAttachErr = sandbox.ErrGateShapeMismatch
+	if write("second") != "" || h.prov.sb.writes != 1 {
+		t.Fatal("a cached handle published a path on a retired Gate")
+	}
+}
+
+func TestMCPSpillChecksReplacementBeforeNotice(t *testing.T) {
+	for _, reason := range []string{"retired", "checkpoint", "new instance"} {
+		t.Run(reason, func(t *testing.T) {
+			h := mcpHarnessWith(t, Config{GateImage: "gate", ControlplaneURL: "http://control.invalid"})
+			h.hasSandbox()
+			w := &mcpSpiller{exec: h.exec, sid: h.sid}
+			w.sess.envConfig.Type = domain.EnvCloud
+			changed := false
+			h.prov.sb.onIdleCheck = func() {
+				h.prov.sb.onIdleCheck = nil
+				changed = true
+				switch reason {
+				case "retired":
+					h.prov.gateAttachErr = sandbox.ErrGateShapeMismatch
+				case "checkpoint":
+					setMarker(t, h, "ready", checkpointBlob(t, h, map[string]string{"workspace/file": "keep"}))
+				case "new instance":
+					h.prov.sb = &fakeSandbox{instance: "replacement"}
+				}
+			}
+			notice := w.write(fixtureWorkspace(t.Context()), domain.ID("one"), []mcp.Content{{Type: "text", Text: "answer"}}, true)
+			if !changed || notice != "" {
+				t.Fatal("published a stale path after the initial attachment")
+			}
+		})
 	}
 }

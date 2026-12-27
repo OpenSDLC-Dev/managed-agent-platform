@@ -266,7 +266,7 @@ func TestIdleReapDegradesToReapWithoutCheckpoint(t *testing.T) {
 			if state, _ := markerState(t, h); state != "" {
 				t.Errorf("%s: a failed capture left marker %q", name, state)
 			}
-			if hasCheckpoint(t, h) {
+			if h.blobs.Len() != 0 {
 				t.Errorf("%s: a failed capture left a blob", name)
 			}
 		})
@@ -304,8 +304,8 @@ func TestIdleReapThenProvisionRestores(t *testing.T) {
 		sessionRun{networking: domain.Networking{Type: domain.NetUnrestricted}}, func() {}); err != nil {
 		t.Fatalf("provision after idle reap: %v", err)
 	}
-	shipped, ok := sb.files[restoreTarPath]
-	if !ok {
+	path, shipped := sb.restoreArchive()
+	if path == "" {
 		t.Fatal("no restore tar shipped after an idle reap")
 	}
 	if !containsTarMember(t, shipped, "workspace/notes.txt", "keep") {
@@ -404,14 +404,14 @@ func TestIdleReapAbortsWhenTheStoreFails(t *testing.T) {
 func TestCaptureWritesNoMarkerForADeletedSession(t *testing.T) {
 	h := ttlHarness(t, &fakeSandbox{})
 	deleteSessionRow(t, h)
-	err := h.exec.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID())
+	err := captureLocked(t, h.exec, h.sid, h.prov.sb.InstanceID())
 	if !errors.Is(err, errCaptureSessionDeleted) {
 		t.Fatalf("capture after delete = %v, want errCaptureSessionDeleted", err)
 	}
 	if state, _ := markerState(t, h); state != "" {
 		t.Errorf("a capture racing a delete left marker %q", state)
 	}
-	if hasCheckpoint(t, h) {
+	if h.blobs.Len() != 0 {
 		t.Error("a capture racing a delete left its blob behind")
 	}
 }
@@ -431,7 +431,7 @@ func TestCaptureDeleteRaceWithFailedWithdrawAborts(t *testing.T) {
 	h := ttlHarness(t, &fakeSandbox{})
 	bare := New(h.pool, h.log, h.queue, h.prov, failDeleteStore{h.blobs}, h.cipher, Config{SandboxIdleTTL: time.Hour})
 	deleteSessionRow(t, h)
-	err := bare.captureCheckpoint(context.Background(), h.sid, h.prov.sb.InstanceID())
+	err := captureLocked(t, bare, h.sid, h.prov.sb.InstanceID())
 	if err == nil || errors.Is(err, errCaptureSessionDeleted) {
 		t.Fatalf("capture with a failed withdraw = %v, want a non-sentinel abort", err)
 	}

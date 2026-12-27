@@ -14,8 +14,8 @@
 // else: Provision heals, and healing creates, replaces and restores. A caller
 // that only wants to write a file into a sandbox the session already has must
 // not be able to bring one into being, nor to have a merely slow one reclaimed
-// out from under a running turn (plan 29's MCP answer spill is that caller).
-// Attach is that read of the world and no more. Neither takes a sandbox id: the
+// out from under a running turn. Attach and AttachLocal make that distinction
+// for runnable and local-only access. Neither takes a sandbox id: the
 // session id derives the name on both backends, so there is still nothing to
 // persist.
 package sandbox
@@ -368,12 +368,37 @@ type GateTokenMinter interface {
 	// calls it only after creating the gate container with that token.
 	Persist(ctx context.Context, sessionID domain.ID, token string) error
 	GateTokenRetirer
+	GateTokenChecker
+}
+
+// GateTokenChecker verifies one exact credential for a session.
+type GateTokenChecker interface {
+	GateTokenState(ctx context.Context, sessionID domain.ID, token string) (domain.GateTokenState, error)
 }
 
 // GateTokenRetirer invalidates one credential. A replacement Gate may
 // already have persisted a different token for the same session.
 type GateTokenRetirer interface {
 	RevokeIfCurrent(ctx context.Context, sessionID domain.ID, token string) error
+}
+
+// ReapGuard fences an executor's teardown. Snapshot immutable provider IDs
+// first, then call Retire on the session lock connection. A lost lock must
+// prevent retirement. A lock lost after retirement must leave any successor
+// outside the snapshot. InstanceID binds a migration to the exported source.
+type ReapGuard struct {
+	InstanceID string
+	Retire     func(context.Context) error
+}
+
+func (g ReapGuard) Authorize(ctx context.Context, instance string) error {
+	if g.Retire == nil {
+		return errors.New("missing sandbox teardown authority")
+	}
+	if g.InstanceID != "" && g.InstanceID != instance {
+		return errors.New("sandbox changed before teardown")
+	}
+	return g.Retire(ctx)
 }
 
 // GateTokenRevoker revokes a session's live gate token — the teardown half of
@@ -835,6 +860,10 @@ type Provider interface {
 	// the session's name without its ownership label is an error, not a miss —
 	// the same refusal every adoption path makes.
 	Attach(ctx context.Context, sessionID domain.ID) (Sandbox, error)
+	// AttachLocal is only for guarded file access, checkpoints and activity
+	// checks. The Gate may already be retired, as it is during archive.
+	// Never use this handle to run an agent's tools.
+	AttachLocal(ctx context.Context, sessionID domain.ID) (Sandbox, error)
 	// Owned lists the distinct session ids from labels on this endpoint's
 	// sandbox assets. Docker includes running and stopped containers and any
 	// unused guard volume. Kubernetes lists the pods in one namespace.
@@ -854,6 +883,8 @@ type Provider interface {
 	// lag the force delete). Idempotent: reaping a session that owns nothing
 	// is a no-op.
 	Reap(ctx context.Context, sessionID domain.ID) error
+	// ReapLocked uses the caller's guard in place of the standalone revoker.
+	ReapLocked(context.Context, domain.ID, ReapGuard) error
 	// Export streams one root from the specified instance. A replacement
 	// returns ErrNotFound. The uncompressed tar has a single top-level
 	// directory named after the root's base name (Docker's archive endpoint

@@ -15,6 +15,7 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 )
 
 func TestCloudArchiveHarvest(t *testing.T) {
@@ -29,6 +30,8 @@ func checkArchiveHarvest(t *testing.T, protected bool) {
 	ctx := t.Context()
 	h.prov.owned = []domain.ID{h.sid}
 	h.prov.markRunning(h.sid)
+	// Archive can revoke the Gate before the final harvest reads the files.
+	h.prov.gateAttachErr = sandbox.ErrGateShapeMismatch
 	if protected {
 		h.enqueueIdleHarvest(t)
 		h.stepOnce(t)

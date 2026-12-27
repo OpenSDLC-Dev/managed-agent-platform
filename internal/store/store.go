@@ -195,8 +195,11 @@ func (objectDeleteTx) beganByBeginObjectDelete() {}
 // count would drop. Every remover begins here: a file, session, skill or
 // skill-version delete, the expiry sweep, a dream runner's tick (its close
 // deletes the transcripts) and the executor's harvest settle.
-func BeginObjectDelete(ctx context.Context, pool *pgxpool.Pool) (ObjectDeleteTx, error) {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+// A caller holding a session lock can start on that same pool connection.
+func BeginObjectDelete(ctx context.Context, db interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}) (ObjectDeleteTx, error) {
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
 	}
