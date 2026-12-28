@@ -1,1 +1,0 @@
-- Kubernetes can start a sandbox with a corrected user after its image was refused for using the Gate's reserved UID, even if the sidecar changed Pod status during cleanup. (#595)

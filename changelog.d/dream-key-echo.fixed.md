@@ -1,1 +1,0 @@
-- Dream redacts abbreviated live-key prefixes in transcripts, the index and caller instructions. The completion check also flags new memories containing these prefixes. (#1144)

@@ -1,1 +1,0 @@
-- Prevent caching of 400 responses for unknown MCP configuration options and messages sent to a child thread that is not waiting for recovery. (#78)

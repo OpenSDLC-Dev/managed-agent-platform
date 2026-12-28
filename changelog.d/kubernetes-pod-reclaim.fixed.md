@@ -1,1 +1,0 @@
-- Kubernetes cleanup preserves a sandbox that recovers during deletion. If its Gate credential was retired, the executor checkpoints the workspace before replacing the Pod. Docker and Kubernetes also protect a replacement workspace from late cleanup and checkpoint uploads after an executor loses its lock. (#595)
