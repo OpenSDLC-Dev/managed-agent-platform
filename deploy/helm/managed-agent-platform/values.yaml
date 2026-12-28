@@ -172,7 +172,7 @@ executor:
   # -- Required gate image for all cloud sandboxes. The chart supplies the
   # control plane URL. The native sidecar needs Kubernetes >= 1.29 and
   # CAP_NET_ADMIN in the sandbox namespace.
-  gateImage: "ghcr.io/opensdlc-dev/managed-agent-platform/gate:0.8.0"
+  gateImage: "ghcr.io/opensdlc-dev/managed-agent-platform/gate:0.9.0"
   # -- Containment applied to every sandbox pod at provision time (#65). The
   # executor's own defaults hold where a value is empty — 2000 millicores (2
   # CPUs) and the `NET_RAW,SETUID,SETGID` capability drops — so these knobs are
