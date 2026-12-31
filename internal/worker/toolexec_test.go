@@ -24,10 +24,10 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox/sandboxtest"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
-	sdk "github.com/anthropics/anthropic-sdk-go"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -338,18 +338,18 @@ type harness struct {
 	log       *events.Log
 	prov      *fakeProvider
 	blobs     *blobtest.MemStore
-	client    sdk.Client
+	client    *platformclient.Client
 	run       func() error
 	serverURL string
 	sid       domain.ID
 	envID     domain.ID
 	// key is the environment key this harness issued; the platform generates
-	// the value, so a test that builds its own SDK client takes it from here.
+	// the value, so a test that builds its own platform client takes it from here.
 	key string
 }
 
 // newHarness stands up a control plane over a fresh Dockerized Postgres, exposes
-// it over HTTP, and wires a worker SDK client to it — the same wire path a real
+// it over HTTP, and wires a worker client to it — the same wire path a real
 // BYOC worker takes. The session is a self_hosted one flipped to running, as the
 // brain leaves it when a turn suspends for a tool.
 func newHarness(t *testing.T, sb *fakeSandbox) *harness {

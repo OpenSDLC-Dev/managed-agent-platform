@@ -363,6 +363,42 @@ func TestSetupFilesReassignedMountRelandsAlone(t *testing.T) {
 	}
 }
 
+// On a reassigned mount a transient failure would leave a readable file
+// from the previous assignment. Check the bytes the tool actually reports.
+func TestSetupFilesRetriesReassignedMount(t *testing.T) {
+	file := domain.NewID("file").String()
+	const mount = "/workspace/report.txt"
+	var downloads atomic.Int32
+	sb := &fakeSandbox{files: map[string]string{
+		mount:                             "old bytes",
+		"/workspace/" + filesSentinelName: string(filesSentinel([]fileRef{{FileID: "file_old", MountPath: mount}})),
+	}}
+	h := newHarnessWrapped(t, sb, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/files/"+file+"/content" && downloads.Add(1) == 1 {
+				w.Header().Set("Retry-After-Ms", "1")
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	h.seedFile(t, file, "report.txt", "text/plain", "new bytes")
+	h.refFileMounts(t, [2]string{file, mount})
+	h.suspend(t, readUse(mount))
+	if err := h.run(); err != nil {
+		t.Fatal(err)
+	}
+	got := h.results(t)
+	if len(got) != 1 || got[0].IsError || len(got[0].Content) != 1 {
+		t.Fatalf("tool results = %+v", got)
+	}
+	text, _ := got[0].Content[0]["text"].(string)
+	if !strings.Contains(text, "new bytes") || strings.Contains(text, "old bytes") || downloads.Load() != 2 {
+		t.Fatalf("downloads = %d, tool results = %+v", downloads.Load(), got)
+	}
+}
+
 // TestSetupFilesRemovedMountIsForgotten is the executor's rule over the wire:
 // a mount removed from the set is forgotten by the next pass, so when it is
 // mounted again over a file the agent wrote at its path, its file's bytes

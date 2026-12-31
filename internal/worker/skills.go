@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,20 +9,12 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/skills"
-	sdk "github.com/anthropics/anthropic-sdk-go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 )
-
-// skillRef is the minimal wire shape of one session-agent skills[] entry,
-// decoded from the session's raw JSON for the same drift rationale as
-// unansweredToolUses.
-type skillRef struct {
-	SkillID string `json:"skill_id"`
-	Version string `json:"version"`
-}
 
 // SetupSkills materializes the session's skills into the sandbox — its agent's
 // own, and on a coordinator session every roster member's beside them — the
@@ -41,28 +32,10 @@ type skillRef struct {
 // live sandbox skips rewriting unchanged skills (the reference re-extracts
 // every time, but its workdir is host-shared across sessions and cleaned per
 // item; this sandbox is per-session, so skipping is safe and cheaper).
-func SetupSkills(ctx context.Context, client sdk.Client, sessionID string, sb sandbox.Sandbox, workdir string, progress func()) error {
-	sess, err := client.Beta.Sessions.Get(ctx, sessionID, sdk.BetaSessionGetParams{})
+func SetupSkills(ctx context.Context, client *platformclient.Client, sessionID string, sb sandbox.Sandbox, workdir string, progress func()) error {
+	snapshot, err := client.Session(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("read session for skills: %w", err)
-	}
-	var snapshot struct {
-		Agent struct {
-			Skills []skillRef `json:"skills"`
-			// The roster snapshot, absent on a single-agent session. Its
-			// members' skills join the coordinator's own: the session's threads
-			// share one sandbox, so the set materialized into it is the union
-			// (plan 35 decision 11). It costs no extra wire read — the roster
-			// travels in the session this call already loads.
-			Multiagent struct {
-				Agents []struct {
-					Skills []skillRef `json:"skills"`
-				} `json:"agents"`
-			} `json:"multiagent"`
-		} `json:"agent"`
-	}
-	if err := json.Unmarshal([]byte(sess.RawJSON()), &snapshot); err != nil {
-		return fmt.Errorf("parse session for skills: %w", err)
 	}
 	// Concatenated in roster order behind the coordinator's own, not
 	// deduplicated here: the resolution loop below already collapses repeats by
@@ -177,9 +150,8 @@ func SetupSkills(ctx context.Context, client sdk.Client, sessionID string, sb sa
 // apart from ordinary dangling references.
 func skipSkill(ctx context.Context, sessionID, skillID, version string, err error) {
 	outcome := skillOutcomeFailed
-	var apierr *sdk.Error
 	switch {
-	case errors.As(err, &apierr) && apierr.StatusCode == 404:
+	case isStatus(err, 404):
 		outcome = skillOutcomeNotFound
 	case errors.Is(err, skills.ErrDigestMismatch):
 		outcome = skillOutcomeCorrupt
@@ -198,7 +170,7 @@ func skipSkill(ctx context.Context, sessionID, skillID, version string, err erro
 // served the NEWEST version instead of the pinned one. That is a wrong answer
 // rather than a refusal, which is why it is a resolution rule and not a
 // validation one.
-func resolveSkillVersion(pinned string, retrieved *sdk.BetaSkillVersion) string {
+func resolveSkillVersion(pinned string, retrieved platformclient.SkillVersion) string {
 	if domain.ID(pinned).HasPrefix(domain.PrefixSkillVersion) {
 		// Already concrete and already the addressing token, in either
 		// spelling. Taken from the pin rather than the retrieve's echo, so what
@@ -222,8 +194,8 @@ func resolveSkillVersion(pinned string, retrieved *sdk.BetaSkillVersion) string 
 // pin — the alias, an id, the legacy numeric — and answers with the name the
 // landing directory is derived from. The name comes from the version object,
 // never the sandbox, so it is safe to drive the skip probe with.
-func resolveSkill(ctx context.Context, client sdk.Client, ref skillRef) (skills.Resolved, error) {
-	v, err := client.Beta.Skills.Versions.Get(ctx, ref.Version, sdk.BetaSkillVersionGetParams{SkillID: ref.SkillID})
+func resolveSkill(ctx context.Context, client *platformclient.Client, ref platformclient.SkillRef) (skills.Resolved, error) {
+	v, err := client.Skill(ctx, ref.SkillID, ref.Version)
 	if err != nil {
 		return skills.Resolved{}, err
 	}
@@ -239,10 +211,10 @@ func resolveSkill(ctx context.Context, client sdk.Client, ref skillRef) (skills.
 // the response advertises (skills.ReadArchive), so neither a corrupt or
 // oversized served archive can OOM the worker nor a bit-rotted or substituted
 // one reach the sandbox. The digest arrives as a response header because the
-// SDK's version object carries no checksum field; a control plane that sends
+// version object carries no checksum field; a control plane that sends
 // none leaves the archive unverified rather than unusable.
-func materializeSkill(ctx context.Context, client sdk.Client, sb sandbox.Sandbox, workdir string, r skills.Resolved) error {
-	resp, err := client.Beta.Skills.Versions.Download(ctx, r.Version, sdk.BetaSkillVersionDownloadParams{SkillID: r.ID})
+func materializeSkill(ctx context.Context, client *platformclient.Client, sb sandbox.Sandbox, workdir string, r skills.Resolved) error {
+	resp, err := client.SkillContent(ctx, r.ID, r.Version)
 	if err != nil {
 		return err
 	}

@@ -17,6 +17,10 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider/anthropic"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // fakeServer speaks just enough Anthropic Messages protocol to prove the
@@ -149,8 +153,11 @@ func TestGenerateFullTurn(t *testing.T) {
 	if f.gotHead.Get("x-api-key") != "test-key-123" {
 		t.Errorf("x-api-key = %q", f.gotHead.Get("x-api-key"))
 	}
-	if f.gotHead.Get("anthropic-version") == "" {
-		t.Error("anthropic-version header missing")
+	if got := f.gotHead.Values("anthropic-version"); !reflect.DeepEqual(got, []string{"2023-06-01"}) {
+		t.Errorf("anthropic-version = %q, want the configured gateway default", got)
+	}
+	if len(f.gotHead.Values("Authorization")) != 0 {
+		t.Error("configured API key must travel only in X-Api-Key")
 	}
 	if f.gotHead.Get("x-gateway-route") != "llm-pool-7" {
 		t.Errorf("extra header lost: %q", f.gotHead.Get("x-gateway-route"))
@@ -578,9 +585,8 @@ func TestStreamErrorEventNeverQuotesTheCredential(t *testing.T) {
 	}
 }
 
-// A credential in base_url's userinfo needs no cooperation from the endpoint
-// at all: the SDK formats the request URL into every API error with String(),
-// not Redacted().
+// An operator can still identify a gateway account when inspecting an
+// upstream error. Neither rendering of the password belongs in the diagnostic.
 //
 // The passwords are chosen for how they *render*, which is the whole
 // difficulty: url.Parse stores a password decoded while String() re-encodes it,
@@ -618,8 +624,7 @@ func TestErrorNeverQuotesBaseURLCredentials(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s: 500 upstream produced no error", tc.name)
 		}
-		// Both renderings must be gone: the error carries the encoded form, but
-		// a body echo would carry the decoded one.
+		// Check both the URL-encoded password and its decoded value.
 		if strings.Contains(err.Error(), tc.password) {
 			t.Errorf("%s: error quotes the base_url credential back: %q", tc.name, err)
 		}
@@ -724,6 +729,124 @@ func TestGenerateParallelToolUseInputsStayIntact(t *testing.T) {
 	}
 	if got := string(chunks[1].ToolUse.Input); got != `{"command":"pwd"}` {
 		t.Errorf("second tool input = %s", got)
+	}
+}
+
+// A gateway can select its Messages version and supply a separate
+// authorization header. SDK defaults must not compete with either choice.
+func TestGenerateExplicitGatewayHeaders(t *testing.T) {
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+	t.Setenv("ANTHROPIC_API_KEY", "ambient-key")
+	f := &fakeServer{t: t, status: http.StatusBadRequest}
+	srv := httptest.NewServer(http.HandlerFunc(f.handler))
+	defer srv.Close()
+	p, err := anthropic.New(provider.Config{
+		Protocol: "anthropic", Model: "upstream-model", BaseURL: srv.URL, APIKey: testAPIKey,
+		Headers: map[string]string{
+			"anthropic-version": "2026-10-21",
+			"authorization":     "Bearer route-token",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := generateErr(t, p); err == nil {
+		t.Fatal("expected gateway error")
+	}
+	for k, want := range map[string]string{
+		"Anthropic-Version": "2026-10-21", "Authorization": "Bearer route-token", "X-Api-Key": testAPIKey,
+	} {
+		if got := f.gotHead.Values(k); !reflect.DeepEqual(got, []string{want}) {
+			t.Errorf("expected exactly one configured %s header", k)
+		}
+	}
+}
+
+// The platform owns trace propagation and redaction. SDK spans can replace
+// the parent and export content or a credential echoed as error metadata.
+func TestGenerateUsesOnlyPlatformTracing(t *testing.T) {
+	t.Setenv("ANTHROPIC_OPEN_TELEMETRY", "true")
+	t.Setenv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE", "content")
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer tp.Shutdown(context.Background())
+	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	defer otel.SetTextMapPropagator(otel.GetTextMapPropagator())
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+
+	ctx, turn := tp.Tracer("platform").Start(t.Context(), "model_turn")
+	defer turn.End()
+	for _, parent := range []context.Context{t.Context(), ctx} {
+		f := &fakeServer{sse: endTurn}
+		req := provider.Request{System: "private instructions", Messages: []provider.Message{
+			{Role: "user", Content: json.RawMessage(`"private input"`)},
+		}}
+		s, err := start(t, f).Generate(parent, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collect(t, s)
+		s.Close()
+		if got, want := f.gotHead.Get("Traceparent"), provider.CallHeaders(parent, req)["traceparent"]; got != want {
+			t.Errorf("traceparent = %q, want caller's %q", got, want)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-Api-Key")
+		w.Header().Set("Request-Id", key)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"type":"error","error":{"type":%q,"message":%q}}`, key, key)
+	}))
+	defer srv.Close()
+	if err := generateErr(t, newAnthropicProvider(t, srv, 0)); err == nil || strings.Contains(err.Error(), testAPIKey) {
+		t.Fatal("expected redacted gateway failure")
+	}
+	if spans := recorder.Started(); len(spans) != 1 || spans[0].Name() != "model_turn" {
+		t.Errorf("got %d spans, want only the platform turn", len(spans))
+	}
+}
+
+// A base URL can carry a token in the username slot without a password.
+// It must not be surfaced as a gateway identifier.
+func TestErrorOmitsTokenOnlyUserinfo(t *testing.T) {
+	const token = "private-gateway-token"
+	for _, tc := range []struct {
+		name string
+		user *url.Userinfo
+	}{
+		{"no-password", url.User(token)},
+		{"empty-password", url.UserPassword(token, "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeServer{t: t, status: http.StatusBadRequest, echoKey: true}
+			srv := httptest.NewServer(http.HandlerFunc(f.handler))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.User = tc.user
+			p, err := anthropic.New(provider.Config{Protocol: "anthropic", Model: "upstream-model", BaseURL: u.String(), APIKey: testAPIKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = generateErr(t, p)
+			basic := base64.StdEncoding.EncodeToString([]byte(token + ":"))
+			if f.gotHead.Get("Authorization") != "Basic "+basic {
+				t.Fatal("expected gateway Basic auth")
+			}
+			var public interface{ SessionMessage() string }
+			if !errors.As(err, &public) {
+				t.Fatal("missing public error")
+			}
+			for _, msg := range []string{err.Error(), public.SessionMessage()} {
+				if strings.Contains(msg, token) || strings.Contains(msg, basic) {
+					t.Error("gateway token exposed in error")
+				}
+			}
+		})
 	}
 }
 

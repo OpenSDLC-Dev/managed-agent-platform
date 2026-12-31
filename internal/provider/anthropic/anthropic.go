@@ -18,11 +18,11 @@ import (
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/provider"
-	sdk "github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/anthropics/anthropic-sdk-go/packages/param"
-	"github.com/anthropics/anthropic-sdk-go/packages/respjson"
-	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
+	sdk "github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
+	"github.com/anthropics/anthropic-sdk-go/v2/packages/respjson"
+	"github.com/anthropics/anthropic-sdk-go/v2/packages/ssestream"
 )
 
 // New constructs the adapter from configuration alone.
@@ -67,8 +67,17 @@ func (d Defaults) New(cfg provider.Config) (provider.Provider, error) {
 		// budgets rather than one, and it would still not cover a stream that
 		// dies mid-SSE (#121).
 		option.WithoutEnvironmentDefaults(),
+		// CallHeaders propagates the platform turn. A second SDK span
+		// would overwrite that parent and could record gateway secrets
+		// or message bodies outside the platform's redaction boundary.
+		option.WithoutOpenTelemetry(),
 		option.WithBaseURL(cfg.BaseURL),
-		option.WithAPIKey(cfg.APIKey),
+		// Keep the existing Messages contract across SDK upgrades. The v2
+		// credential option would take over Authorization, which may belong
+		// to a gateway. Explicit route and call headers still apply last.
+		option.WithHeader("X-Api-Key", cfg.APIKey),
+		option.WithHeaderDel("Authorization"),
+		option.WithHeader("Anthropic-Version", "2023-06-01"),
 		// Every byte the endpoint sends is a sign of life for that guard. The
 		// SDK owns the response body, and a middleware is the only place an
 		// adapter can reach it; the guard rides the request context because
@@ -123,12 +132,11 @@ type anthropicProvider struct {
 	// content (#565); see flattenSearchResults in searchresult.go. Default
 	// false keeps the adapter near-zero-conversion.
 	flattenSearchResults bool
-	// The SDK's API error quotes the whole response body and the request URL,
-	// so both an echoed credential and one carried in base_url reach its text.
+	// Both endpoint diagnostics and transport errors can include credentials.
 	redact provider.Redactor
 }
 
-// The SDK runs its HTTP middleware and retries before NewStreaming returns.
+// The SDK runs its HTTP middleware and retries before openStream returns.
 // A local construction error never reaches the middleware. The last response
 // determines whether this call's thinking prefix can be replayed unchecked.
 type requestState struct {
@@ -210,7 +218,7 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 	gctx, guard := provider.NewStallGuard(ctx, p.stall)
 	state := &requestState{}
 	gctx = context.WithValue(gctx, requestStateKey{}, state)
-	events := p.client.Messages.NewStreaming(gctx, params, call...)
+	events := p.openStream(gctx, params, call...)
 	if err := events.Err(); err != nil {
 		err = p.requestError(err)
 		if state.attempts == 0 {
@@ -232,7 +240,7 @@ func (p *anthropicProvider) Generate(ctx context.Context, req provider.Request) 
 			case <-gctx.Done():
 				return ssestream.NewStream[sdk.MessageStreamEventUnion](nil, gctx.Err())
 			case <-time.After(delay):
-				retry := p.client.Messages.NewStreaming(gctx, params, append(call, option.WithMaxRetries(0))...)
+				retry := p.openStream(gctx, params, append(call, option.WithMaxRetries(0))...)
 				if err := retry.Err(); err != nil {
 					_ = retry.Close()
 					return ssestream.NewStream[sdk.MessageStreamEventUnion](nil, p.requestError(err))
@@ -264,6 +272,15 @@ func (p *anthropicProvider) requestError(err error) error {
 		raw := []byte(apiErr.RawJSON())
 		if refusal := provider.ReadSpendRefusal(p.delegated, apiErr.Response, raw, p.redact); refusal != nil {
 			return refusal
+		}
+		// The SDK reports only the request path. Keep the gateway account
+		// in operator diagnostics without rebuilding a credential-bearing URL.
+		// With no password the username itself can be a token.
+		if r := apiErr.Request; r != nil && r.URL != nil {
+			user := r.URL.User
+			if password, _ := user.Password(); password != "" && user.Username() != "" {
+				safe = fmt.Errorf("gateway user %q: %w", p.redact.String(user.Username()), safe)
+			}
 		}
 		if json.Unmarshal(raw, &body) == nil && body.Error.Message != "" {
 			return responseError{safe, p.redact.String(body.Error.Message)}

@@ -1,0 +1,1 @@
+- The BYOC worker now uses the platform HTTP client. It retries transient resource reads and leaves uncertain tool result submissions to control-plane recovery. Brain uses the Anthropic Go SDK v2 for Messages and keeps the existing API version, gateway authentication, tracing and route overrides. No configuration changes are required.

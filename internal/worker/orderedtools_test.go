@@ -4,17 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/apikey"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/pgtest"
-	sdk "github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
 )
 
-func managementClient(t *testing.T, h *harness) sdk.Client {
+func postCustomResult(t *testing.T, h *harness, useID domain.ID) {
 	t.Helper()
 	ctx := context.Background()
 	owner := domain.NewID(domain.PrefixPrincipal).String()
@@ -29,7 +29,21 @@ func managementClient(t *testing.T, h *harness) sdk.Client {
 		domain.NewID(domain.PrefixAPIKey).String(), apikey.Hash(mgmtKey), owner); err != nil {
 		t.Fatal(err)
 	}
-	return sdk.NewClient(option.WithBaseURL(h.serverURL), option.WithAPIKey(mgmtKey))
+	body := fmt.Sprintf(`{"events":[{"type":"user.custom_tool_result","custom_tool_use_id":%q,"content":[{"type":"text","text":"approved"}]}]}`, useID.String())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.serverURL+"/v1/sessions/"+h.sid.String()+"/events?beta=true", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", mgmtKey)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("post custom tool result: %s", res.Status)
+	}
 }
 
 func TestWorkerExecutesWhileIdleBeforeCustomReply(t *testing.T) {
@@ -67,11 +81,7 @@ func TestWorkerExecutesWhileIdleBeforeCustomReply(t *testing.T) {
 			if h.liveModelTurns(t) != 0 {
 				t.Fatal("model resumed before custom reply")
 			}
-			mgmt := managementClient(t, h)
-			_, err = mgmt.Beta.Sessions.Events.Send(ctx, h.sid.String(), sdk.BetaSessionEventSendParams{Events: []sdk.BetaManagedAgentsEventParamsUnion{{OfUserCustomToolResult: &sdk.BetaManagedAgentsUserCustomToolResultEventParams{Type: sdk.BetaManagedAgentsUserCustomToolResultEventParamsTypeUserCustomToolResult, CustomToolUseID: custom[0].ID.String(), Content: []sdk.BetaManagedAgentsUserCustomToolResultEventParamsContentUnion{{OfText: &sdk.BetaManagedAgentsTextBlockParam{Type: sdk.BetaManagedAgentsTextBlockTypeText, Text: "approved"}}}}}}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			postCustomResult(t, h, custom[0].ID)
 			if h.liveModelTurns(t) != 1 {
 				t.Fatal("complete results did not resume exactly once")
 			}

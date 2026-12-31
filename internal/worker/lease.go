@@ -6,21 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	mrand "math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"sync/atomic"
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/telemetry"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
-	sdk "github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -124,7 +121,7 @@ func (c Config) withDefaults() Config {
 // runs the session's tools in a local sandbox, and force-stops the item when the
 // run ends. At most two distinct sessions run concurrently.
 type Worker struct {
-	client   sdk.Client
+	client   *platformclient.Client
 	provider sandbox.Provider
 	cfg      Config
 	// onItemDone, when set, fires after each work item is fully handled —
@@ -134,9 +131,9 @@ type Worker struct {
 	onItemDone func(workID string)
 }
 
-// NewWorker builds a worker over an SDK client (see NewClient) and a local
+// NewWorker builds a worker over a control plane client (see NewClient) and a local
 // sandbox provider (the customer's Docker/K8s).
-func NewWorker(client sdk.Client, provider sandbox.Provider, cfg Config) *Worker {
+func NewWorker(client *platformclient.Client, provider sandbox.Provider, cfg Config) *Worker {
 	return &Worker{client: client, provider: provider, cfg: cfg.withDefaults()}
 }
 
@@ -267,7 +264,7 @@ func (w *Worker) Run(ctx context.Context) error {
 }
 
 type workerClaim struct {
-	*sdk.BetaSelfHostedWork
+	*platformclient.Work
 	reportsDispatch bool
 }
 
@@ -288,11 +285,7 @@ type workerClaim struct {
 // fault, so it is dropped as an empty poll rather than returned as an error —
 // see the branch below.
 func (w *Worker) pollAck(ctx context.Context, available func(string) bool) (*workerClaim, map[string]string, error) {
-	var resp *http.Response
-	work, err := w.client.Beta.Environments.Work.Poll(ctx, w.cfg.EnvironmentID, sdk.BetaEnvironmentWorkPollParams{
-		BlockMs:           sdk.Int(pollBlockMs),
-		AnthropicWorkerID: sdk.String(w.cfg.WorkerID),
-	}, option.WithResponseInto(&resp))
+	work, header, err := w.client.Poll(ctx, w.cfg.EnvironmentID, w.cfg.WorkerID, pollBlockMs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -304,14 +297,8 @@ func (w *Worker) pollAck(ctx context.Context, available func(string) bool) (*wor
 	if !available(work.Data.ID) {
 		return nil, nil, errSessionBusy
 	}
-	reports := resp != nil && resp.Header.Get(domain.WorkDispatchHeader) == domain.WorkDispatchVersion
-	var opts []option.RequestOption
-	if reports {
-		opts = append(opts, option.WithHeader(domain.WorkDispatchHeader, domain.WorkDispatchVersion))
-	}
-	if _, err := w.client.Beta.Environments.Work.Ack(ctx, work.ID, sdk.BetaEnvironmentWorkAckParams{
-		EnvironmentID: w.cfg.EnvironmentID,
-	}, opts...); err != nil {
+	reports := header.Get(domain.WorkDispatchHeader) == domain.WorkDispatchVersion
+	if err := w.client.Ack(ctx, w.cfg.EnvironmentID, work.ID, reports); err != nil {
 		if isStatus(err, 404) {
 			// Not a fault, so it must not reach Run's error path: reporting it
 			// there would log a control-plane failure at Error and escalate the
@@ -323,22 +310,18 @@ func (w *Worker) pollAck(ctx context.Context, available func(string) bool) (*wor
 		}
 		return nil, nil, fmt.Errorf("ack %s: %w", work.ID, err)
 	}
-	return &workerClaim{BetaSelfHostedWork: work, reportsDispatch: reports}, pollTraceContext(resp), nil
+	return &workerClaim{Work: work, reportsDispatch: reports}, pollTraceContext(header), nil
 }
 
 // pollTraceContext lifts the enqueue-time W3C trace context the control plane
 // stamped on the poll response headers (see the API's pollWork) into a carrier
 // the worker parents its tool-exec span on, so the session's model turns and
 // this worker's tool runs join one OTel trace across the process boundary. It is
-// empty when the item was enqueued with no active span (no header) or on the
-// unreachable nil response.
-func pollTraceContext(resp *http.Response) map[string]string {
-	if resp == nil {
-		return nil
-	}
+// empty when the item was enqueued with no active span.
+func pollTraceContext(header http.Header) map[string]string {
 	carrier := map[string]string{}
 	for _, k := range []string{"traceparent", "tracestate"} {
-		if v := resp.Header.Get(k); v != "" {
+		if v := header.Get(k); v != "" {
 			carrier[k] = v
 		}
 	}
@@ -540,10 +523,9 @@ func (w *Worker) runItem(ctx context.Context, work *workerClaim, prog *progress)
 	}
 	var start func(context.Context, domain.ID) error
 	if work.reportsDispatch {
-		path := "v1/environments/" + url.PathEscape(w.cfg.EnvironmentID) + "/work/" + url.PathEscape(work.ID) + "/tool-start"
 		start = func(ctx context.Context, id domain.ID) error {
-			var receipt domain.WorkToolStart
-			if err := w.client.Post(ctx, path, domain.WorkToolStart{ToolUseID: id}, &receipt, option.WithMaxRetries(0)); err != nil {
+			receipt, err := w.client.ToolStart(ctx, w.cfg.EnvironmentID, work.ID, id)
+			if err != nil {
 				if isStatus(err, http.StatusConflict) {
 					return fmt.Errorf("%w: %w", errStartConflict, err)
 				}
@@ -777,24 +759,18 @@ beats:
 				return hbExitLeaseLost, extended
 			}
 		}
-		opts := []option.RequestOption{option.WithRequestTimeout(callTimeout)}
-		if work.reportsDispatch {
-			// SDK retries, including Retry-After sleeps, cannot observe a
-			// disputed start. Own the retries here so a stop check can wake
-			// them. The first claim still has to report any stop or lost lease.
-			opts = append(opts, option.WithMaxRetries(0))
-			if extended || failures > 0 {
-				select {
-				case <-checkStop:
-					break beats
-				default:
-				}
+		// One attempt per loop. A disputed start can interrupt the wait, but
+		// the first claim must still observe a stop or a lost lease.
+		if work.reportsDispatch && (extended || failures > 0) {
+			select {
+			case <-checkStop:
+				break beats
+			default:
 			}
 		}
-		resp, err := w.client.Beta.Environments.Work.Heartbeat(ctx, workID, sdk.BetaEnvironmentWorkHeartbeatParams{
-			EnvironmentID:         w.cfg.EnvironmentID,
-			ExpectedLastHeartbeat: sdk.String(last),
-		}, opts...)
+		beatCtx, stopBeat := context.WithTimeout(ctx, callTimeout)
+		resp, err := w.client.Heartbeat(beatCtx, w.cfg.EnvironmentID, workID, last)
+		stopBeat()
 		wait := interval
 		if err != nil {
 			// A 412 is read before the context, as the reference reads it, so one
@@ -822,10 +798,8 @@ beats:
 				return hbExitLeaseLost, extended
 			}
 			slog.Warn("worker: transient heartbeat error, retrying", "work", workID, "err", err)
-			if work.reportsDispatch {
-				failures++
-				wait = heartbeatRetryWait(err, interval, failures)
-			}
+			failures++
+			wait = heartbeatRetryWait(err, interval, failures)
 			// Shrink the wait so the next iteration re-checks the ceiling at the
 			// deadline rather than up to a full interval past it.
 			if untilDeadline := ttl - time.Since(lastSuccess); untilDeadline < wait {
@@ -876,41 +850,15 @@ beats:
 // Two quick retries give the initial claim and short leases a chance
 // to recover before the next full interval. The caller caps waits at TTL.
 func heartbeatRetryWait(err error, interval time.Duration, failures int) time.Duration {
-	if failures < 1 || failures > 2 {
-		return interval
+	if wait, ok := platformclient.RetryDelay(err, failures, interval); ok {
+		return wait
 	}
-	var apiErr *sdk.Error
-	if errors.As(err, &apiErr) && apiErr.Response != nil {
-		h := apiErr.Response.Header
-		if h.Get("X-Should-Retry") == "false" {
-			return interval
-		}
-		if ms := h.Get("Retry-After-Ms"); ms != "" {
-			if d, e := time.ParseDuration(ms + "ms"); e == nil && d > 0 {
-				return d
-			}
-		}
-		if after := h.Get("Retry-After"); after != "" {
-			if d, e := time.ParseDuration(after + "s"); e == nil && d > 0 {
-				return d
-			}
-			if at, e := http.ParseTime(after); e == nil {
-				if d := time.Until(at); d > 0 {
-					return d
-				}
-			}
-		}
-	}
-	return min(interval, jitter(500*time.Millisecond<<(failures-1)))
+	return interval
 }
 
 func (w *Worker) stopRequested(ctx context.Context, work *workerClaim) bool {
-	path := "v1/environments/" + url.PathEscape(w.cfg.EnvironmentID) + "/work/" + url.PathEscape(work.ID) + "/stop-status?session_id=" + url.QueryEscape(work.Data.ID)
-	var status domain.WorkStopStatus
-	var resp *http.Response
-	err := w.client.Get(ctx, path, nil, &status, option.WithMaxRetries(0), option.WithResponseInto(&resp))
-	return err == nil && resp != nil && resp.StatusCode == http.StatusOK &&
-		status.Stopping && status.ID.String() == work.ID &&
+	status, err := w.client.StopStatus(ctx, w.cfg.EnvironmentID, work.ID, work.Data.ID)
+	return err == nil && status.Stopping && status.ID.String() == work.ID &&
 		status.EnvironmentID.String() == w.cfg.EnvironmentID && status.SessionID.String() == work.Data.ID
 }
 
@@ -924,18 +872,20 @@ func leaseLapsed(sinceLastSuccess, ttl time.Duration) bool {
 // sessionLive reports whether the session is still a valid target for tool
 // execution — running and not archived — and whether it is a coordinator's,
 // which is the mode the tool-exec driver switches on (plan 35 decision 13 iv).
-// It reads the session over the wire (the worker has no database) and uses the
-// SDK's typed fields: a non-archived session serializes archived_at as null,
-// which unmarshals to the zero time, so ArchivedAt.IsZero() is exactly the
-// null-archived case, and a single-agent session serializes multiagent as null,
-// which unmarshals to the zero struct and so an empty roster. Both answers come
-// from the one read the liveness gate makes.
+// Session status, archive state and roster come from the same snapshot.
 func (w *Worker) sessionLive(ctx context.Context, sessionID string) (live, coordinator bool, err error) {
-	sess, err := w.client.Beta.Sessions.Get(ctx, sessionID, sdk.BetaSessionGetParams{})
+	sess, err := w.client.Session(ctx, sessionID)
 	if err != nil {
 		return false, false, err
 	}
-	live = (sess.Status == sdk.BetaManagedAgentsSessionStatusRunning || sess.Status == sdk.BetaManagedAgentsSessionStatusIdle) && sess.ArchivedAt.IsZero()
+	switch sess.Status {
+	case domain.SessionRunning, domain.SessionIdle:
+		live = sess.ArchivedAt == nil
+	case domain.SessionTerminated, domain.SessionRescheduling:
+		live = false
+	default:
+		return false, false, errors.New("missing or unknown session status")
+	}
 	return live, len(sess.Agent.Multiagent.Agents) > 0, nil
 }
 
@@ -951,34 +901,12 @@ func (w *Worker) sessionLive(ctx context.Context, sessionID string) (live, coord
 // is by then unresolvable, so it carries the session too: that is the key an
 // operator can still follow, and the one the item's spans are joined on.
 //
-// Stop answers 200 with the work object, which the worker has no use for, so
-// the response destination is rebound to **http.Response and the body drained
-// rather than decoded: the transport reuses a connection only once its body has
-// been read to the end, so a body closed unread would cost the next request a
-// new connection. The drain reads to the end, bounded only by the stop's own
-// timeout: work metadata has no size cap, so any shorter bound would drop the
-// connection for exactly the items that carry the most. The rebinding is also
-// what keeps an older control plane working: that one answered a bodiless 204,
-// and the generated method is typed *BetaSelfHostedWork, so the SDK's strict
-// decoder fails such a successful call with "expected destination type of
-// 'string' or '[]byte' …".
-// The same bypass is what the reference's own poller applies, on the reading
-// that the service sends 204 (checked against anthropic-sdk-go v1.70.1 —
-// poller.go stopWork); recordings of the service falsify that reading (#804),
-// and the bypass serves either answer.
+// The client drains both the 200 work object and legacy empty 204 responses.
 func (w *Worker) forceStop(workID, sessionID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
-	var raw *http.Response
-	if _, err := w.client.Beta.Environments.Work.Stop(ctx, workID, sdk.BetaEnvironmentWorkStopParams{
-		EnvironmentID:                 w.cfg.EnvironmentID,
-		BetaSelfHostedWorkStopRequest: sdk.BetaSelfHostedWorkStopRequestParam{Force: sdk.Bool(true)},
-	}, option.WithResponseBodyInto(&raw)); err != nil && !isStatus(err, 409) {
+	if err := w.client.Stop(ctx, w.cfg.EnvironmentID, workID); err != nil && !isStatus(err, 409) {
 		slog.Warn("worker: force-stop failed", "work", workID, "session", sessionID, "err", err)
-	}
-	if raw != nil && raw.Body != nil {
-		_, _ = io.Copy(io.Discard, raw.Body)
-		_ = raw.Body.Close()
 	}
 }
 
@@ -994,7 +922,7 @@ func isAuthError(err error) bool {
 // 412 among them as a lost lease and any other as a rejection (see hbExit). A
 // 5xx or network error is transient.
 func isFatalHeartbeat(err error) bool {
-	var apiErr *sdk.Error
+	var apiErr *platformclient.Error
 	if !errors.As(err, &apiErr) {
 		return false
 	}
@@ -1003,7 +931,7 @@ func isFatalHeartbeat(err error) bool {
 }
 
 func isStatus(err error, code int) bool {
-	var apiErr *sdk.Error
+	var apiErr *platformclient.Error
 	return errors.As(err, &apiErr) && apiErr.StatusCode == code
 }
 
