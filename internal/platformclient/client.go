@@ -142,7 +142,8 @@ func (c *Client) sendOnce(ctx context.Context, r request) (*http.Response, error
 	if res.StatusCode == http.StatusOK || (r.allowNoContent && res.StatusCode == http.StatusNoContent) {
 		return res, nil
 	}
-	defer res.Body.Close()
+	// A close error must not replace the HTTP status.
+	defer func() { _ = res.Body.Close() }()
 	var envelope struct {
 		Error struct {
 			Message string `json:"message"`
@@ -164,7 +165,8 @@ func (c *Client) read(ctx context.Context, r request, dst any) (http.Header, err
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	// Closing the body cannot undo a confirmed write or supersede a read error.
+	defer func() { _ = res.Body.Close() }()
 	if dst == nil {
 		_, err = io.Copy(io.Discard, res.Body)
 		return res.Header, err

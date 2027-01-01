@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,16 @@ import (
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 )
+
+func writeResponse(t *testing.T, w http.ResponseWriter, body string) {
+	t.Helper()
+	if n, err := io.WriteString(w, body); err != nil || n != len(body) {
+		t.Errorf("write test response: wrote %d of %d bytes: %v", n, len(body), err)
+	}
+}
 
 // A lost acknowledgement cannot tell the worker whether a write committed.
 // The control plane can pause a write. On redelivery the worker re-reads the log.
@@ -20,7 +29,7 @@ func TestWorkerDoesNotReplayResult(t *testing.T) {
 			var requests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if requests.Add(1) > 1 {
-					io.WriteString(w, "{}")
+					writeResponse(t, w, "{}")
 					return
 				}
 				if r.Method != "POST" || r.URL.Path != "/proxy/v1/sessions/sesn_test/events" || r.Header.Get("Authorization") != "Bearer synthetic-env" || r.Header.Get("x-api-key") != "" {
@@ -29,13 +38,13 @@ func TestWorkerDoesNotReplayResult(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch mode {
 				case "unavailable":
-					w.WriteHeader(503)
-					io.WriteString(w, `{"error":{"message":"synthetic-env"}}`)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					writeResponse(t, w, `{"error":{"message":"synthetic-env"}}`)
 				case "redirect":
-					http.Redirect(w, r, "/another", 307)
+					http.Redirect(w, r, "/another", http.StatusTemporaryRedirect)
 				case "truncated":
 					w.Header().Set("Content-Length", "100")
-					io.WriteString(w, `{"data":[`)
+					writeResponse(t, w, `{"data":[`)
 				}
 			}))
 			defer server.Close()
@@ -44,6 +53,21 @@ func TestWorkerDoesNotReplayResult(t *testing.T) {
 			err := postToolResult(t.Context(), client, "sesn_test", domain.ID("evt_test"), toolset.Result{Content: "done"})
 			if err == nil || strings.Contains(err.Error(), "synthetic-env") || requests.Load() != 1 {
 				t.Fatalf("want one submission and a safe error, got %d submissions, error %v", requests.Load(), err)
+			}
+			var status *platformclient.Error
+			switch mode {
+			case "unavailable":
+				if !errors.As(err, &status) || status.StatusCode != http.StatusServiceUnavailable || status.Message != "synthetic-env" {
+					t.Error("expected a 503 with the echoed credential confined to the parsed message")
+				}
+			case "redirect":
+				if !errors.As(err, &status) || status.StatusCode != http.StatusTemporaryRedirect {
+					t.Errorf("expected rejected redirect, got %v", err)
+				}
+			case "truncated":
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("expected truncated receipt, got %v", err)
+				}
 			}
 		})
 	}
@@ -65,7 +89,7 @@ func TestWorkerRejectsUnrelatedResultReceipt(t *testing.T) {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
 						if posts.Add(1) == 1 {
-							io.WriteString(w, `{"data":[`+tc.data+`]}`)
+							writeResponse(t, w, `{"data":[`+tc.data+`]}`)
 						} else {
 							http.Error(w, "repeated submission", http.StatusServiceUnavailable)
 						}
@@ -75,7 +99,7 @@ func TestWorkerRejectsUnrelatedResultReceipt(t *testing.T) {
 				})
 			})
 			h.suspend(t, writeUse("effect.txt", "once"))
-			if err := h.runMode(true); err == nil || len(sb.entered) != 1 || posts.Load() != 1 {
+			if err := h.runMode(true); err == nil || !strings.Contains(err.Error(), "mismatched tool result receipt") || len(sb.entered) != 1 || posts.Load() != 1 {
 				t.Fatalf("writes=%d posts=%d err=%v", len(sb.entered), posts.Load(), err)
 			}
 		})
@@ -86,10 +110,16 @@ func TestWorkerRejectsUnrelatedResultReceipt(t *testing.T) {
 func TestSessionLiveRequiresKnownStatus(t *testing.T) {
 	for _, body := range []string{"null", "{}", `{"status":"unknown"}`} {
 		t.Run(body, func(t *testing.T) {
-			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeResponse(t, w, body)
+			}))
 			defer s.Close()
 			w := NewWorker(NewClient(s.URL, "env"), nil, Config{})
-			if live, coordinator, err := w.sessionLive(t.Context(), "s"); err == nil || live || coordinator {
+			want := "missing or unknown session status"
+			if body == "null" {
+				want = "empty session response"
+			}
+			if live, coordinator, err := w.sessionLive(t.Context(), "s"); err == nil || !strings.Contains(err.Error(), want) || live || coordinator {
 				t.Errorf("incomplete state interpreted as live=%t coordinator=%t err=%v", live, coordinator, err)
 			}
 		})

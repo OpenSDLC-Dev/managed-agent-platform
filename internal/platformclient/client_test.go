@@ -19,6 +19,21 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 )
 
+// A broken fixture can otherwise satisfy a test that expects a client error.
+func writeResponse(t *testing.T, w http.ResponseWriter, body string) {
+	t.Helper()
+	if n, err := io.WriteString(w, body); err != nil || n != len(body) {
+		t.Errorf("write test response: wrote %d of %d bytes: %v", n, len(body), err)
+	}
+}
+
+func closeResponse(t *testing.T, body io.Closer) {
+	t.Helper()
+	if err := body.Close(); err != nil {
+		t.Errorf("close test response: %v", err)
+	}
+}
+
 func TestLeaseProtocol(t *testing.T) {
 	var polls atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,22 +50,22 @@ func TestLeaseProtocol(t *testing.T) {
 				t.Error("missing poll metadata")
 			}
 			if polls.Add(1) == 1 {
-				io.WriteString(w, "null")
+				writeResponse(t, w, "null")
 				return
 			}
 			w.Header().Set(domain.WorkDispatchHeader, domain.WorkDispatchVersion)
 			w.Header().Set("Traceparent", "trace")
-			io.WriteString(w, `{"id":"work_a","data":{"id":"sesn_a"},"secret":"abc"}`)
+			writeResponse(t, w, `{"id":"work_a","data":{"id":"sesn_a"},"secret":"abc"}`)
 		case "POST /prefix/v1/environments/env_test/work/work_a/ack":
 			if r.Header.Get(domain.WorkDispatchHeader) != domain.WorkDispatchVersion {
 				t.Error("ack lost dispatch negotiation")
 			}
-			io.WriteString(w, `{"id":"work_a"}`)
+			writeResponse(t, w, `{"id":"work_a"}`)
 		case "POST /prefix/v1/environments/env_test/work/work_a/heartbeat":
 			if r.URL.Query().Get("expected_last_heartbeat") != "2026-01-01T00:00:00+00:00" {
 				t.Error("invalid expected heartbeat")
 			}
-			io.WriteString(w, `{"lease_extended":true,"state":"active","ttl_seconds":10,"last_heartbeat":"next"}`)
+			writeResponse(t, w, `{"lease_extended":true,"state":"active","ttl_seconds":10,"last_heartbeat":"next"}`)
 		case "POST /prefix/v1/environments/env_test/work/work_a/stop":
 			checkBody(t, r, `{"force":true}`)
 			w.WriteHeader(http.StatusNoContent)
@@ -99,14 +114,14 @@ func TestToolEventsPageFilters(t *testing.T) {
 		requests.Add(1)
 		switch q.Get("page") {
 		case "":
-			io.WriteString(w, `{"data":[{"id":"new","input":{"n":9007199254740993}}],"next_page":"a+b/c?"}`)
+			writeResponse(t, w, `{"data":[{"id":"new","input":{"n":9007199254740993}}],"next_page":"a+b/c?"}`)
 		case "a+b/c?":
 			if failed.CompareAndSwap(false, true) {
 				w.Header().Set("Retry-After", "0.001")
 				w.WriteHeader(http.StatusRequestTimeout)
 				return
 			}
-			io.WriteString(w, `{"data":[{"id":"old"}],"next_page":null}`)
+			writeResponse(t, w, `{"data":[{"id":"old"}],"next_page":null}`)
 		default:
 			t.Errorf("unknown cursor: %s", r.URL)
 		}
@@ -148,7 +163,7 @@ func TestMemoryAuthorityAndPreconditions(t *testing.T) {
 			if r.Header.Get("Authorization") != "Bearer env" {
 				t.Error("environment credential changed")
 			}
-			io.WriteString(w, `{"status":"idle","archived_at":null}`)
+			writeResponse(t, w, `{"status":"idle","archived_at":null}`)
 			return
 		}
 		if r.Header.Get("Authorization") != "Bearer session" || r.Header.Get("Anthropic-Beta") != "agent-memory-2026-07-22" {
@@ -166,7 +181,7 @@ func TestMemoryAuthorityAndPreconditions(t *testing.T) {
 		default:
 			t.Errorf("unexpected request %v", r.URL)
 		}
-		io.WriteString(w, `{"id":"m"}`)
+		writeResponse(t, w, `{"id":"m"}`)
 	}))
 	defer s.Close()
 	c := New(s.URL, "env", nil)
@@ -194,14 +209,17 @@ func TestStatusSurvivesTruncatedError(t *testing.T) {
 		w.Header().Set("Content-Length", "4096")
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusPreconditionFailed)
-		io.WriteString(w, `{"error":{"message":"secret"}}`)
+		writeResponse(t, w, `{"error":{"message":"secret"}}`)
 	}))
 	defer s.Close()
 	c := New(s.URL, "secret", nil)
 	_, err := c.Heartbeat(t.Context(), "e", "w", "last")
 	var status *Error
-	if !errors.As(err, &status) || status.StatusCode != 412 || status.Header.Get("Retry-After") != "5" || strings.Contains(err.Error(), "secret") {
+	if !errors.As(err, &status) || status.StatusCode != http.StatusPreconditionFailed || status.Header.Get("Retry-After") != "5" {
 		t.Fatalf("unexpected status %v", err)
+	}
+	if status.Message != "" || strings.Contains(err.Error(), "secret") {
+		t.Error("truncated response supplied an error message")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -211,9 +229,21 @@ func TestStatusSurvivesTruncatedError(t *testing.T) {
 }
 
 func TestInvalidSessionOrPageCannotLookEmpty(t *testing.T) {
-	for _, body := range []string{"null", "{}", "{}{}", "[", `{"data":null}`, `{"data":[{"id":"event"}],"next_page":"stuck"}`} {
-		t.Run(body, func(t *testing.T) {
-			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
+	for _, tc := range []struct {
+		body, wantErr string
+		rows          int
+	}{
+		{"null", "invalid control plane page", 0},
+		{"{}", "invalid control plane page", 0},
+		{"{}{}", "incomplete or trailing", 0},
+		{"[", "decode control plane response", 0},
+		{`{"data":null}`, "invalid control plane page", 0},
+		{`{"data":[{"id":"event"}],"next_page":"stuck"}`, "repeated cursor", 1},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeResponse(t, w, tc.body)
+			}))
 			defer s.Close()
 			c := New(s.URL, "env", nil)
 			var seen int
@@ -228,12 +258,12 @@ func TestInvalidSessionOrPageCannotLookEmpty(t *testing.T) {
 					t.Fatal("repeated page")
 				}
 			}
-			if failure == nil {
-				t.Error("invalid page accepted")
+			if seen != tc.rows || failure == nil || !strings.Contains(failure.Error(), tc.wantErr) {
+				t.Errorf("saw %d rows, error %v, want %d rows and %q", seen, failure, tc.rows, tc.wantErr)
 			}
-			if body == "null" {
-				if _, err := c.Session(t.Context(), "s"); err == nil {
-					t.Error("null session accepted")
+			if tc.body == "null" {
+				if _, err := c.Session(t.Context(), "s"); err == nil || !strings.Contains(err.Error(), "empty session") {
+					t.Errorf("null session: %v", err)
 				}
 			}
 		})
@@ -250,26 +280,26 @@ func TestResourceProtocol(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/v1/skills/sk/versions/latest":
-			io.WriteString(w, `{"id":"sv","name":"report"}`)
+			writeResponse(t, w, `{"id":"sv","name":"report"}`)
 		case "/v1/skills/sk/versions/sv/content", "/v1/files/f/content":
 			if r.Header.Get("Accept") != "application/binary" {
 				t.Errorf("download Accept = %q", r.Header.Get("Accept"))
 			}
 			w.Header().Set("X-Test", "archive")
-			io.WriteString(w, "abc")
+			writeResponse(t, w, "abc")
 		case "/v1/memory_stores/ms/memories":
 			if r.URL.Query().Get("limit") != "20" || r.URL.Query().Get("view") != "full" {
 				t.Error("wrong memory page")
 			}
-			io.WriteString(w, `{"data":[{"type":"memory","id":"m","path":"/a","content_sha256":"abc","content":"text"}]}`)
+			writeResponse(t, w, `{"data":[{"type":"memory","id":"m","path":"/a","content_sha256":"abc","content":"text"}]}`)
 		case "/v1/memory_stores/ms/memories/m":
 			if r.URL.Query().Get("view") != "full" {
 				t.Error("missing view")
 			}
-			io.WriteString(w, `{"type":"memory","id":"m","path":"/a","content_sha256":"abc","content":"text"}`)
+			writeResponse(t, w, `{"type":"memory","id":"m","path":"/a","content_sha256":"abc","content":"text"}`)
 		case "/v1/sessions/s/events":
 			checkBody(t, r, `{"events":[{"type":"user.tool_result","tool_use_id":"e","is_error":false,"content":[{"type":"text","text":"out"}]}]}`)
-			io.WriteString(w, `{"data":[]}`)
+			writeResponse(t, w, `{"data":[]}`)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
 		}
@@ -286,7 +316,7 @@ func TestResourceProtocol(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer response.Body.Close()
+		defer closeResponse(t, response.Body)
 		b, err := io.ReadAll(response.Body)
 		if string(b) != "abc" || err != nil || response.Header.Get("X-Test") != "archive" {
 			t.Fatalf("download: %s %v", b, err)
@@ -318,6 +348,51 @@ type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+type closeErrorBody struct {
+	io.Reader
+	closes int
+}
+
+func (b *closeErrorBody) Close() error {
+	b.closes++
+	return io.ErrClosedPipe
+}
+
+// A failed close must neither undo a confirmed write nor hide a refusal.
+func TestAckPreservesOutcomeOnCloseError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"confirmed", http.StatusOK, `{"id":"work"}`},
+		{"refused", http.StatusConflict, `{"error":{"message":"conflict"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			body := &closeErrorBody{Reader: strings.NewReader(tc.body)}
+			c := New("http://test.invalid", "env", transportFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				return &http.Response{StatusCode: tc.status, Body: body, Request: r}, nil
+			}))
+			err := c.Ack(t.Context(), "env", "work", false)
+			if requests != 1 || body.closes != 1 {
+				t.Errorf("requests=%d closes=%d, want one each", requests, body.closes)
+			}
+			if tc.status == http.StatusOK {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var status *Error
+			if !errors.As(err, &status) || status.StatusCode != tc.status || status.Message != "conflict" {
+				t.Errorf("lost refusal: %v", err)
+			}
+		})
+	}
+}
+
 func TestReadRecoversConnectionLoss(t *testing.T) {
 	n := 0
 	c := New("http://test.invalid", "env", transportFunc(func(r *http.Request) (*http.Response, error) {
@@ -341,6 +416,7 @@ func TestReadRetryPolicy(t *testing.T) {
 		wait     time.Duration
 	}{
 		{"exhausted", 503, 3, 3 * time.Second},
+		{"close-error", 503, 3, 3 * time.Second},
 		{"rate-limit", 429, 3, 3 * time.Second},
 		{"disabled", 503, 1, 0},
 		{"missing", 404, 1, 0},
@@ -352,13 +428,20 @@ func TestReadRetryPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				attempts := 0
+				var bodies []*closeErrorBody
 				c := New("http://test.invalid", "env", transportFunc(func(req *http.Request) (*http.Response, error) {
 					attempts++
 					h := http.Header{"Retry-After-Ms": {"1500"}}
 					if tc.name == "disabled" {
 						h.Set("X-Should-Retry", "false")
 					}
-					return &http.Response{StatusCode: tc.status, Header: h, Body: http.NoBody, Request: req}, nil
+					var body io.ReadCloser = http.NoBody
+					if tc.name == "close-error" {
+						b := &closeErrorBody{Reader: http.NoBody}
+						bodies = append(bodies, b)
+						body = b
+					}
+					return &http.Response{StatusCode: tc.status, Header: h, Body: body, Request: req}, nil
 				}))
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -380,6 +463,17 @@ func TestReadRetryPolicy(t *testing.T) {
 				if err == nil || (tc.name == "cancelled" && !errors.Is(err, context.Canceled)) ||
 					attempts != tc.attempts || time.Since(start) != tc.wait {
 					t.Errorf("attempts=%d elapsed=%s err=%v, want %d attempts in %s", attempts, time.Since(start), err, tc.attempts, tc.wait)
+				}
+				if tc.name == "close-error" {
+					var status *Error
+					if !errors.As(err, &status) || status.StatusCode != tc.status {
+						t.Errorf("final error = %v, want HTTP %d", err, tc.status)
+					}
+					for i, body := range bodies {
+						if body.closes != 1 {
+							t.Errorf("attempt %d: closed body %d times, want once", i+1, body.closes)
+						}
+					}
 				}
 			})
 		})
@@ -410,23 +504,30 @@ func TestToolResultReceiptMatchesOneSubmission(t *testing.T) {
 }
 
 func TestUnconfirmedWrites(t *testing.T) {
-	for _, body := range []string{"", "null", "{", "<html>proxy error</html>", `{"id":"wrong"}`, `{"id":"work_a"}{}`} {
-		t.Run(body, func(t *testing.T) {
+	for _, tc := range []struct{ body, wantErr string }{
+		{"", "decode control plane response"},
+		{"null", "receipt"},
+		{"{", "decode control plane response"},
+		{"<html>proxy error</html>", "decode control plane response"},
+		{`{"id":"wrong"}`, "receipt"},
+		{`{"id":"work_a"}{}`, "incomplete or trailing"},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				io.WriteString(w, body)
+				writeResponse(t, w, tc.body)
 			}))
 			defer s.Close()
 			c := New(s.URL, "key", nil)
 			ctx := t.Context()
-			if err := c.Ack(ctx, "env", "work_a", false); err == nil {
-				t.Error("unconfirmed lease accepted")
+			check := func(err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("write error = %v, want %q", err, tc.wantErr)
+				}
 			}
-			if err := c.ToolResult(ctx, "s", "use", "done", false); err == nil {
-				t.Error("unconfirmed tool result accepted")
-			}
-			if err := c.Memories("session").Delete(ctx, "ms", "m", "sha"); err == nil {
-				t.Error("unconfirmed memory deletion accepted")
-			}
+			check(c.Ack(ctx, "env", "work_a", false))
+			check(c.ToolResult(ctx, "s", "use", "done", false))
+			check(c.Memories("session").Delete(ctx, "ms", "m", "sha"))
 		})
 	}
 }
@@ -436,28 +537,33 @@ func TestIncompleteState(t *testing.T) {
 	for _, body := range []string{"null", "{}", `{"state":"active","lease_extended":true}`} {
 		t.Run(body, func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				io.WriteString(w, body)
+				writeResponse(t, w, body)
 			}))
 			defer s.Close()
 			c := New(s.URL, "key", nil)
 			ctx := t.Context()
-			if _, err := c.Heartbeat(ctx, "env", "work", "last"); err == nil {
-				t.Error("incomplete lease accepted")
+			if _, err := c.Heartbeat(ctx, "env", "work", "last"); err == nil || !strings.Contains(err.Error(), "incomplete heartbeat") {
+				t.Errorf("incomplete lease: %v", err)
 			}
-			if _, err := c.Memories("session").Get(ctx, "store", "m"); err == nil {
-				t.Error("incomplete memory accepted")
+			if _, err := c.Memories("session").Get(ctx, "store", "m"); err == nil || !strings.Contains(err.Error(), "mismatched memory") {
+				t.Errorf("incomplete memory: %v", err)
 			}
 		})
 	}
 }
 
 func TestDownloadRequiresCompleteResponse(t *testing.T) {
+	const prefix = "short"
 	for _, status := range []int{http.StatusPartialContent, http.StatusNoContent, http.StatusOK} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if status == http.StatusNoContent {
+					w.WriteHeader(status)
+					return
+				}
 				w.Header().Set("Content-Length", "8")
 				w.WriteHeader(status)
-				io.WriteString(w, "short")
+				writeResponse(t, w, prefix)
 			}))
 			defer s.Close()
 			c := New(s.URL, "key", nil)
@@ -467,15 +573,16 @@ func TestDownloadRequiresCompleteResponse(t *testing.T) {
 			} {
 				resp, err := fetch()
 				if err != nil {
-					if status == http.StatusOK {
-						t.Fatal(err)
+					var refusal *Error
+					if status == http.StatusOK || !errors.As(err, &refusal) || refusal.StatusCode != status {
+						t.Fatalf("status %d: unexpected download error %v", status, err)
 					}
 					continue
 				}
-				_, err = io.ReadAll(resp.Body)
-				resp.Body.Close()
-				if status != http.StatusOK || !errors.Is(err, io.ErrUnexpectedEOF) {
-					t.Errorf("status %d cannot yield a complete download, read error %v", status, err)
+				data, err := io.ReadAll(resp.Body)
+				closeResponse(t, resp.Body)
+				if status != http.StatusOK || string(data) != prefix || !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("status %d: got %q, read error %v", status, data, err)
 				}
 			}
 		})
@@ -486,7 +593,7 @@ func TestInvalidDestinationCannotSendCredentials(t *testing.T) {
 	var requests atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
-		io.WriteString(w, `{"status":"idle"}`)
+		writeResponse(t, w, `{"status":"idle"}`)
 	}))
 	defer s.Close()
 	for _, tc := range []struct{ url, id string }{
@@ -514,27 +621,34 @@ func TestMemoryViewValidation(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				row := `{"type":"memory","id":"m","content_sha256":"abc","path":"/path","content":` + tc.content + "}"
 				if strings.HasSuffix(r.URL.Path, "/m") {
-					io.WriteString(w, row)
+					writeResponse(t, w, row)
 					return
 				}
-				io.WriteString(w, `{"data":[`+row+"]}")
+				writeResponse(t, w, `{"data":[`+row+"]}")
 			}))
 			defer s.Close()
 			m := New(s.URL, "env", nil).Memories("token")
+			check := func(err error) {
+				t.Helper()
+				if tc.ok {
+					if err != nil {
+						t.Errorf("valid memory rejected: %v", err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), "incomplete memory") {
+					t.Errorf("expected an incomplete memory error, got %v", err)
+				}
+			}
 			rows := 0
 			for _, err := range m.List(t.Context(), "ms", tc.view, 20) {
 				rows++
-				if (err == nil) != tc.ok {
-					t.Errorf("list: %v", err)
-				}
+				check(err)
 			}
 			if rows != 1 {
 				t.Errorf("got %d rows", rows)
 			}
 			if tc.view == "full" {
-				if _, err := m.Get(t.Context(), "ms", "m"); (err == nil) != tc.ok {
-					t.Errorf("get: %v", err)
-				}
+				_, err := m.Get(t.Context(), "ms", "m")
+				check(err)
 			}
 		})
 	}
