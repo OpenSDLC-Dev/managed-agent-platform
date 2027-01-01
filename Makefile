@@ -134,16 +134,18 @@ test-fast:
 	go test $(HARNESS_GO_TEST_FLAGS) -count=1 $$pkgs
 
 # Race detector over the high-concurrency core packages (plan 75 slice 4).
-# Requires Docker (for pgtest in events/queue/brain) and no Kubernetes cluster.
+# Requires Docker for Postgres and the BYOC sandbox, but no Kubernetes cluster.
 # Runs as its own CI job (`race`) so PRs catch data races without tripling the
 # coverage job's wall time.
 test-race:
 	go test $(HARNESS_GO_TEST_FLAGS) -race -count=1 -timeout 15m \
 		./internal/gate ./internal/gaterun/... ./internal/egress ./internal/dialguard \
 		./internal/mcp ./internal/modelgateway/convert ./internal/modelgateway/profile \
-		./internal/modelgateway/upstream ./internal/provider ./internal/cron ./internal/domain \
+		./internal/modelgateway/upstream ./internal/provider ./internal/provider/anthropic \
+		./internal/platformclient ./internal/worker ./internal/cron ./internal/domain \
 		./internal/identity ./internal/federation ./internal/oauthrefresh ./internal/skills ./internal/transcript \
 		./internal/webtool/... ./internal/webhook ./internal/events ./internal/queue ./internal/brain
+	go test $(HARNESS_GO_TEST_FLAGS) -race -count=1 -timeout 5m -run '^TestFullTopology(BYOC|Brain)' ./acceptance
 
 # Short fuzzing pass over every Fuzz* target in the repository (plan 75 slice 3).
 # Outside `verify` on purpose: `make test` replays every seed corpus, while

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,6 +111,43 @@ func TestWorkerDispatchNegotiation(t *testing.T) {
 			}
 			h.wantUnknownWrite(t)
 		})
+	}
+}
+
+// Unlike a worker crash, a short response lets the lease loop decide what
+// to do. Even a complete JSON receipt is uncertain until the HTTP body ends.
+func TestWorkerCommittedResultWithShortReceipt(t *testing.T) {
+	var posts atomic.Int32
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/events") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			posts.Add(1)
+			rr := httptest.NewRecorder()
+			next.ServeHTTP(rr, r)
+			if rr.Code != http.StatusOK || !json.Valid(rr.Body.Bytes()) {
+				t.Errorf("result receipt: HTTP %d %s", rr.Code, rr.Body)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", strconv.Itoa(rr.Body.Len()+1))
+			writeResponse(t, w, rr.Body.String())
+		})
+	}
+	h := newHarnessWrapped(t, &fakeSandbox{}, wrap)
+	uses := h.suspend(t, writeUse("saved.txt", "once"))
+	h.enqueueWork(t)
+	w, done := h.newWorker(Config{})
+	cancel, errc := runWorker(w)
+	defer cancel()
+	waitDone(t, done)
+	waitExit(t, cancel, errc)
+	if got := h.results(t); len(got) != 1 || got[0].IsError || got[0].ToolUseID != uses[0].ID.String() || h.liveModelTurns(t) != 1 {
+		t.Fatalf("committed result: %+v", got)
+	}
+	if state := h.workState(t); posts.Load() != 1 || (state != "active" && state != "starting") {
+		t.Fatalf("posts=%d state=%s, want a single submission left for recovery", posts.Load(), state)
 	}
 }
 

@@ -129,26 +129,8 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var types []string
-	for _, ev := range page.Data {
-		types = append(types, ev.Type)
-	}
-	want := []string{"session.status_running", "session.thread_status_running", "user.message", "span.model_request_start",
-		"span.model_request_end", "session.error", "session.thread_status_terminated", "session.status_terminated"}
-	if !slices.Equal(types, want) {
-		t.Fatalf("events = %v, want %v", types, want)
-	}
-	end := page.Data[4].AsSpanModelRequestEnd()
-	u := end.ModelUsage
-	if !u.JSON.InputTokens.Valid() || !u.JSON.OutputTokens.Valid() || !u.JSON.CacheCreationInputTokens.Valid() || !u.JSON.CacheReadInputTokens.Valid() {
-		t.Errorf("missing model usage fields: %s", u.RawJSON())
-	}
-	if !end.IsError || end.ModelRequestStartID != page.Data[3].ID || u.InputTokens != 0 || u.OutputTokens != 0 || u.CacheCreationInputTokens != 0 || u.CacheReadInputTokens != 0 {
-		t.Errorf("errored span = %s", end.RawJSON())
-	}
-	failure := page.Data[5].AsSessionError().Error
-	if failure.Type != "unknown_error" || failure.RetryStatus.Type != "terminal" || failure.Message != diagnostic {
-		t.Errorf("session.error = %s", failure.RawJSON())
+	if got := requireTerminalModelFailure(t, page.Data); got != diagnostic {
+		t.Errorf("failure diagnostic = %q, want %q", got, diagnostic)
 	}
 	thread := page.Data[6].AsSessionThreadStatusTerminated()
 	if thread.SessionThreadID != domain.PrimaryThreadID(domain.ID(id)).String() || thread.AgentName != agent.Name || len(thread.JSON.ExtraFields) != 0 {
@@ -214,9 +196,37 @@ func TestContextOverflowTerminatesAndReaps(t *testing.T) {
 		t.Fatalf("send after termination = %v, want HTTP 400", err)
 	}
 	after, err := client.Beta.Sessions.Events.List(ctx, id, anthropic.BetaSessionEventListParams{})
-	if err != nil || len(after.Data) != len(types) || after.Data[len(after.Data)-1].ID != terminal.ID {
+	if err != nil || len(after.Data) != len(page.Data) || after.Data[len(after.Data)-1].ID != terminal.ID {
 		t.Fatalf("terminal event log changed after archive or late send: %v", err)
 	}
+}
+
+// Even when a gateway settles an upstream call, a failed turn must
+// close its own span with explicit zero usage and terminate exactly once.
+func requireTerminalModelFailure(t *testing.T, history []anthropic.BetaManagedAgentsSessionEventUnion) string {
+	t.Helper()
+	var types []string
+	for _, ev := range history {
+		types = append(types, ev.Type)
+	}
+	want := []string{"session.status_running", "session.thread_status_running", "user.message", "span.model_request_start",
+		"span.model_request_end", "session.error", "session.thread_status_terminated", "session.status_terminated"}
+	if !slices.Equal(types, want) {
+		t.Fatalf("events = %v, want %v", types, want)
+	}
+	end := history[4].AsSpanModelRequestEnd()
+	u := end.ModelUsage
+	if !u.JSON.InputTokens.Valid() || !u.JSON.OutputTokens.Valid() || !u.JSON.CacheCreationInputTokens.Valid() || !u.JSON.CacheReadInputTokens.Valid() {
+		t.Errorf("missing model usage fields: %s", u.RawJSON())
+	}
+	if !end.IsError || end.ModelRequestStartID != history[3].ID || u.InputTokens != 0 || u.OutputTokens != 0 || u.CacheCreationInputTokens != 0 || u.CacheReadInputTokens != 0 {
+		t.Errorf("errored span = %s", end.RawJSON())
+	}
+	failure := history[5].AsSessionError().Error
+	if failure.Type != "unknown_error" || failure.RetryStatus.Type != "terminal" {
+		t.Errorf("session.error = %s", failure.RawJSON())
+	}
+	return failure.Message
 }
 
 func uploadTerminalResource(t *testing.T, client anthropic.Client, name string) anthropic.BetaManagedAgentsFileResourceParams {

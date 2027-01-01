@@ -46,12 +46,22 @@ const (
 	topologyUpstreamModel  = "upstream-topology-model"
 )
 
+type streamFault int
+
+const (
+	openingError streamFault = iota + 1
+	afterText
+	cutAfterTool
+)
+
 type sseTurn struct {
-	toolID    string
-	toolName  string
-	toolInput string
-	text      string
-	stop      string
+	afterBlock func()
+	fault      streamFault
+	toolID     string
+	toolName   string
+	toolInput  string
+	text       string
+	stop       string
 }
 
 type recordedUpstreamCall struct {
@@ -103,7 +113,10 @@ func newScriptedAnthropicUpstream(t *testing.T, turns []sseTurn) *scriptedAnthro
 				t.Errorf("marshal SSE %s: %v", event, err)
 				return
 			}
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+				t.Errorf("write SSE %s: %v", event, err)
+				return
+			}
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -123,6 +136,15 @@ func newScriptedAnthropicUpstream(t *testing.T, turns []sseTurn) *scriptedAnthro
 			},
 		})
 
+		fail := func() {
+			writeSSE("error", map[string]any{"type": "error", "error": map[string]string{
+				"type": "api_error", "message": "injected stream failure",
+			}})
+		}
+		if turn.fault == openingError {
+			fail()
+			return
+		}
 		if turn.toolName != "" {
 			writeSSE("content_block_start", map[string]any{
 				"type":  "content_block_start",
@@ -146,6 +168,9 @@ func newScriptedAnthropicUpstream(t *testing.T, turns []sseTurn) *scriptedAnthro
 				"type":  "content_block_stop",
 				"index": 0,
 			})
+			if turn.fault == cutAfterTool {
+				return
+			}
 		} else {
 			writeSSE("content_block_start", map[string]any{
 				"type":          "content_block_start",
@@ -157,12 +182,19 @@ func newScriptedAnthropicUpstream(t *testing.T, turns []sseTurn) *scriptedAnthro
 				"index": 0,
 				"delta": map[string]any{"type": "text_delta", "text": turn.text},
 			})
+			if turn.fault == afterText {
+				fail()
+				return
+			}
 			writeSSE("content_block_stop", map[string]any{
 				"type":  "content_block_stop",
 				"index": 0,
 			})
 		}
 
+		if turn.afterBlock != nil {
+			turn.afterBlock()
+		}
 		writeSSE("message_delta", map[string]any{
 			"type":  "message_delta",
 			"delta": map[string]any{"stop_reason": turn.stop, "stop_sequence": nil},
@@ -321,19 +353,31 @@ func waitUsageRows(ctx context.Context, t *testing.T, st *mgstore.Store, session
 	}
 }
 
-// extractToolResultText decodes a replayed Anthropic Messages request body,
-// locates the assistant tool_use block for wantToolName, and returns the
-// concatenated text of the matching user tool_result block (asserting
-// tool_use_id equality and is_error == false). Searching only the matching
-// tool_result prevents false passes from markers embedded in the assistant's
-// bash command or unrelated tool results.
+type replayedTurn struct {
+	prompt, followup string
+	id, text         string
+	isError          bool
+}
+
 func extractToolResultText(t *testing.T, body, wantToolName string) string {
+	t.Helper()
+	result := extractToolTurn(t, body, wantToolName)
+	if result.isError {
+		t.Errorf("tool_result %s returned is_error=true: %s", result.id, result.text)
+	}
+	return result.text
+}
+
+// Each topology runs one command. Its answer must lead the next user
+// message, ahead of any new instruction that resumed a paused session.
+func extractToolTurn(t *testing.T, body, wantToolName string) replayedTurn {
 	t.Helper()
 	var req struct {
 		Messages []struct {
 			Role    string `json:"role"`
 			Content []struct {
 				Type      string `json:"type"`
+				Text      string `json:"text"`
 				ID        string `json:"id"`
 				Name      string `json:"name"`
 				ToolUseID string `json:"tool_use_id"`
@@ -348,46 +392,33 @@ func extractToolResultText(t *testing.T, body, wantToolName string) string {
 	if err := json.Unmarshal([]byte(body), &req); err != nil {
 		t.Fatalf("unmarshal upstream request body: %v\nbody: %s", err, body)
 	}
-	var wantToolUseID string
-	for _, msg := range req.Messages {
-		if msg.Role != "assistant" {
-			continue
-		}
-		for _, blk := range msg.Content {
-			if blk.Type == "tool_use" && blk.Name == wantToolName {
-				wantToolUseID = blk.ID
-			}
-		}
+	if len(req.Messages) != 3 {
+		t.Fatalf("replayed %d messages, want user, assistant, user", len(req.Messages))
 	}
-	if wantToolUseID == "" {
-		t.Fatalf("no assistant tool_use block for %q found in upstream request body:\n%s", wantToolName, body)
+	first, call, reply := req.Messages[0], req.Messages[1], req.Messages[2]
+	if first.Role != "user" || len(first.Content) != 1 || first.Content[0].Type != "text" ||
+		call.Role != "assistant" || len(call.Content) != 1 || reply.Role != "user" || len(reply.Content) < 1 || len(reply.Content) > 2 {
+		t.Fatalf("unexpected tool conversation: %+v", req.Messages)
 	}
-
-	var out strings.Builder
-	found := false
-	for _, msg := range req.Messages {
-		if msg.Role != "user" {
-			continue
+	use, answer := call.Content[0], reply.Content[0]
+	if use.Type != "tool_use" || use.Name != wantToolName || use.ID == "" || answer.Type != "tool_result" || answer.ToolUseID != use.ID {
+		t.Fatalf("unmatched tool replay: %+v, %+v", use, answer)
+	}
+	result := replayedTurn{prompt: first.Content[0].Text, id: use.ID, isError: answer.IsError}
+	for _, inner := range answer.Content {
+		if inner.Type != "text" {
+			t.Fatalf("unexpected result block: %+v", inner)
 		}
-		for _, blk := range msg.Content {
-			if blk.Type != "tool_result" || blk.ToolUseID != wantToolUseID {
-				continue
-			}
-			found = true
-			if blk.IsError {
-				t.Errorf("tool_result %s returned is_error=true: %+v", wantToolUseID, blk.Content)
-			}
-			for _, inner := range blk.Content {
-				if inner.Type == "text" {
-					out.WriteString(inner.Text)
-				}
-			}
+		result.text += inner.Text
+	}
+	if len(reply.Content) == 2 {
+		followup := reply.Content[1]
+		if followup.Type != "text" || followup.Text == "" {
+			t.Fatalf("unexpected follow-up block: %+v", followup)
 		}
+		result.followup = followup.Text
 	}
-	if !found {
-		t.Fatalf("no user tool_result matching tool_use_id %q found in upstream request body:\n%s", wantToolUseID, body)
-	}
-	return out.String()
+	return result
 }
 
 func assertDelegatedUsage(t *testing.T, rows []mgstore.Usage, sessionID string) {
@@ -643,13 +674,29 @@ fi`, originAddr, originAddr, hostAddr, originPort)
 	assertDelegatedUsage(t, rows, sess.ID)
 }
 
-// TestFullTopologyBYOCWorkerWithModelGateway drives the full offline BYOC
-// worker topology: SDK -> controlplane -> brain (delegated claim) ->
-// modelgateway -> scripted upstream, with a real BYOC worker polling over HTTP
-// using an issued environment key and executing bash in Docker (no cloud executor).
-func TestFullTopologyBYOCWorkerWithModelGateway(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+type byocTopology struct {
+	ctx               context.Context
+	pool              *pgxpool.Pool
+	client            anthropic.Client
+	control           *httptest.Server
+	upstream          *scriptedAnthropicUpstream
+	usage             *mgstore.Store
+	newBrain          func() *brain.Brain
+	sandbox           *docker.Provider
+	id, envID, envKey string
+}
+
+type modelRoute int
+
+const (
+	directRoute modelRoute = iota
+	delegatedRoute
+)
+
+func newBYOCTopology(t *testing.T, route modelRoute, turns []sseTurn) *byocTopology {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	t.Cleanup(cancel)
 
 	pool := pgtest.NewPool(t)
 	blobs := blobtest.Mem()
@@ -661,31 +708,20 @@ func TestFullTopologyBYOCWorkerWithModelGateway(t *testing.T) {
 	cpSrv := httptest.NewServer(api.NewHandler(pool, blobs, cipher, nil, apitest.PasswordLogin(pool)))
 	t.Cleanup(cpSrv.Close)
 
-	bashInput, err := json.Marshal(map[string]string{
-		"command": "printf 'byoc-worker-proof-ok' > /workspace/proof.txt && cat /workspace/proof.txt",
-	})
-	if err != nil {
-		t.Fatalf("marshal bash input: %v", err)
+	upstream := newScriptedAnthropicUpstream(t, turns)
+	var mgSt *mgstore.Store
+	cfg := provider.Config{Protocol: "anthropic", Model: topologyUpstreamModel, BaseURL: upstream.srv.URL, APIKey: topologyUpstreamSecret}
+	if route == delegatedRoute {
+		var gwSrv *httptest.Server
+		gwSrv, mgSt = startGateway(t, ctx, pool, cipher, upstream.srv.URL)
+		cfg = provider.Config{Protocol: "anthropic", BaseURL: gwSrv.URL, DelegatedInference: true}
 	}
-	upstream := newScriptedAnthropicUpstream(t, []sseTurn{
-		{toolID: "toolu_topo_byoc_1", toolName: "bash", toolInput: string(bashInput), stop: "tool_use"},
-		{text: "topology-byoc-complete", stop: "end_turn"},
-	})
-	gwSrv, mgSt := startGateway(t, ctx, pool, cipher, upstream.srv.URL)
-
 	reg, err := provider.NewRegistry(
-		[]provider.Route{{
-			Model: "*",
-			Config: provider.Config{
-				Protocol:           "anthropic",
-				BaseURL:            gwSrv.URL,
-				DelegatedInference: true,
-			},
-		}},
+		[]provider.Route{{Model: "*", Config: cfg}},
 		map[string]provider.Factory{"anthropic": provideranthropic.New},
 	)
 	if err != nil {
-		t.Fatalf("build delegated provider registry: %v", err)
+		t.Fatalf("build provider registry: %v", err)
 	}
 
 	sbx, err := docker.New(docker.Config{})
@@ -694,7 +730,7 @@ func TestFullTopologyBYOCWorkerWithModelGateway(t *testing.T) {
 	}
 
 	apiKey := apitest.SetupKey(t, pool, cpSrv.URL)
-	client := anthropic.NewClient(option.WithAPIKey(apiKey), option.WithBaseURL(cpSrv.URL))
+	client := anthropic.NewClient(option.WithoutEnvironmentDefaults(), option.WithAPIKey(apiKey), option.WithBaseURL(cpSrv.URL))
 
 	env, err := client.Beta.Environments.New(ctx, anthropic.BetaEnvironmentNewParams{
 		Name: "topology-byoc-env",
@@ -709,41 +745,6 @@ func TestFullTopologyBYOCWorkerWithModelGateway(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue environment key: %v", err)
 	}
-
-	var mu sync.Mutex
-	var tracked []string
-	t.Cleanup(func() {
-		mu.Lock()
-		ids := append([]string(nil), tracked...)
-		mu.Unlock()
-		for _, id := range ids {
-			if err := sbx.Reap(context.Background(), domain.ID(id)); err != nil {
-				t.Errorf("reap session %s: %v", id, err)
-			}
-		}
-	})
-
-	loopCtx, stopLoops := context.WithCancel(context.Background())
-	brainDone := runLoop(func() error {
-		return brain.New(pool, reg, blobs, brain.Config{
-			LeaseTTL:     2 * time.Minute,
-			PollInterval: 50 * time.Millisecond,
-		}).Run(loopCtx)
-	})
-	workerDone := runLoop(func() error {
-		return worker.NewWorker(worker.NewClient(cpSrv.URL, envKey), sbx, worker.Config{
-			EnvironmentID:     env.ID,
-			WorkerID:          "topology-byoc-worker",
-			Image:             sandboxImage,
-			EmptyPollSleep:    50 * time.Millisecond,
-			HeartbeatInterval: 2 * time.Second,
-		}).Run(loopCtx)
-	})
-	t.Cleanup(func() {
-		stopLoops()
-		waitLoop(t, "brain", brainDone)
-		waitLoop(t, "worker", workerDone)
-	})
 
 	agent, err := client.Beta.Agents.New(ctx, anthropic.BetaAgentNewParams{
 		Name:  "topology-byoc-agent",
@@ -765,40 +766,72 @@ func TestFullTopologyBYOCWorkerWithModelGateway(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	mu.Lock()
-	tracked = append(tracked, sess.ID)
-	mu.Unlock()
-
-	textCh, errCh := waitIdleStream(ctx, client, sess.ID)
-	if _, err := client.Beta.Sessions.Events.Send(ctx, sess.ID, anthropic.BetaSessionEventSendParams{
-		Events: []anthropic.BetaManagedAgentsEventParamsUnion{{
-			OfUserMessage: &anthropic.BetaManagedAgentsUserMessageEventParams{
-				Type: anthropic.BetaManagedAgentsUserMessageEventParamsTypeUserMessage,
-				Content: []anthropic.BetaManagedAgentsUserMessageEventParamsContentUnion{{
-					OfText: &anthropic.BetaManagedAgentsTextBlockParam{
-						Type: anthropic.BetaManagedAgentsTextBlockTypeText,
-						Text: "Write and read proof.txt via BYOC worker.",
-					},
-				}},
-			},
-		}},
-	}); err != nil {
-		t.Fatalf("send user.message: %v", err)
+	t.Cleanup(func() {
+		if err := sbx.Reap(context.Background(), domain.ID(sess.ID)); err != nil {
+			t.Errorf("reap session %s: %v", sess.ID, err)
+		}
+	})
+	return &byocTopology{
+		ctx: ctx, pool: pool, client: client, control: cpSrv, upstream: upstream, usage: mgSt,
+		newBrain: func() *brain.Brain {
+			return brain.New(pool, reg, blobs, brain.Config{LeaseTTL: 2 * time.Minute, PollInterval: 50 * time.Millisecond})
+		},
+		sandbox: sbx, id: sess.ID, envID: env.ID, envKey: envKey,
 	}
+}
+
+func (f *byocTopology) startWorker(t *testing.T, url, id string) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(f.ctx)
+	w := worker.NewWorker(worker.NewClient(url, f.envKey), f.sandbox, worker.Config{
+		EnvironmentID:     f.envID,
+		WorkerID:          id,
+		Image:             sandboxImage,
+		EmptyPollSleep:    50 * time.Millisecond,
+		HeartbeatInterval: 2 * time.Second,
+	})
+	done := runLoop(func() error { return w.Run(ctx) })
+	stop := sync.OnceFunc(func() { cancel(); waitLoop(t, id, done) })
+	t.Cleanup(stop)
+	return stop
+}
+
+// TestFullTopologyBYOCWorkerWithModelGateway drives the full offline BYOC
+// worker topology: SDK -> controlplane -> brain (delegated claim) ->
+// modelgateway -> scripted upstream, with a real BYOC worker polling over HTTP
+// using an issued environment key and executing bash in Docker (no cloud executor).
+func TestFullTopologyBYOCWorkerWithModelGateway(t *testing.T) {
+	bashInput, err := json.Marshal(map[string]string{
+		"command": "printf 'byoc-worker-proof-ok' > /workspace/proof.txt && cat /workspace/proof.txt",
+	})
+	if err != nil {
+		t.Fatalf("marshal bash input: %v", err)
+	}
+	f := newBYOCTopology(t, delegatedRoute, []sseTurn{
+		{toolID: "toolu_topo_byoc_1", toolName: "bash", toolInput: string(bashInput), stop: "tool_use"},
+		{text: "topology-byoc-complete", stop: "end_turn"},
+	})
+	loopCtx, stopLoop := context.WithCancel(f.ctx)
+	brainDone := runLoop(func() error { return f.newBrain().Run(loopCtx) })
+	t.Cleanup(func() { stopLoop(); waitLoop(t, "brain", brainDone) })
+	f.startWorker(t, f.control.URL, "topology-byoc-worker")
+
+	textCh, errCh := waitIdleStream(f.ctx, f.client, f.id)
+	f.send(t, "Write and read proof.txt via BYOC worker.")
 
 	var finalText string
 	select {
 	case finalText = <-textCh:
 	case err := <-errCh:
 		t.Fatalf("stream error: %v", err)
-	case <-ctx.Done():
+	case <-f.ctx.Done():
 		t.Fatalf("timed out waiting for BYOC topology session to reach idle")
 	}
 	if finalText != "topology-byoc-complete" {
 		t.Fatalf("final assistant text = %q, want %q", finalText, "topology-byoc-complete")
 	}
 
-	calls := upstream.recordedCalls()
+	calls := f.upstream.recordedCalls()
 	if len(calls) != 2 {
 		t.Fatalf("upstream calls = %d, want 2", len(calls))
 	}
@@ -807,6 +840,6 @@ func TestFullTopologyBYOCWorkerWithModelGateway(t *testing.T) {
 		t.Errorf("turn 2 tool_result missing BYOC worker output; got:\n%s", toolOut)
 	}
 
-	rows := waitUsageRows(ctx, t, mgSt, sess.ID, 2)
-	assertDelegatedUsage(t, rows, sess.ID)
+	rows := waitUsageRows(f.ctx, t, f.usage, f.id, 2)
+	assertDelegatedUsage(t, rows, f.id)
 }
