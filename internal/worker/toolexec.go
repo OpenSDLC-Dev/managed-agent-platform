@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
-	sdk "github.com/anthropics/anthropic-sdk-go"
 )
 
 // ToolExecConfig is the sandbox shape a worker provisions for a session's tools.
@@ -104,7 +104,7 @@ type toolUse struct {
 // partial backstop here — a post to an archived session is refused (400), but a
 // post to a merely not-running one appends without resuming — so the complete
 // gate belongs in the caller, not in a reliance on the append being rejected.
-func RunSessionTools(ctx context.Context, client sdk.Client, provider sandbox.Provider, sessionID string, cfg ToolExecConfig) error {
+func RunSessionTools(ctx context.Context, client *platformclient.Client, provider sandbox.Provider, sessionID string, cfg ToolExecConfig) error {
 	// Called at each step below, so the caller's stall guard measures the run's
 	// silence rather than its length (#383). Nil-safe: a caller that does not
 	// watch the run passes none. Named report, not progress — the package's
@@ -290,7 +290,7 @@ func RunSessionTools(ctx context.Context, client sdk.Client, provider sandbox.Pr
 
 // Keep the normal coordinator drain rule when setup is refused. No
 // dispatch is recorded for a tool that never ran.
-func postBusyResults(ctx context.Context, client sdk.Client, sessionID string, coordinator bool, uses []toolUse, report func()) error {
+func postBusyResults(ctx context.Context, client *platformclient.Client, sessionID string, coordinator bool, uses []toolUse, report func()) error {
 	for len(uses) > 0 {
 		for _, u := range uses {
 			report()
@@ -359,10 +359,8 @@ func scanPageSize(coordinator bool) int64 {
 // re-posting a result the control plane drops as a repeat (#58) — a re-run
 // that no error reports.
 //
-// Events are parsed from each event's raw wire JSON into a minimal local shape
-// rather than the SDK's typed event union: the union tracks the live API's tip
-// and carries post-slice surface the worker has no need for, so decoding only
-// the six fields this diff needs keeps a schema drift from breaking it.
+// Only the event fields used by these scans cross the client boundary.
+// Input remains raw JSON so large tool arguments retain their exact numbers.
 //
 // Cost: the worker has no database, so it cannot ask the executor's one EXISTS
 // and there is no unanswered-only wire endpoint to ask instead. On a
@@ -400,44 +398,23 @@ func scanPageSize(coordinator bool) int64 {
 // others. On any log the current code can produce, the bound is exact and the
 // two diffs agree; a log a pre-#181 binary already stranded is the residue
 // neither reaches.
-func unansweredToolUses(ctx context.Context, client sdk.Client, sessionID string, coordinator bool, progress func()) ([]toolUse, error) {
-	iter := client.Beta.Sessions.Events.ListAutoPaging(ctx, sessionID, sdk.BetaSessionEventListParams{
-		Types: []string{
-			string(domain.EventAgentToolUse),
-			string(domain.EventAgentToolResult),
-			string(domain.EventUserToolResult),
-			string(domain.EventUserToolConfirm),
-		},
-		Order: sdk.BetaSessionEventListParamsOrderDesc,
-		Limit: sdk.Int(scanPageSize(coordinator)),
-	})
+func unansweredToolUses(ctx context.Context, client *platformclient.Client, sessionID string, coordinator bool, progress func()) ([]toolUse, error) {
+	events := client.Events(ctx, sessionID, scanPageSize(coordinator), domain.EventAgentToolUse, domain.EventAgentToolResult, domain.EventUserToolResult, domain.EventUserToolConfirm)
 	answered := map[string]bool{}
 	allowed := map[string]bool{}
 	var out []toolUse
 	var sawUse bool
 	var head string // the newest event the walk saw, its anchor for the re-check below
 scan:
-	for iter.Next() {
-		// Per event, because the walk auto-pages: a turn wide enough to span
-		// several pages would otherwise spend every one of those round trips
-		// inside a single silent step (#383).
+	for ev, err := range events {
+		if err != nil {
+			return nil, fmt.Errorf("list session events: %w", err)
+		}
 		progress()
-		var ev struct {
-			ID                  string          `json:"id"`
-			Type                string          `json:"type"`
-			Name                string          `json:"name"`
-			Input               json.RawMessage `json:"input"`
-			ToolUseID           string          `json:"tool_use_id"`
-			EvaluatedPermission string          `json:"evaluated_permission"`
-			Result              string          `json:"result"`
-		}
-		if err := json.Unmarshal([]byte(iter.Current().RawJSON()), &ev); err != nil {
-			return nil, fmt.Errorf("parse session event: %w", err)
-		}
 		if head == "" {
 			head = ev.ID
 		}
-		switch domain.EventType(ev.Type) {
+		switch ev.Type {
 		case domain.EventAgentToolUse:
 			sawUse = true
 			// A web call (web_fetch/web_search) is never this worker's: it runs
@@ -501,9 +478,6 @@ scan:
 			}
 		}
 	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("list session events: %w", err)
-	}
 	if coordinator && len(out) > 0 && head != "" {
 		var err error
 		if out, err = dropAnsweredSince(ctx, client, sessionID, head, out, progress); err != nil {
@@ -536,43 +510,25 @@ scan:
 // so a call this pass misses is started — and then cancelled by answeredWatch on
 // its next beat, or, for an answer landing after the last beat, posted and
 // dropped by the control plane as a repeat (#58).
-func dropAnsweredSince(ctx context.Context, client sdk.Client, sessionID, head string,
+func dropAnsweredSince(ctx context.Context, client *platformclient.Client, sessionID, head string,
 	uses []toolUse, progress func()) ([]toolUse, error) {
 	// The same type filter the walk used, not just the result types: the anchor
 	// is whatever event the walk saw first, and a filter that could exclude it
 	// would leave this pass with no stop condition but the start of the log —
 	// the very cost it exists to avoid.
-	iter := client.Beta.Sessions.Events.ListAutoPaging(ctx, sessionID, sdk.BetaSessionEventListParams{
-		Types: []string{
-			string(domain.EventAgentToolUse),
-			string(domain.EventAgentToolResult),
-			string(domain.EventUserToolResult),
-			string(domain.EventUserToolConfirm),
-		},
-		Order: sdk.BetaSessionEventListParamsOrderDesc,
-		Limit: sdk.Int(coordinatorScanPageSize),
-	})
 	answered := map[string]bool{}
-	for iter.Next() {
+	for ev, err := range client.Events(ctx, sessionID, coordinatorScanPageSize, domain.EventAgentToolUse, domain.EventAgentToolResult, domain.EventUserToolResult, domain.EventUserToolConfirm) {
+		if err != nil {
+			return nil, fmt.Errorf("list session events: %w", err)
+		}
 		progress()
-		var ev struct {
-			ID        string `json:"id"`
-			Type      string `json:"type"`
-			ToolUseID string `json:"tool_use_id"`
-		}
-		if err := json.Unmarshal([]byte(iter.Current().RawJSON()), &ev); err != nil {
-			return nil, fmt.Errorf("parse session event: %w", err)
-		}
 		if ev.ID == head {
 			break // everything from here down was already in the walk's own view
 		}
-		switch domain.EventType(ev.Type) {
+		switch ev.Type {
 		case domain.EventAgentToolResult, domain.EventUserToolResult:
 			answered[ev.ToolUseID] = true
 		}
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("list session events: %w", err)
 	}
 	if len(answered) == 0 {
 		return uses, nil
@@ -599,26 +555,12 @@ func dropAnsweredSince(ctx context.Context, client sdk.Client, sessionID, head s
 // on past a call that is done. Any refusal faults the pass. A control plane
 // from before #58 refuses such a post 400, so against one the pass faults
 // and the reclaim finishes the calls that remain.
-func postToolResult(ctx context.Context, client sdk.Client, sessionID string, useID domain.ID, res toolset.Result) error {
-	ev := sdk.BetaManagedAgentsEventParamsOfUserToolResult(useID.String())
-	// The convenience constructor sets only tool_use_id; the wire requires the
-	// event's type discriminator, which the union marshaler does not fill in.
-	ev.OfUserToolResult.Type = sdk.BetaManagedAgentsUserToolResultEventParamsTypeUserToolResult
-	ev.OfUserToolResult.IsError = sdk.Bool(res.IsError)
+func postToolResult(ctx context.Context, client *platformclient.Client, sessionID string, useID domain.ID, res toolset.Result) error {
 	text := res.Content
 	if text == "" {
 		text = toolset.NoOutput
 	}
-	ev.OfUserToolResult.Content = []sdk.BetaManagedAgentsUserToolResultEventParamsContentUnion{{
-		OfText: &sdk.BetaManagedAgentsTextBlockParam{
-			Text: text,
-			Type: sdk.BetaManagedAgentsTextBlockTypeText,
-		},
-	}}
-	_, err := client.Beta.Sessions.Events.Send(ctx, sessionID, sdk.BetaSessionEventSendParams{
-		Events: []sdk.BetaManagedAgentsEventParamsUnion{ev},
-	})
-	if err != nil {
+	if err := client.ToolResult(ctx, sessionID, useID, text, res.IsError); err != nil {
 		return fmt.Errorf("post tool result for %s: %w", useID, err)
 	}
 	return nil
@@ -672,7 +614,7 @@ const (
 // stall budget. The check is best-effort — a failed read is one missed beat,
 // never a cancelled call — and runs under the watch's own context, so stopping
 // the watch never waits on a read in flight.
-func answeredWatch(ctx context.Context, client sdk.Client, sessionID string, useID domain.ID, beat time.Duration) (context.Context, func() bool) {
+func answeredWatch(ctx context.Context, client *platformclient.Client, sessionID string, useID domain.ID, beat time.Duration) (context.Context, func() bool) {
 	wctx, cancel := context.WithCancel(ctx)
 	if beat <= 0 {
 		beat = answeredBeat
@@ -739,34 +681,11 @@ func answeredWatch(ctx context.Context, client sdk.Client, sessionID string, use
 // instead, up to the cap over the page, for a beat watching a call a
 // coordinator's whole-log scan handed back from far down: the deep-log case
 // alone.
-func answeredOnLog(ctx context.Context, client sdk.Client, sessionID string, useID domain.ID) (bool, error) {
-	iter := client.Beta.Sessions.Events.ListAutoPaging(ctx, sessionID, sdk.BetaSessionEventListParams{
-		Types: []string{
-			string(domain.EventAgentToolUse),
-			string(domain.EventAgentToolResult),
-			string(domain.EventUserToolResult),
-		},
-		Order: sdk.BetaSessionEventListParamsOrderDesc,
-		Limit: sdk.Int(answeredScanPageSize),
-	})
+func answeredOnLog(ctx context.Context, client *platformclient.Client, sessionID string, useID domain.ID) (bool, error) {
 	read := 0
-	for {
-		// The cap is tested before Next, never after: the auto-pager fetches the
-		// next page inside Next, so testing after it would pay for a page this
-		// walk has already decided not to read — one round trip per call, doubled.
-		if read >= answeredCheckWindow {
-			return false, nil
-		}
-		if !iter.Next() {
-			break
-		}
-		read++
-		var ev struct {
-			ID        string `json:"id"`
-			ToolUseID string `json:"tool_use_id"`
-		}
-		if err := json.Unmarshal([]byte(iter.Current().RawJSON()), &ev); err != nil {
-			return false, fmt.Errorf("parse session event: %w", err)
+	for ev, err := range client.Events(ctx, sessionID, answeredScanPageSize, domain.EventAgentToolUse, domain.EventAgentToolResult, domain.EventUserToolResult) {
+		if err != nil {
+			return false, fmt.Errorf("list session events: %w", err)
 		}
 		// The call itself: a tool_use event carries no tool_use_id, so this and
 		// the answer below can never be the same event.
@@ -776,9 +695,11 @@ func answeredOnLog(ctx context.Context, client sdk.Client, sessionID string, use
 		if ev.ToolUseID == useID.String() {
 			return true, nil
 		}
-	}
-	if err := iter.Err(); err != nil {
-		return false, fmt.Errorf("list session events: %w", err)
+		read++
+		// Break before the iterator can fetch an unnecessary next page.
+		if read >= answeredCheckWindow {
+			return false, nil
+		}
 	}
 	return false, nil
 }

@@ -102,6 +102,12 @@ func TestRedactorString(t *testing.T) {
 			want: `Post "http://[redacted]@gw.internal/v1/chat/completions": dial refused`,
 		},
 		{
+			name: "escaped token in userinfo with an empty password",
+			cfg:  provider.Config{BaseURL: "https://token%40example:@gw.internal"},
+			in:   `Post "https://token%40example:@gw.internal/v1/messages": rejected token@example`,
+			want: `Post "https://[redacted]:@gw.internal/v1/messages": rejected [redacted]`,
+		},
+		{
 			name: "credential in a base_url query parameter",
 			cfg:  provider.Config{BaseURL: "https://gw.internal?api_key=query-secret&pool=alpha"},
 			in:   `Get "https://gw.internal?api_key=query-secret&pool=alpha": dial refused`,

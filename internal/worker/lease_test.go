@@ -19,9 +19,8 @@ import (
 	"time"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/queue"
-	sdk "github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -120,16 +119,10 @@ func (h *harness) newWorker(cfg Config) (*Worker, <-chan string) {
 	return w, done
 }
 
-// noRetryClient is the harness's worker client with the SDK's own retries off,
-// so each answer a test stages reaches the worker's loop as it is rather than
-// being absorbed by a retry. opts ride on top (a test's middleware, say).
-func (h *harness) noRetryClient(opts ...option.RequestOption) sdk.Client {
-	return sdk.NewClient(append([]option.RequestOption{
-		option.WithoutEnvironmentDefaults(),
-		option.WithBaseURL(h.serverURL),
-		option.WithAuthToken(h.key),
-		option.WithMaxRetries(0),
-	}, opts...)...)
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 // runWorker runs w.Run in the background, returning a cancel func and a channel
@@ -226,23 +219,18 @@ func TestWorkerForceStopAcceptsTheWorkObject(t *testing.T) {
 			}
 			var mu sync.Mutex
 			var bodies []*drainProbe
-			h.client = sdk.NewClient(
-				option.WithoutEnvironmentDefaults(),
-				option.WithBaseURL(h.serverURL),
-				option.WithAuthToken(h.key),
-				option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-					res, err := next(req)
-					if err == nil && strings.HasSuffix(req.URL.Path, "/stop") && res.StatusCode == http.StatusOK &&
-						strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") {
-						p := &drainProbe{ReadCloser: res.Body}
-						res.Body = p
-						mu.Lock()
-						bodies = append(bodies, p)
-						mu.Unlock()
-					}
-					return res, err
-				}),
-			)
+			h.client = platformclient.New(h.serverURL, h.key, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				res, err := http.DefaultTransport.RoundTrip(req)
+				if err == nil && strings.HasSuffix(req.URL.Path, "/stop") && res.StatusCode == http.StatusOK &&
+					strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") {
+					p := &drainProbe{ReadCloser: res.Body}
+					res.Body = p
+					mu.Lock()
+					bodies = append(bodies, p)
+					mu.Unlock()
+				}
+				return res, err
+			}))
 
 			warnings := captureWarnings(t)
 
@@ -296,12 +284,9 @@ func (p *drainProbe) Close() error {
 
 // TestWorkerForceStopAcceptsNoContent pins the worker against an older
 // control plane, which answered a successful Stop with a bodiless 204 and no
-// Content-Type (#27, reversed by #804). The generated SDK method is typed
-// *BetaSelfHostedWork, so without the response-body bypass the strict Go
-// decoder fails a call that in fact succeeded — the item still reaches stopped,
-// and the only visible damage is the worker crying wolf on every clean finish.
-// Asserting the state alone therefore cannot catch a missing bypass; this
-// asserts the absence of the false warning. The real control plane runs the
+// Content-Type (#27, reversed by #804). The item can still reach stopped
+// even if the worker reports a false warning, so check both outcomes.
+// The real control plane runs the
 // stop and olderServer answers it as the old one did, so the item's state is
 // the real transition's.
 func TestWorkerForceStopAcceptsNoContent(t *testing.T) {
@@ -325,7 +310,7 @@ func TestWorkerForceStopAcceptsNoContent(t *testing.T) {
 		t.Fatal("no stop was answered 204; the test proves nothing")
 	}
 	if out := warnings(); strings.Contains(out, "force-stop failed") {
-		t.Errorf("a successful 204 stop logged a failure; the SDK decoder bypass is missing:\n%s", out)
+		t.Errorf("a successful 204 stop logged a failure:\n%s", out)
 	}
 }
 
@@ -339,8 +324,7 @@ func TestWorkerForceStopAcceptsNoContent(t *testing.T) {
 // stopped. That is the case staged here. The control plane force-stops the
 // item while the worker runs it, the worker's next heartbeat learns of it and
 // winds the run down, and the stop the worker then sends is the repeat that
-// olderServer refuses. The SDK retries a 409 twice with backoff, as it would
-// against a real older server, so this test takes about a second and a half.
+// olderServer refuses. The worker should send that stop only once.
 func TestWorkerForceStopIgnoresAnOlderServersConflict(t *testing.T) {
 	older, _, conflicts := olderServer()
 	sb := &fakeSandbox{entered: make(chan struct{}, 1), gate: make(chan struct{})}
@@ -367,8 +351,8 @@ func TestWorkerForceStopIgnoresAnOlderServersConflict(t *testing.T) {
 	close(sb.gate) // release, though the tool already returned via cancellation
 	waitExit(t, cancel, errc)
 
-	if conflicts.Load() == 0 {
-		t.Fatal("no stop was answered 409; the test proves nothing")
+	if got := conflicts.Load(); got != 1 {
+		t.Fatalf("got %d stops answered 409, want exactly one", got)
 	}
 	if out := warnings(); strings.Contains(out, "force-stop failed") {
 		t.Errorf("an older server's 409 stop logged a failure; forceStop no longer ignores it:\n%s", out)
@@ -422,104 +406,6 @@ func olderServer() (wrap func(http.Handler) http.Handler, noContent, conflicts *
 		})
 	}
 	return wrap, noContent, conflicts
-}
-
-// TestSDKTypedStopDecodesTheWorkObject drives the generated Stop with no
-// bypass at all, as a caller of the typed SDK method would: the 200 decodes
-// into the BetaSelfHostedWork it is typed as, and a repeat stop of the stopped
-// item is the same object again rather than an error (#804).
-func TestSDKTypedStopDecodesTheWorkObject(t *testing.T) {
-	h := newHarness(t, &fakeSandbox{})
-	h.enqueueWork(t)
-	ctx := context.Background()
-	id := h.workID(t)
-	params := sdk.BetaEnvironmentWorkStopParams{
-		EnvironmentID:                 h.envID.String(),
-		BetaSelfHostedWorkStopRequest: sdk.BetaSelfHostedWorkStopRequestParam{Force: sdk.Bool(true)},
-	}
-
-	first, err := h.client.Beta.Environments.Work.Stop(ctx, id, params)
-	if err != nil {
-		t.Fatalf("typed stop: %v", err)
-	}
-	if first.ID != id || first.State != sdk.BetaSelfHostedWorkStateStopped || first.StoppedAt == "" ||
-		first.Data.ID != h.sid.String() {
-		t.Errorf("typed stop = %+v, want work %s stopped with stopped_at, for session %s", first, id, h.sid)
-	}
-	// The typed struct has no actor field, so the decoder files the recorded
-	// null with the keys it does not model (#680).
-	if f, ok := first.JSON.ExtraFields["actor"]; !ok || f.Raw() != "null" {
-		t.Errorf("typed stop ExtraFields[actor] = %q (present %v), want the recorded null", f.Raw(), ok)
-	}
-	again, err := h.client.Beta.Environments.Work.Stop(ctx, id, sdk.BetaEnvironmentWorkStopParams{EnvironmentID: h.envID.String()})
-	if err != nil {
-		t.Fatalf("typed repeat stop: %v", err)
-	}
-	if again.State != first.State || again.StoppedAt != first.StoppedAt || again.StopRequestedAt != first.StopRequestedAt {
-		t.Errorf("typed repeat stop = %+v, want the unchanged %+v", again, first)
-	}
-}
-
-// TestSDKTypedHeartbeatDecodesAStoppingClaim drives the generated Heartbeat
-// with no bypass, as the reference worker's heartbeat loop does, for a claim
-// on work a graceful stop reached first. This control plane's answer decodes
-// into BetaSelfHostedWorkHeartbeatResponse as the recorded one does (2026-09-19
-// custom-mixed-tools #44, served verbatim here by a stub): state stopping, the
-// lease not extended, and last_heartbeat present as the empty string. The SDK
-// types that field a string, so a null would decode to the same "" — only the
-// raw field tells them apart. ttl_seconds is the one field that differs: the
-// recording's 120 against the TTL this platform echoes, a difference
-// docs/DIVERGENCES.md registers.
-func TestSDKTypedHeartbeatDecodesAStoppingClaim(t *testing.T) {
-	const recorded = `{"type":"work_heartbeat","lease_extended":false,"state":"stopping","last_heartbeat":"","ttl_seconds":120}`
-	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, recorded)
-	}))
-	t.Cleanup(stub.Close)
-
-	h := newHarness(t, &fakeSandbox{})
-	h.enqueueWork(t)
-	ctx := context.Background()
-	q := queue.New(h.pool)
-	w, err := q.Poll(ctx, h.envID, time.Minute)
-	if err != nil || w == nil {
-		t.Fatalf("poll: %+v %v", w, err)
-	}
-	if _, err := q.Ack(ctx, h.envID, w.ID); err != nil {
-		t.Fatal(err)
-	}
-	id := w.ID.String()
-	stopped, err := h.client.Beta.Environments.Work.Stop(ctx, id, sdk.BetaEnvironmentWorkStopParams{EnvironmentID: h.envID.String()})
-	if err != nil || stopped.State != sdk.BetaSelfHostedWorkStateStopping {
-		t.Fatalf("typed graceful stop of starting work = %+v %v, want stopping", stopped, err)
-	}
-
-	params := sdk.BetaEnvironmentWorkHeartbeatParams{
-		EnvironmentID:         h.envID.String(),
-		ExpectedLastHeartbeat: sdk.String(noHeartbeat),
-	}
-	ours, err := h.client.Beta.Environments.Work.Heartbeat(ctx, id, params)
-	if err != nil {
-		t.Fatalf("typed claim on never-claimed stopping work: %v", err)
-	}
-	recording := NewClient(stub.URL, "ek-stub")
-	theirs, err := recording.Beta.Environments.Work.Heartbeat(ctx, id, params)
-	if err != nil {
-		t.Fatalf("typed decode of the recorded answer: %v", err)
-	}
-	for _, got := range []struct {
-		name string
-		resp *sdk.BetaSelfHostedWorkHeartbeatResponse
-		ttl  int64
-	}{{"this control plane's", ours, 30}, {"the recorded", theirs, 120}} {
-		r := got.resp
-		if r.State != sdk.BetaSelfHostedWorkHeartbeatResponseStateStopping || r.LeaseExtended ||
-			r.LastHeartbeat != "" || r.JSON.LastHeartbeat.Raw() != `""` || r.TTLSeconds != got.ttl {
-			t.Errorf("%s claim decodes to %+v (last_heartbeat raw %q), want stopping, not extended, last_heartbeat \"\", ttl %d",
-				got.name, r, r.JSON.LastHeartbeat.Raw(), got.ttl)
-		}
-	}
 }
 
 // captureWarnings routes WARN-and-above logging into a buffer for one test and
@@ -731,8 +617,7 @@ func TestWorkerAckFailureLeavesItemQueued(t *testing.T) {
 	h.suspend(t, writeUse("out.txt", "hi"))
 	h.enqueueWork(t)
 
-	// SDK retries disabled so the 503 surfaces to pollAck directly, not absorbed.
-	w := NewWorker(h.noRetryClient(), h.prov, Config{EnvironmentID: h.envID.String(), EmptyPollSleep: 5 * time.Millisecond})
+	w := NewWorker(h.client, h.prov, Config{EnvironmentID: h.envID.String(), EmptyPollSleep: 5 * time.Millisecond})
 	cancel, errc := runWorker(w)
 
 	// Wait until the worker has polled and attempted (and failed) the ack.
@@ -905,14 +790,7 @@ func TestStaleWorkerStopCannotStrandTheReplacement(t *testing.T) {
 	waitForState(t, h, "active")
 
 	// The stale worker revives and force-stops under its old identity.
-	var raw *http.Response
-	_, err = h.client.Beta.Environments.Work.Stop(ctx, stale.ID.String(), sdk.BetaEnvironmentWorkStopParams{
-		EnvironmentID:                 h.envID.String(),
-		BetaSelfHostedWorkStopRequest: sdk.BetaSelfHostedWorkStopRequestParam{Force: sdk.Bool(true)},
-	}, option.WithResponseBodyInto(&raw))
-	if raw != nil && raw.Body != nil {
-		_ = raw.Body.Close()
-	}
+	err = h.client.Stop(ctx, h.envID.String(), stale.ID.String())
 	if !isStatus(err, 404) {
 		t.Fatalf("stale force-stop = %v, want a 404 (its identity is gone)", err)
 	}
@@ -1325,9 +1203,9 @@ func waitForHeldTool(t *testing.T, sb *fakeSandbox) {
 	}
 }
 
-// heldRun stages one tool on a harness behind wrap and starts a worker on it,
-// its client retrying nothing so each answer a test stages reaches the
-// heartbeat as it is. It returns once the claim has reached the control plane
+// heldRun stages one tool on a harness behind wrap and starts a worker on it.
+// The client passes each heartbeat response directly to the lease loop.
+// It returns once the claim has reached the control plane
 // and the tool is entered and held, so the run ends only as the caller then
 // provokes: by arming an override, say, or by releasing the tool. The caller
 // waits for the item with waitDone.
@@ -1337,7 +1215,6 @@ func heldRun(t *testing.T, wrap func(http.Handler) http.Handler) (h *harness, sb
 	h = newHarnessWrapped(t, sb, wrap)
 	h.suspend(t, writeUse("out.txt", "hi"))
 	h.enqueueWork(t)
-	h.client = h.noRetryClient()
 	var w *Worker
 	w, done = h.newWorker(Config{})
 	cancel, errc = runWorker(w)
@@ -1589,20 +1466,17 @@ func TestWorkerRejectedBeatOnAReissuedIDLeavesTheReplacementAlone(t *testing.T) 
 // TestWorkerLeaseLostAsTheRunFinishesIsNotStopped: a 412 read as the run
 // finishes still counts as a lost lease, so the completed item is not stopped.
 // The reference checks a beat's 412 before its context for this race (checked
-// against anthropic-sdk-go v1.70.1 — worker.go runHeartbeat). It is made
-// certain at the one point it can happen: the SDK hands a status back only if
-// the caller's context was live when the response arrived, so the claim is
-// answered 412 at once, but its body is held until the run's finish cancels
-// the beat.
+// against anthropic-sdk-go v1.70.1 — worker.go runHeartbeat). The server returns
+// a 412 immediately, then holds its body until the run cancels the beat.
 func TestWorkerLeaseLostAsTheRunFinishesIsNotStopped(t *testing.T) {
 	o := &beatOverride{} // never armed: it only counts the stops
 	h := newHarnessWrapped(t, &fakeSandbox{}, o.wrap)
 	h.suspend(t, writeUse("out.txt", "hi"))
 	h.enqueueWork(t)
 	released := make(chan error, 1)
-	h.client = h.noRetryClient(option.WithMiddleware(func(r *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	h.client = platformclient.New(h.serverURL, h.key, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if !strings.HasSuffix(r.URL.Path, "/heartbeat") {
-			return next(r)
+			return http.DefaultTransport.RoundTrip(r)
 		}
 		return &http.Response{
 			StatusCode: http.StatusPreconditionFailed,
@@ -1681,7 +1555,6 @@ func TestWorkerBacksOffAfterItemsRefusedFromTheirClaim(t *testing.T) {
 			// safely try again, even after a heartbeat was accepted.
 			h.suspend(t, `{"name":"bash","input":{"command":"true"}}`)
 			h.enqueueWork(t)
-			h.client = h.noRetryClient()
 			w, done := h.newWorker(Config{})
 			cancel, errc := runWorker(w)
 			defer cancel()
@@ -1865,9 +1738,9 @@ func TestWorkerBadKeyPollIsFatal(t *testing.T) {
 
 // TestErrorClassification pins the wire-status policy the loop branches on.
 func TestErrorClassification(t *testing.T) {
-	auth := &sdk.Error{StatusCode: 401}
-	perm := &sdk.Error{StatusCode: 403}
-	conflict := &sdk.Error{StatusCode: 409}
+	auth := &platformclient.Error{StatusCode: 401}
+	perm := &platformclient.Error{StatusCode: 403}
+	conflict := &platformclient.Error{StatusCode: 409}
 
 	if !isAuthError(auth) || !isAuthError(perm) {
 		t.Error("401/403 should be auth errors (fatal poll)")
@@ -1878,12 +1751,12 @@ func TestErrorClassification(t *testing.T) {
 	// The reference's fatal set (checked against anthropic-sdk-go v1.70.1 —
 	// poller.go isFatal4xx): every 4xx but 408, 409 and 429.
 	for _, code := range []int{400, 401, 403, 404, 412, 422} {
-		if !isFatalHeartbeat(&sdk.Error{StatusCode: code}) {
+		if !isFatalHeartbeat(&platformclient.Error{StatusCode: code}) {
 			t.Errorf("%d should be a fatal heartbeat error", code)
 		}
 	}
 	for _, code := range []int{408, 409, 429, 500, 503} {
-		if isFatalHeartbeat(&sdk.Error{StatusCode: code}) {
+		if isFatalHeartbeat(&platformclient.Error{StatusCode: code}) {
 			t.Errorf("%d is transient, not a fatal heartbeat error", code)
 		}
 	}
@@ -1994,9 +1867,8 @@ func TestLeaseLapsed(t *testing.T) {
 // lease, and still finishes the item. The status is 409, the one #813 moved out
 // of the fatal set into the transient one, as the reference has it (checked
 // against anthropic-sdk-go v1.70.1 — poller.go isFatal4xx); TestErrorClassification
-// pins the rest of that set. heldRun's client retries nothing, so each failure
-// reaches the worker's own retry loop rather than being absorbed by the SDK,
-// and the tool is held open until the lease is claimed so completion is owned.
+// pins the rest of that set. Each failure reaches the worker's retry loop.
+// The tool is held open until the lease is claimed so completion is owned.
 func TestWorkerTransientHeartbeatRecovers(t *testing.T) {
 	o := &beatOverride{first: 2, beatStatus: http.StatusConflict}
 	// A 409 read as fatal cancels the run before its tool or its claim, and

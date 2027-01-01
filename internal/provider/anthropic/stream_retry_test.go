@@ -15,6 +15,65 @@ import (
 
 const nightlyStreamError = `{"type":"error","error":{"type":"api_error","message":"Internal server error. Please retry your request. (500)"}}`
 
+// Only Messages events carry model output. Gateway diagnostics can contain
+// copies of real payloads, and keepalives need not even be JSON.
+func TestGatewayStreamEvents(t *testing.T) {
+	const tool = `{"type":"content_block_start","index":9,"content_block":{"type":"tool_use","id":"toolu_extra","name":"test_tool","input":{}}}`
+	const stop = `{"type":"content_block_stop","index":9}`
+	for _, tc := range []struct {
+		name    string
+		prefix  string
+		retry   bool
+		wantErr bool
+	}{
+		{name: "diagnostic", prefix: "event: gateway_diagnostic\ndata: " + tool + "\n\nevent: gateway_diagnostic\ndata: " + stop + "\n\n"},
+		{name: "keepalive", prefix: "event: keepalive\ndata: ok\n\n"},
+		{name: "opening error", prefix: "event: gateway_metadata\ndata: {\"type\":\"gateway_metadata\"}\n\n", retry: true},
+		{name: "empty tool delta", prefix: "event: content_block_start\ndata: " + tool + "\n\nevent: content_block_delta\ndata: \n\nevent: content_block_stop\ndata: " + stop + "\n\n", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Retry-After-Ms", "1")
+				writeAnthropicFrame(w, endTurn[0])
+				if calls.Add(1) == 1 {
+					io.WriteString(w, tc.prefix)
+					if tc.retry {
+						writeAnthropicFrame(w, nightlyStreamError)
+						return
+					}
+				}
+				for _, frame := range endTurn[1:] {
+					writeAnthropicFrame(w, frame)
+				}
+			}))
+			defer srv.Close()
+			s, err := newAnthropicProvider(t, srv, 0).Generate(t.Context(), provider.Request{
+				Messages: []provider.Message{{Role: "user", Content: []byte(`"hello"`)}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			var done bool
+			for s.Next() {
+				if s.Chunk().ToolUse != nil {
+					t.Error("unexpected tool call from an unknown or malformed event")
+				}
+				done = done || s.Chunk().Kind == provider.KindDone
+			}
+			wantCalls := int32(1)
+			if tc.retry {
+				wantCalls++
+			}
+			if calls.Load() != wantCalls || done == tc.wantErr || (s.Err() != nil) != tc.wantErr {
+				t.Errorf("requests=%d done=%t err=%v", calls.Load(), done, s.Err())
+			}
+		})
+	}
+}
+
 func TestOpeningStreamError(t *testing.T) {
 	const transient = nightlyStreamError
 	const overloaded = `{"type":"error","error":{"type":"overloaded_error","message":"try again later"}}`

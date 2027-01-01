@@ -712,6 +712,64 @@ func TestASyncLandsOnlyADirectoryWithNoMarkerAtAll(t *testing.T) {
 	}
 }
 
+// Only a complete refusal can retire local bytes or mark them permanently
+// refused. Even a complete JSON object is uncertain if the HTTP body broke.
+func TestMemoryIncompleteRefusalKeepsLocalEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   int
+		body   string
+		length string
+	}{
+		{"archive", 400, `{"error":{"message":"cannot modify archi`, "128"},
+		{"conflict", 409, `{"error":{"message":"path occupied"}}`, "128"},
+		{"invalid", 400, `{"error":{}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			var available atomic.Bool
+			sb := &fakeSandbox{}
+			h := newHarnessWrapped(t, sb, func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/memories") {
+						attempts.Add(1)
+						if available.Load() {
+							next.ServeHTTP(w, r)
+							return
+						}
+						if tc.length != "" {
+							w.Header().Set("Content-Length", tc.length)
+						}
+						w.WriteHeader(tc.code)
+						io.WriteString(w, tc.body)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			})
+			h.seedMemoryStore(t, memStoreID, "Notes")
+			h.refMemory(t, [3]string{memStoreID, memMount, "read_write"})
+			token := h.sessionsToken(t)
+			h.runWith(t, token)
+			const path = "/draft.md"
+			sb.files[memMount+path] = "only copy"
+			// Keep the failure active through the pre-tool and final sync
+			// as well as the shutdown flush. Each re-reads the remote heads.
+			h.runWith(t, token)
+			baseline := h.baseline(t, memStoreID)
+			before := attempts.Load()
+			if before == 0 || sb.files[memMount+path] != "only copy" || baseline.Refused[path] != "" || baseline.Synced[path] != "" {
+				t.Errorf("uncertain write lost its pending edit: attempts=%d file=%q baseline=%+v", attempts.Load(), sb.files[memMount+path], baseline)
+			}
+			available.Store(true)
+			h.runWith(t, token)
+			if got, ok := h.memoryContent(t, memStoreID, path); !ok || got != "only copy" || attempts.Load() != before+1 {
+				t.Errorf("next sync: attempts=%d content=%q present=%t", attempts.Load(), got, ok)
+			}
+		})
+	}
+}
+
 // TestMemoryStoreRefusalsOverTheWire: the occupancy 409 on a create removes
 // the file the store's memory is in the way of; the 2,000 cap's 400 is the
 // store's state, refused but not remembered (so a retry lands once room is

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,13 +15,11 @@ import (
 	"strings"
 	"time"
 
-	sdk "github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/memsync"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/toolset"
 )
@@ -49,16 +46,7 @@ import (
 // no token either, and reclaiming it would loop.
 var ErrSessionMemoryNoToken = errors.New("the work item carried no sessions token, so the session's memory stores cannot be mounted")
 
-// memoryRef is the memory_store arm of a session's resources[] as the worker
-// reads it — the executor's shape: the store, the access the attachment
-// asked for, and the mount the API derived from the store's name. The other
-// element types decode to a Type mismatch and are filtered out.
-type memoryRef struct {
-	Type          string `json:"type"`
-	MemoryStoreID string `json:"memory_store_id"`
-	Access        string `json:"access"`
-	MountPath     string `json:"mount_path"`
-}
+type memoryRef = platformclient.Resource
 
 const (
 	// memorySyncDir holds one baseline file per store (toolset.MemorySyncDir)
@@ -80,16 +68,10 @@ func baselinePath(storeID string) string { return path.Join(memorySyncDir, store
 // memoryRefs reads the session's memory_store elements over the wire — the
 // one read the run's memory needs, made before the sandbox is provisioned so
 // an item that cannot mount its stores fails before it costs a container.
-func memoryRefs(ctx context.Context, client sdk.Client, sessionID string) ([]memoryRef, error) {
-	sess, err := client.Beta.Sessions.Get(ctx, sessionID, sdk.BetaSessionGetParams{})
+func memoryRefs(ctx context.Context, client *platformclient.Client, sessionID string) ([]memoryRef, error) {
+	snapshot, err := client.Session(ctx, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("read session for memory: %w", err)
-	}
-	var snapshot struct {
-		Resources []memoryRef `json:"resources"`
-	}
-	if err := json.Unmarshal([]byte(sess.RawJSON()), &snapshot); err != nil {
-		return nil, fmt.Errorf("parse session for memory: %w", err)
 	}
 	return memoryMounts(snapshot.Resources), nil
 }
@@ -114,8 +96,7 @@ func memoryMounts(refs []memoryRef) []memoryRef {
 // environment key (refused on those routes, decision 15). Nil-safe: a session
 // without stores has nothing to land or sync.
 type memoryStores struct {
-	client    sdk.Client
-	opts      []option.RequestOption
+	client    platformclient.MemoryClient
 	sessionID string
 	sb        sandbox.Sandbox
 	mounts    []memoryRef
@@ -130,11 +111,11 @@ type memoryStores struct {
 	unanswered map[string]bool
 }
 
-func newMemoryStores(client sdk.Client, token, sessionID string, sb sandbox.Sandbox, mounts []memoryRef) *memoryStores {
+func newMemoryStores(client *platformclient.Client, token, sessionID string, sb sandbox.Sandbox, mounts []memoryRef) *memoryStores {
 	if len(mounts) == 0 {
 		return nil
 	}
-	return &memoryStores{client: client, opts: sessionsTokenOptions(token), sessionID: sessionID, sb: sb, mounts: mounts}
+	return &memoryStores{client: client.Memories(token), sessionID: sessionID, sb: sb, mounts: mounts}
 }
 
 // roots hands the tool runner what the executor hands its own: every mount,
@@ -169,16 +150,17 @@ func (m *memoryStores) roots() (all, readOnly []string) {
 // progress is reported once per row listed, before any row is skipped: a
 // skipped row still cost its page, and a store of them — up to 2,000,
 // a hundred sequential full-view pages — must not read as a stall.
-func (m *memoryStores) listMemories(ctx context.Context, storeID string, view sdk.BetaManagedAgentsMemoryView, progress func(), f func(sdk.BetaManagedAgentsMemory)) error {
-	limit := int64(memoryListPageSize)
-	if view == sdk.BetaManagedAgentsMemoryViewFull {
+func (m *memoryStores) listMemories(ctx context.Context, storeID string, view string, progress func(), f func(platformclient.Memory)) error {
+	limit := memoryListPageSize
+	if view == "full" {
 		limit = memoryFullListPageSize
 	}
-	pager := m.client.Beta.MemoryStores.Memories.ListAutoPaging(ctx, storeID,
-		sdk.BetaMemoryStoreMemoryListParams{View: view, Limit: param.NewOpt(limit)}, m.opts...)
-	for pager.Next() {
+	for item, err := range m.client.List(ctx, storeID, view, limit) {
+		if err != nil {
+			return err
+		}
 		progress()
-		item := pager.Current()
+
 		if item.Type != "memory" {
 			continue
 		}
@@ -186,9 +168,9 @@ func (m *memoryStores) listMemories(ctx context.Context, storeID string, view sd
 			memsync.WarnShadowedMemory(ctx, m.sessionID, storeID, item.Path)
 			continue
 		}
-		f(item.AsMemory())
+		f(item)
 	}
-	return pager.Err()
+	return nil
 }
 
 // materialize writes each attached store into the sandbox at its mount before
@@ -334,11 +316,11 @@ func (m *memoryStores) materializeStore(ctx context.Context, ref memoryRef, prog
 	// and the store agree on every one of them.
 	var writes []sandbox.FileWrite
 	baseline := memsync.Baseline{Synced: map[string]string{}}
-	err = m.listMemories(ctx, ref.MemoryStoreID, sdk.BetaManagedAgentsMemoryViewFull, progress, func(mem sdk.BetaManagedAgentsMemory) {
+	err = m.listMemories(ctx, ref.MemoryStoreID, "full", progress, func(mem platformclient.Memory) {
 		writes = append(writes, sandbox.FileWrite{Path: ref.MountPath + mem.Path, Data: []byte(mem.Content), Mode: memoryFileMode})
-		baseline.Synced[mem.Path] = mem.ContentSha256
+		baseline.Synced[mem.Path] = mem.ContentSHA256
 	})
-	if isStatus(err, 404) {
+	if confirmedMemoryError(err, 404) {
 		// The store is gone, or this session no longer attaches it: the
 		// miss the brain's block hedges. The claim's marker and baseline are
 		// withdrawn (the directory it made stays, empty); a withdrawal that
@@ -546,8 +528,8 @@ func (m *memoryStores) flushStore(ctx context.Context, st *storeSync, progress f
 		return
 	}
 	remote := map[string]memsync.Head{}
-	if err := m.listMemories(ctx, id, sdk.BetaManagedAgentsMemoryViewBasic, progress, func(mem sdk.BetaManagedAgentsMemory) {
-		remote[mem.Path] = memsync.Head{ID: mem.ID, SHA: mem.ContentSha256}
+	if err := m.listMemories(ctx, id, "basic", progress, func(mem platformclient.Memory) {
+		remote[mem.Path] = memsync.Head{ID: mem.ID, SHA: mem.ContentSHA256}
 	}); err != nil {
 		slog.WarnContext(ctx, "memory not flushed: the store's heads could not be listed",
 			"session_id", m.sessionID, "memory_store_id", id, "err", err)
@@ -727,10 +709,10 @@ func sha256hex(data []byte) string {
 func (m *memoryStores) settleStore(ctx context.Context, st *storeSync, progress func()) (bool, error) {
 	id := st.ref.MemoryStoreID
 	remote := map[string]memsync.Head{}
-	err := m.listMemories(ctx, id, sdk.BetaManagedAgentsMemoryViewBasic, progress, func(mem sdk.BetaManagedAgentsMemory) {
-		remote[mem.Path] = memsync.Head{ID: mem.ID, SHA: mem.ContentSha256}
+	err := m.listMemories(ctx, id, "basic", progress, func(mem platformclient.Memory) {
+		remote[mem.Path] = memsync.Head{ID: mem.ID, SHA: mem.ContentSHA256}
 	})
-	if isStatus(err, 404) {
+	if confirmedMemoryError(err, 404) {
 		slog.InfoContext(ctx, "memory store not synced: the store no longer exists",
 			"session_id", m.sessionID, "memory_store_id", id)
 		return false, nil
@@ -779,9 +761,8 @@ func (m *memoryStores) settleStore(ctx context.Context, st *storeSync, progress 
 		target := st.ref.MountPath + act.Path
 		switch act.Kind {
 		case memsync.Pull:
-			mem, err := m.client.Beta.MemoryStores.Memories.Get(ctx, act.ID,
-				sdk.BetaMemoryStoreMemoryGetParams{MemoryStoreID: id, View: sdk.BetaManagedAgentsMemoryViewFull}, m.opts...)
-			if isStatus(err, 404) {
+			mem, err := m.client.Get(ctx, id, act.ID)
+			if confirmedMemoryError(err, 404) {
 				// Deleted since the listing. The baseline entry, if any, is
 				// kept, so the next sync reads the deletion as the store's
 				// rather than the file as new.
@@ -796,7 +777,7 @@ func (m *memoryStores) settleStore(ctx context.Context, st *storeSync, progress 
 			// The digest recorded is the body fetched, which may be newer
 			// than the head listed; the next sync then judges from it.
 			st.writes = append(st.writes, sandbox.FileWrite{Path: target, Data: []byte(mem.Content), Mode: memoryFileMode})
-			st.next.Synced[act.Path] = mem.ContentSha256
+			st.next.Synced[act.Path] = mem.ContentSHA256
 			st.counts.pulled++
 			if act.Conflict {
 				st.counts.conflict++
@@ -815,20 +796,19 @@ func (m *memoryStores) settleStore(ctx context.Context, st *storeSync, progress 
 				st.counts.withheld++
 				continue
 			}
-			_, err := m.client.Beta.MemoryStores.Memories.Delete(ctx, act.ID,
-				sdk.BetaMemoryStoreMemoryDeleteParams{MemoryStoreID: id, ExpectedContentSha256: param.NewOpt(act.BaselineSHA)}, m.opts...)
+			err := m.client.Delete(ctx, id, act.ID, act.BaselineSHA)
 			switch {
 			case err == nil:
 				st.counts.deleted++
-			case isStatus(err, 404):
+			case confirmedMemoryError(err, 404):
 				// Already gone remotely too: nothing to do, and the
 				// baseline entry drops.
-			case isStatus(err, 409):
+			case confirmedMemoryError(err, 409):
 				// The store moved on: the baseline is kept, so the next
 				// sync sees the change and pulls — the reference's answer.
 				st.next.Synced[act.Path] = act.BaselineSHA
 				st.counts.conflict++
-			case isStatus(err, 400) && refusalKind(err) == refusalArchived:
+			case confirmedMemoryError(err, 400) && refusalKind(err) == refusalArchived:
 				st.archived = true
 				st.next.Synced[act.Path] = act.BaselineSHA
 				st.counts.withheld++
@@ -923,39 +903,35 @@ const (
 // 409 is the occupancy rule or a lost precondition, a 400 a refusal whose
 // kind refusalKind reads.
 func (m *memoryStores) push(ctx context.Context, storeID string, act memsync.Action, data []byte) (string, error) {
-	content := param.NewOpt(string(data))
-	create := func() error {
-		_, err := m.client.Beta.MemoryStores.Memories.New(ctx, storeID,
-			sdk.BetaMemoryStoreMemoryNewParams{Path: act.Path, Content: content}, m.opts...)
-		return err
-	}
+	content := string(data)
+	create := func() error { return m.client.Create(ctx, storeID, act.Path, content) }
 	var err error
 	if act.ID == "" {
 		err = create()
 	} else {
-		_, err = m.client.Beta.MemoryStores.Memories.Update(ctx, act.ID,
-			sdk.BetaMemoryStoreMemoryUpdateParams{
-				MemoryStoreID: storeID,
-				Content:       content,
-				Precondition: sdk.BetaManagedAgentsPreconditionParam{
-					Type:          sdk.BetaManagedAgentsPreconditionTypeContentSha256,
-					ContentSha256: param.NewOpt(act.BaselineSHA),
-				},
-			}, m.opts...)
-		if isStatus(err, 404) {
+		err = m.client.Update(ctx, storeID, act.ID, content, act.BaselineSHA)
+		if confirmedMemoryError(err, 404) {
 			err = create()
 		}
 	}
 	switch {
 	case err == nil:
 		return pushOK, nil
-	case isStatus(err, 409):
+	case confirmedMemoryError(err, 409):
 		return pushConflict, nil
-	case isStatus(err, 400), isStatus(err, 413):
+	case confirmedMemoryError(err, 400), confirmedMemoryError(err, 413):
 		return refusalKind(err), nil
 	default:
 		return "", err
 	}
+}
+
+// A 400 can suppress later uploads, a 404 can trigger a create, and a
+// 409 can remove the only local copy. Keep the old baseline unless the
+// control plane returned a complete error explaining that status.
+func confirmedMemoryError(err error, code int) bool {
+	var status *platformclient.Error
+	return errors.As(err, &status) && status.StatusCode == code && strings.TrimSpace(status.Message) != ""
 }
 
 const refusalArchived = pushArchived
@@ -976,21 +952,15 @@ const refusalArchived = pushArchived
 // does not know: each file is remembered until its bytes change, past an
 // unarchive — so workers upgrade before or with the control plane.
 func refusalKind(err error) string {
-	var apierr *sdk.Error
+	var apierr *platformclient.Error
 	if !errors.As(err, &apierr) {
 		return pushRefused
 	}
-	var body struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	_ = json.Unmarshal([]byte(apierr.RawJSON()), &body)
 	switch {
-	case strings.Contains(body.Error.Message, "cannot modify archived resource"),
-		strings.Contains(body.Error.Message, "is archived"):
+	case strings.Contains(apierr.Message, "cannot modify archived resource"),
+		strings.Contains(apierr.Message, "is archived"):
 		return pushArchived
-	case strings.Contains(body.Error.Message, fmt.Sprintf("holds %d memories", memsync.MaxMemoriesPerStore)):
+	case strings.Contains(apierr.Message, fmt.Sprintf("holds %d memories", memsync.MaxMemoriesPerStore)):
 		return pushOverCap
 	}
 	return pushRefused

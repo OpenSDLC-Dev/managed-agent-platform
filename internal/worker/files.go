@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,22 +13,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/platformclient"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/sandbox"
-	sdk "github.com/anthropics/anthropic-sdk-go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 )
 
-// fileRef is one session resources[] file mount — the file variant the API
-// stores (sessionresources.go's fileResourceJSON), of which materialization
-// needs only the id and mount path. Unlike skills (nested under agent), file
-// resources are top-level in the session render. Non-file resource types are
-// filtered out by Type.
-type fileRef struct {
-	FileID    string `json:"file_id"`
-	MountPath string `json:"mount_path"`
-	Type      string `json:"type"`
-}
+type fileRef = platformclient.Resource
 
 // filesSentinelName marks a sandbox whose file mounts are already materialized —
 // the executor's twin, so re-provisioning a live BYOC session skips restreaming
@@ -47,16 +37,10 @@ const filesSentinelName = ".files_materialized"
 // environment mounts answers 404 and is tolerated as a not_found miss. Only the
 // session read is fatal; a per-file failure is logged, counted, and skipped,
 // never failing the run.
-func SetupFiles(ctx context.Context, client sdk.Client, sessionID string, sb sandbox.Sandbox, workdir string, progress func()) error {
-	sess, err := client.Beta.Sessions.Get(ctx, sessionID, sdk.BetaSessionGetParams{})
+func SetupFiles(ctx context.Context, client *platformclient.Client, sessionID string, sb sandbox.Sandbox, workdir string, progress func()) error {
+	snapshot, err := client.Session(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("read session for files: %w", err)
-	}
-	var snapshot struct {
-		Resources []fileRef `json:"resources"`
-	}
-	if err := json.Unmarshal([]byte(sess.RawJSON()), &snapshot); err != nil {
-		return fmt.Errorf("parse session for files: %w", err)
 	}
 	mounts := make([]fileRef, 0, len(snapshot.Resources))
 	for _, r := range snapshot.Resources {
@@ -225,8 +209,8 @@ var maxSpoolBytes int64 = 500 << 20
 // such a hop can land short. That is still strictly better than the refusal it
 // replaces, and it is the reason this platform's own control plane always
 // declares a length.
-func materializeFile(ctx context.Context, client sdk.Client, sb sandbox.Sandbox, m fileRef) error {
-	resp, err := client.Beta.Files.Download(ctx, m.FileID, sdk.BetaFileDownloadParams{})
+func materializeFile(ctx context.Context, client *platformclient.Client, sb sandbox.Sandbox, m fileRef) error {
+	resp, err := client.File(ctx, m.FileID)
 	if err != nil {
 		return err
 	}
@@ -285,8 +269,7 @@ func spoolBody(body io.Reader) (*os.File, int64, error) {
 // anything else failed.
 func skipFile(ctx context.Context, sessionID string, m fileRef, err error) {
 	outcome := fileOutcomeFailed
-	var apierr *sdk.Error
-	if errors.As(err, &apierr) && apierr.StatusCode == 404 {
+	if isStatus(err, 404) {
 		outcome = fileOutcomeNotFound
 	}
 	recordFileMaterialized(ctx, outcome)

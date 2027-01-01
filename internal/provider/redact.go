@@ -41,9 +41,8 @@ func NewRedactor(cfg Config) Redactor {
 	return r
 }
 
-// addBaseURLSecrets registers a credential carried in base_url's userinfo. It
-// needs no cooperation from the endpoint at all: the Anthropic SDK formats the
-// request URL into every API error with String(), not Redacted().
+// addBaseURLSecrets registers credentials carried in base_url. Transport
+// errors can quote a URL and endpoints can echo a Basic authorization header.
 //
 // Every rendering is registered, because a password reaches an error in
 // whichever one the failure produced: decoded, as url.Parse stores it and as a
@@ -55,28 +54,27 @@ func NewRedactor(cfg Config) Redactor {
 // available when base_url does not parse at all, itself an error that quotes
 // the string back.
 //
-// The username is deliberately not registered. It identifies rather than
-// authenticates, and masking it would cost a diagnostic to hide nothing.
+// A username paired with a password identifies the gateway account. Without
+// a password it may be the credential itself.
 func (r *Redactor) addBaseURLSecrets(baseURL string) {
 	if u, err := url.Parse(baseURL); err == nil {
 		if u.User != nil {
-			if pw, ok := u.User.Password(); ok {
+			pw, _ := u.User.Password()
+			// net/http can derive this header even from a token-only URL.
+			r.add(base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pw)))
+			if pw != "" {
 				r.add(pw)
 				if _, encoded, found := strings.Cut(u.User.String(), ":"); found {
 					r.add(encoded)
 				}
-				// net/http turns userinfo into an Authorization: Basic header
-				// whenever the request carries none — always, under the
-				// anthropic protocol, which authenticates with x-api-key
-				// instead. An endpoint echoing that header back quotes the
-				// credential base64-encoded, which no rendering of the URL
-				// matches.
-				r.add(base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pw)))
 			} else {
-				// With no password the username is not an identifier standing
-				// beside a credential — it is the credential, the
-				// token-as-userinfo convention.
-				r.add(u.User.Username())
+				// An omitted or empty password can mean token-only userinfo.
+				// Cover the token in both the URL and a decoded gateway echo.
+				token := u.User.Username()
+				r.add(token)
+				if encoded := url.User(token).String(); encoded != token {
+					r.add(encoded)
+				}
 			}
 		}
 		// Some gateways take the key as a query parameter instead; a transport
