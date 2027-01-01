@@ -134,7 +134,7 @@ test-fast:
 	go test $(HARNESS_GO_TEST_FLAGS) -count=1 $$pkgs
 
 # Race detector over the high-concurrency core packages (plan 75 slice 4).
-# Requires Docker for Postgres and the BYOC sandbox, but no Kubernetes cluster.
+# Requires Docker and Kubernetes. The worker's image hook test runs on both.
 # Runs as its own CI job (`race`) so PRs catch data races without tripling the
 # coverage job's wall time.
 test-race:
