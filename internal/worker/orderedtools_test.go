@@ -40,7 +40,11 @@ func postCustomResult(t *testing.T, h *harness, useID domain.ID) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			t.Errorf("close custom tool result response: %v", err)
+		}
+	}()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("post custom tool result: %s", res.Status)
 	}

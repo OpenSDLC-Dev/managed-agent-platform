@@ -741,7 +741,7 @@ func TestMemoryIncompleteRefusalKeepsLocalEdit(t *testing.T) {
 							w.Header().Set("Content-Length", tc.length)
 						}
 						w.WriteHeader(tc.code)
-						io.WriteString(w, tc.body)
+						writeResponse(t, w, tc.body)
 						return
 					}
 					next.ServeHTTP(w, r)

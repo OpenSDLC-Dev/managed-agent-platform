@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -113,6 +114,13 @@ func collect(t *testing.T, s provider.Stream) []provider.Chunk {
 		t.Fatalf("stream error: %v", err)
 	}
 	return chunks
+}
+
+func closeStream(t *testing.T, s provider.Stream) {
+	t.Helper()
+	if err := s.Close(); err != nil {
+		t.Errorf("close stream: %v", err)
+	}
 }
 
 func TestGenerateFullTurn(t *testing.T) {
@@ -769,7 +777,11 @@ func TestGenerateUsesOnlyPlatformTracing(t *testing.T) {
 	t.Setenv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE", "content")
 	recorder := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer tp.Shutdown(context.Background())
+	defer func() {
+		if err := tp.Shutdown(context.Background()); err != nil {
+			t.Errorf("shut down tracer provider: %v", err)
+		}
+	}()
 	defer otel.SetTracerProvider(otel.GetTracerProvider())
 	defer otel.SetTextMapPropagator(otel.GetTextMapPropagator())
 	otel.SetTracerProvider(tp)
@@ -777,7 +789,8 @@ func TestGenerateUsesOnlyPlatformTracing(t *testing.T) {
 
 	ctx, turn := tp.Tracer("platform").Start(t.Context(), "model_turn")
 	defer turn.End()
-	for _, parent := range []context.Context{t.Context(), ctx} {
+	checkTraceParent := func(parent context.Context) {
+		t.Helper()
 		f := &fakeServer{sse: endTurn}
 		req := provider.Request{System: "private instructions", Messages: []provider.Message{
 			{Role: "user", Content: json.RawMessage(`"private input"`)},
@@ -786,21 +799,32 @@ func TestGenerateUsesOnlyPlatformTracing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer closeStream(t, s)
 		collect(t, s)
-		s.Close()
 		if got, want := f.gotHead.Get("Traceparent"), provider.CallHeaders(parent, req)["traceparent"]; got != want {
 			t.Errorf("traceparent = %q, want caller's %q", got, want)
 		}
 	}
+	checkTraceParent(t.Context())
+	checkTraceParent(ctx)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("X-Api-Key")
+		if key != testAPIKey {
+			t.Error("missing expected gateway credential to echo")
+			return
+		}
 		w.Header().Set("Request-Id", key)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"type":"error","error":{"type":%q,"message":%q}}`, key, key)
+		body := fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, key, key)
+		if n, err := io.WriteString(w, body); err != nil || n != len(body) {
+			t.Errorf("write gateway error: wrote %d of %d bytes: %v", n, len(body), err)
+		}
 	}))
 	defer srv.Close()
-	if err := generateErr(t, newAnthropicProvider(t, srv, 0)); err == nil || strings.Contains(err.Error(), testAPIKey) {
+	var public interface{ SessionMessage() string }
+	err := generateErr(t, newAnthropicProvider(t, srv, 0))
+	if !errors.As(err, &public) || public.SessionMessage() != "[redacted]" || strings.Contains(err.Error(), testAPIKey) {
 		t.Fatal("expected redacted gateway failure")
 	}
 	if spans := recorder.Started(); len(spans) != 1 || spans[0].Name() != "model_turn" {

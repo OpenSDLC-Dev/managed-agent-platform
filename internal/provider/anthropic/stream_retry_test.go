@@ -38,7 +38,10 @@ func TestGatewayStreamEvents(t *testing.T) {
 				w.Header().Set("Retry-After-Ms", "1")
 				writeAnthropicFrame(w, endTurn[0])
 				if calls.Add(1) == 1 {
-					io.WriteString(w, tc.prefix)
+					if n, err := io.WriteString(w, tc.prefix); err != nil || n != len(tc.prefix) {
+						t.Errorf("write SSE prefix: wrote %d of %d bytes: %v", n, len(tc.prefix), err)
+						return
+					}
 					if tc.retry {
 						writeAnthropicFrame(w, nightlyStreamError)
 						return
@@ -55,7 +58,7 @@ func TestGatewayStreamEvents(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer s.Close()
+			defer closeStream(t, s)
 			var done bool
 			for s.Next() {
 				if s.Chunk().ToolUse != nil {
