@@ -2,6 +2,8 @@
 // resource CRUD backed by Postgres. Configuration is environment-driven:
 //
 //	CONTROLPLANE_ADDR     listen address (default ":8080")
+//	MCP_OAUTH_VALIDATE_PRIVATE_CIDRS optional private MCP validation networks (comma-separated)
+//	KUBERNETES_SERVICE_CIDRS / KUBERNETES_POD_CIDRS excluded cluster networks (comma-separated)
 //	DATABASE_URL          Postgres DSN (required)
 //	IDENTITY_MODE        password, oidc or trusted_proxy (required)
 //	CONSOLE_PUBLIC_ORIGIN canonical application origin (required)
@@ -200,6 +202,11 @@ func run(ctx context.Context) error {
 		addr = ":8080"
 	}
 
+	probe, err := mcpProbePolicy(os.Environ())
+	if err != nil {
+		return err
+	}
+
 	pool, err := store.Open(ctx, dsn)
 	if err != nil {
 		return err
@@ -309,7 +316,18 @@ func run(ctx context.Context) error {
 			return err
 		}
 	}
+	db := pool.Config().ConnConfig
+	hosts := []string{db.Host}
+	for _, fallback := range db.Fallbacks {
+		hosts = append(hosts, fallback.Host)
+	}
+	for _, host := range hosts {
+		if host != "" && !filepath.IsAbs(host) {
+			probe.ServiceHosts = append(probe.ServiceHosts, host)
+		}
+	}
 	var handlerOpts []api.Option
+	handlerOpts = append(handlerOpts, api.WithMCPProbePolicy(probe))
 	handlerOpts = append(handlerOpts, api.WithLogin(manager, rp))
 	if dreams.TickInterval > 0 {
 		handlerOpts = append(handlerOpts, api.WithDreamRunner())

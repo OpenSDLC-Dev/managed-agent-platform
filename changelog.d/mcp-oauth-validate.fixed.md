@@ -1,0 +1,1 @@
+- MCP OAuth credential verification now blocks private destinations by default for both token refresh and MCP initialization. Operators can allow specific VPC networks with `MCP_OAUTH_VALIDATE_PRIVATE_CIDRS`. Cluster and platform service exclusions take precedence. Private responses expose only the HTTP status.

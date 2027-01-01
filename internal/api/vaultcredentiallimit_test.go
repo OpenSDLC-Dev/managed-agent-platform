@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets/gcpkms"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/secrets/gcpkms/gcpkmstest"
@@ -33,7 +34,7 @@ func boundedServer(t *testing.T) *tserver {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newTestServerWithCipher(t, boundedCipher{c})
+	return newTestServerWithCipher(t, boundedCipher{c}, api.WithLoopbackProbeForTest())
 }
 
 func TestOversizeCredentialSecretIsRefusedWithAFourHundred(t *testing.T) {
@@ -199,7 +200,7 @@ func TestKMSVaultEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newTestServerWithCipher(t, c)
+	s := newTestServerWithCipher(t, c, api.WithLoopbackProbeForTest())
 	check := func(t *testing.T, id string, want map[string]string) {
 		t.Helper()
 		var ct, auth []byte

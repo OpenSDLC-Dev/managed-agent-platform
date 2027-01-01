@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,24 +16,41 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
-// AllowLoopbackProbeForTest relaxes the validate probe's SSRF guard to permit
-// loopback, so a test can point the probe at an httptest server (which listens
-// on 127.0.0.1) — link-local and the other blocked classes stay refused so the
-// guard's real targets remain covered. Test binary only.
-func AllowLoopbackProbeForTest() (restore func()) {
-	prev := probeIPAllowed
-	probeIPAllowed = func(ip net.IP) error {
-		if ip.IsLoopback() {
-			return nil
-		}
-		return prev(ip)
+// WithLoopbackProbeForTest admits only local HTTP fixtures on this handler.
+func WithLoopbackProbeForTest() Option {
+	return func(s *server) {
+		s.probeClient = newProbeClient((&dialguard.Dialer{
+			Allow: func(_ context.Context, ip net.IP) error {
+				if ip.IsLoopback() {
+					return nil
+				}
+				return dialguard.ErrRefused
+			},
+		}).DialContext)
 	}
-	return func() { probeIPAllowed = prev }
 }
 
-// ProbeIPAllowedForTest exposes the production SSRF predicate so a test can
-// assert which addresses it refuses. Test binary only.
-func ProbeIPAllowedForTest(ip net.IP) error { return dialguard.IPAllowed(ip) }
+type privatePeer struct{ net.Conn }
+
+func (privatePeer) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("::ffff:10.8.1.4"), Port: 80}
+}
+
+// WithPrivatePeerForTest gives the HTTP fixture a private peer address.
+// The dialguard suite separately checks which sockets may be opened.
+func WithPrivatePeerForTest() Option {
+	return func(s *server) {
+		WithLoopbackProbeForTest()(s)
+		dial := s.probeClient.Transport.(*http.Transport).DialContext
+		s.probeClient = newProbeClient(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return privatePeer{conn}, nil
+		})
+	}
+}
 
 // SetUpdateCredentialResealHookForTest installs a hook fired between the
 // unlocked re-seal read and the locked compare-and-set write in

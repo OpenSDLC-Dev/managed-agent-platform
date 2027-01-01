@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dialguard"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/login"
 )
 
 // mcp_oauth_validate (plan 12 D8): a live probe against real (test) OAuth and
@@ -40,9 +42,6 @@ type oauthMCPFixture struct {
 }
 
 func newOAuthMCPFixture(t *testing.T) *oauthMCPFixture {
-	// The httptest servers below listen on loopback; permit it for the probe
-	// (link-local and friends stay blocked — see TestValidateSSRFGuard).
-	t.Cleanup(api.AllowLoopbackProbeForTest())
 	f := &oauthMCPFixture{}
 	f.token = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
@@ -101,7 +100,7 @@ func validatePath(vaultID, credID string) string {
 // Post. Check the local update policy against an actual refresh as well as
 // the returned selector. The recording does not show the exchange.
 func TestCredentialRefreshMethod(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	f := newOAuthMCPFixture(t)
 	vid := createVault(t, s, "selector")
 	cid := f.createCredential(t, s, vid, true)
@@ -179,7 +178,7 @@ func TestCredentialRefreshMethod(t *testing.T) {
 }
 
 func TestValidateRefreshAndProbeSucceed(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	f := newOAuthMCPFixture(t)
 	vaultID := createVault(t, s, "v")
 	credID := f.createCredential(t, s, vaultID, true)
@@ -244,7 +243,7 @@ func wantNoOAuthFixtureValues(t *testing.T, body map[string]any) {
 // OIDC id_token most notably — which value-based scrubbing cannot catch. The
 // key-based redaction blanks them from the captured body.
 func TestValidateScrubsIDTokenByKey(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	f := newOAuthMCPFixture(t)
 	const idTok = "eyJhbGciOiJSUzI1NiJ9.payload-with-pii.signature"
 	f.grantJSON = fmt.Sprintf(
@@ -265,7 +264,6 @@ func TestValidateScrubsIDTokenByKey(t *testing.T) {
 // A secret echoed JSON-escaped (a `"`/`\` in the value), or one placed in the
 // third-party Content-Type header, must still be scrubbed.
 func TestValidateScrubsJSONEscapedAndContentType(t *testing.T) {
-	t.Cleanup(api.AllowLoopbackProbeForTest())
 	const refreshTok = `rt"with\quote`
 	const accessTok = "ACCESS-header-secret-9x"
 
@@ -284,7 +282,7 @@ func TestValidateScrubsJSONEscapedAndContentType(t *testing.T) {
 	}))
 	defer mcp.Close()
 
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	vaultID := createVault(t, s, "scrub2")
 	credID := createCredential(t, s, vaultID, map[string]any{
 		"type": "mcp_oauth", "mcp_server_url": mcp.URL, "access_token": accessTok,
@@ -313,7 +311,6 @@ func TestValidateScrubsJSONEscapedAndContentType(t *testing.T) {
 // which the secret's own value-needles do not cover when the base64 alignment
 // breaks (client_id "client-12" -> a 10-byte "client-12:" prefix, mod 3 != 0).
 func TestValidateScrubsReflectedBasicAuth(t *testing.T) {
-	t.Cleanup(api.AllowLoopbackProbeForTest())
 	const clientID = "client-12"
 	const clientSecret = "cs-secret-value"
 
@@ -327,7 +324,7 @@ func TestValidateScrubsReflectedBasicAuth(t *testing.T) {
 	}))
 	defer mcp.Close()
 
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	vaultID := createVault(t, s, "basic")
 	credID := createCredential(t, s, vaultID, map[string]any{
 		"type": "mcp_oauth", "mcp_server_url": mcp.URL, "access_token": "at",
@@ -367,7 +364,7 @@ func mustJSON(t *testing.T, v any) []byte {
 }
 
 func TestValidateProbeRejected(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	f := newOAuthMCPFixture(t)
 	f.mcpStatus = http.StatusUnauthorized
 	vaultID := createVault(t, s, "v")
@@ -384,7 +381,7 @@ func TestValidateProbeRejected(t *testing.T) {
 }
 
 func TestValidateRefreshRejected(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	f := newOAuthMCPFixture(t)
 	f.refreshStatus = http.StatusBadRequest // invalid_grant — the grant is gone
 	vaultID := createVault(t, s, "v")
@@ -416,8 +413,7 @@ func TestValidateRefreshRejected(t *testing.T) {
 // the hop's IP, not that a hop should happen at all). The probe pins the
 // redirect as its final response instead, so the collector is never reached.
 func TestValidateDoesNotFollowRedirects(t *testing.T) {
-	s := newTestServer(t)
-	t.Cleanup(api.AllowLoopbackProbeForTest())
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 
 	var collectorHits int
 	var collectedBody string
@@ -434,8 +430,7 @@ func TestValidateDoesNotFollowRedirects(t *testing.T) {
 	}))
 	t.Cleanup(token.Close)
 	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+		http.Redirect(w, r, "http://openbao.ns.svc.cluster.local/", http.StatusPermanentRedirect)
 	}))
 	t.Cleanup(mcp.Close)
 
@@ -451,6 +446,9 @@ func TestValidateDoesNotFollowRedirects(t *testing.T) {
 
 	_, body := s.do("POST", validatePath(vaultID, credID), nil)
 
+	if probe := body["mcp_probe"].(map[string]any)["http_response"]; probe == nil || probe.(map[string]any)["status_code"] != float64(http.StatusPermanentRedirect) {
+		t.Fatal("MCP redirect was not returned as the final response")
+	}
 	if collectorHits != 0 {
 		t.Fatalf("redirect followed: collector hit %d time(s), replayed body %q", collectorHits, collectedBody)
 	}
@@ -467,7 +465,7 @@ func TestValidateDoesNotFollowRedirects(t *testing.T) {
 }
 
 func TestValidateTransientAndNoRefresh(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	f := newOAuthMCPFixture(t)
 	vaultID := createVault(t, s, "v")
 
@@ -500,7 +498,7 @@ func TestValidateTransientAndNoRefresh(t *testing.T) {
 }
 
 func TestValidatePreconditions(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	vaultID := createVault(t, s, "v")
 
 	envID := createCredential(t, s, vaultID, envVarAuth("K"))["id"].(string)
@@ -522,29 +520,7 @@ func TestValidatePreconditions(t *testing.T) {
 	}
 }
 
-// The SSRF guard refuses the exfiltration-target address classes and admits
-// ordinary/private ones (the on-prem case), and a credential URL with a bad
-// scheme is rejected at create time.
 func TestValidateSSRFGuard(t *testing.T) {
-	for _, ip := range []string{"127.0.0.1", "::1", "169.254.169.254", "fe80::1", "0.0.0.0", "224.0.0.1",
-		// IPv6 transition forms that a translator would rewrite to a blocked v4:
-		"64:ff9b::7f00:1",    // NAT64 -> 127.0.0.1
-		"64:ff9b::a9fe:a9fe", // NAT64 -> 169.254.169.254 (metadata)
-		"64:ff9b:1::7f00:1",  // NAT64 local prefix -> 127.0.0.1
-		"2002:7f00:1::",      // 6to4 -> 127.0.0.1
-		"2002:a9fe:a9fe::",   // 6to4 -> 169.254.169.254
-		"2001::5601:5601"} {  // Teredo -> ^(5601:5601) = 169.254.169.254
-		if api.ProbeIPAllowedForTest(net.ParseIP(ip)) == nil {
-			t.Errorf("probe must refuse %s", ip)
-		}
-	}
-	for _, ip := range []string{"93.184.216.34", "10.1.2.3", "192.168.5.5", "172.16.9.9",
-		"64:ff9b::5db8:d822"} { // NAT64 -> 93.184.216.34, a public target, still allowed
-		if err := api.ProbeIPAllowedForTest(net.ParseIP(ip)); err != nil {
-			t.Errorf("probe must admit %s (on-prem/public): %v", ip, err)
-		}
-	}
-
 	s := newTestServer(t)
 	vaultID := createVault(t, s, "ssrf")
 	for _, bad := range []string{"ftp://x.example.com", "file:///etc/passwd", "not-a-url", "http://"} {
@@ -556,22 +532,18 @@ func TestValidateSSRFGuard(t *testing.T) {
 	}
 
 	// A live probe at a link-local target is refused at dial → unknown, never
-	// revealing the host. (The fixture's loopback relaxation does not cover
-	// link-local.)
-	f := newOAuthMCPFixture(t)
+	// revealing the host.
 	blocked := createCredential(t, s, vaultID, map[string]any{
 		"type": "mcp_oauth", "mcp_server_url": "http://169.254.169.254/latest/meta-data/", "access_token": "at"})["id"].(string)
 	_, body := s.do("POST", validatePath(vaultID, blocked), nil)
 	if body["status"] != "unknown" || body["mcp_probe"].(map[string]any)["http_response"] != nil {
 		t.Fatalf("a link-local probe must be refused (unknown, null response): %v", body)
 	}
-	_ = f
 }
 
 // A secret echoed in an encoded form, or one straddling the truncation
 // boundary, must still be scrubbed from the captured body.
 func TestValidateScrubsEncodedAndBoundarySecrets(t *testing.T) {
-	t.Cleanup(api.AllowLoopbackProbeForTest())
 	const refreshTok = "tok+en/with=special&chars-abc123"
 	const accessTok = "ACCESS-TOKEN-0123456789-boundary-secret!"
 
@@ -589,7 +561,7 @@ func TestValidateScrubsEncodedAndBoundarySecrets(t *testing.T) {
 	}))
 	defer mcp.Close()
 
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	vaultID := createVault(t, s, "scrub")
 	credID := createCredential(t, s, vaultID, map[string]any{
 		"type": "mcp_oauth", "mcp_server_url": mcp.URL, "access_token": accessTok,
@@ -625,7 +597,7 @@ func TestValidateScrubsEncodedAndBoundarySecrets(t *testing.T) {
 
 // The wire renders every field of the captured http_response.
 func TestValidateHTTPResponseShape(t *testing.T) {
-	s := newTestServer(t)
+	s := newTestServerWithOptions(t, api.WithLoopbackProbeForTest())
 	f := newOAuthMCPFixture(t)
 	vaultID := createVault(t, s, "v")
 	credID := f.createCredential(t, s, vaultID, false)
@@ -646,5 +618,89 @@ func TestValidateHTTPResponseShape(t *testing.T) {
 	}
 	if *resp.ContentType != "application/json" || *resp.BodyTruncated {
 		t.Fatalf("http_response: %s", raw)
+	}
+}
+
+func TestValidatePrivateDeniedForDevelopers(t *testing.T) {
+	ts := newTestServer(t)
+	s := &nativeServer{tserver: ts, manager: login.New(ts.pool, login.Config{Mode: login.ModePassword, PublicOrigin: nativeOrigin, Development: true})}
+	for _, role := range []string{"developer", "limited_developer"} {
+		t.Run(role, func(t *testing.T) {
+			member := seedOrganizationMember(t, s, role, "developer", "console")
+			grantFixture(t, s.pool, member, role)
+			cookie, session := s.issue(member)
+			headers := nativeHeaders(cookie, session.CSRFToken)
+			create := func(path, data string) string {
+				t.Helper()
+				var created struct{ ID string }
+				raw := expectManagement(t, s, "POST", privateProxy+path, data, headers, 200)
+				if err := json.Unmarshal(raw, &created); err != nil || created.ID == "" {
+					t.Fatalf("create %s: %v", path, err)
+				}
+				return created.ID
+			}
+			vault := create("/vaults", `{"display_name":"network policy"}`)
+			cred := create("/vaults/"+vault+"/credentials", `{"auth":{"type":"mcp_oauth",
+				"mcp_server_url":"http://10.1.2.3/mcp","access_token":"at",
+				"refresh":{"client_id":"client","refresh_token":"rt","token_endpoint":"http://[::ffff:192.168.5.5]/token",
+				"token_endpoint_auth":{"type":"none"}}}}`)
+			key, _ := issueOwnedHTTP(t, s, headers, "validation", nil)
+			path := validatePath(vault, cred)
+			for target, h := range map[string]http.Header{
+				privateProxy + strings.TrimPrefix(path, "/v1"): headers,
+				path: {"X-Api-Key": {key}},
+			} {
+				raw := expectManagement(t, s, "POST", target, "{}", h, 200)
+				var result map[string]any
+				if err := json.Unmarshal(raw, &result); err != nil {
+					t.Fatal(err)
+				}
+				refresh := result["refresh"].(map[string]any)
+				if result["status"] != "unknown" || refresh["status"] != "connect_error" ||
+					refresh["http_response"] != nil || result["mcp_probe"].(map[string]any)["http_response"] != nil ||
+					strings.Contains(string(raw), "body") {
+					t.Errorf("private response exposed via %s", target)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateClusterDenied(t *testing.T) {
+	s := newTestServerWithOptions(t, api.WithMCPProbePolicy(dialguard.MCPProbePolicy{
+		PrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("fd00::/8")},
+		ClusterCIDRs: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
+		ServiceHosts: []string{"api.internal", "10.0.0.42"},
+	}))
+	vid := createVault(t, s, "cluster")
+	for _, host := range []string{"openbao", "bao.ns.svc", "user@10.0.0.42", "bücher.example", "minio.ns.svc.cluster.local.", "api.internal", "10.0.0.42", "10.96.0.42", "[fd00:ec2::254]"} {
+		u := "http://" + host
+		cid := createCredential(t, s, vid, map[string]any{
+			"type": "mcp_oauth", "mcp_server_url": u, "access_token": "at",
+			"refresh": map[string]any{"client_id": "client", "refresh_token": "rt", "token_endpoint": u,
+				"token_endpoint_auth": map[string]any{"type": "none"}},
+		})["id"].(string)
+		code, result := s.do("POST", validatePath(vid, cid), nil)
+		if code != 200 || result["status"] != "unknown" || result["refresh"].(map[string]any)["status"] != "connect_error" ||
+			result["mcp_probe"].(map[string]any)["http_response"] != nil {
+			t.Errorf("%s was not blocked", host)
+		}
+	}
+}
+
+func TestValidatePrivateResponse(t *testing.T) {
+	s := newTestServerWithOptions(t, api.WithPrivatePeerForTest())
+	f := newOAuthMCPFixture(t)
+	vid := createVault(t, s, "approved")
+	cid := f.createCredential(t, s, vid, true)
+	code, body := s.do("POST", validatePath(vid, cid), nil)
+	if code != http.StatusOK || body["status"] != "valid" || f.lastBearer != "Bearer at-new" {
+		t.Fatal("private validation did not use the rotated token")
+	}
+	for _, phase := range []string{"refresh", "mcp_probe"} {
+		resp := body[phase].(map[string]any)["http_response"].(map[string]any)
+		if resp["status_code"] != float64(200) || resp["body"] != "" || resp["content_type"] != "" || resp["body_truncated"] != true {
+			t.Errorf("%s returned more than private status", phase)
+		}
 	}
 }
