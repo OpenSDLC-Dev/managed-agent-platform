@@ -17,6 +17,10 @@ type MCPProbePolicy struct {
 	PrivateCIDRs []netip.Prefix
 	ClusterCIDRs []netip.Prefix
 	ServiceHosts []string
+
+	// Connect opens a socket to a checked numeric address. Nil selects
+	// the system dialer. Tests can route that address to a local fixture.
+	Connect func(context.Context, string, string) (net.Conn, error)
 }
 
 func (p MCPProbePolicy) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -55,12 +59,14 @@ func (p MCPProbePolicy) dialer(resolve func(context.Context, string) ([]net.IPAd
 	}
 	return &Dialer{
 		Timeout: 10 * time.Second,
+		dialOne: p.Connect,
 		Allow:   allow,
 		Lookup: func(ctx context.Context, host string) ([]net.IPAddr, error) {
 			name := strings.TrimSuffix(egress.CanonicalHost(host), ".")
-			if !egress.ValidMCPHost(host) || name == "cluster.local" || strings.HasSuffix(name, ".cluster.local") ||
-				strings.HasSuffix(name, ".localhost") ||
-				strings.Contains(name, ".svc.") || name == "kubernetes.default" || name == "metadata.google.internal" {
+			if strings.HasSuffix(name, ".svc") || strings.Contains(name, ".svc.") ||
+				name == "cluster.local" || strings.HasSuffix(name, ".cluster.local") ||
+				name == "kubernetes.default" || name == "metadata.google.internal" ||
+				strings.HasSuffix(name, ".localhost") || !egress.ValidMCPHost(host) {
 				return nil, ErrRefused
 			}
 			for _, service := range p.ServiceHosts {

@@ -1,15 +1,18 @@
 package api_test
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
@@ -666,14 +669,13 @@ func TestValidatePrivateDeniedForDevelopers(t *testing.T) {
 	}
 }
 
-func TestValidateClusterDenied(t *testing.T) {
+func TestValidateInternalServicesDenied(t *testing.T) {
 	s := newTestServerWithOptions(t, api.WithMCPProbePolicy(dialguard.MCPProbePolicy{
 		PrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("fd00::/8")},
-		ClusterCIDRs: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
 		ServiceHosts: []string{"api.internal", "10.0.0.42"},
 	}))
 	vid := createVault(t, s, "cluster")
-	for _, host := range []string{"openbao", "bao.ns.svc", "user@10.0.0.42", "bücher.example", "minio.ns.svc.cluster.local.", "api.internal", "10.0.0.42", "10.96.0.42", "[fd00:ec2::254]"} {
+	for _, host := range []string{"openbao", "bao.ns.svc", "user@10.0.0.42", "bücher.example", "minio.ns.svc.cluster.local.", "api.internal", "10.0.0.42", "[fd00:ec2::254]"} {
 		u := "http://" + host
 		cid := createCredential(t, s, vid, map[string]any{
 			"type": "mcp_oauth", "mcp_server_url": u, "access_token": "at",
@@ -688,19 +690,85 @@ func TestValidateClusterDenied(t *testing.T) {
 	}
 }
 
-func TestValidatePrivateResponse(t *testing.T) {
-	s := newTestServerWithOptions(t, api.WithPrivatePeerForTest())
-	f := newOAuthMCPFixture(t)
-	vid := createVault(t, s, "approved")
-	cid := f.createCredential(t, s, vid, true)
-	code, body := s.do("POST", validatePath(vid, cid), nil)
-	if code != http.StatusOK || body["status"] != "valid" || f.lastBearer != "Bearer at-new" {
-		t.Fatal("private validation did not use the rotated token")
-	}
-	for _, phase := range []string{"refresh", "mcp_probe"} {
-		resp := body[phase].(map[string]any)["http_response"].(map[string]any)
-		if resp["status_code"] != float64(200) || resp["body"] != "" || resp["content_type"] != "" || resp["body_truncated"] != true {
-			t.Errorf("%s returned more than private status", phase)
+type privateProbeConn struct {
+	net.Conn
+	peer *net.TCPAddr
+}
+
+func (c privateProbeConn) RemoteAddr() net.Addr { return c.peer }
+
+func TestValidateClusterDenied(t *testing.T) {
+	target := netip.MustParseAddrPort("10.96.0.42:8080")
+	var requests, connects atomic.Int32
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/private")
+		switch r.URL.Path {
+		case "/token":
+			fmt.Fprint(w, `{"access_token":"at-new"}`)
+		case "/mcp":
+			if r.Header.Get("Authorization") != "Bearer at-new" {
+				t.Error("private validation did not use the rotated token")
+			}
+			fmt.Fprint(w, `{"result":"private"}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
 		}
+	}))
+	defer fixture.Close()
+
+	// Only the final socket is simulated. Both cases use the same reachable
+	// private address and the same production policy and validation client.
+	policy := dialguard.MCPProbePolicy{
+		PrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		Connect: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			connects.Add(1)
+			if addr != target.String() {
+				return nil, fmt.Errorf("unexpected dial %q", addr)
+			}
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, fixture.Listener.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+			return privateProbeConn{conn, net.TCPAddrFromAddrPort(target)}, nil
+		},
 	}
+	validate := func(t *testing.T, p dialguard.MCPProbePolicy) map[string]any {
+		t.Helper()
+		s := newTestServerWithOptions(t, api.WithMCPProbePolicy(p))
+		vid := createVault(t, s, "cluster")
+		cid := createCredential(t, s, vid, map[string]any{
+			"type": "mcp_oauth", "mcp_server_url": "http://" + target.String() + "/mcp", "access_token": "at",
+			"refresh": map[string]any{"client_id": "client", "refresh_token": "rt", "token_endpoint": "http://" + target.String() + "/token",
+				"token_endpoint_auth": map[string]any{"type": "none"}},
+		})["id"].(string)
+		code, result := s.do("POST", validatePath(vid, cid), nil)
+		if code != http.StatusOK {
+			t.Fatalf("validation returned %d", code)
+		}
+		return result
+	}
+	t.Run("allowed", func(t *testing.T) {
+		body := validate(t, policy)
+		if body["status"] != "valid" || requests.Load() != 2 {
+			t.Fatalf("expected both POSTs to succeed, status %v, requests %d", body["status"], requests.Load())
+		}
+		for _, phase := range []string{"refresh", "mcp_probe"} {
+			resp := body[phase].(map[string]any)["http_response"].(map[string]any)
+			if resp["status_code"] != float64(200) || resp["body"] != "" || resp["content_type"] != "" || resp["body_truncated"] != true {
+				t.Errorf("%s returned more than private status", phase)
+			}
+		}
+	})
+	t.Run("cluster", func(t *testing.T) {
+		requests.Store(0)
+		connects.Store(0)
+		policy.ClusterCIDRs = []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}
+		body := validate(t, policy)
+		refresh := body["refresh"].(map[string]any)
+		if connects.Load() != 0 || requests.Load() != 0 || body["status"] != "unknown" || refresh["status"] != "connect_error" ||
+			refresh["http_response"] != nil || body["mcp_probe"].(map[string]any)["http_response"] != nil {
+			t.Fatalf("expected both POSTs to be blocked, status %v, requests %d", body["status"], requests.Load())
+		}
+	})
 }

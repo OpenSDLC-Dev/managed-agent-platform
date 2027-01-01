@@ -110,3 +110,22 @@ func TestMCPProbeAllowlistedServer(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPProbeRefusesResolvableServiceName(t *testing.T) {
+	p := MCPProbePolicy{PrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("10.8.1.4/32")}}
+	lookups := 0
+	d := p.dialer(func(context.Context, string) ([]net.IPAddr, error) {
+		lookups++
+		return []net.IPAddr{{IP: net.ParseIP("10.8.1.4")}}, nil
+	})
+	connected := errors.New("reached allowed address")
+	d.dialOne = func(context.Context, string, string) (net.Conn, error) { return nil, connected }
+	if _, err := d.DialContext(t.Context(), "tcp", "mcp.vpc.test:80"); !errors.Is(err, connected) {
+		t.Fatalf("private control never reached the dialer: %v", err)
+	}
+	for _, host := range []string{"openbao.default.svc", "OpenBao.Default.SVC."} {
+		if _, err := d.DialContext(t.Context(), "tcp", host+":80"); !errors.Is(err, ErrRefused) || lookups != 1 {
+			t.Errorf("expected %s to be refused before resolution, got %v with %d total lookups", host, err, lookups)
+		}
+	}
+}

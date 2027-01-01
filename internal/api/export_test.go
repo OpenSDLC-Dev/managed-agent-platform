@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,28 +26,6 @@ func WithLoopbackProbeForTest() Option {
 				return dialguard.ErrRefused
 			},
 		}).DialContext)
-	}
-}
-
-type privatePeer struct{ net.Conn }
-
-func (privatePeer) RemoteAddr() net.Addr {
-	return &net.TCPAddr{IP: net.ParseIP("::ffff:10.8.1.4"), Port: 80}
-}
-
-// WithPrivatePeerForTest gives the HTTP fixture a private peer address.
-// The dialguard suite separately checks which sockets may be opened.
-func WithPrivatePeerForTest() Option {
-	return func(s *server) {
-		WithLoopbackProbeForTest()(s)
-		dial := s.probeClient.Transport.(*http.Transport).DialContext
-		s.probeClient = newProbeClient(func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := dial(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return privatePeer{conn}, nil
-		})
 	}
 }
 
