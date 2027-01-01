@@ -47,6 +47,19 @@ def native(mode="password"):
 
 
 class NativeRender(unittest.TestCase):
+    def test_private_mcp_validation(self):
+        default = section(render(), "controlplane-deployment.yaml")
+        self.assertRegex(default, r'MCP_OAUTH_VALIDATE_PRIVATE_CIDRS\s+value: ""')
+        config = {"mcpOAuthValidatePrivateCIDRs": ["10.8.1.4/32", "fd01::4/128"]}
+        self.assertIn("kubernetesServiceCIDRs", render({"controlplane": config}, success=False))
+        config.update(kubernetesServiceCIDRs=["10.96.0.0/12"], kubernetesPodCIDRs=["10.244.0.0/16"])
+        rendered = render({"controlplane": config})
+        control = section(rendered, "controlplane-deployment.yaml")
+        self.assertRegex(control, r'MCP_OAUTH_VALIDATE_PRIVATE_CIDRS\s+value: "10\.8\.1\.4/32,fd01::4/128"')
+        self.assertRegex(control, r'KUBERNETES_SERVICE_CIDRS\s+value: "10\.96\.0\.0/12"')
+        self.assertRegex(control, r'KUBERNETES_POD_CIDRS\s+value: "10\.244\.0\.0/16"')
+        self.assertEqual(rendered.count("MCP_OAUTH_VALIDATE_PRIVATE_CIDRS"), 1)
+
     def test_staging_exposes_only_the_native_application_edge(self):
         result = subprocess.run(["helm", "template", "staging", str(CHART), "-f",
                                  str(ROOT / "deploy/gcp/staging-values.yaml")],

@@ -28,6 +28,8 @@ func TestIPAllowed(t *testing.T) {
 		{name: "Alibaba Cloud metadata", ip: "100.100.100.200", refused: true},
 		{name: "Volcengine metadata", ip: "100.96.0.96", refused: true},
 		{name: "AWS IPv6 metadata", ip: "fd00:ec2::254", refused: true},
+		{name: "EKS Pod Identity", ip: "fd00:ec2::23", refused: true},
+		{name: "Google IPv6 metadata", ip: "fd20:ce::254", refused: true},
 		{name: "IPv4-mapped Alibaba Cloud metadata", ip: "::ffff:100.100.100.200", refused: true},
 		{name: "NAT64 wrapping Volcengine metadata", ip: "64:ff9b::100.96.0.96", refused: true},
 		{name: "unspecified v4", ip: "0.0.0.0", refused: true},

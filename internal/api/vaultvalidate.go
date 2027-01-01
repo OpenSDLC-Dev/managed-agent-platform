@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"sort"
@@ -65,34 +66,49 @@ const (
 	validateCallTimeout = 10 * time.Second
 )
 
-// The validate probe dials credential-supplied URLs from the control plane and
-// returns their response bodies, so it is a full-response SSRF vector.
-// internal/dialguard holds the address guard and the reasoning behind what it
-// refuses; this var is the seam a test overrides to reach an httptest server on
-// loopback. A blocked target surfaces as a connection failure — connect_error
-// on refresh, a null http_response on the probe — never revealing whether the
-// internal host exists.
-var probeIPAllowed = dialguard.IPAllowed
+// WithMCPProbePolicy configures both credential validation POSTs.
+func WithMCPProbePolicy(policy dialguard.MCPProbePolicy) Option {
+	return func(s *server) { s.probeClient = newProbeClient(policy.DialContext) }
+}
 
-// probeClient is the SSRF-guarded client for both outbound validate calls. The
-// Allow closure reads probeIPAllowed on every dial (so a test override takes
-// effect). Redirects are never followed: neither an OAuth token exchange nor an
-// MCP initialize legitimately redirects, and following a 307/308 would replay
-// the POST body — the refresh_token and a client_secret_post secret — to the
-// redirect target, an exfiltration the per-dial IP guard cannot see (it vets
-// the hop's address, not that a hop should happen at all). ErrUseLastResponse
-// pins the 3xx as the final response, so it is captured as a failure instead.
-var probeClient = &http.Client{
-	Timeout: validateCallTimeout,
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-	Transport: &http.Transport{
-		DialContext: (&dialguard.Dialer{
-			Timeout: validateCallTimeout,
-			Allow:   func(_ context.Context, ip net.IP) error { return probeIPAllowed(ip) },
-		}).DialContext,
-	},
+func newProbeClient(dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
+	return &http.Client{
+		Timeout: validateCallTimeout,
+		// Never replay credentials to a redirect target, even a public one.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			DialContext:            dial,
+			DisableKeepAlives:      true,
+			DisableCompression:     true,
+			MaxResponseHeaderBytes: 64 << 10,
+		},
+	}
+}
+
+type probeResponse struct {
+	*http.Response
+	private bool
+}
+
+// Classify the actual peer, without another lookup. An allowlist permits
+// verification and rotation, not disclosure of a private service's response.
+func (s *server) doProbe(req *http.Request) (*probeResponse, error) {
+	if req.URL.User != nil || req.URL.Hostname() == "" || hasNonASCII(req.URL.Hostname()) {
+		return nil, dialguard.ErrRefused
+	}
+	private := true
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		if peer, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok {
+			private = peer.IP.IsPrivate()
+		}
+	}}
+	resp, err := s.probeClient.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	if err != nil {
+		return nil, err
+	}
+	return &probeResponse{resp, private}, nil
 }
 
 func (s *server) validateVaultCredential(r *http.Request) (any, error) {
@@ -234,7 +250,7 @@ func (s *server) refreshExchange(ctx context.Context, doc *mcpOAuthAuthJSON,
 	if err != nil {
 		return refreshProbeJSON{Status: "connect_error"}, false
 	}
-	resp, err := probeClient.Do(req)
+	resp, err := s.doProbe(req)
 	if err != nil {
 		return refreshProbeJSON{Status: "connect_error"}, false
 	}
@@ -293,7 +309,7 @@ func (s *server) mcpInitializeProbe(ctx context.Context, serverURL, accessToken 
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
-	resp, err := probeClient.Do(req)
+	resp, err := s.doProbe(req)
 	if err != nil {
 		return nil
 	}
@@ -306,7 +322,10 @@ func (s *server) mcpInitializeProbe(ctx context.Context, serverURL, accessToken 
 // slice a secret at the boundary into a prefix the scrubber's whole-value
 // needle no longer matches, leaking it. readProbeBody reads a margin past the
 // cap so a secret straddling the boundary is present in full for scrubbing.
-func captureResponse(resp *http.Response, raw []byte, scrub *scrubber) *httpResponseJSON {
+func captureResponse(resp *probeResponse, raw []byte, scrub *scrubber) *httpResponseJSON {
+	if resp.private {
+		return &httpResponseJSON{StatusCode: int64(resp.StatusCode), BodyTruncated: true}
+	}
 	truncated := len(raw) > validateBodyMax
 	body := scrub.clean(string(raw))
 	if len(body) > validateBodyMax {
@@ -325,7 +344,7 @@ func captureResponse(resp *http.Response, raw []byte, scrub *scrubber) *httpResp
 // readProbeBody reads the response body up to the display cap plus the longest
 // secret, so captureResponse can scrub a boundary-straddling secret whole
 // before truncating.
-func readProbeBody(resp *http.Response, scrub *scrubber) []byte {
+func readProbeBody(resp *probeResponse, scrub *scrubber) []byte {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, int64(validateBodyMax+scrub.maxLen()+1)))
 	return raw
 }

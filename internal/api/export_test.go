@@ -15,24 +15,19 @@ import (
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/workspace"
 )
 
-// AllowLoopbackProbeForTest relaxes the validate probe's SSRF guard to permit
-// loopback, so a test can point the probe at an httptest server (which listens
-// on 127.0.0.1) — link-local and the other blocked classes stay refused so the
-// guard's real targets remain covered. Test binary only.
-func AllowLoopbackProbeForTest() (restore func()) {
-	prev := probeIPAllowed
-	probeIPAllowed = func(ip net.IP) error {
-		if ip.IsLoopback() {
-			return nil
-		}
-		return prev(ip)
+// WithLoopbackProbeForTest admits only local HTTP fixtures on this handler.
+func WithLoopbackProbeForTest() Option {
+	return func(s *server) {
+		s.probeClient = newProbeClient((&dialguard.Dialer{
+			Allow: func(_ context.Context, ip net.IP) error {
+				if ip.IsLoopback() {
+					return nil
+				}
+				return dialguard.ErrRefused
+			},
+		}).DialContext)
 	}
-	return func() { probeIPAllowed = prev }
 }
-
-// ProbeIPAllowedForTest exposes the production SSRF predicate so a test can
-// assert which addresses it refuses. Test binary only.
-func ProbeIPAllowedForTest(ip net.IP) error { return dialguard.IPAllowed(ip) }
 
 // SetUpdateCredentialResealHookForTest installs a hook fired between the
 // unlocked re-seal read and the locked compare-and-set write in

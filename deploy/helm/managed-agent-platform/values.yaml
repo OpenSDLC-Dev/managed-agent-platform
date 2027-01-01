@@ -30,6 +30,11 @@ otlp:
 # -- Control-plane replicas and service configuration.
 controlplane:
   replicas: 1
+  # Private MCP OAuth validation is opt-in. Use narrow CIDRs for MCP and
+  # token endpoints, and supply all Service and Pod ranges when opting in.
+  mcpOAuthValidatePrivateCIDRs: []
+  kubernetesServiceCIDRs: []
+  kubernetesPodCIDRs: []
   # -- Annotations for this component's Kubernetes ServiceAccount. The reason
   # this exists is GKE Workload Identity, which is an annotation and nothing
   # else: `iam.gke.io/gcp-service-account: NAME@PROJECT.iam.gserviceaccount.com`

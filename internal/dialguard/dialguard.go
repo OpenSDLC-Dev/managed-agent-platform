@@ -134,6 +134,8 @@ var nonLinkLocalMetadataIPs = [...]net.IP{
 	net.ParseIP("100.100.100.200"), // Alibaba Cloud
 	net.ParseIP("100.96.0.96"),     // Volcengine
 	net.ParseIP("fd00:ec2::254"),   // AWS IMDS IPv6
+	net.ParseIP("fd00:ec2::23"),    // EKS Pod Identity Agent
+	net.ParseIP("fd20:ce::254"),    // Google Compute Engine metadata
 }
 
 // refused checks the floor for one address.

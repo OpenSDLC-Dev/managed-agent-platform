@@ -111,19 +111,24 @@ func issueKey(t *testing.T, pool *pgxpool.Pool, envID, name string) string {
 
 func newTestServer(t *testing.T) *tserver {
 	t.Helper()
+	return newTestServerWithOptions(t)
+}
+
+func newTestServerWithOptions(t *testing.T, opts ...api.Option) *tserver {
+	t.Helper()
 	// A real (local AES-GCM) cipher under a fixed test key, so the vault
 	// credential routes exercise the sealed-secret path end to end.
 	cipher, err := local.New(local.Config{KeyID: "test-1", Key: bytes.Repeat([]byte{7}, 32)})
 	if err != nil {
 		t.Fatalf("local.New: %v", err)
 	}
-	return newTestServerWithCipher(t, cipher)
+	return newTestServerWithCipher(t, cipher, opts...)
 }
 
 // newTestServerWithCipher is newTestServer with the cipher chosen by the
 // caller — for the one test that must show the SAME request answered
 // differently by two ciphers behind the one interface.
-func newTestServerWithCipher(t *testing.T, cipher secrets.Cipher) *tserver {
+func newTestServerWithCipher(t *testing.T, cipher secrets.Cipher, opts ...api.Option) *tserver {
 	t.Helper()
 	pool := newPoolWithKey(t)
 	blobs := blobtest.Mem()
@@ -139,7 +144,8 @@ func newTestServerWithCipher(t *testing.T, cipher secrets.Cipher) *tserver {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(api.NewHandler(pool, blobs, cipher, nil, api.WithDreamRunner(), api.WithLogin(manager, nil)))
+	opts = append(opts, api.WithDreamRunner(), api.WithLogin(manager, nil))
+	srv := httptest.NewServer(api.NewHandler(pool, blobs, cipher, nil, opts...))
 	t.Cleanup(srv.Close)
 	return &tserver{t: t, url: srv.URL, pool: pool, blobs: blobs, cookie: "map_session=" + issued.Token, csrf: issued.Session.CSRFToken}
 }

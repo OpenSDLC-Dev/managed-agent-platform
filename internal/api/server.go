@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/blob"
+	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/dialguard"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/domain"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/events"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/federation"
@@ -52,6 +53,8 @@ type server struct {
 	// its interval instead. Nothing is ever lost by its absence — the queue is
 	// the durable statement, and the wake only brings a drain forward.
 	objectDeletes *ObjectDeleteQueue
+
+	probeClient *http.Client
 }
 
 // newServer is the assembly NewHandler and StartDeploymentScheduler share: a
@@ -106,6 +109,7 @@ func WithObjectDeletes(q *ObjectDeleteQueue) Option {
 // that offers no selected private human credential beside it.
 func NewHandler(pool *pgxpool.Pool, blobs blob.Store, cipher secrets.Cipher, verifier *identity.Verifier, opts ...Option) http.Handler {
 	s := newServer(pool, blobs, cipher)
+	s.probeClient = newProbeClient(dialguard.MCPProbePolicy{}.DialContext)
 	s.verifier, s.authMode = verifier, login.ModeDisabled
 	s.workloads = federation.NewResolver()
 	if verifier != nil {

@@ -9,7 +9,7 @@ import (
 )
 
 // PublicDialContext is for destinations that must be on the public Internet.
-// Unlike MCP, one non-public answer rejects the entire set. Dialer connects
+// One non-public answer rejects the entire set. Dialer connects
 // to a checked IP directly, so TLS still gets the original name without a
 // second lookup or a search-domain expansion.
 func PublicDialContext(ctx context.Context, network, address string) (net.Conn, error) {

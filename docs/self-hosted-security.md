@@ -878,6 +878,43 @@ is your executor's network, and bounding it is yours: run the executor where its
 egress is governed the way you want, and treat `allow_mcp_servers` on an
 environment as the grant that it is.
 
+#### Control-plane MCP OAuth verification
+
+`mcp_oauth_validate` checks the token endpoint and MCP server separately.
+By default both must resolve exclusively to public IP addresses. To verify a
+private VPC endpoint, set **`MCP_OAUTH_VALIDATE_PRIVATE_CIDRS`** on the control
+plane to a comma-separated list of canonical networks. Only RFC 1918 and IPv6
+unique-local addresses can be added. Prefer individual `/32` or `/128` entries.
+Every workspace with vault access can probe any port on those addresses.
+
+On Kubernetes supply **all** Service and Pod networks, including both families
+on dual-stack clusters. Use `KUBERNETES_SERVICE_CIDRS` and `KUBERNETES_POD_CIDRS`.
+These exclusions apply even to public ranges. Private access in a pod requires
+both lists and the Service ranges must cover `KUBERNETES_SERVICE_HOST`.
+For example, replace the following Helm values with your deployment's addresses.
+
+```yaml
+controlplane:
+  mcpOAuthValidatePrivateCIDRs: ["10.8.1.4/32", "10.8.1.5/32"]
+  kubernetesServiceCIDRs: ["10.96.0.0/12"]
+  kubernetesPodCIDRs: ["10.244.0.0/16"]
+```
+
+The exclusions always win. They include Kubernetes service names and service
+link addresses, local interfaces, configured platform hosts and their IPs
+(including the application origin, database, OpenBao, object store and identity
+provider), metadata, loopback, link-local, multicast and unspecified addresses.
+Keep those hostnames resolvable from the control plane. If a protected host
+cannot be resolved, verification fails closed. Use network policies to cover
+additional infrastructure, ingress aliases and custom translation routes.
+
+Each outbound connection uses an absolute DNS query and only checked addresses.
+A denied answer rejects the entire set. Neither POST follows redirects. Blocked
+requests have a null `http_response`. For approved private connections all roles
+receive the HTTP status with empty `body` and `content_type` and
+`body_truncated: true`. Token rotation still works. This setting does not grant
+an executor permission to contact the server.
+
 ### 6. Environment-key lifecycle
 
 The platform owns the *primitive*; you own the *lifecycle*. `IssueEnvironmentKey`

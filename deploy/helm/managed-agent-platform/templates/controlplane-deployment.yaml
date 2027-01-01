@@ -39,6 +39,15 @@ spec:
           env:
             - name: CONTROLPLANE_ADDR
               value: ":{{ .Values.controlplane.service.port }}"
+            {{- if and .Values.controlplane.mcpOAuthValidatePrivateCIDRs (or (not .Values.controlplane.kubernetesServiceCIDRs) (not .Values.controlplane.kubernetesPodCIDRs)) }}
+            {{- fail "private MCP validation requires controlplane.kubernetesServiceCIDRs and controlplane.kubernetesPodCIDRs" }}
+            {{- end }}
+            - name: MCP_OAUTH_VALIDATE_PRIVATE_CIDRS
+              value: {{ join "," .Values.controlplane.mcpOAuthValidatePrivateCIDRs | quote }}
+            - name: KUBERNETES_SERVICE_CIDRS
+              value: {{ join "," .Values.controlplane.kubernetesServiceCIDRs | quote }}
+            - name: KUBERNETES_POD_CIDRS
+              value: {{ join "," .Values.controlplane.kubernetesPodCIDRs | quote }}
             {{- /* Set, not true: a Go template reads a YAML-numeric 0 as false, so
                    `with` would drop the one value that disables the runner and
                    leave it at its 30s default with no warning. `kindIs "invalid"`
