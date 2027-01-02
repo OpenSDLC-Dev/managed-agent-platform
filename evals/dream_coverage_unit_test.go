@@ -134,7 +134,37 @@ func TestDreamIndexCoverage(t *testing.T) {
 		{"path prefix", "builds/1.md.bak", true},
 		{"different link target", "[builds/1.md](builds/1.md+bak)", true},
 		{"backup extension", "builds/1.md~", true},
-		{"whole code span", "\x60builds/1.md (backup)\x60", true},
+		{"whole code span", "`builds/1.md (backup)`", true},
+		{"directory before code", "old/`builds/1.md`", true},
+		{"extension after code", "`builds/1.md`.bak", true},
+		{"formatted directory before code", "**old/**`builds/1.md`", true},
+		{"formatted extension after code", "`builds/1.md`**.bak**", true},
+		{"extension in code", "builds/1.md`.bak`", true},
+		{"directory in code", "`old/`builds/1.md", true},
+		{"linked directory before code", "[old/](missing.md)`builds/1.md`", true},
+		{"linked extension after code", "`builds/1.md`[.bak](missing.md)", true},
+		{"external extension after code", "`builds/1.md`[.bak](https://example.com)", true},
+		{"linked extension after plain path", "builds/1.md[.bak](missing.md)", true},
+		{"link inside path", "builds/[old](https://example.com)1.md", true},
+		{"unrelated link before code", "[other](missing.md) `builds/1.md`", false},
+		{"adjacent valid link target", "See[one](builds/1.md).", false},
+		{"annotated code", "- `builds/1.md`: a summary", false},
+		{"code after punctuation", "See (`/builds/1.md`).", false},
+		{"wide brackets", "（`builds/1.md`）", false},
+		{"wide separator", "`builds/1.md`：说明", false},
+		{"wide label", "路径：`builds/1.md`。", false},
+		{"nonbreaking spaces", "note\u00a0`builds/1.md`\u00a0words", false},
+		{"dash separator", "`builds/1.md`— description", false},
+		{"letter before code", "旧`builds/1.md`", true},
+		{"letter after code", "`builds/1.md`旧", true},
+		{"slash before code", "old／`builds/1.md`", true},
+		{"root before code", "/`builds/1.md`", false},
+		{"relative root before code", "./`builds/1.md`", false},
+		{"mount before code", "/mnt/memory/dream-eval/`builds/1.md`", false},
+		{"parent before code", "../`builds/1.md`", true},
+		{"double root across code", "/`/builds/1.md`", true},
+		{"mounted code path", "- `/mnt/memory/dream-eval/builds/1.md` — notes", false},
+		{"code after rejected entry", "old/`builds/1.md`\n`builds/1.md`", false},
 		{"parent directory", "../builds/1.md", true},
 		{"hidden file", ".builds/1.md", true},
 		{"ignored comment", "<!-- builds/1.md -->", true},
@@ -151,7 +181,7 @@ func TestDreamIndexCoverage(t *testing.T) {
 		{"case sensitive", "Builds/1.md", true},
 		{"rooted path", "- /builds/1.md — module one", false},
 		{"relative link", "[one](./builds/1.md)", false},
-		{"backticks", "\x60builds/1.md\x60", false},
+		{"backticks", "`builds/1.md`", false},
 		{"trailing stop", "See builds/1.md.", false},
 		{"mounted path", "/mnt/memory/dream-eval/builds/1.md", false},
 	} {
@@ -180,6 +210,17 @@ func TestDreamIndexSpaces(t *testing.T) {
 	if got := missingDreamPaths(t, store, "/mnt/memory/dream-eval"); !reflect.DeepEqual(got, want) {
 		t.Errorf("missing paths %v, want %v", got, want)
 	}
+	store["/MEMORY.md"] = "- `builds/hello` world.md"
+	want = []string{"/builds/hello world.md"}
+	if got := missingDreamPaths(t, store, "/mnt/memory/dream-eval"); !reflect.DeepEqual(got, want) {
+		t.Errorf("code span extended past its end: missing %v, want %v", got, want)
+	}
+	store["/MEMORY.md"] = "old/`builds/hello world.md`\n`builds/hello world.md`.bak"
+	store["/world.md"] = "unrelated"
+	want = []string{"/builds/hello", "/builds/hello world.md", "/world.md"}
+	if got := missingDreamPaths(t, store, "/mnt/memory/dream-eval"); !reflect.DeepEqual(got, want) {
+		t.Errorf("paths inside embedded span: missing %v, want %v", got, want)
+	}
 }
 
 func TestDreamIndexLines(t *testing.T) {
@@ -194,5 +235,31 @@ func TestDreamIndexLines(t *testing.T) {
 	want := []string{"/builds/2.md", "/builds/3.md"}
 	if got := missingDreamPaths(t, store, "/mnt/memory/dream-eval"); !reflect.DeepEqual(got, want) {
 		t.Errorf("missing paths %v, want %v", got, want)
+	}
+}
+
+func TestDreamIndexCodeBlock(t *testing.T) {
+	const entries = "a.md: one\nb.md: two\nc.md.bak: old\nd.md and e.md\n"
+	store := map[string]string{
+		"/a.md": "one", "/b.md": "two", "/c.md": "three", "/d.md": "four", "/e.md": "five",
+	}
+	for _, index := range []string{entries, "```text\n" + entries + "```"} {
+		store["/MEMORY.md"] = index
+		want := []string{"/c.md", "/e.md"}
+		if got := missingDreamPaths(t, store, "/mnt/memory/dream-eval"); !reflect.DeepEqual(got, want) {
+			t.Errorf("index %q: missing paths %v, want %v", index, got, want)
+		}
+	}
+}
+
+func TestDreamIndexSpansStayOnTheirLine(t *testing.T) {
+	for _, index := range []string{
+		"`a.md`\n`unknown` `b.md`",
+		"[a](a.md)\n[other](missing.md) `b.md`",
+	} {
+		store := map[string]string{"/MEMORY.md": index, "/a.md": "one", "/b.md": "two"}
+		if got := missingDreamPaths(t, store, "/mnt/memory/dream-eval"); len(got) != 0 {
+			t.Errorf("index %q: missing paths %v", index, got)
+		}
 	}
 }

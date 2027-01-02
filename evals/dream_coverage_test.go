@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
@@ -168,22 +169,64 @@ func dreamRelativePath(s, mount string) string {
 	return strings.TrimPrefix(s, "/")
 }
 
+func dreamSeparator(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune("|，。：；、", r)
+}
+
+func dreamPathEnd(tail string) bool {
+	if tail == "" {
+		return true
+	}
+	r, size := utf8.DecodeRuneInString(tail)
+	if dreamSeparator(r) || unicode.In(r, unicode.Pe, unicode.Pf) {
+		return true
+	}
+	// A period can also introduce an extension, as in notes.md.bak.
+	next, _ := utf8.DecodeRuneInString(tail[size:])
+	return strings.ContainsRune(".,:;—", r) && (size == len(tail) || unicode.IsSpace(next))
+}
+
+// NUL cannot occur in a path. One byte per link or code span preserves
+// both boundaries without splitting paths at spaces inside the span.
+const dreamSpanMarker = '\x00'
+
+type dreamIndexSpan struct {
+	path     string
+	link     bool
+	prefixed bool
+}
+
 // A bare filename may contain spaces. At each word boundary prefer the
 // longest whole path so "hello world.md" cannot stand in for "hello".
-func firstDreamPath(line, mount string, paths []string) string {
-	for i := range line {
-		if i > 0 && !strings.ContainsRune(" \t([{|", rune(line[i-1])) {
+func firstDreamPath(line, mount string, paths []string, spans map[int]dreamIndexSpan) string {
+	previous := ' '
+	for i, r := range line {
+		start := dreamSeparator(previous) || unicode.In(previous, unicode.Ps, unicode.Pi)
+		previous = r
+		// A link names its destination independently of its label.
+		if r == dreamSpanMarker && spans[i].link {
+			return spans[i].path
+		}
+		if !start {
 			continue
 		}
 		text := dreamRelativePath(line[i:], mount)
+		if len(text) > 0 && text[0] == dreamSpanMarker {
+			// Allow the root inside or outside an inline code span, once.
+			pos := len(line) - len(text)
+			span := spans[pos]
+			if span.path != "" && (pos == i || !span.prefixed) && dreamPathEnd(text[1:]) {
+				return span.path
+			}
+			continue
+		}
 		var best string
 		for _, name := range paths {
 			if name == "/MEMORY.md" || len(name) <= len(best) {
 				continue
 			}
 			tail, ok := strings.CutPrefix(text, name[1:])
-			if ok && (tail == "" || strings.ContainsRune(" \t)]}|", rune(tail[0])) ||
-				strings.ContainsRune(".,:;", rune(tail[0])) && (len(tail) == 1 || tail[1] == ' ' || tail[1] == '\t')) {
+			if ok && dreamPathEnd(tail) {
 				best = name
 			}
 		}
@@ -201,20 +244,22 @@ func missingDreamPaths(t *testing.T, memories map[string]string, mount string) [
 	t.Helper()
 	paths := memoryPaths(memories)
 	listed := make(map[string]bool)
+	spans := make(map[int]dreamIndexSpan)
 	var prose strings.Builder
-	var entry string
-	flush := func() {
-		if entry == "" {
-			entry = firstDreamPath(prose.String(), mount, paths)
+	finishLine := func() {
+		if entry := firstDreamPath(prose.String(), mount, paths, spans); entry != "" {
+			listed[entry] = true
 		}
 		prose.Reset()
+		clear(spans)
 	}
-	exact := func(token string) {
-		flush()
-		name := "/" + dreamRelativePath(token, mount)
-		if _, ok := memories[name]; ok && entry == "" && name != "/MEMORY.md" {
-			entry = name
+	span := func(token string, link bool) {
+		relative := dreamRelativePath(token, mount)
+		name := "/" + relative
+		if _, ok := memories[name]; ok && name != "/MEMORY.md" {
+			spans[prose.Len()] = dreamIndexSpan{path: name, link: link, prefixed: relative != token}
 		}
+		prose.WriteByte(dreamSpanMarker)
 	}
 	var visit func(*html.Node)
 	visit = func(n *html.Node) {
@@ -223,18 +268,25 @@ func missingDreamPaths(t *testing.T, memories map[string]string, mount string) [
 			case "head", "script", "style", "template":
 				return
 			case "a":
+				var target string
 				for _, attr := range n.Attr {
 					if attr.Key == "href" {
 						if u, err := url.Parse(attr.Val); err == nil && u.Scheme == "" && u.Host == "" {
-							exact(u.Path)
+							target = u.Path
 						}
 					}
 				}
+				span(target, true)
 				return
 			case "code":
-				if n.FirstChild != nil {
-					exact(n.FirstChild.Data)
+				if n.Parent.Data == "pre" {
+					break // Visit each line in the code block as ordinary text.
 				}
+				var text string
+				if child := n.FirstChild; child != nil && child.Type == html.TextNode && child.NextSibling == nil {
+					text = child.Data
+				}
+				span(text, false)
 				return
 			}
 		}
@@ -242,9 +294,7 @@ func missingDreamPaths(t *testing.T, memories map[string]string, mount string) [
 			for part := range strings.Lines(n.Data) {
 				prose.WriteString(strings.TrimSuffix(part, "\n"))
 				if strings.HasSuffix(part, "\n") {
-					flush()
-					listed[entry] = true
-					entry = ""
+					finishLine()
 				}
 			}
 		}
@@ -253,8 +303,7 @@ func missingDreamPaths(t *testing.T, memories map[string]string, mount string) [
 		}
 	}
 	visit(memoryMarkdown(t, memories["/MEMORY.md"]))
-	flush()
-	listed[entry] = true
+	finishLine()
 	var missing []string
 	for _, name := range paths {
 		if name != "/MEMORY.md" && !listed[name] {
