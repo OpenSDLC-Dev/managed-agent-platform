@@ -24,13 +24,7 @@ by `make changelog` at release time (see [docs/RELEASING.md](./docs/RELEASING.md
 
 ## [0.10.0] - 2027-01-02
 
-### Changed
-
-- The BYOC worker now uses the platform HTTP client. It retries transient resource reads and leaves uncertain tool result submissions to control-plane recovery. Brain uses the Anthropic Go SDK v2 for Messages and keeps the existing API version, gateway authentication, tracing and route overrides. No configuration changes are required.
-
-### Fixed
-
-- MCP OAuth credential verification now blocks private destinations by default for both token refresh and MCP initialization. Operators can allow specific VPC networks with `MCP_OAUTH_VALIDATE_PRIVATE_CIDRS`. Cluster and platform service exclusions take precedence. Private responses expose only the HTTP status.
+Changed · Fixed — the full section lives in [docs/changelog/0.10.0.md](./docs/changelog/0.10.0.md).
 
 ## [0.9.0] - 2026-12-28
 
