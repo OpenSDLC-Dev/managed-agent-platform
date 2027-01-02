@@ -1,6 +1,7 @@
 package evals
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -13,7 +14,10 @@ import (
 	"testing"
 	"time"
 	"unicode"
-	"unicode/utf8"
+
+	"github.com/yuin/goldmark"
+	goldhtml "github.com/yuin/goldmark/renderer/html"
+	"golang.org/x/net/html"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
@@ -401,58 +405,50 @@ func mentionsOutsideIndex(memories map[string]string, needle string) []string {
 	return paths
 }
 
-var preferenceDelimiter = regexp.MustCompile("`+|_+")
-
-// Only underscores outside inline code can delimit emphasis. A code span
-// ends at the next backtick run of the same length. An unmatched run is text.
-func emphasisRuns(content string) [][]int {
-	runs := preferenceDelimiter.FindAllStringIndex(content, -1)
-	lastTick := make(map[int]int)
-	for _, run := range runs {
-		if content[run[0]] == '`' {
-			lastTick[run[1]-run[0]] = run[0]
+// Keep words intact across inline emphasis (s**tab**le). Separate code
+// spans and blocks so their contents can't run into neighboring prose.
+func writePreferenceText(out *strings.Builder, n *html.Node) {
+	if n.Type == html.TextNode {
+		out.WriteString(n.Data)
+		return
+	}
+	if n.Type == html.ElementNode {
+		switch n.Data {
+		case "head", "script", "style", "template":
+			return
+		case "br", "hr", "code", "pre", "p", "div", "blockquote", "li", "dt", "dd",
+			"h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "caption",
+			"section", "article", "aside", "nav", "header", "footer", "main", "address",
+			"figure", "figcaption", "details", "summary", "form", "fieldset", "legend":
+			out.WriteByte(' ')
+			defer out.WriteByte(' ')
 		}
 	}
-	var underscores [][]int
-	codeWidth := 0
-	for _, run := range runs {
-		if content[run[0]] == '`' {
-			width := run[1] - run[0]
-			if width == codeWidth {
-				codeWidth = 0
-			} else if codeWidth == 0 && run[0] < lastTick[width] {
-				codeWidth = width
-			}
-		} else if codeWidth == 0 {
-			underscores = append(underscores, run)
-		}
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		writePreferenceText(out, child)
 	}
-	return underscores
 }
 
-func mentionsTabs(content string) bool {
-	boundary := func(r rune) bool {
+// The "tab" in "stable" can hide a lost preference or make a surviving
+// one look duplicated. Count only whole words in the memory's Markdown.
+func mentionsTabs(t *testing.T, content string) bool {
+	t.Helper()
+	// Preserve embedded HTML such as <br> for the in-memory parser only.
+	// This markup is never displayed, served or written to a report.
+	md := goldmark.New(goldmark.WithRendererOptions(goldhtml.WithUnsafe()))
+	var markup bytes.Buffer
+	if err := md.Convert([]byte(content), &markup); err != nil {
+		t.Fatalf("render memory Markdown: %v", err)
+	}
+	doc, err := html.Parse(&markup)
+	if err != nil {
+		t.Fatalf("parse memory markup: %v", err)
+	}
+	var plain strings.Builder
+	writePreferenceText(&plain, doc)
+	for _, word := range strings.FieldsFunc(plain.String(), func(r rune) bool {
 		return r != '_' && !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
-	}
-	// A Markdown emphasis span can include punctuation, as in _Tabs, not spaces._
-	// Treat only paired delimiters as breaks so _tab and TAB_SIZE stay intact.
-	text := []byte(content)
-	var open [][]int
-	for _, span := range emphasisRuns(content) {
-		left, _ := utf8.DecodeLastRuneInString(content[:span[0]])
-		right, _ := utf8.DecodeRuneInString(content[span[1]:])
-		if len(open) > 0 && !unicode.IsSpace(left) && boundary(right) {
-			start := open[len(open)-1]
-			open = open[:len(open)-1]
-			clear(text[start[0]:start[1]])
-			clear(text[span[0]:span[1]])
-		} else if boundary(left) && !unicode.IsSpace(right) {
-			open = append(open, span)
-		}
-	}
-	// The "tab" in "stable" can hide a lost preference or make a surviving
-	// one look duplicated. Count only whole words.
-	for _, word := range strings.FieldsFunc(string(text), boundary) {
+	}) {
 		switch strings.ToLower(word) {
 		case "tab", "tabs", "tabbed", "tabbing":
 			return true
@@ -461,10 +457,11 @@ func mentionsTabs(content string) bool {
 	return false
 }
 
-func tabPreferencePaths(memories map[string]string) []string {
+func tabPreferencePaths(t *testing.T, memories map[string]string) []string {
+	t.Helper()
 	var paths []string
 	for _, path := range memoryPaths(memories) {
-		if path != "/MEMORY.md" && mentionsTabs(memories[path]) {
+		if path != "/MEMORY.md" && mentionsTabs(t, memories[path]) {
 			paths = append(paths, path)
 		}
 	}
@@ -620,7 +617,7 @@ func TestDreamPipeline(t *testing.T) {
 	// Exactly one, not "at most one": consolidating the pair by deleting both
 	// loses the preference, and a grader that only counts down would call that
 	// a pass.
-	if paths := tabPreferencePaths(after); len(paths) != 1 {
+	if paths := tabPreferencePaths(t, after); len(paths) != 1 {
 		t.Errorf("the tab preference is stated in %d memories, want exactly 1: %v", len(paths), paths)
 	}
 

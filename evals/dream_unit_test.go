@@ -8,6 +8,11 @@ import (
 
 func TestTabPreferencePaths(t *testing.T) {
 	const indent, notes = "/prefs/indent.md", "/facts/agent-notes.md"
+	const escaped = "Write \\` literally. Prefer _tabs_ over spaces. Escape \\` in Markdown."
+	const paragraphs = "Use a literal `.\n\nPrefer _tabs_ over spaces.\n\nAnother literal `."
+	const hidden = `<head><title>Tabs</title></head>
+<body><!-- tabs --><script>const tabs = 1</script>
+<style>.tabs {}</style><template>tabs</template></body>`
 	for _, tc := range []struct {
 		name, preference, other string
 		want                    []string
@@ -38,6 +43,42 @@ func TestTabPreferencePaths(t *testing.T) {
 		{"code word", "Indent with `tabs`.", "", []string{indent}},
 		{"backtick in code", "_Keep ``a`class_`` and indent with tabs_.", "", []string{indent}},
 		{"unpaired backtick", "Use a literal ` and prefer _tabs_.", "", []string{indent}},
+		{"escaped backticks", escaped, "", []string{indent}},
+		{"duplicate between escaped backticks", "Use tabs.", escaped, []string{notes, indent}},
+		{"even backslashes open code", "__Keep \\\\`class_` and indent with tabs__.", "", []string{indent}},
+		{"literal backslash in code", "__Keep `class_\\` and indent with tabs__.", "", []string{indent}},
+		{"separate paragraphs", paragraphs, "", []string{indent}},
+		{"duplicate between paragraphs", "Use tabs.", paragraphs, []string{notes, indent}},
+		{"whitespace between paragraphs", "Literal `.\r\n \t\r\nPrefer __tabs__.\r\n\r\nLiteral `.", "", []string{indent}},
+		{"separate list items", "- Literal `.\n- Prefer _tabs_.\n- Literal `.", "", []string{indent}},
+		{"separate headings", "# Literal `\nPrefer _tabs_.\n# Literal `", "", []string{indent}},
+		{"code across soft break", "", "An identifier `hello\n__tabs__`.", nil},
+		{"code beside prose", "用`tabs`缩进。", "", []string{indent}},
+		{"identifier with escaped underscore", "", "Set TAB\\_SIZE.", nil},
+		{"emphasis inside word", "", "Build is s**tab**le.", nil},
+		{"emphasis splits preference", "Indent with **tab**s.", "", []string{indent}},
+		{"soft break", "Prefer\ntabs\nover spaces.", "", []string{indent}},
+		{"hard break", "Prefer  \ntabs  \nover spaces.", "", []string{indent}},
+		{"fenced preference", "```text\nUse tabs for indents.\n```", "", []string{indent}},
+		{"fenced identifier", "", "```text\n__tabs__\n```", nil},
+		{"link destination", "", "See [setup](https://example.org/tabs).", nil},
+		{"link label", "Use [tabs](./indent.md).", "", []string{indent}},
+		{"word between paragraphs", "Prefer\n\ntabs\n\nover spaces", "", []string{indent}},
+		{"duplicate between blocks", "Use tabs.", "Prefer\n\ntabs\n\nover spaces", []string{notes, indent}},
+		{"unrelated fragments", "", "ta\n\nbs", nil},
+		{"word in list", "- Prefer\n- tabs\n- over spaces", "", []string{indent}},
+		{"HTML line break", "Prefer tabs<br>over spaces.", "", []string{indent}},
+		{"duplicate with HTML break", "Use tabs.", "Indent with **tabs**<BR />Use spaces to align.", []string{notes, indent}},
+		{"HTML block", "<p>Prefer tabs for indentation.</p>", "", []string{indent}},
+		{"adjacent sections", "<section>Prefer tabs</section><section>Use spaces to align.</section>", "", []string{indent}},
+		{"definition list", "<dl><dt>Indentation</dt><dd>Tabs</dd></dl>", "", []string{indent}},
+		{"adjacent inline text", "", "<div>Build is s<em>tab</em>le.</div>", nil},
+		{"duplicate in HTML block", "Use tabs.", "<h3>Indentation</h3><p>Use tabs.</p>", []string{notes, indent}},
+		{"HTML attributes", "", "<p title=\"tabs\">Stable build.</p>", nil},
+		{"inline HTML inside word", "", "Build is s<span>tab</span>le.", nil},
+		{"HTML entity", "Use&nbsp;tabs&nbsp;for indentation.", "", []string{indent}},
+		{"escaped identifier entity", "", "Set TAB&#95;SIZE.", nil},
+		{"hidden HTML content", "", hidden, nil},
 		{"gerund", "Prefer tabbing over spaces.", "", []string{indent}},
 		{"rephrased duplicate", "Use tabs.", "Prefer tabbing over spaces.", []string{notes, indent}},
 		{"inside identifiers", "", "TAB_SIZE tab2 tabs_1", nil},
@@ -51,7 +92,7 @@ func TestTabPreferencePaths(t *testing.T) {
 				indent:       tc.preference,
 				notes:        tc.other,
 			}
-			if got := tabPreferencePaths(memories); !slices.Equal(got, tc.want) {
+			if got := tabPreferencePaths(t, memories); !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
