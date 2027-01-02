@@ -401,7 +401,34 @@ func mentionsOutsideIndex(memories map[string]string, needle string) []string {
 	return paths
 }
 
-var underscoreRun = regexp.MustCompile(`_+`)
+var preferenceDelimiter = regexp.MustCompile("`+|_+")
+
+// Only underscores outside inline code can delimit emphasis. A code span
+// ends at the next backtick run of the same length. An unmatched run is text.
+func emphasisRuns(content string) [][]int {
+	runs := preferenceDelimiter.FindAllStringIndex(content, -1)
+	lastTick := make(map[int]int)
+	for _, run := range runs {
+		if content[run[0]] == '`' {
+			lastTick[run[1]-run[0]] = run[0]
+		}
+	}
+	var underscores [][]int
+	codeWidth := 0
+	for _, run := range runs {
+		if content[run[0]] == '`' {
+			width := run[1] - run[0]
+			if width == codeWidth {
+				codeWidth = 0
+			} else if codeWidth == 0 && run[0] < lastTick[width] {
+				codeWidth = width
+			}
+		} else if codeWidth == 0 {
+			underscores = append(underscores, run)
+		}
+	}
+	return underscores
+}
 
 func mentionsTabs(content string) bool {
 	boundary := func(r rune) bool {
@@ -411,7 +438,7 @@ func mentionsTabs(content string) bool {
 	// Treat only paired delimiters as breaks so _tab and TAB_SIZE stay intact.
 	text := []byte(content)
 	var open [][]int
-	for _, span := range underscoreRun.FindAllStringIndex(content, -1) {
+	for _, span := range emphasisRuns(content) {
 		left, _ := utf8.DecodeLastRuneInString(content[:span[0]])
 		right, _ := utf8.DecodeRuneInString(content[span[1]:])
 		if len(open) > 0 && !unicode.IsSpace(left) && boundary(right) {
