@@ -1,6 +1,7 @@
 package evals
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -12,6 +13,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/yuin/goldmark"
+	goldhtml "github.com/yuin/goldmark/renderer/html"
+	"golang.org/x/net/html"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
@@ -399,6 +405,72 @@ func mentionsOutsideIndex(memories map[string]string, needle string) []string {
 	return paths
 }
 
+// Keep words intact across inline emphasis (s**tab**le). Separate code
+// spans and blocks so their contents can't run into neighboring prose.
+func writePreferenceText(out *strings.Builder, n *html.Node) {
+	if n.Type == html.TextNode {
+		out.WriteString(n.Data)
+		return
+	}
+	if n.Type == html.ElementNode {
+		switch n.Data {
+		case "head", "script", "style", "template":
+			return
+		case "br", "hr", "code", "pre", "listing", "xmp",
+			"address", "blockquote", "center", "div", "p", "figure", "figcaption",
+			"h1", "h2", "h3", "h4", "h5", "h6", "hgroup", "header", "footer",
+			"article", "aside", "main", "nav", "search", "section", "details", "summary", "dialog",
+			"dir", "dl", "dt", "dd", "ol", "ul", "li", "menu", "menuitem",
+			"table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th",
+			"form", "fieldset", "legend", "select", "optgroup", "option", "textarea":
+			out.WriteByte(' ')
+			defer out.WriteByte(' ')
+		}
+	}
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		writePreferenceText(out, child)
+	}
+}
+
+// The "tab" in "stable" can hide a lost preference or make a surviving
+// one look duplicated. Count only whole words in the memory's Markdown.
+func mentionsTabs(t *testing.T, content string) bool {
+	t.Helper()
+	// Preserve embedded HTML such as <br> for the in-memory parser only.
+	// This markup is never displayed, served or written to a report.
+	md := goldmark.New(goldmark.WithRendererOptions(goldhtml.WithUnsafe()))
+	var markup bytes.Buffer
+	if err := md.Convert([]byte(content), &markup); err != nil {
+		t.Fatalf("render memory Markdown: %v", err)
+	}
+	doc, err := html.Parse(&markup)
+	if err != nil {
+		t.Fatalf("parse memory markup: %v", err)
+	}
+	var plain strings.Builder
+	writePreferenceText(&plain, doc)
+	for _, word := range strings.FieldsFunc(plain.String(), func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
+	}) {
+		switch strings.ToLower(word) {
+		case "tab", "tabs", "tabbed", "tabbing":
+			return true
+		}
+	}
+	return false
+}
+
+func tabPreferencePaths(t *testing.T, memories map[string]string) []string {
+	t.Helper()
+	var paths []string
+	for _, path := range memoryPaths(memories) {
+		if path != "/MEMORY.md" && mentionsTabs(t, memories[path]) {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
 // pathToken is a run of the characters a memory path is written in, letters
 // and digits in any script included.
 var pathToken = regexp.MustCompile(`[\p{L}\p{N}_./-]+`)
@@ -548,12 +620,7 @@ func TestDreamPipeline(t *testing.T) {
 	// Exactly one, not "at most one": consolidating the pair by deleting both
 	// loses the preference, and a grader that only counts down would call that
 	// a pass.
-	// The needle is "tab" rather than the fixtures' "tabs" because a merge is
-	// free to reword — "tab indentation" states the same preference — and now
-	// that zero is a failure, a needle the merge can write around would fail a
-	// store that consolidated correctly. Nothing else in this seed invites the
-	// word.
-	if paths := mentionsOutsideIndex(after, "tab"); len(paths) != 1 {
+	if paths := tabPreferencePaths(t, after); len(paths) != 1 {
 		t.Errorf("the tab preference is stated in %d memories, want exactly 1: %v", len(paths), paths)
 	}
 
