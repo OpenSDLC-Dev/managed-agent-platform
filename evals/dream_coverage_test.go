@@ -215,7 +215,10 @@ func firstDreamPath(line, mount string, paths []string, spans map[int]dreamIndex
 			// Allow the root inside or outside an inline code span, once.
 			pos := len(line) - len(text)
 			span := spans[pos]
-			if span.path != "" && (pos == i || !span.prefixed) && dreamPathEnd(text[1:]) {
+			// A colon outside the span can introduce a summary without a space.
+			tail := text[1:]
+			if span.path != "" && (pos == i || !span.prefixed) &&
+				(strings.HasPrefix(tail, ":") || dreamPathEnd(tail)) {
 				return span.path
 			}
 			continue
