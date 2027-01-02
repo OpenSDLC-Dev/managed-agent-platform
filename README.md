@@ -4,9 +4,13 @@ An open-source, self-hostable platform for **long-horizon AI agents**, written i
 
 The platform ships one Apache-2.0 feature set. Run it on-premises or in your VPC and choose the compute, storage and model endpoints that handle your data.
 
-> **Status: v0.9.0.** A `v*` tag publishes container images and the Helm chart to GHCR. The GitHub Release includes worker binaries and release notes. See [the release process](./docs/RELEASING.md).
+> **Status: v0.10.0.** A `v*` tag publishes container images and the Helm chart to GHCR. The GitHub Release includes worker binaries and release notes. See [the release process](./docs/RELEASING.md).
 
 Deploy locally with [Compose](./deploy/compose) or on Kubernetes with the [Helm chart](./deploy/helm). Compose defaults to development password login. Its `console` profile adds the Console and a same-origin edge. Helm enables both by default and requires the public origin and a native login mode. Existing installations should check the [Default workspace upgrade](./docs/ARCHITECTURE.md#default-workspace-upgrade) and the [upgrade from unowned keys](./docs/UPGRADING_PLAN69.md).
+
+**Upgrading to v0.10.0.** Plan a maintenance window for Helm installations with bundled storage. The chart upgrade restarts the PostgreSQL, object storage and OpenBao pods. If you pinned `image.tag` or `executor.gateImage`, update those overrides too. Keep BYOC workers on the same release as the platform during upgrades and rollbacks.
+
+[MCP OAuth verification](./docs/self-hosted-security.md#control-plane-mcp-oauth-verification) now blocks private token endpoints and MCP servers by default. If you need private access, allow only the required addresses. In a Compose override, set `MCP_OAUTH_VALIDATE_PRIVATE_CIDRS` under `services.controlplane.environment`. With Helm, set `controlplane.mcpOAuthValidatePrivateCIDRs` and supply all Service and Pod ranges. Rolling back to v0.9.0 removes this protection.
 
 Use `ant auth login` with the Console origin, then select a workspace during browser consent. Automation can use a principal-owned API key. The control plane and model gateway require native login configuration. [CLI OAuth, first administrator and recovery](./docs/self-hosted-security.md#cli-oauth)
 
