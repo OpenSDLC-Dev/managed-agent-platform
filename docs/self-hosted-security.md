@@ -1118,6 +1118,40 @@ restore-ordering constraint you own:
   reader and writer](../deploy/helm/managed-agent-platform/README.md#google-cloud-kms-gcpkmskeyname)
   across releases. A v1-only binary cannot open v2 records.
 
+#### Rehearse a cold restore
+
+From the repository root, run the [local drill](../acceptance/restore_test.go)
+with Docker and a separate check against the in-process Cloud KMS test server.
+Both use synthetic data and scripted or local services.
+
+```sh
+go test -count=1 -v -timeout 6m -run '^TestDisasterRecovery$' ./acceptance
+go test -count=1 -v -run '^TestLegacyAndEnvelopeCoexist$' ./internal/secrets/gcpkms
+```
+
+1. Pause writes and let active processes finish or stop. Record the UTC
+   recovery point while all writers are idle. Capture Postgres, the objects
+   it references and the matching key material at that point. Protect the
+   seal key and privileged bootstrap credentials separately.
+2. Restore into empty, isolated storage. Keep traffic and workers off.
+   For the bundled Compose setup, restore OpenBao data and `baoinit` with
+   the original static seal key and verify unsealing before bootstrap.
+   For Cloud KMS, verify access to the key versions needed by both ciphertext
+   formats. A working new key under the same name in the test double cannot
+   read the backup.
+3. Restore the database and objects. Check event replay up to the cut,
+   byte-for-byte file content and a known credential without logging it.
+   The drill deliberately writes one later event on the source and checks
+   that it stays out of the restored history.
+4. Resume a safe queued task with the source stopped. Check for one claim,
+   one tool result and a completed response. Reconcile any external side
+   effects before resuming traffic.
+
+The drill logs the recovery point and elapsed time from starting the empty
+restore through task completion. Measure these again with your backup sizes
+and infrastructure. This small fixture exercises a quiescent snapshot and
+a queued read. It does not simulate a crash during an external write.
+
 ### 8. Principal retention
 
 Human identities have a `principals` row with the person's issuer, subject,

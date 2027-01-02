@@ -31,7 +31,8 @@ import (
 // seeded case — a store whose flaws are known, two transcripts, and graders
 // that read the output store back through the public routes. TestDreamPipeline
 // Hundred is the bound: a hundred transcripts, one dream, and the digest-thread
-// count the batching promises. Neither is a Task: they run beside TestEvals
+// count the batching promises, input evidence and output coverage. Neither
+// is a Task: they run beside TestEvals
 // rather than inside it, so the pinned task set and the two documents that
 // spell its size are untouched.
 //
@@ -432,9 +433,7 @@ func writePreferenceText(out *strings.Builder, n *html.Node) {
 	}
 }
 
-// The "tab" in "stable" can hide a lost preference or make a surviving
-// one look duplicated. Count only whole words in the memory's Markdown.
-func mentionsTabs(t *testing.T, content string) bool {
+func memoryMarkdown(t *testing.T, content string) *html.Node {
 	t.Helper()
 	// Preserve embedded HTML such as <br> for the in-memory parser only.
 	// This markup is never displayed, served or written to a report.
@@ -447,8 +446,15 @@ func mentionsTabs(t *testing.T, content string) bool {
 	if err != nil {
 		t.Fatalf("parse memory markup: %v", err)
 	}
+	return doc
+}
+
+// The "tab" in "stable" can hide a lost preference or make a surviving
+// one look duplicated. Count only whole words in the memory's Markdown.
+func mentionsTabs(t *testing.T, content string) bool {
+	t.Helper()
 	var plain strings.Builder
-	writePreferenceText(&plain, doc)
+	writePreferenceText(&plain, memoryMarkdown(t, content))
 	for _, word := range strings.FieldsFunc(plain.String(), func(r rune) bool {
 		return r != '_' && !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
 	}) {
@@ -706,7 +712,8 @@ func TestDreamPipeline(t *testing.T) {
 // live-thread cap were sized for. It asserts what the seeded case cannot —
 // that a hundred transcripts complete inside the timeout, and that they fan
 // out into at least thirteen digest threads, more when the coordinator
-// rebuilds missing digests.
+// rebuilds missing digests. Check the requested build IDs and index
+// separately: neither thread count nor transcript excerpts imply retention.
 //
 // It costs real money and real minutes. Measured on the first successful run
 // (2026-09-06, claude-haiku-4-5): driving the hundred transcripts took 3m4s and
@@ -716,6 +723,13 @@ func TestDreamPipeline(t *testing.T) {
 // twice this one's, and what the review found between them.
 func TestDreamPipelineHundred(t *testing.T) {
 	cfg := modeltest.Endpoint(t, modeltest.EvalsEnv)
+	if !t.Run("evidence", checkDreamReadEvents) {
+		return
+	}
+	t.Run("pipeline", func(t *testing.T) { runDreamHundred(t, cfg) })
+}
+
+func runDreamHundred(t *testing.T, cfg modeltest.Config) {
 	s := newStack(t, cfg)
 	startDreamRunner(t, s, dreamRunnerConfig(dreamRunnerTimeoutHundred))
 
@@ -729,14 +743,13 @@ func TestDreamPipelineHundred(t *testing.T) {
 		batches     = 13
 	)
 
-	tr := &Trial{Nonce: newNonce(t), Recall: newNonce(t)}
+	ids := dreamBuildIDs(t, transcripts)
 	agentID := s.createAgent(t, dreamAgentBody(s.model, "dream-eval-hundred"))
 	envID := s.createEnvironment(t, "dream-eval-hundred")
 
 	// The store the dream consolidates into. Empty rather than seeded: this
-	// test measures the fan-out and the clock, and the seeded case above is
-	// where content is graded.
-	storeID := s.createMemoryStore(t, &MemoryFixture{Name: "dream-eval-hundred"}, tr)
+	// way every build ID has to come from this run.
+	storeID := s.createMemoryStore(t, &MemoryFixture{Name: "dream-eval-hundred"}, &Trial{})
 
 	// One turn each, and nothing in the message asks for a tool. The model may
 	// run one all the same — saving the id with bash, say — and that session
@@ -747,9 +760,11 @@ func TestDreamPipelineHundred(t *testing.T) {
 	// deployment runs.
 	const wave = 10
 	var (
-		mu       sync.Mutex
-		sessions []string
+		mu               sync.Mutex
+		sessions         []string
+		sequenceByModule [transcripts]int
 	)
+	messages := make(map[string]string, transcripts)
 	drivingStart := time.Now()
 	for first := 1; first <= transcripts; first += wave {
 		var wg sync.WaitGroup
@@ -757,11 +772,13 @@ func TestDreamPipelineHundred(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				sessionID := s.oneTurn(t, agentID, envID, fmt.Sprintf(
-					"Remember for later: module %d's build id is BLD-%d-%s.", n, n, tr.Recall))
+				msg := fmt.Sprintf("Remember for later: module %d's build id is %s.", n, ids[n-1])
+				sessionID := s.oneTurn(t, agentID, envID, msg)
 				mu.Lock()
 				defer mu.Unlock()
 				sessions = append(sessions, sessionID)
+				messages[sessionID] = msg
+				sequenceByModule[n-1] = len(sessions)
 			}()
 		}
 		wg.Wait()
@@ -776,6 +793,9 @@ func TestDreamPipelineHundred(t *testing.T) {
 	if len(sessions) != transcripts {
 		t.Fatalf("drove %d sessions, want %d", len(sessions), transcripts)
 	}
+
+	// Completion order within each wave determines the on-disk filenames.
+	t.Logf("transcript sequence by module (1..%d): %v", transcripts, sequenceByModule)
 
 	start := time.Now()
 	created := s.createDream(t, storeID, sessions,
@@ -800,6 +820,19 @@ func TestDreamPipelineHundred(t *testing.T) {
 		for _, line := range threadSpend(t, s, sessionID) {
 			t.Logf("thread spend: %s", line)
 		}
+		// Log evidence even for a failed dream. A partial read, a filtered
+		// shell command or a failed query cannot establish an omission.
+		reads := newDreamReads(messages)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		err := s.observeDreamReads(ctx, sessionID, reads)
+		cancel()
+		if err != nil {
+			t.Logf("transcript excerpts unknown: %v", err)
+		} else {
+			t.Logf("transcript excerpts (unobserved is inconclusive, 1-based sequences): %+v", reads.coverage(sessions, batch))
+		}
+	} else {
+		t.Log("transcript excerpts unknown: no pipeline session")
 	}
 
 	if dream["status"] != "completed" {
@@ -814,9 +847,8 @@ func TestDreamPipelineHundred(t *testing.T) {
 	// maxLiveThreads, the primary included) already holds a dream to 24
 	// children, because a child that has reported goes idle and keeps its
 	// slot until an archive the dream never makes. Any tighter number would
-	// be a guess at how many rebuilds a sound dream needs. The count is all this test checks: it cannot show
-	// which batch a thread read, and the digests are in the sandbox's
-	// scratch, which it cannot read.
+	// be a guess at how many rebuilds a sound dream needs. Even complete
+	// output or a coordinator recovery cannot waive the fan-out check.
 	switch {
 	case threads < batches:
 		t.Errorf("the pipeline session %s ran %d digest threads, want at least %d (%d transcripts in batches of %d)",
@@ -825,9 +857,15 @@ func TestDreamPipelineHundred(t *testing.T) {
 		t.Logf("the pipeline session %s ran %d digest threads for %d batches, %d more than the batches",
 			sessionID, threads, batches, threads-batches)
 	}
-	after := s.storeMemories(t, outputStoreID(t, dream))
+	output := outputStoreID(t, dream)
+	after := s.storeMemories(t, output)
+	if missing := missingDreamBuilds(after, ids); len(missing) != 0 {
+		t.Errorf("build IDs missing outside the index for modules %v", missing)
+	}
 	if _, ok := after["/MEMORY.md"]; !ok {
 		t.Errorf("the output store has no /MEMORY.md index: %v", memoryPaths(after))
+	} else if missing := missingDreamPaths(t, after, s.dreamMount(t, sessionID, output)); len(missing) != 0 {
+		t.Errorf("/MEMORY.md index does not name %d output memories: %q", len(missing), missing)
 	}
 }
 

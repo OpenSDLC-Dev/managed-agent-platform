@@ -118,7 +118,8 @@ func TestEnvelopeRPCsAndFraming(t *testing.T) {
 
 func TestLegacyAndEnvelopeCoexist(t *testing.T) {
 	ctx := t.Context()
-	client := gcpkmstest.NewClient(t)
+	saved := gcpkmstest.NewServer(t, kmspb.ProtectionLevel_SOFTWARE)
+	client := gcpkmstest.NewClientFor(t, saved)
 	secret := bytes.Repeat([]byte("v"), 65536)
 	// The original writer prefixed the raw KMS response, with no AAD.
 	raw, err := client.Encrypt(ctx, &kmspb.EncryptRequest{Name: gcpkmstest.KeyName, Plaintext: secret})
@@ -135,7 +136,16 @@ func TestLegacyAndEnvelopeCoexist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := gcpkms.New(ctx, cfg)
+	// A new installation can pass the startup probe under the same key
+	// name and still be unable to read anything from the backup.
+	replacement := newCipher(t)
+	for i, row := range [][]byte{v1, envelope} {
+		if plain, err := replacement.Decrypt(ctx, row, id); status.Code(err) != codes.InvalidArgument || plain != nil {
+			t.Errorf("replacement key: expected v%d ciphertext rejection, got %v", i+1, err)
+		}
+	}
+	// Reconnect to the original key through a new client.
+	reader, err := gcpkms.New(ctx, gcpkms.Config{KeyName: gcpkmstest.KeyName, Client: gcpkmstest.NewClientFor(t, saved)})
 	if err != nil {
 		t.Fatal(err)
 	}
