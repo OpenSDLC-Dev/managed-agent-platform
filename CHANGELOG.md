@@ -22,6 +22,16 @@ Unreleased changes accumulate as one fragment file per PR in
 [changelog.d/](./changelog.d/) and are assembled into a dated section here
 by `make changelog` at release time (see [docs/RELEASING.md](./docs/RELEASING.md)).
 
+## [0.10.0] - 2027-01-02
+
+### Changed
+
+- The BYOC worker now uses the platform HTTP client. It retries transient resource reads and leaves uncertain tool result submissions to control-plane recovery. Brain uses the Anthropic Go SDK v2 for Messages and keeps the existing API version, gateway authentication, tracing and route overrides. No configuration changes are required.
+
+### Fixed
+
+- MCP OAuth credential verification now blocks private destinations by default for both token refresh and MCP initialization. Operators can allow specific VPC networks with `MCP_OAUTH_VALIDATE_PRIVATE_CIDRS`. Cluster and platform service exclusions take precedence. Private responses expose only the HTTP status.
+
 ## [0.9.0] - 2026-12-28
 
 Added · Changed · Fixed · Security — the full section lives in [docs/changelog/0.9.0.md](./docs/changelog/0.9.0.md).
@@ -66,7 +76,8 @@ Added · Changed · Fixed · Security — the full section lives in [docs/change
 
 Added · Changed · Fixed — the full section lives in [docs/changelog/0.1.0.md](./docs/changelog/0.1.0.md).
 
-[Unreleased]: https://github.com/OpenSDLC-Dev/managed-agent-platform/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/OpenSDLC-Dev/managed-agent-platform/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/OpenSDLC-Dev/managed-agent-platform/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/OpenSDLC-Dev/managed-agent-platform/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/OpenSDLC-Dev/managed-agent-platform/compare/v0.7.5...v0.8.0
 [0.7.5]: https://github.com/OpenSDLC-Dev/managed-agent-platform/compare/v0.7.0...v0.7.5
