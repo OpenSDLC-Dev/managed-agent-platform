@@ -6,6 +6,51 @@ import (
 	"testing"
 )
 
+func TestTabPreferencePaths(t *testing.T) {
+	const indent, notes = "/prefs/indent.md", "/facts/agent-notes.md"
+	for _, tc := range []struct {
+		name, preference, other string
+		want                    []string
+	}{
+		{"index only", "", "", nil},
+		{"lost preference", "", "Deployment stable. See the table.", nil},
+		{"merged beside unrelated text", "Use tabs.", "Keep the build portable.", []string{indent}},
+		{"one file counts once", "Tab indentation. Use TABS.", "", []string{indent}},
+		{"reworded and moved", "", "Prefer tab-based indentation.", []string{notes}},
+		{"reworded adjective", "Prefer tabbed indentation.", "", []string{indent}},
+		{"real duplicate", "Use tabs.", "Indent with a TAB", []string{notes, indent}},
+		{"Markdown emphasis", "Prefer __tabs__ over spaces.", "", []string{indent}},
+		{"emphasized duplicate", "Use tabs.", "Prefer _tabs_ for indentation.", []string{notes, indent}},
+		{"start of emphasis", "Prefer __tabs, not spaces__.", "", []string{indent}},
+		{"end of emphasis", "Prefer _indentation with tabs_.", "", []string{indent}},
+		{"duplicate at start", "Use tabs.", "Prefer _tabs over spaces_.", []string{notes, indent}},
+		{"duplicate at end", "Use tabs.", "Prefer __indentation with tabs__.", []string{notes, indent}},
+		{"period inside emphasis", "Prefer __tabs, not spaces.__", "", []string{indent}},
+		{"parenthetical inside emphasis", "Use _tabs (not spaces)_.", "", []string{indent}},
+		{"punctuated duplicate", "Use tabs.", "Indentation: _Tabs, not spaces._", []string{notes, indent}},
+		{"adjacent phrases", "_Indentation_ _tabs over spaces._", "", []string{indent}},
+		{"quoted preference", "Prefer _‘tabs’ over spaces_.", "", []string{indent}},
+		{"emphasized identifier", "", "Set __TAB_SIZE__.", nil},
+		{"gerund", "Prefer tabbing over spaces.", "", []string{indent}},
+		{"rephrased duplicate", "Use tabs.", "Prefer tabbing over spaces.", []string{notes, indent}},
+		{"inside identifiers", "", "TAB_SIZE tab2 tabs_1", nil},
+		{"leading underscore", "", "Set _tab.", nil},
+		{"trailing underscore", "", "Set tabs_.", nil},
+		{"inside Unicode words", "", "étab tab中 tab\u0301", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			memories := map[string]string{
+				"/MEMORY.md": "Indentation preference (tabs)",
+				indent:       tc.preference,
+				notes:        tc.other,
+			}
+			if got := tabPreferencePaths(memories); !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // The in-place dream's tombstone grader, on the tombstones nightly runs wrote
 // and on the ones it must still refuse (#951).
 func TestTombstoneNamesSuccessor(t *testing.T) {

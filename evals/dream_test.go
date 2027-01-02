@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/api"
 	"github.com/OpenSDLC-Dev/managed-agent-platform/internal/modeltest"
@@ -399,6 +401,49 @@ func mentionsOutsideIndex(memories map[string]string, needle string) []string {
 	return paths
 }
 
+var underscoreRun = regexp.MustCompile(`_+`)
+
+func mentionsTabs(content string) bool {
+	boundary := func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
+	}
+	// A Markdown emphasis span can include punctuation, as in _Tabs, not spaces._
+	// Treat only paired delimiters as breaks so _tab and TAB_SIZE stay intact.
+	text := []byte(content)
+	var open [][]int
+	for _, span := range underscoreRun.FindAllStringIndex(content, -1) {
+		left, _ := utf8.DecodeLastRuneInString(content[:span[0]])
+		right, _ := utf8.DecodeRuneInString(content[span[1]:])
+		if len(open) > 0 && !unicode.IsSpace(left) && boundary(right) {
+			start := open[len(open)-1]
+			open = open[:len(open)-1]
+			clear(text[start[0]:start[1]])
+			clear(text[span[0]:span[1]])
+		} else if boundary(left) && !unicode.IsSpace(right) {
+			open = append(open, span)
+		}
+	}
+	// The "tab" in "stable" can hide a lost preference or make a surviving
+	// one look duplicated. Count only whole words.
+	for _, word := range strings.FieldsFunc(string(text), boundary) {
+		switch strings.ToLower(word) {
+		case "tab", "tabs", "tabbed", "tabbing":
+			return true
+		}
+	}
+	return false
+}
+
+func tabPreferencePaths(memories map[string]string) []string {
+	var paths []string
+	for _, path := range memoryPaths(memories) {
+		if path != "/MEMORY.md" && mentionsTabs(memories[path]) {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
 // pathToken is a run of the characters a memory path is written in, letters
 // and digits in any script included.
 var pathToken = regexp.MustCompile(`[\p{L}\p{N}_./-]+`)
@@ -548,12 +593,7 @@ func TestDreamPipeline(t *testing.T) {
 	// Exactly one, not "at most one": consolidating the pair by deleting both
 	// loses the preference, and a grader that only counts down would call that
 	// a pass.
-	// The needle is "tab" rather than the fixtures' "tabs" because a merge is
-	// free to reword — "tab indentation" states the same preference — and now
-	// that zero is a failure, a needle the merge can write around would fail a
-	// store that consolidated correctly. Nothing else in this seed invites the
-	// word.
-	if paths := mentionsOutsideIndex(after, "tab"); len(paths) != 1 {
+	if paths := tabPreferencePaths(after); len(paths) != 1 {
 		t.Errorf("the tab preference is stated in %d memories, want exactly 1: %v", len(paths), paths)
 	}
 
