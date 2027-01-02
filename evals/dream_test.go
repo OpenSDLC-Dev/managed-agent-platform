@@ -416,10 +416,13 @@ func writePreferenceText(out *strings.Builder, n *html.Node) {
 		switch n.Data {
 		case "head", "script", "style", "template":
 			return
-		case "br", "hr", "code", "pre", "p", "div", "blockquote", "li", "dt", "dd",
-			"h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "caption",
-			"section", "article", "aside", "nav", "header", "footer", "main", "address",
-			"figure", "figcaption", "details", "summary", "form", "fieldset", "legend":
+		case "br", "hr", "code", "pre", "listing", "xmp",
+			"address", "blockquote", "center", "div", "p", "figure", "figcaption",
+			"h1", "h2", "h3", "h4", "h5", "h6", "hgroup", "header", "footer",
+			"article", "aside", "main", "nav", "search", "section", "details", "summary", "dialog",
+			"dir", "dl", "dt", "dd", "ol", "ul", "li", "menu", "menuitem",
+			"table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th",
+			"form", "fieldset", "legend", "select", "optgroup", "option", "textarea":
 			out.WriteByte(' ')
 			defer out.WriteByte(' ')
 		}

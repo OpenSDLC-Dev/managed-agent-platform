@@ -10,6 +10,7 @@ func TestTabPreferencePaths(t *testing.T) {
 	const indent, notes = "/prefs/indent.md", "/facts/agent-notes.md"
 	const escaped = "Write \\` literally. Prefer _tabs_ over spaces. Escape \\` in Markdown."
 	const paragraphs = "Use a literal `.\n\nPrefer _tabs_ over spaces.\n\nAnother literal `."
+	const centered = "<center>Prefer tabs</center><center>over spaces</center>"
 	const hidden = `<head><title>Tabs</title></head>
 <body><!-- tabs --><script>const tabs = 1</script>
 <style>.tabs {}</style><template>tabs</template></body>`
@@ -71,6 +72,14 @@ func TestTabPreferencePaths(t *testing.T) {
 		{"duplicate with HTML break", "Use tabs.", "Indent with **tabs**<BR />Use spaces to align.", []string{notes, indent}},
 		{"HTML block", "<p>Prefer tabs for indentation.</p>", "", []string{indent}},
 		{"adjacent sections", "<section>Prefer tabs</section><section>Use spaces to align.</section>", "", []string{indent}},
+		{"centered preference", centered, "", []string{indent}},
+		{"duplicate in centered text", "Use tabs.", centered, []string{notes, indent}},
+		{"centered fragments", "", "<CENTER>ta</CENTER><center>bs</center>", nil},
+		{"nested inline formatting", "", "<center>Build is s<em><span>tab</span></em>le.</center>", nil},
+		{"dialog boundary", "<dialog open>Prefer tabs</dialog>Use spaces to align.", "", []string{indent}},
+		{"search boundary", "<search>Indentation</search>Tabs for source files.", "", []string{indent}},
+		{"option boundary", "<select><option>Tabs</option><option>Spaces</option></select>", "", []string{indent}},
+		{"text area boundary", "<textarea>Use tabs</textarea>Use spaces to align.", "", []string{indent}},
 		{"definition list", "<dl><dt>Indentation</dt><dd>Tabs</dd></dl>", "", []string{indent}},
 		{"adjacent inline text", "", "<div>Build is s<em>tab</em>le.</div>", nil},
 		{"duplicate in HTML block", "Use tabs.", "<h3>Indentation</h3><p>Use tabs.</p>", []string{notes, indent}},
